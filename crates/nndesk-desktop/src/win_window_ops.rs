@@ -11,6 +11,7 @@ mod chrome;
 use nndesk_domain::SessionId;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+pub(crate) use chrome::focus_session;
 pub use chrome::{
     configure_host_controlled_banner_window, hide_console_window_to_tray,
     restore_console_window_from_tray,

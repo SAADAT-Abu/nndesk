@@ -24,7 +24,7 @@ use nndesk_application::{
     ports::media::{DisplayInfo, EncoderConfig, InputInjector},
     resolve_h264_profile_hint,
 };
-use nndesk_domain::{StreamProfile, VideoCodecKind};
+use nndesk_domain::VideoCodecKind;
 use nndesk_media::{
     DEFAULT_FRAME_POOL_MAX_BYTES, FrameBufferPool, HostMediaConfig, HostMediaRunner,
 };
@@ -75,13 +75,21 @@ struct SubordinateEntry {
 #[derive(Clone)]
 pub(crate) struct SubordinateDisplayMap {
     inner: Arc<Mutex<HashMap<u16, SubordinateEntry>>>,
+    budget: Arc<nndesk_media::pipeline::stream_budget::StreamBudget>,
     wire_seqs: Arc<Mutex<HashMap<u16, u64>>>,
     webrtc_bridge: Arc<Mutex<Option<nndesk_transport::WebRtcHostBridge>>>,
 }
 
-impl Default for SubordinateDisplayMap {
-    fn default() -> Self {
+impl SubordinateDisplayMap {
+    /// 跨控制泵和 ABR 共享连接总量，避免按已分摊的主屏码率再次折半。
+    pub(crate) fn new(
+        primary: Arc<Mutex<Option<HostMediaRunner>>>,
+        total: Arc<Mutex<EncoderConfig>>,
+    ) -> Self {
         Self {
+            budget: Arc::new(nndesk_media::pipeline::stream_budget::StreamBudget::new(
+                primary, total,
+            )),
             inner: Arc::new(Mutex::new(HashMap::new())),
             wire_seqs: Arc::new(Mutex::new(HashMap::new())),
             webrtc_bridge: Arc::new(Mutex::new(None)),
@@ -93,7 +101,6 @@ impl Default for SubordinateDisplayMap {
 pub(crate) struct SubscribeDisplayRequest<'a> {
     pub display_id: u16,
     pub codec: VideoCodecKind,
-    pub profile: Option<&'a StreamProfile>,
     pub base_cfg: &'a EncoderConfig,
     pub peer_caps: &'a CodecCapabilities,
     pub displays: &'a [nndesk_application::DisplayDescriptor],
@@ -110,12 +117,31 @@ pub(crate) struct SyncSubordinatesRequest<'a> {
 }
 
 impl SubordinateDisplayMap {
-    /// 创建空白从属副屏运行器映射表。
-    pub(crate) fn new() -> Self {
-        Self::default()
+    /// 编码器重建使用当前份额，协商与 ABR 仍保留完整连接预算。
+    pub(crate) fn primary_config(&self, mut cfg: EncoderConfig) -> EncoderConfig {
+        let count = self.inner.lock().unwrap_or_else(|p| p.into_inner()).len() + 1;
+        cfg.bitrate_kbps = nndesk_domain::stream::display_bitrate_kbps(cfg.bitrate_kbps, count);
+        cfg
     }
 
-    /// 绑定当前会话的可选 `WebRtcHostBridge` 共享句柄槽，使主屏与所有从属副屏视频自动升级至 P2P `nndesk-media`。
+    /// 以同一轮拓扑快照判断是否可以冻结 ABR。
+    pub(crate) fn all_idle(&self) -> bool {
+        let entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.budget
+            .all_idle(entries.values().map(|entry| &entry.runner))
+    }
+
+    /// 持锁期间只投递非阻塞命令，防止订阅变更与分配结果交错。
+    pub(crate) fn rebalance(&self) {
+        let mut entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.budget.rebalance(
+            entries
+                .iter_mut()
+                .map(|(&id, entry)| (id, &entry.runner, &mut entry.enc_cfg)),
+        );
+    }
+
+    /// 绑定同一会话的直连桥，保证多屏共享传输路径。
     pub(crate) fn attach_webrtc_bridge_slot(
         &mut self,
         slot: Arc<Mutex<Option<nndesk_transport::WebRtcHostBridge>>>,
@@ -183,6 +209,7 @@ impl SubordinateDisplayMap {
     }
 
     /// 订阅指定副屏 `display_id`：若已存在则仅补发 IDR，否则启动独立 `HostMediaRunner` 与 Plane 2 发送泵。
+    /// 按加入后的流数预分配，启动成功才提交拓扑变更。
     pub(crate) async fn subscribe_display(
         &self,
         deps: &HostRuntimeDeps,
@@ -193,7 +220,6 @@ impl SubordinateDisplayMap {
         let SubscribeDisplayRequest {
             display_id,
             codec,
-            profile,
             base_cfg,
             peer_caps,
             displays,
@@ -210,10 +236,8 @@ impl SubordinateDisplayMap {
         let mut enc_cfg = base_cfg.clone();
         enc_cfg.width = disp_w.min(peer_caps.max_width).max(64);
         enc_cfg.height = disp_h.min(peer_caps.max_height).max(64);
-        if let Some(p) = profile {
-            enc_cfg.target_fps = p.target_fps.clamp(1, peer_caps.max_fps.max(1));
-            enc_cfg.bitrate_kbps = ((p.min_bitrate_kbps + p.max_bitrate_kbps) / 2).max(500);
-        }
+        let streams = self.inner.lock().unwrap_or_else(|p| p.into_inner()).len() + 2;
+        self.budget.apply_share(&mut enc_cfg, streams);
 
         let mut effective_deps = deps.clone();
         effective_deps.prefer_hardware_encoder = prefer_hw;
@@ -295,6 +319,7 @@ impl SubordinateDisplayMap {
                 None
             }
         };
+        self.rebalance();
         if let Some(dup) = duplicate {
             stop_entry(dup, ShutdownDeadline::from_timeout(Duration::from_secs(2))).await;
         }
@@ -302,6 +327,7 @@ impl SubordinateDisplayMap {
     }
 
     /// 当主会话执行 `UpdateProfile` 或 `SetHardwareCodec` 时，同步热重配或平滑重建全部活跃从属副屏运行器。
+    /// 热切换时保留各屏尺寸，原地重配与重建均只使用单屏份额。
     pub(crate) async fn sync_all_runners(
         &self,
         deps: &HostRuntimeDeps,
@@ -309,6 +335,8 @@ impl SubordinateDisplayMap {
         session_cancel: &CancellationToken,
         req: SyncSubordinatesRequest<'_>,
     ) {
+        peer.set_video_target_bitrate_kbps(req.base_cfg.bitrate_kbps);
+        self.rebalance();
         let display_ids: Vec<u16> = self
             .inner
             .lock()
@@ -327,7 +355,7 @@ impl SubordinateDisplayMap {
                 .map_or((req.base_cfg.width, req.base_cfg.height), |d| {
                     (d.width, d.height)
                 });
-            let mut next_cfg = req.base_cfg.clone();
+            let mut next_cfg = self.primary_config(req.base_cfg.clone());
             next_cfg.width = disp_w.min(req.peer_caps.max_width).max(64);
             next_cfg.height = disp_h.min(req.peer_caps.max_height).max(64);
 
@@ -337,7 +365,10 @@ impl SubordinateDisplayMap {
                     if entry.codec == req.codec && entry.prefer_hw == req.prefer_hw {
                         let format_changed = entry.enc_cfg.chroma != next_cfg.chroma
                             || entry.enc_cfg.color_depth != next_cfg.color_depth;
-                        let _ = entry.runner.reconfigure(next_cfg.clone());
+                        if let Err(err) = entry.runner.reconfigure(next_cfg.clone()) {
+                            tracing::warn!(%err, display_id, "副屏重配失败");
+                            continue;
+                        }
                         if format_changed {
                             entry.runner.request_idr();
                         }
@@ -354,7 +385,7 @@ impl SubordinateDisplayMap {
                 continue;
             }
             self.unsubscribe_display(display_id).await;
-            let _ = self
+            if let Err(err) = self
                 .subscribe_display(
                     deps,
                     peer,
@@ -362,18 +393,21 @@ impl SubordinateDisplayMap {
                     SubscribeDisplayRequest {
                         display_id,
                         codec: req.codec,
-                        profile: None,
                         base_cfg: &next_cfg,
                         peer_caps: req.peer_caps,
                         displays: req.displays,
                         prefer_hw: req.prefer_hw,
                     },
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(%err, display_id, "副屏重建失败");
+            }
         }
     }
 
     /// 当虚拟屏拔除或物理拓扑恢复后，自动清理不再存在于拓扑中的从属副屏采集运行器。
+    /// 拔屏后立即归还连接带宽，无需等待线程退出。
     pub(crate) async fn prune_removed_displays(&self, active_ids: &HashSet<u16>) {
         let stale: Vec<SubordinateEntry> = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -386,6 +420,7 @@ impl SubordinateDisplayMap {
                 .filter_map(|id| guard.remove(&id))
                 .collect()
         };
+        self.rebalance();
         for entry in stale {
             stop_entry(
                 entry,
@@ -396,6 +431,7 @@ impl SubordinateDisplayMap {
     }
 
     /// 退订并回收指定 `display_id` 的从属副屏编码器与发送泵（幂等）。
+    /// 覆盖主动退订、切屏以及虚拟屏移除三条归还路径。
     pub(crate) async fn unsubscribe_display(&self, display_id: u16) {
         let removed = self
             .inner
@@ -403,6 +439,7 @@ impl SubordinateDisplayMap {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&display_id);
         if let Some(entry) = removed {
+            self.rebalance();
             stop_entry(
                 entry,
                 ShutdownDeadline::from_timeout(Duration::from_secs(2)),

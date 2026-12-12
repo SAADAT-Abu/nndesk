@@ -88,6 +88,7 @@ impl WindowsWindowFitBackend {
 
     /// 构造单个键盘事件的 `INPUT` 结构（按下或抬起），附带扫描码以兼容依赖扫描码的终端与编辑器。
     #[cfg(windows)]
+    /// 与输入适配器共享标识，避免缩放组合键经全局钩子再次回传。
     fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
         // SAFETY: `MapVirtualKeyW` 为纯查表 API，不涉及指针或外部资源。
         let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
@@ -103,7 +104,7 @@ impl WindowsWindowFitBackend {
                         Default::default()
                     },
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: nndesk_application::ports::media::NNDESK_INJECTED_EXTRA_INFO,
                 },
             },
         }
@@ -136,6 +137,7 @@ impl WindowFitBackend for WindowsWindowFitBackend {
     }
 
     /// 读取窗口所属 PID、物理像素矩形及最大化/最小化态；窗口已销毁时返回 `Ok(None)`。
+    /// 还原之前即取得正常态边界，保证首次预写不会持久化最大化外框。
     fn window_state(&self, window_id: u64) -> Result<Option<WindowState>, InfraError> {
         if window_id == 0 {
             return Ok(None);
@@ -170,10 +172,15 @@ impl WindowFitBackend for WindowsWindowFitBackend {
         let maximized = unsafe { IsZoomed(hwnd).as_bool() };
         // SAFETY: 同上。
         let minimized = unsafe { IsIconic(hwnd).as_bool() };
+        let bounds = if maximized || minimized {
+            normal_bounds(hwnd)?
+        } else {
+            rect_from_ltrb(rect.left, rect.top, rect.right, rect.bottom)
+        };
 
         Ok(Some(WindowState {
             pid,
-            rect: rect_from_ltrb(rect.left, rect.top, rect.right, rect.bottom),
+            rect: bounds,
             maximized,
             minimized,
         }))
@@ -258,20 +265,74 @@ impl WindowFitBackend for WindowsWindowFitBackend {
 
         for _ in 0..count {
             // SAFETY: `inputs` 为合法初始化的定长 `INPUT` 数组，`stride == size_of::<INPUT>()`。
-            let sent = unsafe { SendInput(&inputs, stride) };
-            if sent as usize != inputs.len() {
-                return Err(InfraError::SystemControl {
-                    action: "win_send_zoom_steps",
-                    reason: format!(
-                        "SendInput 仅注入 {sent}/{} 个按键事件（可能被 UIPI 拦截）",
-                        inputs.len()
-                    ),
-                });
-            }
+            dispatch_zoom(&inputs, |batch| unsafe { SendInput(batch, stride) })?;
         }
         Ok(())
     }
 }
+
+/// 按正常态所在屏幕修正工作区偏移；工具窗的正常态本来就是屏幕坐标。
+#[cfg(windows)]
+fn normal_bounds(hwnd: HWND) -> Result<WindowRect, InfraError> {
+    use windows::Win32::{
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
+        UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongW, GetWindowPlacement, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+        },
+    };
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.map_err(|err| {
+        InfraError::SystemControl {
+            action: "win_window_state",
+            reason: format!("读取正常窗口位置失败：{err}"),
+        }
+    })?;
+    let rect = placement.rcNormalPosition;
+    let mut bounds = rect_from_ltrb(rect.left, rect.top, rect.right, rect.bottom);
+    if unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOOLWINDOW.0 == 0 {
+        let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return Err(InfraError::SystemControl {
+                action: "win_window_state",
+                reason: "无法读取目标屏幕工作区".into(),
+            });
+        }
+        bounds.x += info.rcWork.left - info.rcMonitor.left;
+        bounds.y += info.rcWork.top - info.rcMonitor.top;
+    }
+    Ok(bounds)
+}
+
+/// 部分写入只补发已按下键的释放事件，单独发送 Ctrl 抬起以免再次受前一事件失败影响。
+#[cfg(windows)]
+fn dispatch_zoom(
+    inputs: &[INPUT; 4],
+    mut send: impl FnMut(&[INPUT]) -> u32,
+) -> Result<(), InfraError> {
+    let sent = send(inputs);
+    if sent == 4 {
+        return Ok(());
+    }
+    let key_up = sent != 2 || send(&inputs[2..3]) == 1;
+    let ctrl_up = sent == 0 || send(&inputs[3..]) == 1;
+    Err(InfraError::SystemControl {
+        action: "win_send_zoom_steps",
+        reason: format!(
+            "SendInput 仅注入 {sent}/4 个事件，缩放键释放={key_up}，Ctrl 释放={ctrl_up}"
+        ),
+    })
+}
+
+#[cfg(all(test, windows))]
+#[path = "../../tests/unit/zoom_dispatch.rs"]
+mod zoom_tests;
 
 #[cfg(not(windows))]
 impl WindowFitBackend for WindowsWindowFitBackend {

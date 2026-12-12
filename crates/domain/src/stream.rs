@@ -8,6 +8,21 @@ use crate::error::DomainError;
 
 /// 串流最低允许码率下限（256 kbps）。
 pub const MIN_STREAM_BITRATE_KBPS: u32 = 256;
+
+/// 按活跃流数均分连接预算；仅极低码率时保留编码下限，零仍表示未设置目标。
+pub fn display_bitrate_kbps(total: u32, streams: usize) -> u32 {
+    if total == 0 {
+        return 0;
+    }
+    let count = u32::try_from(streams.max(1)).unwrap_or(u32::MAX);
+    (total / count).max(MIN_STREAM_BITRATE_KBPS)
+}
+
+/// 只有全部活跃屏幕都静止才能冻结 ABR，副屏独自运动时仍需跟踪拥塞。
+pub fn all_displays_idle(primary: bool, mut others: impl Iterator<Item = bool>) -> bool {
+    primary && others.all(|idle| idle)
+}
+
 /// 串流最高允许码率上限（500 Mbps = 500,000 kbps），对齐控制中心 `1~500 Mbps` 自定义码率滑块。
 pub const MAX_STREAM_BITRATE_KBPS: u32 = 500_000;
 /// 被控端允许手动挂载的扩展虚拟显示器最大槽位数（3 块）。

@@ -56,7 +56,39 @@ use crate::{
 /// 主控端解码输入队列深度：留足 8 帧突发吸收余量，避免高刷微抖动误丢中间 P 帧。
 pub(crate) const VIEWER_DECODE_QUEUE_DEPTH: usize = 8;
 
-/// 启动单条主控端会话的主/副屏解码线程、四平面接收泵与 `800ms` 交互无帧看门狗。
+/// 已归因的断链仅阻塞本屏；无法归因时才同步重置全部参考链，避免误解码。
+fn recover_stream(
+    display_id: Option<u16>,
+    primary_id: u16,
+    primary: &mut ViewerFrameRecoveryGate,
+    secondary: &mut HashMap<u16, ViewerFrameRecoveryGate>,
+    sequences: &mut DisplayWireSeqTracker,
+    rtt_ms: u64,
+    now: Instant,
+) -> bool {
+    if let Some(target) = display_id {
+        sequences.reset_display(target);
+        let gate = if target == primary_id {
+            primary
+        } else {
+            secondary.entry(target).or_default()
+        };
+        gate.on_submit_dropped(rtt_ms, now)
+    } else {
+        sequences.clear();
+        let mut request = primary.on_submit_dropped(rtt_ms, now);
+        for gate in secondary.values_mut() {
+            request |= gate.on_submit_dropped(rtt_ms, now);
+        }
+        request
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/suites/viewer_recovery.rs"]
+mod recovery_tests;
+
+/// 仅消费队列中已归因的重置事件，避免无参回调在下一帧再次清空其他屏幕的参考链。
 pub(crate) async fn start_viewer_pipelines(
     session: &Arc<LiveViewerSession>,
     snapshot: &ViewerSessionSnapshot,
@@ -106,12 +138,6 @@ pub(crate) async fn start_viewer_pipelines(
     let mut tasks = vec![idr_dispatcher.spawn_worker(Arc::clone(session), cancel.clone())];
 
     let iroh_peer = session.current_iroh_transport();
-    if let Some(ref peer) = iroh_peer {
-        let reset_flag = Arc::clone(&reset_recovery_gate);
-        peer.set_on_recv_stream_reset(Arc::new(move || {
-            reset_flag.store(true, Ordering::Release);
-        }));
-    }
 
     let t_video = Arc::clone(&transport);
     let sess_video = Arc::clone(session);
@@ -146,19 +172,16 @@ pub(crate) async fn start_viewer_pipelines(
                         .snapshot()
                         .active_display_id
                         .unwrap_or(0);
-                    let target_id = display_id.unwrap_or(primary_id);
-                    wire_seq.reset_display(target_id);
-                    let should_req =
-                        if sess_video.is_display_detached(target_id) && target_id != primary_id {
-                            secondary_gates
-                                .entry(target_id)
-                                .or_default()
-                                .on_submit_dropped(rtt_ms, now)
-                        } else {
-                            primary_gate.on_submit_dropped(rtt_ms, now)
-                        };
-                    if should_req {
-                        idr_video.request(Some(target_id), IdrReason::PacketLoss);
+                    if recover_stream(
+                        display_id,
+                        primary_id,
+                        &mut primary_gate,
+                        &mut secondary_gates,
+                        &mut wire_seq,
+                        rtt_ms,
+                        now,
+                    ) {
+                        idr_video.request(display_id, IdrReason::PacketLoss);
                     }
                     continue;
                 }
@@ -349,10 +372,11 @@ pub(crate) async fn start_viewer_pipelines(
         }
     }));
 
+    let local_clip_shelf = Arc::new(VirtualClipboardShelf::new());
     if let Some(clipboard) = session.clipboard.clone()
         && snapshot.access_mode == AccessMode::FullControl
     {
-        let local_clip_shelf = Arc::new(VirtualClipboardShelf::new());
+        let local_clip_shelf = Arc::clone(&local_clip_shelf);
         tasks.push(
             crate::virtual_clip_bridge::spawn_viewer_virtual_file_bulk_rx_task(
                 Arc::clone(&transport),
@@ -390,6 +414,7 @@ pub(crate) async fn start_viewer_pipelines(
                         {
                             let sc = Arc::clone(&sys_clip);
                             let sh = Arc::clone(&local_clip_shelf);
+                            let cancelled = c_clip.clone();
                             let ext_for_msg = remote_ext.clone();
                             let maybe_offer = tokio::task::spawn_blocking(move || {
                                 let paths = sc.poll_changed_files().ok().flatten()?;
@@ -397,6 +422,10 @@ pub(crate) async fn start_viewer_pipelines(
                                     return None;
                                 }
                                 let snap = sh.offer_paths(&paths);
+                                if cancelled.is_cancelled() {
+                                    sh.clear_and_withdraw();
+                                    return None;
+                                }
                                 snap.to_control_message_for_peer(&ext_for_msg, false)
                             })
                             .await
@@ -463,6 +492,7 @@ pub(crate) async fn start_viewer_pipelines(
     }));
 
     Ok(ActiveViewerPipelines {
+        local_clip_shelf,
         cancel,
         decoder_runner: runner_arc,
         secondary_decoders,

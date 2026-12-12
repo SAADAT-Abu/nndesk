@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 /// 主控端活跃会话内部运行任务与主/副屏解码线程集合。
 pub struct ActiveViewerPipelines {
+    pub(crate) local_clip_shelf: Arc<nndesk_application::tools::VirtualClipboardShelf>,
     pub(crate) cancel: CancellationToken,
     pub(crate) decoder_runner: Arc<Mutex<Option<ViewerMediaRunner>>>,
     pub(crate) secondary_decoders: Arc<Mutex<HashMap<u16, ViewerMediaRunner>>>,
@@ -41,9 +42,10 @@ impl ActiveViewerPipelines {
         }
     }
 
-    /// 按共享截止时间停止全部接收任务、主屏解码器与所有副屏解码线程。
+    /// 先取消再撤销本代授权，即使共享截止时间已耗尽也不会跳过货架清理。
     pub(crate) async fn shutdown(self, deadline: ShutdownDeadline) {
         self.cancel.cancel();
+        self.local_clip_shelf.clear_and_withdraw();
         let mut runners: Vec<ViewerMediaRunner> = self
             .secondary_decoders
             .lock()

@@ -251,6 +251,32 @@ fn maximized_window_roundtrip_restores_rect_then_maximizes() {
     assert!(p_rect < p_max);
 }
 
+/// 尺寸不变的平移也要让出控制权，原始小窗口必须能精确往返。
+#[test]
+fn position_only_override_and_small_window_restore() {
+    let harness = Harness::new();
+    let tiny = WindowRect::new(-800, 1, 90, 70);
+    harness.be.add(1, 10, tiny, false, false);
+    let mut ledger = harness.start(OwnerKind::UserWorker, "small", 0);
+    ledger
+        .fit_window(&harness.be, &req(1, 430, None), 1)
+        .unwrap();
+    ledger.restore_all(&harness.be, 2).unwrap();
+    assert_eq!(harness.be.state(1).rect, tiny);
+    ledger
+        .fit_window(&harness.be, &req(1, 430, None), 3)
+        .unwrap();
+    let mut moved = harness.be.state(1).rect;
+    moved.y += 37;
+    harness.be.user_resize(1, moved);
+    assert_eq!(
+        ledger.restore_window(&harness.be, 1, 4).unwrap(),
+        Some(RestoreOutcome::SkippedUserOverridden)
+    );
+    assert_eq!(harness.be.state(1).rect, moved);
+}
+
+/// 旧账本缺失位置时依然校验尺寸，原点则是新记录的有效位置。
 #[test]
 fn drift_thresholds_and_user_override_yield_control() {
     let h = Harness::new();
@@ -282,6 +308,9 @@ fn drift_thresholds_and_user_override_yield_control() {
         was_minimized: false,
         applied_zoom_steps: 0,
         placed_width: 430,
+        placed_x: 0,
+        placed_y: 0,
+        has_placed_position: true,
         placed_height: 900,
         has_placed_geometry: true,
         user_overridden: false,
@@ -290,6 +319,22 @@ fn drift_thresholds_and_user_override_yield_control() {
     };
     let mac = LedgerConfig::for_macos().drift_threshold;
     assert_eq!(mac, 28);
+    assert!(exceeds_drift(&rec, WindowRect::new(-29, 0, 430, 900), mac));
+    let mut legacy = serde_json::to_value(&rec).unwrap();
+    for field in ["placed_x", "placed_y", "has_placed_position"] {
+        legacy.as_object_mut().unwrap().remove(field);
+    }
+    let legacy = serde_json::from_value(legacy).unwrap();
+    assert!(!exceeds_drift(
+        &legacy,
+        WindowRect::new(-500, 50, 430, 900),
+        mac
+    ));
+    assert!(exceeds_drift(
+        &legacy,
+        WindowRect::new(-500, 50, 430, 929),
+        mac
+    ));
     assert!(!exceeds_drift(&rec, WindowRect::new(0, 0, 458, 900), mac));
     assert!(exceeds_drift(&rec, WindowRect::new(0, 0, 459, 900), mac));
     rec.has_placed_geometry = false;

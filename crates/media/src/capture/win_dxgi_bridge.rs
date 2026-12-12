@@ -124,32 +124,24 @@ pub(crate) unsafe fn duplicate_output_bgra_only(
 /// 跨物理 GPU 适配器（不同 `AdapterLuid`）显存上传桥接缓存：
 /// 维护编码侧 `ID3D11Device` 专属的持久化 `D3D11_USAGE_DEFAULT` 纹理，杜绝跨设备裸传纹理导致黑屏或崩溃。
 pub(crate) struct CrossAdapterTextureBridge {
-    encoder_dev_raw: usize,
-    encoder_tex: Option<ID3D11Texture2D>,
-    width: u32,
-    height: u32,
-    format: DXGI_FORMAT,
+    textures: super::win_dxgi_gpu::GpuCopyTextureCache,
 }
 
+#[cfg(test)]
+#[path = "../../tests/unit/bridge_ring.rs"]
+mod bridge_tests;
+
 impl CrossAdapterTextureBridge {
-    /// 创建空的跨适配器显存桥接器。
+    /// 与同卡路径共用四槽缓存，避免覆盖异步编码和静帧缓存仍在引用的上一帧。
     pub(crate) fn new() -> Self {
         Self {
-            encoder_dev_raw: 0,
-            encoder_tex: None,
-            width: 0,
-            height: 0,
-            format: DXGI_FORMAT_UNKNOWN,
+            textures: super::win_dxgi_gpu::GpuCopyTextureCache::new(),
         }
     }
 
-    /// 清空已缓存的编码侧 GPU 纹理。
+    /// 设备解绑时同步清空所有槽位及游标。
     pub(crate) fn reset(&mut self) {
-        self.encoder_dev_raw = 0;
-        self.encoder_tex = None;
-        self.width = 0;
-        self.height = 0;
-        self.format = DXGI_FORMAT_UNKNOWN;
+        self.textures.reset();
     }
 
     /// 将采集侧 GPU 的 `desktop_tex` 经采集侧持久化 `staging_tex` CPU 只读映射后，
@@ -213,22 +205,12 @@ impl CrossAdapterTextureBridge {
         Ok(enc_tex)
     }
 
-    /// 确保 `encoder_device` 上存在尺寸与像素格式完全匹配的持久化默认纹理。
+    /// 编码侧只接收单层纹理，不继承采集设备的共享标志；设备或格式变化由环池统一失效。
     fn ensure_encoder_texture(
         &mut self,
         encoder_device: &ID3D11Device,
         src_desc: &D3D11_TEXTURE2D_DESC,
     ) -> Result<ID3D11Texture2D, AppError> {
-        let dev_raw = encoder_device.as_raw() as usize;
-        if let Some(existing) = &self.encoder_tex
-            && self.encoder_dev_raw == dev_raw
-            && self.width == src_desc.Width
-            && self.height == src_desc.Height
-            && self.format == src_desc.Format
-        {
-            return Ok(existing.clone());
-        }
-
         let dst_desc = D3D11_TEXTURE2D_DESC {
             Width: src_desc.Width,
             Height: src_desc.Height,
@@ -244,23 +226,7 @@ impl CrossAdapterTextureBridge {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let mut created = None;
-        // SAFETY: `encoder_device` 有效，纹理描述满足视频处理器与着色器输入要求。
-        unsafe {
-            encoder_device
-                .CreateTexture2D(&dst_desc, None, Some(&mut created))
-                .map_err(|err| {
-                    AppError::Media(format!("在编码 GPU 上创建跨适配器目标纹理失败：{err}"))
-                })?;
-        }
-        let tex = created
-            .ok_or_else(|| AppError::Media("编码 GPU CreateTexture2D 返回空纹理".to_owned()))?;
-        self.encoder_dev_raw = dev_raw;
-        self.encoder_tex = Some(tex.clone());
-        self.width = src_desc.Width;
-        self.height = src_desc.Height;
-        self.format = src_desc.Format;
-        Ok(tex)
+        self.textures.ensure(encoder_device, &dst_desc)
     }
 }
 

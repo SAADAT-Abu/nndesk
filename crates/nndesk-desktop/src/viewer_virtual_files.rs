@@ -282,6 +282,10 @@ struct ViewerClipMountSlot {
     active_source: Option<(Arc<dyn VirtualFileChunkSource>, usize)>,
 }
 
+#[cfg(test)]
+#[path = "../tests/suites/clipboard_shutdown.rs"]
+mod shutdown_tests;
+
 static VIEWER_CLIP_MOUNTS: OnceLock<Mutex<HashMap<usize, ViewerClipMountSlot>>> = OnceLock::new();
 
 /// 获取按 `LiveViewerSession` 指针索引的独立剪贴板归属与数据源追踪表。
@@ -321,7 +325,7 @@ fn register_viewer_clip_source(
 }
 
 /// 清空当前主控会话缓存的远端供给文件、中止在途拉流并按归属令牌条件撤回系统虚拟剪贴板（绝不误清他会话）。
-pub fn clear_offered_remote_files(session: &Arc<LiveViewerSession>) {
+pub fn clear_offered_remote_files(session: &LiveViewerSession) {
     *session
         .offered_remote_files
         .lock()
@@ -334,7 +338,7 @@ pub fn clear_offered_remote_files(session: &Arc<LiveViewerSession>) {
     if let Some(handle) = prev_drag {
         handle.cancel();
     }
-    let key = Arc::as_ptr(session) as usize;
+    let key = std::ptr::from_ref(session) as usize;
     let removed = viewer_clip_mounts()
         .lock()
         .unwrap_or_else(|p| p.into_inner())

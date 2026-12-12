@@ -67,6 +67,7 @@ pub struct SessionPumpHooks {
 }
 
 /// 为通过鉴权的单个入站会话拉起受管任务（自动识别免视频流轻量 Plane 0+3 会话与全量多屏桌面会话）。
+/// 主副屏共用连接配置，初始化后由同一个预算分配器驱动。
 pub async fn spawn_session_pumps(
     deps: &HostRuntimeDeps,
     parent_cancel: &CancellationToken,
@@ -195,7 +196,9 @@ pub async fn spawn_session_pumps(
     }
 
     let (webrtc_slot, webrtc_ctrl_rx, webrtc_dgram_rx) = WebRtcSessionSlot::new();
-    let mut subordinate_runners = SubordinateDisplayMap::new();
+    let active_enc_cfg = Arc::new(Mutex::new(enc_cfg.clone()));
+    let mut subordinate_runners =
+        SubordinateDisplayMap::new(Arc::clone(&media_runner), Arc::clone(&active_enc_cfg));
     subordinate_runners.attach_webrtc_bridge_slot(webrtc_slot.bridge_arc());
     if !video_free {
         let primary_idr = Arc::clone(&media_runner);
@@ -213,7 +216,6 @@ pub async fn spawn_session_pumps(
     }
 
     let abr = Arc::new(Mutex::new(AbrController::new(abr_cfg)));
-    let active_enc_cfg = Arc::new(Mutex::new(enc_cfg));
     let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
     let audio_enabled = Arc::new(AtomicBool::new(
         !video_free && record.negotiated.audio_enabled && deps.enable_audio_capture,
@@ -349,6 +351,7 @@ pub async fn spawn_session_pumps(
         tasks.push(subordinate::spawn_abr_loop_task(
             Arc::clone(&peer),
             webrtc_slot.clone(),
+            subordinate_runners.clone(),
             Arc::clone(&media_runner),
             abr,
             Arc::clone(&active_enc_cfg),

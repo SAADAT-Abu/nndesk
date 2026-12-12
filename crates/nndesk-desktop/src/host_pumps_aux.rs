@@ -406,6 +406,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
 pub(crate) fn spawn_abr_loop_task(
     peer_abr: Arc<IrohPeerTransport>,
     webrtc_slot: WebRtcSessionSlot,
+    streams: super::SubordinateDisplayMap,
     runner_abr: Arc<Mutex<Option<HostMediaRunner>>>,
     abr: Arc<Mutex<AbrController>>,
     cfg_abr: Arc<Mutex<EncoderConfig>>,
@@ -423,11 +424,7 @@ pub(crate) fn spawn_abr_loop_task(
             tokio::select! {
                 _ = cancel_abr.cancelled() => break,
                 _ = interval.tick() => {
-                    let is_keepalive = runner_abr
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
-                        .is_some_and(HostMediaRunner::is_in_keepalive);
+                    let is_keepalive = streams.all_idle();
                     let (sample, activity) = webrtc_slot.sample_abr_inputs(&peer_abr, is_keepalive);
                     let decision = {
                         let mut guard = abr.lock().unwrap_or_else(|p| p.into_inner());
@@ -437,7 +434,7 @@ pub(crate) fn spawn_abr_loop_task(
                         let mut cfg = cfg_abr.lock().unwrap_or_else(|p| p.into_inner());
                         let diff = cfg.bitrate_kbps.abs_diff(decision.recommended_bitrate_kbps);
                         let min_diff = (cfg.bitrate_kbps / 12).clamp(250, 1_500);
-                        if diff >= min_diff || cfg.target_fps != decision.recommended_fps {
+                        if decision.recommended_bitrate_kbps < cfg.bitrate_kbps || diff >= min_diff || cfg.target_fps != decision.recommended_fps {
                             cfg.bitrate_kbps = decision.recommended_bitrate_kbps;
                             cfg.target_fps = decision.recommended_fps;
                             Some(cfg.clone())
@@ -452,17 +449,11 @@ pub(crate) fn spawn_abr_loop_task(
                         && last_abr_idr_at.is_none_or(|prev| {
                             prev.elapsed() >= Duration::from_millis(1_500)
                         });
-                    if (maybe_new_cfg.is_some() || trigger_idr)
-                        && let Some(runner) = runner_abr
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .as_ref()
-                    {
-                        if let Some(new_cfg) = maybe_new_cfg {
-                            let _ = runner.reconfigure(new_cfg);
-                        }
-                        if trigger_idr {
-                            last_abr_idr_at = Some(Instant::now());
+                    streams.rebalance();
+                    if trigger_idr {
+                        last_abr_idr_at = Some(Instant::now());
+                        streams.request_idr_all();
+                        if let Some(runner) = runner_abr.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                             runner.request_idr();
                         }
                     }

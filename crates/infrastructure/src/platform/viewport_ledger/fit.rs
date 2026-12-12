@@ -109,6 +109,9 @@ impl ViewportLedger {
             was_maximized: state.maximized,
             was_minimized: state.minimized,
             applied_zoom_steps: 0,
+            placed_x: state.rect.x,
+            placed_y: state.rect.y,
+            has_placed_position: false,
             placed_width: state.rect.width,
             placed_height: state.rect.height,
             has_placed_geometry: false,
@@ -124,9 +127,15 @@ impl ViewportLedger {
         if state.maximized || state.minimized {
             backend.restore_normal(id)?;
             if let Some(normal) = backend.window_state(id)?
+                && !normal.maximized
+                && !normal.minimized
+                && normal.rect.width > 0
+                && normal.rect.height > 0
                 && let Some(record) = self.records.get_mut(&id)
             {
                 record.original_rect = normal.rect;
+                record.placed_x = normal.rect.x;
+                record.placed_y = normal.rect.y;
                 record.placed_width = normal.rect.width;
                 record.placed_height = normal.rect.height;
                 record.updated_at_ms = now_ms;
@@ -136,7 +145,7 @@ impl ViewportLedger {
         Ok(())
     }
 
-    /// 落位：先落盘意图再 `set_rect`，成功后用回读到的真实矩形更新落位尺寸。
+    /// 先落盘完整矩形，再以系统实际落位覆盖，避免边界吸附被误认为用户平移。
     fn place_geometry(
         &mut self,
         backend: &dyn WindowFitBackend,
@@ -146,6 +155,9 @@ impl ViewportLedger {
     ) -> Result<WindowRect, InfraError> {
         let previous = self.records.get(&id).cloned();
         if let Some(record) = self.records.get_mut(&id) {
+            record.placed_x = target.x;
+            record.placed_y = target.y;
+            record.has_placed_position = true;
             record.placed_width = target.width;
             record.placed_height = target.height;
             record.has_placed_geometry = true;
@@ -161,6 +173,8 @@ impl ViewportLedger {
         }
         let settled = backend.window_state(id)?.map_or(target, |state| state.rect);
         if let Some(record) = self.records.get_mut(&id) {
+            record.placed_x = settled.x;
+            record.placed_y = settled.y;
             record.placed_width = settled.width;
             record.placed_height = settled.height;
             record.updated_at_ms = now_ms;

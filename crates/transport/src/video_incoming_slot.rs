@@ -42,14 +42,14 @@ impl DisplayRecvSlot {
     }
 }
 
-/// 缓冲键：连接级 `frame_seq` 优先排序，`display_id` 兜底防止旧版对端按屏独立计数时序号碰撞覆盖。
-pub(crate) type FrameKey = (u64, u16);
+/// 按屏聚合连续区间，序号仅在同一屏内比较。
+pub(crate) type FrameKey = (u16, u64);
 
 /// `IncomingVideoQueue` 受互斥锁保护的完整内部状态。
 #[derive(Default)]
 pub(crate) struct IncomingVideoState {
     pub(crate) frames: BTreeMap<FrameKey, BufferedIncomingFrame>,
-    pub(crate) last_delivered_seq: Option<u64>,
+    pub(crate) next_display: u16,
     pub(crate) slots: HashMap<u16, DisplayRecvSlot>,
     pub(crate) unattributed_awaiting_idr: bool,
     pub(crate) unattributed_next_reminder_at: Option<Instant>,
@@ -62,12 +62,12 @@ impl IncomingVideoState {
     pub(crate) fn has_keyframe(&self, display_id: u16) -> bool {
         self.frames
             .iter()
-            .any(|((_, d), e)| *d == display_id && is_incoming_keyframe(&e.frame))
+            .any(|((d, _), e)| *d == display_id && is_incoming_keyframe(&e.frame))
     }
 
     /// 统计指定屏幕当前占用的缓冲帧数（总量不超过 `16 × 6`，线性扫描开销可忽略）。
     pub(crate) fn buffered_count(&self, display_id: u16) -> usize {
-        self.frames.keys().filter(|(_, d)| *d == display_id).count()
+        self.frames.keys().filter(|(d, _)| *d == display_id).count()
     }
 
     /// 去重追加一条待发 `StreamReset` 信号，保证每个屏幕至多挂起一条，队列天然有界。
@@ -79,7 +79,7 @@ impl IncomingVideoState {
 
     /// 移除指定屏幕的全部缓冲帧、挂起信号与状态槽（退订或槽位淘汰时调用）。
     pub(crate) fn purge_display(&mut self, display_id: u16) {
-        self.frames.retain(|(_, d), _| *d != display_id);
+        self.frames.retain(|(d, _), _| *d != display_id);
         self.slots.remove(&display_id);
         self.pending_resets.retain(|p| *p != Some(display_id));
     }

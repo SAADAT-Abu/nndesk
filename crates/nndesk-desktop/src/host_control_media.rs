@@ -45,7 +45,7 @@ use crate::{
 pub(super) fn spawn_subscribe_display_op(
     ctx: Arc<ControlRxContext>,
     display_id: u16,
-    profile: StreamProfile,
+    _profile: StreamProfile,
 ) {
     tokio::spawn(async move {
         let _runner_guard = ctx.runner_op_lock.lock().await;
@@ -81,7 +81,6 @@ pub(super) fn spawn_subscribe_display_op(
                 SubscribeDisplayRequest {
                     display_id,
                     codec,
-                    profile: Some(&profile),
                     base_cfg: &base_cfg,
                     peer_caps: &ctx.peer_capabilities,
                     displays: &displays,
@@ -390,11 +389,9 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
+            && (clamped.chroma != prev_chroma || clamped.color_depth != prev_depth)
         {
-            let _ = runner.reconfigure(next_cfg.clone());
-            if clamped.chroma != prev_chroma || clamped.color_depth != prev_depth {
-                runner.request_idr();
-            }
+            runner.request_idr();
         }
         ctx.subordinate_runners
             .sync_all_runners(
@@ -417,6 +414,7 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
     });
 }
 
+/// 重建时只给主屏单流份额，避免与仍在运行的副屏争用整条连接。
 async fn rebuild_desktop_media_runner(
     ctx: &ControlRxContext,
     codec: VideoCodecKind,
@@ -464,7 +462,7 @@ async fn rebuild_desktop_media_runner(
     let mut started = start_host_media_runner_with_meta(
         &effective_deps,
         codec,
-        next_cfg,
+        ctx.subordinate_runners.primary_config(next_cfg),
         h264_hint,
         media_config,
         pool,

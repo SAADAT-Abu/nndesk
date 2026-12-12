@@ -458,25 +458,14 @@ impl LiveViewerSession {
         Ok(())
     }
 
-    /// 停止并回收当前活跃解码线程、麦克风采集任务、远端文件供给缓存与异步接收泵。
+    /// 控制泵被强制中止时不会执行尾部清理，停止后仍须按会话令牌撤回远端挂载。
     async fn stop_active_pipelines(&self, deadline: ShutdownDeadline) {
         self.reset_voice_state();
-        *self
-            .offered_remote_files
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
-        if let Some(drag) = self
-            .active_drag_out
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            drag.cancel();
-        }
         *self.audio_cmd_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let active = self.active_pipelines.lock().await.take();
         if let Some(pipelines) = active {
             pipelines.shutdown(deadline).await;
         }
+        crate::viewer_virtual_files::clear_offered_remote_files(self);
     }
 }

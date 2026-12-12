@@ -384,7 +384,11 @@ impl WinSendInputInjector {
     }
 }
 
+#[path = "win_held_inputs.rs"]
+mod held;
+
 impl InputInjector for WinSendInputInjector {
+    /// 仅记账已送达且通过目标完整性校验的按键，避免失败按下或释放污染重试集合。
     fn inject_reliable(&mut self, event: &ReliableInputEvent) -> Result<(), AppError> {
         match event {
             ReliableInputEvent::Key {
@@ -397,14 +401,10 @@ impl InputInjector for WinSendInputInjector {
                     return Ok(());
                 };
                 let pressed = *state == KeyState::Pressed;
-                if pressed {
-                    self.pressed_keys.insert(resolved);
-                    self.send_resolved_key(resolved, true)?;
-                } else {
-                    self.send_resolved_key(resolved, false)?;
-                    self.pressed_keys.remove(&resolved);
-                }
-                self.uipi_probe.check_foreground()
+                let result = self
+                    .send_resolved_key(resolved, pressed)
+                    .and_then(|()| self.uipi_probe.check_foreground());
+                held::commit(&mut self.pressed_keys, resolved, pressed, result)
             }
             ReliableInputEvent::UnicodeText { text } => {
                 self.send_unicode_text(text)?;
@@ -428,16 +428,14 @@ impl InputInjector for WinSendInputInjector {
                 let pressed = *state == KeyState::Pressed;
                 let (flags, mouse_data) = encode_mouse_button_flags(*button, pressed);
                 let input = build_mouse_input(0, 0, mouse_data, flags);
-                if pressed {
-                    self.pressed_mouse_buttons.insert(*button);
-                } else {
-                    self.pressed_mouse_buttons.remove(button);
-                }
-                self.worker.dispatch_inputs(vec![input])?;
-                match target_screen_pt {
-                    Some((sx, sy)) => self.uipi_probe.check_point(sx, sy),
-                    None => self.uipi_probe.check_cursor_point(),
-                }
+                let result =
+                    self.worker.dispatch_inputs(vec![input]).and_then(
+                        |()| match target_screen_pt {
+                            Some((sx, sy)) => self.uipi_probe.check_point(sx, sy),
+                            None => self.uipi_probe.check_cursor_point(),
+                        },
+                    );
+                held::commit(&mut self.pressed_mouse_buttons, *button, pressed, result)
             }
             ReliableInputEvent::MouseWheel {
                 delta_x,
@@ -486,16 +484,15 @@ impl InputInjector for WinSendInputInjector {
         self.apply_display_topology(displays);
     }
 
+    /// 批量释放与前台检查共同成功才清空快照，失败时仍能补发。
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
-        let held_buttons: Vec<MouseButton> = self.pressed_mouse_buttons.drain().collect();
-        let held: Vec<ResolvedWinKey> = self.pressed_keys.drain().collect();
-        let plan = plan_release_all_modifiers(&held);
-        let mut batch: Vec<INPUT> = Vec::with_capacity(held_buttons.len() + plan.len());
-        for button in held_buttons {
-            let (flags, mouse_data) = encode_mouse_button_flags(button, false);
-            batch.push(build_mouse_input(0, 0, mouse_data, flags));
-        }
-        batch.extend(plan.into_iter().map(win_key_action_to_input));
-        self.worker.dispatch_inputs(batch)
+        held::release(
+            &mut self.pressed_keys,
+            &mut self.pressed_mouse_buttons,
+            |batch| {
+                self.worker.dispatch_inputs(batch)?;
+                self.uipi_probe.check_foreground()
+            },
+        )
     }
 }

@@ -104,6 +104,13 @@ pub struct PlacedWindowRecord {
     pub applied_zoom_steps: i32,
     pub placed_width: i32,
     pub placed_height: i32,
+    #[serde(default)]
+    pub placed_x: i32,
+    #[serde(default)]
+    pub placed_y: i32,
+    /// 旧账本没有坐标，不能把缺失误判为位于屏幕原点。
+    #[serde(default)]
+    pub has_placed_position: bool,
     /// 是否已经完成过一次尺寸落位；未落位时不做漂移判断。
     pub has_placed_geometry: bool,
     /// 用户手动改动窗口后置位，此后账本不再接管该窗口的几何。
@@ -163,8 +170,13 @@ impl LedgerConfig {
 /// 判断窗口当前尺寸相对账本记录的落位尺寸是否漂移超过阈值（说明用户手动调整过）。
 ///
 /// 仅在已落位时有意义；阈值为严格大于，恰好等于阈值不算漂移，与参考实现一致。
+/// 旧记录仍校验尺寸；新记录还尊重用户平移，负屏坐标用无符号差值防溢出。
 pub fn exceeds_drift(record: &PlacedWindowRecord, live: WindowRect, threshold: i32) -> bool {
+    let limit = threshold.max(0) as u32;
     record.has_placed_geometry
-        && ((live.width - record.placed_width).abs() > threshold
-            || (live.height - record.placed_height).abs() > threshold)
+        && (live.width.abs_diff(record.placed_width) > limit
+            || live.height.abs_diff(record.placed_height) > limit
+            || (record.has_placed_position
+                && (live.x.abs_diff(record.placed_x) > limit
+                    || live.y.abs_diff(record.placed_y) > limit)))
 }

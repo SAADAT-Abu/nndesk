@@ -42,6 +42,22 @@ fn make_incoming(seq: u64, display_id: u16, is_keyframe: bool, fill: u8) -> Inco
     IncomingVideoFrame { header, payload }
 }
 
+/// 副屏从一开始时仍需轮流交付，不能按跨屏序号耗尽副屏才轮到主屏。
+#[tokio::test]
+async fn independent_sequences_take_turns() {
+    let queue = IncomingVideoQueue::new();
+    queue.push(make_incoming(900, 0, true, 0));
+    queue.pop().await.unwrap();
+    for offset in 0..3 {
+        queue.push(make_incoming(1 + offset, 1, offset == 0, 0));
+        queue.push(make_incoming(901 + offset, 0, false, 0));
+    }
+    for offset in 0..3 {
+        assert_eq!(queue.pop().await.unwrap().header.frame_seq, 1 + offset);
+        assert_eq!(queue.pop().await.unwrap().header.frame_seq, 901 + offset);
+    }
+}
+
 /// 验证接收端分槽隔离：副屏 IDR 与副屏满队溢出绝不淘汰主屏尚未消费的 P 帧，也不把主屏置入等待 IDR 状态。
 #[tokio::test]
 async fn secondary_idr_and_overflow_never_evict_primary_pframes_in_incoming_queue() {

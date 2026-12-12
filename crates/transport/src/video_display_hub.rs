@@ -148,10 +148,20 @@ impl VideoSendHub {
     }
 
     /// 同步更新本连接视频目标码率（kbps）：立即写入全部已存在活跃屏幕队列，并作为后续新建屏幕槽位的初始码率预算依据。
+    /// 在槽位锁内发布连接总量，避免并发增删覆盖最新分配。
     pub(crate) fn set_target_bitrate_kbps(&self, bitrate_kbps: u32) {
+        let slots = self.lock_slots();
         self.target_bitrate_kbps
             .store(bitrate_kbps, Ordering::Release);
-        for slot in self.lock_slots().values() {
+        self.redistribute(&slots);
+    }
+
+    /// 增删槽位也会改变单屏预算，无需等待下一次 ABR 决策。
+    fn redistribute(&self, slots: &HashMap<u16, DisplaySendSlot>) {
+        self.active_slot_count.store(slots.len(), Ordering::Release);
+        let bitrate_kbps =
+            nndesk_domain::stream::display_bitrate_kbps(self.target_bitrate_kbps(), slots.len());
+        for slot in slots.values() {
             slot.backlog
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -179,13 +189,9 @@ impl VideoSendHub {
     }
 
     /// 为指定屏幕创建独立队列、背压句柄与发送协程（调用方已持有槽位锁）。
+    /// 新槽位首次入队前统一分配份额，不预填连接总码率。
     fn spawn_slot(&self, display_id: u16, now: Instant) -> DisplaySendSlot {
-        let mut initial_backlog = VideoFrameBacklog::new(self.config);
-        let init_kbps = self.target_bitrate_kbps.load(Ordering::Acquire);
-        if init_kbps > 0 {
-            initial_backlog.update_target_bitrate(init_kbps);
-        }
-        let backlog = Arc::new(StdMutex::new(initial_backlog));
+        let backlog = Arc::new(StdMutex::new(VideoFrameBacklog::new(self.config)));
         let video_notify = Arc::new(Notify::new());
         let preempt_notify = Arc::new(Notify::new());
         let skip_flag = Arc::new(AtomicBool::new(false));
@@ -193,7 +199,6 @@ impl VideoSendHub {
         let cancel = self.shutdown.child_token();
         let callbacks = self.callbacks.clone();
         let hook: IdrNeededCallback = Arc::new(move || callbacks.fire(display_id));
-        self.active_slot_count.fetch_add(1, Ordering::AcqRel);
         let hooks = SenderSlotHooks {
             shared_skip_flag: Arc::clone(&skip_flag),
             bp_handle: Some(Arc::clone(&bp_handle)),
@@ -223,12 +228,8 @@ impl VideoSendHub {
     }
 
     /// 退役一个槽位：取消其发送协程、同步递减活跃槽位计数并将指标并入退役累计。
+    /// 槽数已在摘除时更新，异步回收不能重复扣减。
     fn retire_slot(&self, display_id: u16, slot: DisplaySendSlot) {
-        let _ = self
-            .active_slot_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                Some(c.saturating_sub(1))
-            });
         slot.cancel.cancel();
         slot.video_notify.notify_waiters();
         slot.preempt_notify.notify_waiters();
@@ -251,6 +252,7 @@ impl VideoSendHub {
     }
 
     /// 将一帧推入其 `display_id` 专属队列、即时刷新背压水位并唤醒对应发送协程。
+    /// 仅在拓扑变化时重算各槽预算，避免每帧锁住全部队列。
     pub(crate) fn enqueue(&self, frame: QueuedVideoFrame, is_keepalive: bool) -> Vec<u64> {
         let display_id = frame.header.display_id;
         let now = Instant::now();
@@ -282,9 +284,13 @@ impl VideoSendHub {
                     retire.push((id, slot));
                 }
             }
-            let slot = slots
-                .entry(display_id)
-                .or_insert_with(|| self.spawn_slot(display_id, now));
+            if let std::collections::hash_map::Entry::Vacant(entry) = slots.entry(display_id) {
+                entry.insert(self.spawn_slot(display_id, now));
+                self.redistribute(&slots);
+            } else if !retire.is_empty() {
+                self.redistribute(&slots);
+            }
+            let slot = slots.get_mut(&display_id).expect("发送槽已注册");
             slot.last_enqueue_at = now;
             let (evicted, should_preempt, oldest_lag) = {
                 let mut backlog = slot
@@ -312,10 +318,14 @@ impl VideoSendHub {
     }
 
     /// 退订屏幕时立即回收其发送槽位（幂等）；返回是否命中已存在槽位。
+    /// 先归还被退订屏幕的份额，再在锁外停止发送任务。
     pub(crate) fn release_display(&self, display_id: u16) -> bool {
-        let removed = self.lock_slots().remove(&display_id);
+        let mut slots = self.lock_slots();
+        let removed = slots.remove(&display_id);
         match removed {
             Some(slot) => {
+                self.redistribute(&slots);
+                drop(slots);
                 self.retire_slot(display_id, slot);
                 true
             }

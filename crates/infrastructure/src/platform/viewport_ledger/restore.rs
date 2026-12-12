@@ -65,7 +65,7 @@ pub(super) fn restore_record(
     }
 }
 
-/// 恢复原几何：普通态 → 设原矩形（仅当曾落位过）→ 再还原最大化/最小化态。
+/// 尊重原始小窗尺寸，仅防止无效账本向系统提交非正宽高。
 fn restore_geometry(
     backend: &dyn WindowFitBackend,
     record: &PlacedWindowRecord,
@@ -79,8 +79,8 @@ fn restore_geometry(
     }
     if record.has_placed_geometry {
         let mut rect = record.original_rect;
-        rect.width = rect.width.max(200);
-        rect.height = rect.height.max(150);
+        rect.width = rect.width.max(1);
+        rect.height = rect.height.max(1);
         backend
             .set_rect(record.window_id, rect)
             .map_err(stringify)?;

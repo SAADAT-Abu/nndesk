@@ -19,7 +19,7 @@ pub mod win_sendinput_worker;
 
 /// NNDesk 自注入键鼠事件的 `dwExtraInfo` 魔数标识（`"NNDS"` = `0x4E4E_4453`），
 /// 供本地低级键鼠钩子（如 Windows `WH_KEYBOARD_LL`）识别并放行本进程注入事件，防止钩子自环回。
-pub const NNDESK_INJECTED_EXTRA_INFO: usize = 0x4E4E_4453;
+pub use nndesk_application::ports::media::NNDESK_INJECTED_EXTRA_INFO;
 
 use nndesk_application::{
     AppError,

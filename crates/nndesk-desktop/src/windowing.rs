@@ -326,7 +326,7 @@ fn focus_or_reopen_console_window(
     let _ = open_console_window(desktop_runtime, registry, quitting, tray_active, cx);
 }
 
-/// 在 GPUI 主线程执行单个 `WindowCommand`。
+/// 在窗口所属主线程执行原生还原及激活，避免后台线程异步显示与聚焦竞态。
 fn handle_window_command(
     cmd: WindowCommand,
     desktop_runtime: Arc<DesktopRuntime>,
@@ -360,8 +360,12 @@ fn handle_window_command(
         }
         WindowCommand::FocusSessionWindow { session_id } => {
             let entry = registry.borrow().sessions.get(&session_id).cloned();
-            if let Some((handle, _)) = entry {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            if let Some((handle, _)) = entry
+                && let Err(err) = handle.update(cx, |_, window, _| {
+                    crate::win_window_ops::focus_session(window)
+                })
+            {
+                warn!(%err, "会话窗口聚焦失败");
             }
         }
         WindowCommand::CloseSessionWindow { session_id } => {

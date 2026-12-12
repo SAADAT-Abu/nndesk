@@ -98,15 +98,12 @@ impl IncomingVideoQueue {
                 .pending_resets
                 .retain(|p| *p != Some(display_id) && p.is_some());
             if slot_last.is_some_and(|last| seq <= last) {
-                state.frames.retain(|(_, d), _| *d != display_id);
+                state.frames.retain(|(d, _), _| *d != display_id);
                 state.slot_mut(display_id).last_delivered_seq = None;
-                if state.last_delivered_seq.is_some_and(|last| seq <= last) {
-                    state.last_delivered_seq = None;
-                }
             } else {
                 state
                     .frames
-                    .retain(|(s, d), _| *d != display_id || *s >= seq);
+                    .retain(|(d, s), _| *d != display_id || *s >= seq);
             }
         } else if slot_last.is_some_and(|last| seq <= last)
             || slot_kf_seq.is_some_and(|kf_seq| seq < kf_seq)
@@ -116,7 +113,7 @@ impl IncomingVideoQueue {
         }
 
         state.frames.insert(
-            (seq, display_id),
+            (display_id, seq),
             BufferedIncomingFrame {
                 frame,
                 arrived_at: now,
@@ -128,9 +125,9 @@ impl IncomingVideoQueue {
             let Some(victim) = state
                 .frames
                 .iter()
-                .find(|((_, d), e)| *d == display_id && !is_incoming_keyframe(&e.frame))
+                .find(|((d, _), e)| *d == display_id && !is_incoming_keyframe(&e.frame))
                 .map(|(k, _)| *k)
-                .or_else(|| state.frames.keys().find(|(_, d)| *d == display_id).copied())
+                .or_else(|| state.frames.keys().find(|(d, _)| *d == display_id).copied())
             else {
                 break;
             };
@@ -338,8 +335,7 @@ impl IncomingVideoQueue {
         }
     }
 
-    /// 弹出逻辑：先发出尚无关键帧补位的屏幕 `StreamReset`，再按连接级序号交付帧；
-    /// 乱序宽限只在本屏缓冲未满时生效，避免副屏积压拖慢主屏交付。
+    /// 重置优先；仅比较各屏队首的等待时间，就绪者从上次交付的下一屏开始轮转。
     async fn pop_internal(&self, emit_reset_events: bool) -> Option<VideoRecvEvent> {
         loop {
             let notified = self.notify.notified();
@@ -361,30 +357,39 @@ impl IncomingVideoQueue {
                     }
                 }
 
-                let decision = state.frames.first_key_value().map(|(&key, entry)| {
-                    let (min_seq, display_id) = key;
-                    let in_order = state
-                        .last_delivered_seq
-                        .is_none_or(|last| min_seq <= last.saturating_add(1));
-                    let buffer_full =
-                        state.buffered_count(display_id) >= MAX_BUFFERED_FRAMES_PER_DISPLAY;
-                    let elapsed = now.saturating_duration_since(entry.arrived_at);
-                    let ready = is_incoming_keyframe(&entry.frame)
-                        || in_order
-                        || buffer_full
-                        || elapsed >= INCOMING_REORDER_GRACE
-                        || state.closed;
-                    let delay = (!ready).then(|| INCOMING_REORDER_GRACE.saturating_sub(elapsed));
-                    (key, delay)
-                });
+                let decision = state
+                    .slots
+                    .iter()
+                    .filter_map(|(&display_id, slot)| {
+                        let (&key, entry) = state
+                            .frames
+                            .range((display_id, 0)..=(display_id, u64::MAX))
+                            .next()?;
+                        let in_order = slot
+                            .last_delivered_seq
+                            .is_none_or(|last| key.1 <= last.saturating_add(1));
+                        let buffer_full =
+                            state.buffered_count(display_id) >= MAX_BUFFERED_FRAMES_PER_DISPLAY;
+                        let elapsed = now.saturating_duration_since(entry.arrived_at);
+                        let ready = is_incoming_keyframe(&entry.frame)
+                            || in_order
+                            || buffer_full
+                            || elapsed >= INCOMING_REORDER_GRACE
+                            || state.closed;
+                        let delay =
+                            (!ready).then(|| INCOMING_REORDER_GRACE.saturating_sub(elapsed));
+                        Some((key, delay))
+                    })
+                    .min_by_key(|((display_id, _), delay)| {
+                        (*delay, display_id.wrapping_sub(state.next_display))
+                    });
 
                 match decision {
                     Some((key, None)) => {
                         if let Some(entry) = state.frames.remove(&key) {
-                            let (seq, display_id) = key;
+                            let (display_id, seq) = key;
                             state.slot_mut(display_id).last_delivered_seq = Some(seq);
-                            state.last_delivered_seq =
-                                Some(state.last_delivered_seq.map_or(seq, |last| last.max(seq)));
+                            state.next_display = display_id.wrapping_add(1);
                             return Some(VideoRecvEvent::Frame(entry.frame));
                         }
                         None

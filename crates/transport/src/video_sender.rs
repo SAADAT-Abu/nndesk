@@ -100,6 +100,7 @@ pub async fn run_video_sender(
 }
 
 /// 内部带屏幕槽位背压上报与单槽 `draining_gop` 保活的发送主循环。
+/// 连接总量按活跃槽数平分，保留最小在途窗口以免慢中继完全停流。
 pub(crate) async fn run_video_sender_with_slot(
     route: MediaRoute,
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
@@ -148,11 +149,15 @@ pub(crate) async fn run_video_sender_with_slot(
         let (_, max_bytes) = in_flight_budget_for_link(link_snap.path_kind, link_snap.rtt_ms);
         let cwnd_bytes = link_snap.path_stats.as_ref().map(|s| s.cwnd);
         let slots_now = active_slot_count.load(Ordering::Acquire).max(1);
+        let max_bytes = (max_bytes / slots_now).max(16 * 1024);
         let drain_rate_bps =
             estimate_gop_drain_rate_bps(link_snap.path_kind, link_snap.rtt, cwnd_bytes, slots_now);
         let drain_kbps =
             ((drain_rate_bps.saturating_mul(8)) / 1_000).clamp(350, u64::from(u32::MAX)) as u32;
-        let configured_kbps = target_bitrate_kbps.load(Ordering::Acquire);
+        let configured_kbps = nndesk_domain::stream::display_bitrate_kbps(
+            target_bitrate_kbps.load(Ordering::Acquire),
+            slots_now,
+        );
         let effective_kbps = if configured_kbps > 0 {
             configured_kbps.min(drain_kbps)
         } else if link_snap.path_stats.is_some() {

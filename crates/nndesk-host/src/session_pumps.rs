@@ -95,6 +95,7 @@ pub struct SessionPumpDeps {
 }
 
 /// 为通过鉴权的单条入站连接拉起受管任务（自动识别 `supported_codecs.is_empty()` 免视频轻量会话）。
+/// 主副屏共用连接配置，初始化后由同一个预算分配器驱动。
 pub async fn spawn_session_pumps(
     deps: &SessionPumpDeps,
     parent_cancel: &CancellationToken,
@@ -140,13 +141,15 @@ pub async fn spawn_session_pumps(
     let (cursor_tx, cursor_rx) = mpsc::channel(16);
     let initial_bridge_cancel = session_cancel.child_token();
     let (webrtc_slot, webrtc_ctrl_rx, webrtc_dgram_rx) = WebRtcSessionSlot::new();
-    let mut subordinate_runners = SubordinateDisplayMap::new();
+    let media_runner = Arc::new(Mutex::new(None));
+    let active_enc_cfg = Arc::new(Mutex::new(enc_cfg.clone()));
+    let mut subordinate_runners =
+        SubordinateDisplayMap::new(Arc::clone(&media_runner), Arc::clone(&active_enc_cfg));
     subordinate_runners.attach_webrtc_bridge_slot(webrtc_slot.bridge_arc());
     let mut tasks = Vec::new();
 
-    let (media_runner, injector, initial_hw_encode, capture_backend) = if video_free {
+    let (injector, initial_hw_encode, capture_backend) = if video_free {
         (
-            Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(
                 Box::new(NoopInputInjector) as Box<dyn InputInjector>
             )),
@@ -184,12 +187,8 @@ pub async fn spawn_session_pumps(
         tasks.push(video_bridge);
         tasks.push(cursor_bridge);
         let inj = Arc::new(Mutex::new((deps.injector_factory)(deps.displays.clone())?));
-        (
-            Arc::new(Mutex::new(Some(started.runner))),
-            inj,
-            started.hw_encode,
-            started.capture_backend,
-        )
+        *media_runner.lock().unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
+        (inj, started.hw_encode, started.capture_backend)
     };
 
     let active_hw_encode = Arc::new(AtomicBool::new(initial_hw_encode));
@@ -260,7 +259,6 @@ pub async fn spawn_session_pumps(
     let mic_passthrough_enabled = Arc::new(AtomicBool::new(false));
     let voice_intercom_enabled = Arc::new(AtomicBool::new(false));
     let mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>> = Arc::new(Mutex::new(None));
-    let active_enc_cfg = Arc::new(Mutex::new(enc_cfg));
     let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
 
     if !video_free {
@@ -366,6 +364,7 @@ pub async fn spawn_session_pumps(
         tasks.push(spawn_abr_task(
             Arc::clone(&peer),
             webrtc_slot.clone(),
+            subordinate_runners.clone(),
             Arc::clone(&media_runner),
             Arc::clone(&abr),
             Arc::clone(&active_enc_cfg),

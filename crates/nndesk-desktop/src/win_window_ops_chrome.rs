@@ -5,6 +5,36 @@
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+/// 会话窗口与调用方同属 GPUI 主线程，必须同步还原后再激活，不能排队异步显示。
+pub(crate) fn focus_session(window: &mut gpui_kit::Window) {
+    #[cfg(windows)]
+    if let Some(hwnd) = resolve_verified_gpui_hwnd(window) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, ShowWindow};
+        focus_in_order(
+            unsafe { IsIconic(hwnd) != 0 },
+            || unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+            },
+            || window.activate_window(),
+        );
+        return;
+    }
+    window.activate_window();
+}
+
+/// 仅最小化时恢复，避免普通聚焦破坏已最大化的布局。
+#[cfg(windows)]
+fn focus_in_order(iconic: bool, restore: impl FnOnce(), activate: impl FnOnce()) {
+    if iconic {
+        restore();
+    }
+    activate();
+}
+
+#[cfg(all(test, windows))]
+#[path = "../tests/suites/focus_session.rs"]
+mod focus_tests;
+
 /// 从 GPUI `Window` 提取并核验归属当前进程的 Win32 `HWND`（无效或跨进程句柄一律返回 `None`）。
 #[cfg(windows)]
 fn resolve_verified_gpui_hwnd(

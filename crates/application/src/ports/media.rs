@@ -158,6 +158,9 @@ pub enum CaptureOutcome {
     AccessLost,
 }
 
+/// 跨适配器共享自注入标识，使输入钩子也能过滤窗口缩放按键。
+pub const NNDESK_INJECTED_EXTRA_INFO: usize = 0x4E4E_4453;
+
 /// 视频编码器热重配参数。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EncoderConfig {

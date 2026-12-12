@@ -259,7 +259,16 @@ async fn large_4k_keyframe_dynamically_extends_budget_and_syncs_through_peer_slo
     let d1_budget = host
         .display_video_frame_budget(1, &large_4k_idr)
         .ok_or("新建副屏槽位应存在")?;
-    assert!(d1_budget >= Duration::from_secs(4));
+    assert_eq!(d1_budget, Duration::from_secs(8));
+    assert_eq!(
+        host.display_video_frame_budget(0, &large_4k_idr),
+        Some(d1_budget)
+    );
+    host.release_display(1);
+    assert_eq!(
+        host.display_video_frame_budget(0, &large_4k_idr),
+        Some(after_sync_d0)
+    );
     pair.close().await
 }
 
