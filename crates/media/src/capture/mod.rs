@@ -27,6 +27,11 @@ pub mod win_dxgi_gpu;
 pub mod win_dxgi_hdr;
 #[cfg(windows)]
 pub mod win_gdi;
+#[cfg(windows)]
+pub mod win_wgc;
+#[cfg(windows)]
+mod win_wgc_d3d;
+pub mod win_wgc_popup;
 
 use nndesk_application::{
     AppError,

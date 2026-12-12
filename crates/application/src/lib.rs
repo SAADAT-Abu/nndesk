@@ -61,6 +61,7 @@ pub use ports::{
     system::MobileViewportFitOutcome,
     terminal::{PersistentTerminalPort, TerminalOutputChunk},
     update::{UpdatePhase, UpdateStatusSnapshot, normalize_version_tag},
+    window_capture::*,
 };
 pub use tools::{
     DEFAULT_SCROLLBACK_LINES, FileTransferService, PortForwardService, SendBytesOptions,

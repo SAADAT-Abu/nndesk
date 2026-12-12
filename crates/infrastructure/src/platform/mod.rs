@@ -126,6 +126,8 @@ pub mod win_session;
 #[cfg(feature = "desktop")]
 pub mod win_virtual_file_drop;
 #[cfg(feature = "desktop")]
+pub mod win_window_discovery;
+#[cfg(feature = "desktop")]
 pub mod win_window_fit;
 pub mod wol;
 
@@ -263,6 +265,8 @@ pub use win_virtual_file_drop::{
 };
 #[cfg(all(feature = "desktop", windows))]
 pub use win_virtual_file_drop::{create_virtual_file_data_object, create_virtual_file_stream};
+#[cfg(feature = "desktop")]
+pub use win_window_discovery::WinWindowDiscoveryAdapter;
 #[cfg(feature = "desktop")]
 pub use win_window_fit::{WindowsWindowFitBackend, rect_from_ltrb, validate_hwnd_id};
 pub use wol::{MAGIC_PACKET_LEN, UdpWakeOnLanPort, build_magic_packet};
