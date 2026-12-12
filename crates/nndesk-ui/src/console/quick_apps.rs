@@ -125,6 +125,8 @@ impl MainConsoleView {
         cx: &mut Context<Self>,
     ) {
         let app = QuickLaunchApp {
+            launch_mode: Default::default(),
+            app_id: None,
             id: Uuid::new_v4(),
             name: descriptor.name,
             executable_path: descriptor.executable_path,
@@ -165,6 +167,8 @@ impl MainConsoleView {
             return;
         }
         let app = QuickLaunchApp {
+            launch_mode: Default::default(),
+            app_id: None,
             id: Uuid::new_v4(),
             name: name.clone(),
             executable_path: path,

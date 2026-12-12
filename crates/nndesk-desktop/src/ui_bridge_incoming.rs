@@ -283,7 +283,12 @@ impl DesktopUiBridge {
                     }
                     _ => to_save,
                 };
-                if rt.device_repo.save_device(&target_dev).await.is_ok() {
+                if rt
+                    .device_repo
+                    .save_device_details(&target_dev)
+                    .await
+                    .is_ok()
+                {
                     rt.account_sync.sync_device_patch_best_effort(
                         target_dev.endpoint_id.as_str().to_owned(),
                         Some(target_dev.name),

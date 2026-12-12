@@ -6,7 +6,8 @@ use chrono::{DateTime, Utc};
 use nndesk_application::AppError;
 use nndesk_domain::{
     AccessMode, Device, DeviceDiscoverySource, DeviceId, DeviceOs, DeviceStatus, EndpointIdentity,
-    MacAddress, QuickLaunchApp, QuickLaunchPreset, StreamProfile, WakeOnLanConfig,
+    MacAddress, QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset, StreamProfile,
+    WakeOnLanConfig,
     device::{MAX_QUICK_LAUNCH_APPS, MAX_QUICK_LAUNCH_PRESETS},
 };
 use rusqlite::{Connection, ErrorCode, params};
@@ -32,6 +33,7 @@ pub(crate) struct RawDeviceRow {
     pub wol_port: Option<i64>,
     pub default_profile_json: String,
     pub notes: Option<String>,
+    pub last_app_tab: String,
 }
 
 /// 持久化前再次校验设备名称、WoL、默认画质与每个预设，防止绕过领域构造函数写入脏数据。
@@ -53,10 +55,16 @@ pub(crate) fn validate_device_for_persistence(device: &Device) -> Result<(), App
     for preset in &device.presets {
         preset.validate()?;
     }
-    if device.quick_apps.len() > MAX_QUICK_LAUNCH_APPS {
+    if [
+        QuickAppLaunchMode::DesktopQuick,
+        QuickAppLaunchMode::StandaloneApp,
+    ]
+    .into_iter()
+    .any(|mode| device.quick_apps_for_mode(mode).count() > MAX_QUICK_LAUNCH_APPS)
+    {
         return Err(InfraError::invalid_input(
             "quick_apps",
-            format!("单台设备最多允许保存 {MAX_QUICK_LAUNCH_APPS} 个快速启动应用"),
+            format!("每个模式最多允许保存 {MAX_QUICK_LAUNCH_APPS} 个快速启动应用"),
         )
         .into());
     }
@@ -107,7 +115,7 @@ pub(crate) fn load_device_rows_with_filter(
     let sql = format!(
         "SELECT id, name, endpoint_id, os, status, discovery_source, favorite,
                 lan_addresses_json, last_seen_at, created_at, updated_at,
-                wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes
+                wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes, last_app_tab
          FROM devices
          {where_clause}
          ORDER BY favorite DESC, name COLLATE NOCASE ASC, id ASC"
@@ -134,6 +142,7 @@ pub(crate) fn load_device_rows_with_filter(
             wol_port: row.get(13)?,
             default_profile_json: row.get(14)?,
             notes: row.get(15)?,
+            last_app_tab: row.get(16)?,
         })
     };
 
@@ -165,10 +174,10 @@ pub(crate) fn hydrate_devices(
         .map_err(|err| InfraError::database("预编译预设查询语句", err.to_string()))?;
     let mut app_stmt = conn
         .prepare(
-            "SELECT id, name, executable_path, args_json, icon_key
+            "SELECT id, name, executable_path, args_json, icon_key, launch_mode, app_id
              FROM device_quick_apps
              WHERE device_id = ?1
-             ORDER BY sort_order ASC, id ASC",
+             ORDER BY launch_mode, sort_order ASC, id ASC",
         )
         .map_err(|err| InfraError::database("预编译快速启动应用查询语句", err.to_string()))?;
 
@@ -239,6 +248,8 @@ fn load_quick_apps_for_device(
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         })
         .map_err(|err| InfraError::database("执行快速启动应用查询", err.to_string()))?
@@ -246,12 +257,14 @@ fn load_quick_apps_for_device(
         .map_err(|err| InfraError::database("读取快速启动应用行失败", err.to_string()))?;
 
     let mut apps = Vec::with_capacity(raw_rows.len());
-    for (id, name, executable_path, args_json, icon_key) in raw_rows {
+    for (id, name, executable_path, args_json, icon_key, mode, app_id) in raw_rows {
         let id = Uuid::parse_str(&id)
             .map_err(|err| InfraError::database("解析快速启动应用 UUID", err.to_string()))?;
         let args: Vec<String> = serde_json::from_str(&args_json)
             .map_err(|err| InfraError::database("反序列化快速启动应用参数", err.to_string()))?;
         apps.push(QuickLaunchApp {
+            launch_mode: decode_app_mode(&mode)?,
+            app_id,
             id,
             name,
             executable_path,
@@ -288,6 +301,7 @@ fn decode_device_row(
     let wol = decode_wol(row.wol_mac, row.wol_broadcast_addr, row.wol_port)?;
 
     Ok(Device {
+        last_app_tab: decode_app_mode(&row.last_app_tab)?,
         id,
         name: row.name,
         endpoint_id,
@@ -305,6 +319,15 @@ fn decode_device_row(
         quick_apps,
         notes: row.notes,
     })
+}
+
+/// 未知模式不能归入桌面列表，否则再次保存可能污染另一页签。
+fn decode_app_mode(raw: &str) -> Result<QuickAppLaunchMode, InfraError> {
+    match raw {
+        "desktop_quick" => Ok(QuickAppLaunchMode::DesktopQuick),
+        "standalone_app" => Ok(QuickAppLaunchMode::StandaloneApp),
+        _ => Err(InfraError::database("解析应用模式", raw)),
+    }
 }
 
 /// 解码三元组 WoL 字段；要求全为空或全非空，避免半损坏 WoL 记录静默混入领域模型。

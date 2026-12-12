@@ -237,6 +237,8 @@ fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
     let bridge = desktop.ui_bridge();
     let app_id = Uuid::new_v4();
     let quick_app = QuickLaunchApp {
+        launch_mode: Default::default(),
+        app_id: None,
         id: app_id,
         name: "记事本".to_owned(),
         executable_path: r"C:\Windows\System32\notepad.exe".to_owned(),
@@ -264,6 +266,30 @@ fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
         .remove_quick_app(device.id, app_id)
         .expect("remove quick app");
     assert!(after_remove.quick_apps.is_empty());
+    assert!(bridge.remove_quick_app(device.id, app_id).is_err());
+    let mut lan = nndesk_domain::Device::new(
+        "临时电脑",
+        EndpointIdentity::parse("test-lan-12345").unwrap(),
+        DeviceOs::Windows,
+        Utc::now(),
+    )
+    .unwrap();
+    lan.discovery_source = nndesk_domain::DeviceDiscoverySource::LanMdns;
+    desktop.set_cached_devices(vec![device.clone(), lan.clone()]);
+    let saved = bridge
+        .upsert_quick_app(lan.id, quick_app)
+        .expect("persist mDNS device");
+    assert_eq!(saved.id, lan.id);
+    assert_eq!(
+        saved.discovery_source,
+        nndesk_domain::DeviceDiscoverySource::Saved
+    );
+    assert!(
+        bridge
+            .devices()
+            .iter()
+            .any(|item| item.id == lan.id && item.quick_apps.len() == 1)
+    );
 
     // 校验打开独立双栏文件传输窗口指令已投递到 GPUI 窗口编排通道。
     bridge
@@ -359,6 +385,19 @@ async fn viewer_session_bridge_wiring_volume_lock_apps_and_close_window() {
     let apps = apps_rx.await.expect("installed apps waiter notified");
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].name, "VS Code");
+    session.update_apps_catalog_v2(vec![nndesk_application::AppCatalogEntryV2 {
+        name: "记事本".into(),
+        english_name: Some("Notepad".into()),
+        executable_path: "notepad.exe".into(),
+        is_running: true,
+        window_titles: vec!["笔记".into()],
+        icon_key: None,
+    }]);
+    let enhanced = session.cached_apps_catalog_v2();
+    assert_eq!(enhanced[0].english_name.as_deref(), Some("Notepad"));
+    assert!(enhanced[0].is_running);
+    assert_eq!(enhanced[0].window_titles, ["笔记"]);
+    assert_eq!(session.cached_installed_apps()[0].name, "记事本");
 
     // 4. 协商降级同步回会话配置，避免重启或快照失真。
     session.sync_profile_from_negotiated(&StreamNegotiation {

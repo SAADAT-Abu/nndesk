@@ -166,11 +166,15 @@ pub fn collect_windows_running_snapshot() -> WinRunningSnapshot {
 
 #[cfg(windows)]
 mod win32_impl {
-    use std::{collections::HashMap, mem::size_of};
+    use std::{
+        collections::{HashMap, HashSet},
+        mem::size_of,
+    };
 
     use windows::{
         Win32::{
             Foundation::{CloseHandle, HANDLE, HWND, LPARAM},
+            Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             System::{
                 ProcessStatus::EnumProcesses,
                 Threading::{
@@ -200,7 +204,13 @@ mod win32_impl {
         }
     }
 
-    /// 采集运行中进程及可见有标题的顶层窗口快照。
+    #[derive(Default)]
+    struct WindowScan {
+        visible: Vec<(u32, String)>,
+        cloaked: HashSet<u32>,
+    }
+
+    /// 仅有隐藏窗口的 PID 不计入运行态，保留有其他可见窗口或无窗口的普通进程。
     pub(super) fn collect_snapshot() -> WinRunningSnapshot {
         let mut pid_paths: HashMap<u32, Option<String>> = HashMap::new();
         let mut processes = Vec::new();
@@ -215,13 +225,13 @@ mod win32_impl {
             }
         }
 
-        let mut raw_windows: Vec<(u32, String)> = Vec::new();
-        let lparam = LPARAM((&mut raw_windows as *mut Vec<(u32, String)>) as isize);
-        // SAFETY: `raw_windows` 在同步 `EnumWindows` 回调执行期间全程有效，单线程读写无竞态。
+        let mut scan = WindowScan::default();
+        let lparam = LPARAM((&raw mut scan) as isize);
         let _ = unsafe { EnumWindows(Some(enum_visible_windows_proc), lparam) };
 
-        let mut windows = Vec::with_capacity(raw_windows.len());
-        for (pid, title) in raw_windows {
+        let mut windows = Vec::with_capacity(scan.visible.len());
+        for (pid, title) in scan.visible {
+            scan.cloaked.remove(&pid);
             if let Some(image_path) = resolve_pid_image(pid, &mut pid_paths) {
                 windows.push(WinWindowInfo {
                     pid,
@@ -231,6 +241,7 @@ mod win32_impl {
             }
         }
 
+        processes.retain(|proc| !scan.cloaked.contains(&proc.pid));
         WinRunningSnapshot { processes, windows }
     }
 
@@ -287,9 +298,9 @@ mod win32_impl {
         Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 
-    /// `EnumWindows` 回调：收集可见且具有非空标题的顶层窗口 `(pid, title)`。
+    /// DWM 隐藏的窗口仍有可见样式；查询失败时保留原始可见性判断。
     unsafe extern "system" fn enum_visible_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let out_ptr = lparam.0 as *mut Vec<(u32, String)>;
+        let out_ptr = lparam.0 as *mut WindowScan;
         if out_ptr.is_null() {
             return BOOL(0);
         }
@@ -297,7 +308,23 @@ mod win32_impl {
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return BOOL(1);
         }
-        // SAFETY: 读取窗口标题 UTF-16 长度，只读操作。
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let mut cloaked = 0u32;
+        if unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+            && cloaked != 0
+        {
+            unsafe { (*out_ptr).cloaked.insert(pid) };
+            return BOOL(1);
+        }
         let text_len = unsafe { GetWindowTextLengthW(hwnd) };
         if text_len <= 0 {
             return BOOL(1);
@@ -313,12 +340,8 @@ mod win32_impl {
         if trimmed.is_empty() {
             return BOOL(1);
         }
-        let mut pid = 0u32;
-        // SAFETY: `pid` 为有效栈变量指针，用于接收窗口所属进程 PID。
-        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         if pid != 0 {
-            // SAFETY: `out_ptr` 指向调用方栈上 `Vec<(u32, String)>`，仅在本同步回调单线程写入。
-            unsafe { (*out_ptr).push((pid, trimmed.to_owned())) };
+            unsafe { (*out_ptr).visible.push((pid, trimmed.to_owned())) };
         }
         BOOL(1)
     }

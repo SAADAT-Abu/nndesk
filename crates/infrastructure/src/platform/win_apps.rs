@@ -7,11 +7,13 @@
 //!   规避 COM `IShellLink` 线程套间冲突与崩溃风险；
 //! - V2 在 `catalog_v2` / `running` / `lnk` 子模块中补齐 `.lnk` 二进制目标解析、运行进程与可见窗口标题匹配，
 //!   并提供跨平台统一入口 `list_installed_apps_v2()`；
-//! - 过滤卸载/帮助/自述等噪声快捷方式，按小写名称去重、稳定排序并限制上限为 80 项。
+//! - 过滤卸载/帮助/自述等噪声快捷方式，按小写名称去重、稳定排序并限制上限为 500 项。
 //!
 //! @author kongweiguang
 
 pub mod catalog_v2;
+#[cfg(windows)]
+pub mod icons;
 pub mod lnk;
 pub mod profile_dirs;
 pub mod running;
@@ -40,7 +42,7 @@ pub use running::{
 use crate::error::InfraError;
 
 /// 被控端快速启动应用列表单次返回上限，兼顾常用软件覆盖与控制端弹窗浏览体验。
-pub const MAX_DISCOVERED_APPS: usize = 80;
+pub const MAX_DISCOVERED_APPS: usize = 500;
 
 /// 开始菜单子目录递归扫描最大深度，避免符号链接环或深层目录拖慢枚举。
 const MAX_SCAN_DEPTH: usize = 4;

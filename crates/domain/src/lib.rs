@@ -18,8 +18,8 @@ pub mod virtual_display_classify;
 
 pub use device::{
     Device, DeviceDiscoverySource, DeviceId, DeviceOs, DeviceStatus, EndpointIdentity,
-    MAX_QUICK_LAUNCH_APPS, MAX_QUICK_LAUNCH_PRESETS, MacAddress, QuickLaunchApp, QuickLaunchPreset,
-    WakeOnLanConfig,
+    MAX_QUICK_LAUNCH_APPS, MAX_QUICK_LAUNCH_PRESETS, MacAddress, QuickAppLaunchMode,
+    QuickLaunchApp, QuickLaunchPreset, WakeOnLanConfig,
 };
 pub use diagnostics::{
     LinkDiagReport, LinkPathMode, NatTopologyKind, PeerNetEnvSnapshot, RttStats, compute_rtt_stats,

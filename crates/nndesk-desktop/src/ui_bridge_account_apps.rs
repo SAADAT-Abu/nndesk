@@ -1,5 +1,5 @@
 //! 账号云同步、无人值守密码、设置持久化、快速启动远端应用与自更新桥接实现（`ui_bridge` 子模块）：
-//! - 在真实 GPUI 主线程执行时采用内存缓存乐观同步 + 后台 Tokio 落盘（0ms 零阻塞）；
+//! - GPUI 主线程不等待 I/O，应用编辑只发布已提交的设备快照；
 //! - 在后台执行器或无头测试线程执行时通过 `sync_channel` 有界等待完成（全文件零 `block_on`）。
 //!
 //! @author kongweiguang
@@ -10,10 +10,13 @@ use nndesk_application::{
     ControlMessage, InstalledAppDescriptor,
     ports::{
         storage::{AppSettings, SecretVault, SettingsStore},
+        system::RemoteAppCatalogEntry,
         transport::{LanDiscovery, RelayPolicy},
     },
 };
-use nndesk_domain::{AccessMode, Device, DeviceId, QuickLaunchApp};
+use nndesk_domain::{
+    AccessMode, Device, DeviceDiscoverySource, DeviceId, QuickAppLaunchMode, QuickLaunchApp,
+};
 use nndesk_transport::{CustomRelayHint, validate_relay_policy};
 use nndesk_ui::{AccountSessionSnapshot, ServerProbeResult, SessionLaunchRequest};
 use tracing::warn;
@@ -326,146 +329,166 @@ impl DesktopUiBridge {
         )
     }
 
+    /// 单选和多选共享认领与提交逻辑，避免 LAN 条目因缺少父行而消失。
     pub(super) fn upsert_quick_app_impl(
         &self,
         device_id: DeviceId,
         app: QuickLaunchApp,
     ) -> Result<Device, String> {
-        if is_real_gui_thread() {
-            let mut list = self.runtime.cached_devices();
-            let dev = list
-                .iter_mut()
-                .find(|d| d.id == device_id)
-                .ok_or_else(|| "未找到目标设备".to_owned())?;
-            dev.upsert_quick_app(app.clone(), chrono::Utc::now())
-                .map_err(|e| e.to_string())?;
-            let updated = dev.clone();
-            self.runtime.set_cached_devices(list);
-            let rt = Arc::clone(&self.runtime);
-            self.runtime.runtime_handle.spawn(async move {
-                let _ = rt.directory.upsert_quick_launch_app(device_id, app).await;
-                let _ = rt
-                    .window_cmd_tx
-                    .send(WindowCommand::RefreshConsoleSnapshots);
-            });
-            return Ok(updated);
-        }
-        let rt = Arc::clone(&self.runtime);
-        await_off_gui(
-            &self.runtime.runtime_handle,
-            Duration::from_secs(8),
-            async move {
-                let updated = rt
-                    .directory
-                    .upsert_quick_launch_app(device_id, app)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let Ok(fresh) = rt.directory.list_merged_devices().await {
-                    rt.set_cached_devices(fresh);
-                }
-                Ok(updated)
-            },
-        )
+        self.batch_add_quick_apps(device_id, vec![app])
     }
 
+    /// 没有该行时向调用者返回真实错误，不把缓存中的缺失当作删除成功。
     pub(super) fn remove_quick_app_impl(
         &self,
         device_id: DeviceId,
         app_id: Uuid,
     ) -> Result<Device, String> {
-        if is_real_gui_thread() {
-            let mut list = self.runtime.cached_devices();
-            let dev = list
-                .iter_mut()
-                .find(|d| d.id == device_id)
-                .ok_or_else(|| "未找到目标设备".to_owned())?;
-            let _ = dev.remove_quick_app(app_id, chrono::Utc::now());
-            let updated = dev.clone();
-            self.runtime.set_cached_devices(list);
-            let rt = Arc::clone(&self.runtime);
-            self.runtime.runtime_handle.spawn(async move {
-                let _ = rt
-                    .directory
-                    .remove_quick_launch_app(device_id, app_id)
-                    .await;
-                let _ = rt
-                    .window_cmd_tx
-                    .send(WindowCommand::RefreshConsoleSnapshots);
-            });
-            return Ok(updated);
-        }
-        let rt = Arc::clone(&self.runtime);
-        await_off_gui(
-            &self.runtime.runtime_handle,
-            Duration::from_secs(8),
-            async move {
-                let updated = rt
-                    .directory
-                    .remove_quick_launch_app(device_id, app_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let Ok(fresh) = rt.directory.list_merged_devices().await {
-                    rt.set_cached_devices(fresh);
-                }
-                Ok(updated)
-            },
-        )
+        self.persist_apps(device_id, async move |directory, id| {
+            directory.remove_quick_launch_app(id, app_id).await
+        })
     }
 
+    /// 多选按一笔事务处理，非法参数在投递前同步返回，避免无效输入触发设备认领。
+    pub fn batch_add_quick_apps(
+        &self,
+        device_id: DeviceId,
+        apps: Vec<QuickLaunchApp>,
+    ) -> Result<Device, String> {
+        for app in &apps {
+            app.validate().map_err(|err| err.to_string())?;
+        }
+        self.persist_apps(device_id, async move |directory, id| {
+            directory.batch_add_quick_apps(id, apps).await
+        })
+    }
+
+    /// 拖动只传目标模式及其有序行号，避免搬运旧设备快照。
+    pub fn reorder_quick_apps(
+        &self,
+        device_id: DeviceId,
+        mode: QuickAppLaunchMode,
+        ordered_ids: Vec<Uuid>,
+    ) -> Result<Device, String> {
+        self.persist_apps(device_id, async move |directory, id| {
+            directory.reorder_quick_apps(id, mode, &ordered_ids).await
+        })
+    }
+
+    /// 页签切换单独提交，不依赖任何一页已有条目。
+    pub fn set_device_last_app_tab(
+        &self,
+        device_id: DeviceId,
+        tab: QuickAppLaunchMode,
+    ) -> Result<Device, String> {
+        self.persist_apps(device_id, async move |directory, id| {
+            directory.set_device_last_app_tab(id, tab).await
+        })
+    }
+
+    /// 旧同步 UI 只能立即取得提交前的快照；后台调用则直接返回已提交结果，失败不改缓存。
+    fn persist_apps<F, Fut>(&self, device_id: DeviceId, apply: F) -> Result<Device, String>
+    where
+        F: FnOnce(Arc<nndesk_application::DeviceDirectoryService>, DeviceId) -> Fut
+            + Send
+            + 'static,
+        Fut: Future<Output = Result<Device, nndesk_application::AppError>> + Send + 'static,
+    {
+        let original = self.runtime.resolve_device_record(device_id);
+        let discovered = original
+            .clone()
+            .filter(|dev| dev.discovery_source == DeviceDiscoverySource::LanMdns);
+        let rt = Arc::clone(&self.runtime);
+        let work = async move {
+            let _guard = rt.app_edit_lock.lock().await;
+            let id = match discovered {
+                Some(device) => rt
+                    .directory
+                    .ensure_device_persisted(&device)
+                    .await
+                    .map_err(|err| err.to_string())?,
+                None => device_id,
+            };
+            let updated = apply(rt.directory.clone(), id)
+                .await
+                .map_err(|err| err.to_string())?;
+            let mut cache = rt
+                .cached_devices
+                .write()
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(entry) = cache
+                .iter_mut()
+                .find(|entry| entry.endpoint_id == updated.endpoint_id)
+            {
+                entry.id = updated.id;
+                entry.discovery_source = updated.discovery_source;
+                entry.quick_apps.clone_from(&updated.quick_apps);
+                entry.last_app_tab = updated.last_app_tab;
+                entry.updated_at = updated.updated_at;
+            } else {
+                cache.push(updated.clone());
+            }
+            Ok(updated)
+        };
+        if !is_real_gui_thread() {
+            return await_off_gui(&self.runtime.runtime_handle, Duration::from_secs(12), work);
+        }
+        let original = original.ok_or_else(|| "未找到目标设备".to_owned())?;
+        let commands = self.runtime.window_command_sender();
+        self.runtime.runtime_handle.spawn(async move {
+            let command = match work.await {
+                Ok(_) => WindowCommand::RefreshConsoleSnapshots,
+                Err(err) => {
+                    warn!("保存应用失败：{err}");
+                    WindowCommand::AppEditFailed(err)
+                }
+            };
+            if commands.send(command).is_err() {
+                warn!("应用编辑结果无法送达控制台");
+            }
+        });
+        Ok(original)
+    }
+
+    /// 旧界面继续使用基础描述符，底层仍优先请求增强目录。
     pub(super) fn list_remote_installed_apps_impl(
         &self,
         device_id: DeviceId,
     ) -> Result<Vec<InstalledAppDescriptor>, String> {
-        let active_session = self
-            .runtime
-            .find_viewer_session_for_effective_device(device_id);
+        Ok(self
+            .list_remote_apps_v2(device_id)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// 后台执行器负责建链和协议回退，GUI 仅可读取已发布的目录。
+    pub fn list_remote_apps_v2(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
         if is_real_gui_thread() {
-            if let Some(ref session) = active_session {
-                let cached = session.cached_installed_apps();
+            if let Some(session) = self
+                .runtime
+                .find_viewer_session_for_effective_device(device_id)
+            {
+                let cached = session.cached_apps_catalog_v2();
                 if !cached.is_empty() {
                     return Ok(cached);
                 }
             }
-            let light_cached = self.runtime.cached_lightweight_installed_apps(device_id);
+            let light_cached = self.runtime.cached_lightweight_apps_v2(device_id);
             if !light_cached.is_empty() {
                 return Ok(light_cached);
             }
             return Err("内部安全拦截：请通过后台异步执行器扫描远端已安装应用列表".to_owned());
         }
 
-        if let Some(session) = active_session
-            && let Some(transport) = session.active_transport()
-        {
-            let waiter = session.register_installed_apps_waiter();
-            return await_off_gui(
-                &self.runtime.runtime_handle,
-                Duration::from_secs(6),
-                async move {
-                    transport
-                        .send_control(&ControlMessage::ListInstalledApps)
-                        .await
-                        .map_err(|err| format!("请求远端已安装应用列表失败：{err}"))?;
-                    match tokio::time::timeout(Duration::from_secs(5), waiter).await {
-                        Ok(Ok(apps)) => Ok(apps),
-                        _ => {
-                            let cached = session.cached_installed_apps();
-                            if !cached.is_empty() {
-                                Ok(cached)
-                            } else {
-                                Err("等待被控端返回已安装应用列表超时，请手动输入应用路径"
-                                    .to_owned())
-                            }
-                        }
-                    }
-                },
-            );
-        }
-
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
             &self.runtime.runtime_handle,
-            Duration::from_secs(12),
-            async move { rt.query_installed_apps_via_lightweight(device_id).await },
+            Duration::from_secs(28),
+            async move { rt.query_apps_v2(device_id).await },
         )
     }
 

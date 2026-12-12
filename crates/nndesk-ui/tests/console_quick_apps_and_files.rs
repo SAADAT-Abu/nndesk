@@ -34,6 +34,8 @@ fn quick_app_upsert_validation_remove_and_launch_roundtrip() {
 
     // 校验空名称与空路径均被领域层拒绝，不会写入脏数据
     let invalid_name = QuickLaunchApp {
+        launch_mode: Default::default(),
+        app_id: None,
         id: Uuid::new_v4(),
         name: "   ".to_owned(),
         executable_path: "msedge.exe".to_owned(),
@@ -43,6 +45,8 @@ fn quick_app_upsert_validation_remove_and_launch_roundtrip() {
     assert!(bridge.upsert_quick_app(device_id, invalid_name).is_err());
 
     let invalid_path = QuickLaunchApp {
+        launch_mode: Default::default(),
+        app_id: None,
         id: Uuid::new_v4(),
         name: "Edge".to_owned(),
         executable_path: "  ".to_owned(),
@@ -73,6 +77,8 @@ fn quick_app_upsert_validation_remove_and_launch_roundtrip() {
     // 新增并按同 ID 覆盖更新
     let app_id = Uuid::new_v4();
     let app = QuickLaunchApp {
+        launch_mode: Default::default(),
+        app_id: None,
         id: app_id,
         name: "  VS Code  ".to_owned(),
         executable_path: r"  C:\Users\Demo\Code.exe  ".to_owned(),
@@ -90,6 +96,8 @@ fn quick_app_upsert_validation_remove_and_launch_roundtrip() {
     );
 
     let renamed_app = QuickLaunchApp {
+        launch_mode: Default::default(),
+        app_id: None,
         id: app_id,
         name: "VS Code Insiders".to_owned(),
         executable_path: r"C:\Users\Demo\Code-Insiders.exe".to_owned(),

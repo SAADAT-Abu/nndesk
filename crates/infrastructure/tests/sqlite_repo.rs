@@ -217,9 +217,9 @@ async fn sqlite_integrates_with_device_directory_service() -> TestResult {
     Ok(())
 }
 
-/// 验证真实 v1 旧版设备库在打开时自动增量迁移至 v2，保留已有设备数据并新增 `device_quick_apps` 表。
+/// 验证 v1 客户端可跨版本升级，保留旧设备及中间迁移历史。
 #[tokio::test]
-async fn sqlite_migrates_v1_database_to_v2_and_preserves_existing_rows() -> TestResult {
+async fn sqlite_migrates_v1_database_to_current_and_preserves_existing_rows() -> TestResult {
     let dir = tempdir()?;
     let db_path = dir.path().join("legacy_v1.sqlite");
     let now = Utc::now().trunc_subsecs(3);
@@ -288,7 +288,10 @@ async fn sqlite_migrates_v1_database_to_v2_and_preserves_existing_rows() -> Test
 
     // 2. 用当前仓库打开旧库，应自动执行 v1 -> v2 迁移并保留原有设备。
     let repo = SqliteDeviceRepository::open(&db_path)?;
-    assert_eq!(repo.schema_version().await?, 2);
+    assert_eq!(
+        repo.schema_version().await?,
+        CURRENT_DEVICE_DB_SCHEMA_VERSION
+    );
 
     let devices = repo.list_devices().await?;
     assert_eq!(devices.len(), 1);
@@ -318,6 +321,8 @@ async fn sqlite_roundtrips_and_cascade_deletes_device_quick_apps() -> TestResult
     let mut device = Device::new("游戏与办公主机", ep, DeviceOs::Windows, now)?;
 
     let app_vscode = QuickLaunchApp {
+        launch_mode: Default::default(),
+        app_id: None,
         id: Uuid::new_v4(),
         name: "Visual Studio Code".to_owned(),
         executable_path: r"C:\Users\kong\AppData\Local\Programs\Microsoft VS Code\Code.exe"
@@ -326,6 +331,8 @@ async fn sqlite_roundtrips_and_cascade_deletes_device_quick_apps() -> TestResult
         icon_key: Some("editor".to_owned()),
     };
     let app_edge = QuickLaunchApp {
+        launch_mode: Default::default(),
+        app_id: None,
         id: Uuid::new_v4(),
         name: "Microsoft Edge".to_owned(),
         executable_path: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_owned(),

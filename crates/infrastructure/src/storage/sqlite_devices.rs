@@ -9,14 +9,14 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use chrono::Utc;
 use nndesk_application::{AppError, ports::storage::DeviceRepository};
-use nndesk_domain::{Device, DeviceId, EndpointIdentity};
+use nndesk_domain::{Device, DeviceId, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::task;
+use uuid::Uuid;
 
 use crate::{
     error::InfraError,
@@ -29,69 +29,20 @@ use crate::{
 };
 
 /// 当前设备簿 SQLite schema 版本号；打开高于此版本的库文件必须拒绝写入以防降级破坏。
-pub const CURRENT_DEVICE_DB_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_DEVICE_DB_SCHEMA_VERSION: u32 = 3;
 
-const SCHEMA_V1_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS schema_migrations (
-    version INTEGER PRIMARY KEY,
-    description TEXT NOT NULL,
-    applied_at TEXT NOT NULL
-);
+#[path = "sqlite_apps.rs"]
+mod apps;
+#[path = "sqlite_schema.rs"]
+mod schema;
+use schema::{migrate_schema, read_schema_version};
 
-CREATE TABLE IF NOT EXISTS devices (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    endpoint_id TEXT NOT NULL UNIQUE,
-    os TEXT NOT NULL,
-    status TEXT NOT NULL,
-    discovery_source TEXT NOT NULL,
-    favorite INTEGER NOT NULL DEFAULT 0 CHECK (favorite IN (0, 1)),
-    group_name TEXT,
-    lan_addresses_json TEXT NOT NULL,
-    last_seen_at TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    wol_mac TEXT,
-    wol_broadcast_addr TEXT,
-    wol_port INTEGER,
-    default_profile_json TEXT NOT NULL,
-    notes TEXT
-);
-
-CREATE TABLE IF NOT EXISTS quick_launch_presets (
-    id TEXT PRIMARY KEY,
-    device_id TEXT NOT NULL,
-    sort_order INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    description TEXT NOT NULL,
-    profile_json TEXT NOT NULL,
-    preferred_display_id INTEGER,
-    access_mode TEXT NOT NULL,
-    FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_devices_endpoint_id
-    ON devices(endpoint_id);
-CREATE INDEX IF NOT EXISTS idx_devices_favorite_group
-    ON devices(favorite DESC, group_name, name COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS idx_presets_device_order
-    ON quick_launch_presets(device_id, sort_order ASC);
-"#;
-
-const SCHEMA_V2_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS device_quick_apps (
-    id TEXT PRIMARY KEY,
-    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    executable_path TEXT NOT NULL,
-    args_json TEXT NOT NULL,
-    icon_key TEXT,
-    sort_order INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_quick_apps_device_order
-    ON device_quick_apps(device_id, sort_order ASC);
-"#;
+#[derive(PartialEq)]
+enum SaveScope {
+    Full,
+    Details,
+    Ensure,
+}
 
 /// SQLite 设备簿仓储适配器，内部以互斥连接封装并在 Tokio 阻塞池中执行磁盘事务。
 #[derive(Clone)]
@@ -118,8 +69,7 @@ impl SqliteDeviceRepository {
         }
         let mut conn = Connection::open(&db_path)
             .map_err(|err| InfraError::database("打开 SQLite 连接", err.to_string()))?;
-        configure_connection(&conn)?;
-        migrate_schema(&mut conn)?;
+        migrate_schema(&mut conn, &db_path)?;
         Ok(Self {
             db_path,
             conn: Arc::new(Mutex::new(conn)),
@@ -280,6 +230,76 @@ impl DeviceRepository for SqliteDeviceRepository {
 
     /// 在单个事务内原子保存设备主体及全部快速启动预设；对重复 `endpoint_id` 返回 `AppError::Conflict`。
     async fn save_device(&self, device: &Device) -> Result<(), AppError> {
+        self.save_scoped(device, SaveScope::Full).await.map(|_| ())
+    }
+
+    /// 资料编辑与双列表分开提交，避免过期设备快照抹除并发编辑。
+    async fn save_device_details(&self, device: &Device) -> Result<(), AppError> {
+        self.save_scoped(device, SaveScope::Details)
+            .await
+            .map(|_| ())
+    }
+
+    /// 在同一写锁内按节点查重和首次插入，消除并发首次添加时的竞态。
+    async fn ensure_device_persisted(&self, device: &Device) -> Result<DeviceId, AppError> {
+        self.save_scoped(device, SaveScope::Ensure).await
+    }
+
+    /// 共享批量事务以保持单选、多选的身份判定一致。
+    async fn batch_add_quick_apps_atomic(
+        &self,
+        id: DeviceId,
+        items: Vec<QuickLaunchApp>,
+    ) -> Result<Device, AppError> {
+        self.edit_apps(id, apps::Edit::Upsert(items)).await
+    }
+
+    /// 删除行与同模式序号压紧必须同时生效。
+    async fn remove_quick_app_atomic(
+        &self,
+        id: DeviceId,
+        app_id: Uuid,
+    ) -> Result<Device, AppError> {
+        self.edit_apps(id, apps::Edit::Remove(app_id)).await
+    }
+
+    /// 复制有限的行号列表移交阻塞池，持锁后再核对版本。
+    async fn reorder_quick_apps_atomic(
+        &self,
+        id: DeviceId,
+        mode: QuickAppLaunchMode,
+        ids: &[Uuid],
+    ) -> Result<Device, AppError> {
+        self.edit_apps(id, apps::Edit::Reorder(mode, ids.to_vec()))
+            .await
+    }
+
+    /// 切换页签不涉及子表写入。
+    async fn set_device_last_app_tab_atomic(
+        &self,
+        id: DeviceId,
+        tab: QuickAppLaunchMode,
+    ) -> Result<Device, AppError> {
+        self.edit_apps(id, apps::Edit::Tab(tab)).await
+    }
+
+    /// 在事务中删除设备（通过外键 `ON DELETE CASCADE` 自动级联删除关联预设）。
+    async fn delete_device(&self, id: DeviceId) -> Result<bool, AppError> {
+        let repo = self.clone();
+        run_blocking("删除设备", move || {
+            let conn = repo.lock_conn()?;
+            let affected = conn
+                .execute("DELETE FROM devices WHERE id = ?1", params![id.to_string()])
+                .map_err(|err| InfraError::database("删除设备记录", err.to_string()))?;
+            Ok(affected > 0)
+        })
+        .await
+    }
+}
+
+impl SqliteDeviceRepository {
+    /// 仅显式完整保存覆盖应用；日常元数据刷新和发现认领均不能回写旧列表。
+    async fn save_scoped(&self, device: &Device, scope: SaveScope) -> Result<DeviceId, AppError> {
         validate_device_for_persistence(device)?;
         let repo = self.clone();
         let device = device.clone();
@@ -302,16 +322,21 @@ impl DeviceRepository for SqliteDeviceRepository {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| InfraError::database("开启保存设备事务", err.to_string()))?;
 
-            // 保存设备主体时保留既有的 group_name（ON CONFLICT DO UPDATE 不覆写 group_name）。
+            if scope == SaveScope::Ensure {
+                let saved: Option<String> = tx.query_row("SELECT id FROM devices WHERE endpoint_id=?1", [device.endpoint_id.as_str()], |row| row.get(0)).optional().map_err(|err| InfraError::database("查找已有节点", err.to_string()))?;
+                if let Some(saved) = saved {
+                    return Uuid::parse_str(&saved).map(DeviceId).map_err(|err| InfraError::database("解析节点主键", err.to_string()));
+                }
+            }
             let upsert_result = tx.execute(
                 "INSERT INTO devices (
                     id, name, endpoint_id, os, status, discovery_source, favorite,
                     lan_addresses_json, last_seen_at, created_at, updated_at,
-                    wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes
+                    wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes, last_app_tab
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                     ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15, ?16
+                    ?12, ?13, ?14, ?15, ?16, ?17
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
@@ -328,7 +353,8 @@ impl DeviceRepository for SqliteDeviceRepository {
                     wol_broadcast_addr = excluded.wol_broadcast_addr,
                     wol_port = excluded.wol_port,
                     default_profile_json = excluded.default_profile_json,
-                    notes = excluded.notes",
+                    notes = excluded.notes,
+                    last_app_tab = CASE WHEN ?18 THEN excluded.last_app_tab ELSE devices.last_app_tab END",
                 params![
                     device.id.to_string(),
                     device.name,
@@ -346,6 +372,8 @@ impl DeviceRepository for SqliteDeviceRepository {
                     wol_port,
                     default_profile_json,
                     device.notes,
+                    device.last_app_tab.as_str(),
+                    scope == SaveScope::Full,
                 ],
             );
             if let Err(err) = upsert_result {
@@ -388,62 +416,17 @@ impl DeviceRepository for SqliteDeviceRepository {
                 }
             }
 
-            tx.execute(
-                "DELETE FROM device_quick_apps WHERE device_id = ?1",
-                params![device_id_str],
-            )
-            .map_err(|err| InfraError::database("清理旧快速启动应用", err.to_string()))?;
-
-            {
-                let mut stmt = tx
-                    .prepare(
-                        "INSERT INTO device_quick_apps (
-                            id, device_id, name, executable_path, args_json, icon_key, sort_order
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    )
-                    .map_err(|err| {
-                        InfraError::database("预编译快速启动应用插入语句", err.to_string())
-                    })?;
-                for (index, app) in device.quick_apps.iter().enumerate() {
-                    let args_json = serde_json::to_string(&app.args).map_err(|err| {
-                        InfraError::database("序列化快速启动应用参数", err.to_string())
-                    })?;
-                    let sort_order = i64::try_from(index)
-                        .map_err(|_| InfraError::invalid_input("quick_apps", "应用序号溢出"))?;
-                    stmt.execute(params![
-                        app.id.to_string(),
-                        device_id_str,
-                        app.name,
-                        app.executable_path,
-                        args_json,
-                        app.icon_key,
-                        sort_order,
-                    ])
-                    .map_err(|err| map_sqlite_write_error("写入快速启动应用", err))?;
+            if scope != SaveScope::Details {
+                tx.execute("DELETE FROM device_quick_apps WHERE device_id = ?1", [&device_id_str])
+                    .map_err(|err| InfraError::database("清理旧快速启动应用", err.to_string()))?;
+                for app in &device.quick_apps {
+                    apps::write_app(&tx, &device_id_str, app)?;
                 }
             }
 
             tx.commit()
                 .map_err(|err| InfraError::database("提交保存设备事务", err.to_string()))?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// 在事务中删除设备（通过外键 `ON DELETE CASCADE` 自动级联删除关联预设）。
-    async fn delete_device(&self, id: DeviceId) -> Result<bool, AppError> {
-        let repo = self.clone();
-        run_blocking("删除设备", move || {
-            let mut conn = repo.lock_conn()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| InfraError::database("开启删除设备事务", err.to_string()))?;
-            let affected = tx
-                .execute("DELETE FROM devices WHERE id = ?1", params![id.to_string()])
-                .map_err(|err| InfraError::database("删除设备记录", err.to_string()))?;
-            tx.commit()
-                .map_err(|err| InfraError::database("提交删除设备事务", err.to_string()))?;
-            Ok(affected > 0)
+            Ok(device.id)
         })
         .await
     }
@@ -461,108 +444,4 @@ where
             reason: format!("{task_name}：{err}"),
         })?
         .map_err(AppError::from)
-}
-
-/// 初始化连接级运行参数：开启 WAL、外键约束与合理忙等待超时，提升并发读与崩溃安全性。
-fn configure_connection(conn: &Connection) -> Result<(), InfraError> {
-    conn.busy_timeout(Duration::from_secs(5))
-        .map_err(|err| InfraError::database("设置 SQLite busy_timeout", err.to_string()))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;",
-    )
-    .map_err(|err| InfraError::database("配置 WAL 与外键 PRAGMA", err.to_string()))?;
-    Ok(())
-}
-
-/// 检查 `user_version` 并以事务方式应用增量迁移（v0 -> v1 -> v2）；拒绝高于当前支持上限的未知未来 schema。
-fn migrate_schema(conn: &mut Connection) -> Result<(), InfraError> {
-    let mut version = read_schema_version(conn)?;
-    if version > CURRENT_DEVICE_DB_SCHEMA_VERSION {
-        return Err(InfraError::UnsupportedSchemaVersion {
-            target: "设备簿 SQLite 数据库",
-            found: version,
-            supported: CURRENT_DEVICE_DB_SCHEMA_VERSION,
-        });
-    }
-    if version == 0 {
-        let tx = conn
-            .transaction()
-            .map_err(|err| InfraError::database("开启 schema v1 迁移事务", err.to_string()))?;
-        tx.execute_batch(SCHEMA_V1_DDL)
-            .map_err(|err| InfraError::database("执行 schema v1 DDL", err.to_string()))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO schema_migrations (version, description, applied_at)
-             VALUES (?1, ?2, ?3)",
-            params![
-                1i64,
-                "initial devices and quick_launch_presets schema with WAL and FK",
-                Utc::now().to_rfc3339(),
-            ],
-        )
-        .map_err(|err| InfraError::database("记录 schema v1 迁移历史", err.to_string()))?;
-        tx.pragma_update(None, "user_version", 1u32)
-            .map_err(|err| InfraError::database("更新 user_version 至 v1", err.to_string()))?;
-        tx.commit()
-            .map_err(|err| InfraError::database("提交 schema v1 迁移事务", err.to_string()))?;
-        version = 1;
-    }
-    if version == 1 {
-        let tx = conn
-            .transaction()
-            .map_err(|err| InfraError::database("开启 schema v2 迁移事务", err.to_string()))?;
-        tx.execute_batch(SCHEMA_V2_DDL)
-            .map_err(|err| InfraError::database("执行 schema v2 DDL", err.to_string()))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO schema_migrations (version, description, applied_at)
-             VALUES (?1, ?2, ?3)",
-            params![
-                2i64,
-                "add device_quick_apps table for remote quick-launch apps",
-                Utc::now().to_rfc3339(),
-            ],
-        )
-        .map_err(|err| InfraError::database("记录 schema v2 迁移历史", err.to_string()))?;
-        tx.pragma_update(None, "user_version", CURRENT_DEVICE_DB_SCHEMA_VERSION)
-            .map_err(|err| InfraError::database("更新 user_version 至 v2", err.to_string()))?;
-        tx.commit()
-            .map_err(|err| InfraError::database("提交 schema v2 迁移事务", err.to_string()))?;
-    }
-    validate_schema_tables(conn)?;
-    Ok(())
-}
-
-/// 核验已标记为当前版本的库文件中核心表结构均存在，拒绝残缺或伪造版本号的损坏数据库。
-fn validate_schema_tables(conn: &Connection) -> Result<(), InfraError> {
-    for table in [
-        "schema_migrations",
-        "devices",
-        "quick_launch_presets",
-        "device_quick_apps",
-    ] {
-        let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-                params![table],
-                |row| row.get(0),
-            )
-            .map_err(|err| InfraError::database("核验数据表结构", err.to_string()))?;
-        if !exists {
-            return Err(InfraError::database(
-                "核验数据表结构",
-                format!("数据库标记为 v{CURRENT_DEVICE_DB_SCHEMA_VERSION} 但缺少核心表 {table}"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// 读取 SQLite `PRAGMA user_version` 并拒绝负值等损坏版本标记。
-fn read_schema_version(conn: &Connection) -> Result<u32, InfraError> {
-    let raw: i64 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|err| InfraError::database("读取 user_version", err.to_string()))?;
-    u32::try_from(raw)
-        .map_err(|_| InfraError::database("读取 user_version", format!("非法负版本号 {raw}")))
 }

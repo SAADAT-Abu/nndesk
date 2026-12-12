@@ -26,6 +26,7 @@ const GENERIC_EXE_STEMS: [&str; 8] = [
 /// 应用目录 V2 本地条目信息（供上层映射到协议 `AppCatalogEntryV2`）。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AppCatalogEntryV2Info {
+    pub app_id: String,
     pub name: String,
     pub english_name: Option<String>,
     pub executable_path: String,
@@ -98,6 +99,7 @@ pub fn build_windows_v2_entries(
                 snapshot,
             );
             AppCatalogEntryV2Info {
+                app_id: nndesk_application::ports::system::stable_app_id(&app.executable_path),
                 name: app.name,
                 english_name,
                 executable_path: app.executable_path,

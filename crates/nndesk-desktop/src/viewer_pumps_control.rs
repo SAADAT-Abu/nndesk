@@ -185,6 +185,10 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     hw_encode,
                     capture_backend,
                 } => {
+                    args.session
+                        .catalog
+                        .capabilities
+                        .send_replace(Some(feature_bits));
                     let _ = args.session.orchestrator.update_remote_capabilities_ext(
                         args.generation,
                         nndesk_application::PeerCapabilitiesExtInfo {
@@ -225,15 +229,7 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     }
                 }
                 ControlMessage::AppsCatalogV2 { apps } => {
-                    let mapped = apps
-                        .into_iter()
-                        .map(|entry| nndesk_application::InstalledAppDescriptor {
-                            name: entry.name,
-                            executable_path: entry.executable_path,
-                            icon_key: entry.icon_key,
-                        })
-                        .collect();
-                    args.session.update_installed_apps(mapped);
+                    args.session.update_apps_catalog_v2(apps);
                 }
                 ControlMessage::ClipboardUpdate(payload) => {
                     crate::viewer_virtual_files::clear_offered_remote_files(&args.session);

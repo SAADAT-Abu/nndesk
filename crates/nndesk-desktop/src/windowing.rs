@@ -326,7 +326,7 @@ fn focus_or_reopen_console_window(
     let _ = open_console_window(desktop_runtime, registry, quitting, tray_active, cx);
 }
 
-/// 在窗口所属主线程执行原生还原及激活，避免后台线程异步显示与聚焦竞态。
+/// 在 GPUI 主线程处理窗口请求：同步还原/激活原生窗口，后台编辑失败仅提示原因而不重建控制台。
 fn handle_window_command(
     cmd: WindowCommand,
     desktop_runtime: Arc<DesktopRuntime>,
@@ -406,6 +406,21 @@ fn handle_window_command(
                     v.open_keyboard_settings_tab(cx);
                 },
             );
+        }
+        WindowCommand::AppEditFailed(detail) => {
+            if let Some((handle, _)) = registry.borrow().console.clone()
+                && let Err(err) = handle.update(cx, |_, window, cx| {
+                    drop(window.prompt(
+                        gpui_kit::PromptLevel::Critical,
+                        "保存应用失败",
+                        Some(&detail),
+                        &["确定"],
+                        cx,
+                    ));
+                })
+            {
+                warn!("显示应用保存错误失败：{err}");
+            }
         }
         WindowCommand::RefreshConsoleSnapshots => {
             let entry = registry.borrow().console.clone();

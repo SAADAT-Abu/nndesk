@@ -16,8 +16,26 @@ use crate::{
 /// 单台设备允许保存的最大快速启动预设数量，防止界面与存储无界膨胀。
 pub const MAX_QUICK_LAUNCH_PRESETS: usize = 16;
 
-/// 单台设备允许保存的最大快速启动远端应用数量，兼顾界面简洁与常用软件覆盖。
+/// 每台设备的每个启动模式独享额度，切换模式不挤占另一列表。
 pub const MAX_QUICK_LAUNCH_APPS: usize = 24;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickAppLaunchMode {
+    #[default]
+    DesktopQuick,
+    StandaloneApp,
+}
+
+impl QuickAppLaunchMode {
+    /// 固定持久化拼写，避免重命名 Rust 枚举破坏旧设备簿。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DesktopQuick => "desktop_quick",
+            Self::StandaloneApp => "standalone_app",
+        }
+    }
+}
 
 /// 设备簿条目的稳定主键。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
@@ -252,6 +270,10 @@ impl QuickLaunchPreset {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QuickLaunchApp {
     pub id: Uuid,
+    #[serde(default)]
+    pub launch_mode: QuickAppLaunchMode,
+    #[serde(default)]
+    pub app_id: Option<String>,
     pub name: String,
     pub executable_path: String,
     #[serde(default)]
@@ -261,6 +283,23 @@ pub struct QuickLaunchApp {
 }
 
 impl QuickLaunchApp {
+    /// 旧目录没有稳定标识，以路径补齐匹配；不能让两个空标识互相命中。
+    fn matches(&self, other: &Self) -> bool {
+        self.launch_mode == other.launch_mode
+            && (self.id == other.id
+                || self.app_id.is_some() && self.app_id == other.app_id
+                || self
+                    .executable_path
+                    .trim()
+                    .replace('/', "\\")
+                    .to_lowercase()
+                    == other
+                        .executable_path
+                        .trim()
+                        .replace('/', "\\")
+                        .to_lowercase())
+    }
+
     /// 校验快速启动应用名称与可执行路径非空且长度受控，防止恶意超长参数污染设备簿。
     pub fn validate(&self) -> Result<(), DomainError> {
         let name = self.name.trim();
@@ -306,6 +345,8 @@ pub struct Device {
     pub presets: Vec<QuickLaunchPreset>,
     #[serde(default)]
     pub quick_apps: Vec<QuickLaunchApp>,
+    #[serde(default)]
+    pub last_app_tab: QuickAppLaunchMode,
     pub notes: Option<String>,
 }
 
@@ -334,6 +375,7 @@ impl Device {
             default_profile: StreamProfile::balanced(),
             presets: Vec::new(),
             quick_apps: Vec::new(),
+            last_app_tab: QuickAppLaunchMode::default(),
             notes: None,
         })
     }
@@ -408,30 +450,87 @@ impl Device {
         removed
     }
 
-    /// 新增或按 ID 覆盖远端快速启动应用，统一裁剪首尾空白并限制单设备应用上限。
-    pub fn upsert_quick_app(
+    /// 保留列表内的相对次序，不向调用者暴露可绕过容量约束的可变引用。
+    pub fn quick_apps_for_mode(
+        &self,
+        mode: QuickAppLaunchMode,
+    ) -> impl Iterator<Item = &QuickLaunchApp> {
+        self.quick_apps
+            .iter()
+            .filter(move |item| item.launch_mode == mode)
+    }
+
+    /// 只接受完整排列，拒绝过期拖动覆盖期间新增的条目，且不移动另一模式的槽位。
+    pub fn reorder_quick_apps_for_mode(
         &mut self,
-        mut app: QuickLaunchApp,
+        mode: QuickAppLaunchMode,
+        ordered_ids: &[Uuid],
         now: DateTime<Utc>,
     ) -> Result<(), DomainError> {
-        app.name = app.name.trim().to_owned();
-        app.executable_path = app.executable_path.trim().to_owned();
-        app.validate()?;
-        if let Some(existing) = self.quick_apps.iter_mut().find(|item| item.id == app.id) {
-            *existing = app;
-        } else {
-            if self.quick_apps.len() >= MAX_QUICK_LAUNCH_APPS {
-                return Err(DomainError::RuleConflict {
-                    reason: format!("单台设备最多保留 {MAX_QUICK_LAUNCH_APPS} 个快速启动应用"),
-                });
-            }
-            self.quick_apps.push(app);
+        let mut remaining: std::collections::HashMap<_, _> = self
+            .quick_apps_for_mode(mode)
+            .map(|item| (item.id, item.clone()))
+            .collect();
+        let sorted: Option<Vec<_>> = ordered_ids.iter().map(|id| remaining.remove(id)).collect();
+        let Some(sorted) = sorted.filter(|_| remaining.is_empty()) else {
+            return Err(DomainError::RuleConflict {
+                reason: "应用列表已变化或排序包含重复项".to_owned(),
+            });
+        };
+        for (slot, item) in self
+            .quick_apps
+            .iter_mut()
+            .filter(|item| item.launch_mode == mode)
+            .zip(sorted)
+        {
+            *slot = item;
         }
         self.updated_at = now;
         Ok(())
     }
 
-    /// 按主键移除远端快速启动应用，返回是否确实移除了条目。
+    /// 同模式按行号、稳定标识或路径匹配并保留原行号；跨模式共享软件但不共享行号。
+    pub fn upsert_quick_app(
+        &mut self,
+        mut app: QuickLaunchApp,
+        now: DateTime<Utc>,
+    ) -> Result<Uuid, DomainError> {
+        app.name = app.name.trim().to_owned();
+        app.executable_path = app.executable_path.trim().to_owned();
+        app.app_id = app
+            .app_id
+            .map(|id| id.trim().to_lowercase())
+            .filter(|id| !id.is_empty());
+        app.validate()?;
+        let mut matches = self.quick_apps.iter_mut().filter(|item| item.matches(&app));
+        let existing = matches.next();
+        if matches.next().is_some() {
+            return Err(DomainError::RuleConflict {
+                reason: "应用标识与路径命中了不同条目".to_owned(),
+            });
+        }
+        let row_id;
+        if let Some(existing) = existing {
+            row_id = existing.id;
+            app.id = row_id;
+            *existing = app;
+        } else {
+            if self.quick_apps_for_mode(app.launch_mode).count() >= MAX_QUICK_LAUNCH_APPS {
+                return Err(DomainError::RuleConflict {
+                    reason: format!("每个模式最多保留 {MAX_QUICK_LAUNCH_APPS} 个快速启动应用"),
+                });
+            }
+            if self.quick_apps.iter().any(|item| item.id == app.id) {
+                app.id = Uuid::new_v4();
+            }
+            row_id = app.id;
+            self.quick_apps.push(app);
+        }
+        self.updated_at = now;
+        Ok(row_id)
+    }
+
+    /// 用全局唯一行号删除，避免按共享的软件标识误删另一模式的条目。
     pub fn remove_quick_app(&mut self, app_id: Uuid, now: DateTime<Utc>) -> bool {
         let before = self.quick_apps.len();
         self.quick_apps.retain(|item| item.id != app_id);

@@ -35,8 +35,8 @@ use chrono::Utc;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use nndesk_application::{
     AppError, AssistAuthMode as AppAssistAuthMode, DefaultHostAuthVerifier, DeviceDirectoryService,
-    FileTransferService, HostSessionConfig, HostSessionOrchestrator, InstalledAppDescriptor,
-    PortForwardService, TokioTaskExecutor,
+    FileTransferService, HostSessionConfig, HostSessionOrchestrator, PortForwardService,
+    TokioTaskExecutor,
     ports::{
         audio::AudioEndpointPort,
         media::{DisplayInfo, VirtualDisplayPort},
@@ -96,9 +96,7 @@ pub(crate) struct CachedFileTransport {
     pub(crate) device_id: DeviceId,
     pub(crate) transport: Arc<dyn PeerTransport>,
     pub(crate) cancel: CancellationToken,
-    pub(crate) installed_apps_cache: Arc<Mutex<Vec<InstalledAppDescriptor>>>,
-    pub(crate) installed_apps_waiters:
-        Arc<Mutex<Vec<tokio::sync::oneshot::Sender<Vec<InstalledAppDescriptor>>>>>,
+    pub(crate) catalog: Arc<crate::app_catalog::AppCatalog>,
 }
 
 /// 桌面端唯一组合根：持有全部六层真实适配实例、共享执行器与活跃主控会话注册表。
@@ -144,6 +142,7 @@ pub struct DesktopRuntime {
     pub(crate) cached_host_service_status: Mutex<HostServiceStatusSnapshot>,
     pub(crate) host_service_status_refreshed_at: Mutex<Instant>,
     pub(crate) cached_devices: RwLock<Vec<Device>>,
+    pub(crate) app_edit_lock: tokio::sync::Mutex<()>,
     pub(crate) devices_refreshed_at: Mutex<Instant>,
     pub(crate) port_forward_owners: Mutex<HashMap<Uuid, DeviceId>>,
     pub(crate) active_terminal_devices: Mutex<HashSet<DeviceId>>,
@@ -502,6 +501,7 @@ impl DesktopRuntime {
             cached_host_service_status: Mutex::new(initial_host_service_status),
             host_service_status_refreshed_at: Mutex::new(Instant::now()),
             cached_devices: RwLock::new(Vec::new()),
+            app_edit_lock: tokio::sync::Mutex::new(()),
             devices_refreshed_at: Mutex::new(Instant::now()),
             port_forward_owners: Mutex::new(pf_owners),
             active_terminal_devices: Mutex::new(HashSet::new()),

@@ -346,12 +346,27 @@ impl LiveViewerSession {
             .unwrap_or_default()
     }
 
-    /// 更新被控端返回的已安装桌面应用缓存，并唤醒所有异步等待方。
+    /// 旧端响应也更新统一缓存，兼容既有一次性等待接口。
     pub fn update_installed_apps(&self, apps: Vec<InstalledAppDescriptor>) {
-        *self
-            .installed_apps
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = apps.clone();
+        self.catalog.publish(apps);
+        self.notify_app_waiters();
+    }
+
+    /// 保留英文名、运行态和窗口标题，旧调用者只看到投影。
+    pub fn update_apps_catalog_v2(&self, apps: Vec<nndesk_application::AppCatalogEntryV2>) {
+        self.catalog.publish(apps);
+        self.notify_app_waiters();
+    }
+
+    /// 直接读取完整目录，避免从旧视图反推运行状态。
+    pub fn cached_apps_catalog_v2(
+        &self,
+    ) -> Vec<nndesk_application::ports::system::RemoteAppCatalogEntry> {
+        self.catalog.cached()
+    }
+
+    /// 两种响应都能唤醒旧接口，已取消的订阅不影响其他消费者。
+    fn notify_app_waiters(&self) {
         let waiters: Vec<_> = self
             .installed_apps_waiters
             .lock()
@@ -359,16 +374,13 @@ impl LiveViewerSession {
             .drain(..)
             .collect();
         for tx in waiters {
-            let _ = tx.send(apps.clone());
+            let _ = tx.send(self.cached_installed_apps());
         }
     }
 
-    /// 读取最近一次缓存的远端已安装桌面应用列表。
+    /// 在旧接口边界降维，避免同时维护两份可能失配的缓存。
     pub fn cached_installed_apps(&self) -> Vec<InstalledAppDescriptor> {
-        self.installed_apps
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.catalog.cached().into_iter().map(Into::into).collect()
     }
 
     /// 注册一次等待下一条 `ControlMessage::InstalledAppsList` 到达的单次通知接收端。

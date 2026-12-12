@@ -8,7 +8,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use nndesk_domain::{
     Device, DeviceDiscoverySource, DeviceId, DeviceOs, DeviceStatus, EndpointIdentity,
-    QuickLaunchApp, QuickLaunchPreset, WakeOnLanConfig,
+    QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset, WakeOnLanConfig,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -106,7 +106,7 @@ impl DeviceDirectoryService {
                         && existing.name != clean_lan_name
                     {
                         existing.name = clean_lan_name;
-                        let _ = self.repository.save_device(existing).await;
+                        self.repository.save_device_details(existing).await?;
                     }
                 } else if let Ok(mut discovered) = Device::new(
                     clean_lan_name,
@@ -114,6 +114,13 @@ impl DeviceDirectoryService {
                     peer.os,
                     peer.discovered_at,
                 ) {
+                    let identity = blake3::hash(peer.endpoint_id.as_str().as_bytes());
+                    discovered.id = DeviceId(Uuid::from_bytes(
+                        *identity
+                            .as_bytes()
+                            .first_chunk()
+                            .expect("BLAKE3 固定 32 字节"),
+                    ));
                     discovered.discovery_source = DeviceDiscoverySource::LanMdns;
                     discovered.status = DeviceStatus::Online;
                     discovered.lan_addresses = peer.addresses;
@@ -166,7 +173,7 @@ impl DeviceDirectoryService {
     ) -> Result<Device, AppError> {
         let mut device = self.load_required_device(device_id).await?;
         device.rename(new_name, Utc::now())?;
-        self.repository.save_device(&device).await?;
+        self.repository.save_device_details(&device).await?;
         Ok(device)
     }
 
@@ -179,7 +186,7 @@ impl DeviceDirectoryService {
         let mut device = self.load_required_device(device_id).await?;
         device.favorite = favorite;
         device.updated_at = Utc::now();
-        self.repository.save_device(&device).await?;
+        self.repository.save_device_details(&device).await?;
         Ok(device)
     }
 
@@ -191,7 +198,7 @@ impl DeviceDirectoryService {
     ) -> Result<Device, AppError> {
         let mut device = self.load_required_device(device_id).await?;
         device.set_wol(wol, Utc::now())?;
-        self.repository.save_device(&device).await?;
+        self.repository.save_device_details(&device).await?;
         Ok(device)
     }
 
@@ -203,7 +210,7 @@ impl DeviceDirectoryService {
     ) -> Result<Device, AppError> {
         let mut device = self.load_required_device(device_id).await?;
         device.upsert_preset(preset, Utc::now())?;
-        self.repository.save_device(&device).await?;
+        self.repository.save_device_details(&device).await?;
         Ok(device)
     }
 
@@ -217,34 +224,72 @@ impl DeviceDirectoryService {
         if !device.remove_preset(preset_id, Utc::now()) {
             return Err(AppError::NotFound(format!("未找到预设 {preset_id}")));
         }
-        self.repository.save_device(&device).await?;
+        self.repository.save_device_details(&device).await?;
         Ok(device)
     }
 
-    /// 新增或覆盖更新设备的快速启动远端应用。
+    /// 发现记录的随机 ID 可能随刷新改变，始终以已保存节点的主键为准。
+    pub async fn ensure_device_persisted(&self, device: &Device) -> Result<DeviceId, AppError> {
+        if device.discovery_source != DeviceDiscoverySource::LanMdns {
+            return Ok(self.load_required_device(device.id).await?.id);
+        }
+        let mut saved = device.clone();
+        saved.discovery_source = DeviceDiscoverySource::Saved;
+        self.repository.ensure_device_persisted(&saved).await
+    }
+
+    /// 写锁内完成查重、额度检查与插入，不再回写过期聚合。
     pub async fn upsert_quick_launch_app(
         &self,
         device_id: DeviceId,
         app: QuickLaunchApp,
     ) -> Result<Device, AppError> {
-        let mut device = self.load_required_device(device_id).await?;
-        device.upsert_quick_app(app, Utc::now())?;
-        self.repository.save_device(&device).await?;
-        Ok(device)
+        self.repository
+            .upsert_quick_app_atomic(device_id, app)
+            .await
     }
 
-    /// 删除设备的指定快速启动远端应用。
+    /// 多选添加共用一次提交，超额时整批回滚。
+    pub async fn batch_add_quick_apps(
+        &self,
+        id: DeviceId,
+        apps: Vec<QuickLaunchApp>,
+    ) -> Result<Device, AppError> {
+        self.repository.batch_add_quick_apps_atomic(id, apps).await
+    }
+
+    /// 将完整排序交给持锁的仓储判定是否过期。
+    pub async fn reorder_quick_apps(
+        &self,
+        id: DeviceId,
+        mode: QuickAppLaunchMode,
+        ids: &[Uuid],
+    ) -> Result<Device, AppError> {
+        self.repository
+            .reorder_quick_apps_atomic(id, mode, ids)
+            .await
+    }
+
+    /// 页签是单列偏好，切换时不重新保存聚合。
+    pub async fn set_device_last_app_tab(
+        &self,
+        id: DeviceId,
+        tab: QuickAppLaunchMode,
+    ) -> Result<Device, AppError> {
+        self.repository
+            .set_device_last_app_tab_atomic(id, tab)
+            .await
+    }
+
+    /// 由仓储按行号删除，保留另一页签及并发新增项。
     pub async fn remove_quick_launch_app(
         &self,
         device_id: DeviceId,
         app_id: Uuid,
     ) -> Result<Device, AppError> {
-        let mut device = self.load_required_device(device_id).await?;
-        if !device.remove_quick_app(app_id, Utc::now()) {
-            return Err(AppError::NotFound(format!("未找到快速启动应用 {app_id}")));
-        }
-        self.repository.save_device(&device).await?;
-        Ok(device)
+        self.repository
+            .remove_quick_app_atomic(device_id, app_id)
+            .await
     }
 
     /// 从设备簿删除设备。

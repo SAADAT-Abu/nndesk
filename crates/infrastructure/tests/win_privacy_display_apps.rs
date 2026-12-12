@@ -304,9 +304,9 @@ fn display_mode_filtering_closest_match_and_dpi_scale_mapping() -> TestResult {
     Ok(())
 }
 
-/// 验证开始菜单 `.lnk` 应用发现过滤卸载/帮助噪声、按名称大小写去重、严格截断 80 项及启动路径校验。
+/// 验证扩大容量后仍过滤噪声、去重并限制扫描结果规模。
 #[test]
-fn installed_app_discovery_filters_noise_dedupes_and_caps_at_80() -> TestResult {
+fn installed_app_discovery_filters_noise_dedupes_and_caps_at_500() -> TestResult {
     let temp = tempfile::tempdir()?;
     let menu_dir = temp.path().join("Programs");
     let sub_dir = menu_dir.join("DevTools");
@@ -323,8 +323,8 @@ fn installed_app_discovery_filters_noise_dedupes_and_caps_at_80() -> TestResult 
     fs::write(sub_dir.join("google chrome.lnk"), b"")?;
     fs::write(sub_dir.join("Visual Studio Code.lnk"), b"")?;
 
-    // 批量写入 95 个应用，验证最终结果严格不超过 80 项。
-    for idx in 0..95 {
+    assert_eq!(MAX_DISCOVERED_APPS, 500);
+    for idx in 0..MAX_DISCOVERED_APPS + 15 {
         fs::write(sub_dir.join(format!("SampleApp-{idx:03}.lnk")), b"")?;
     }
 

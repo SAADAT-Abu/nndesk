@@ -361,6 +361,7 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
     assert!(*vdisp.restored_all.lock().expect("lock"));
 }
 
+/// 合并发现快照后须保持节点主键，防止后续工具操作和应用编辑无法找到原选择。
 #[tokio::test]
 async fn directory_merges_lan_peers_and_tools_verify_blake3_and_port_conflicts() {
     let saved_id = peer_id("saved");
@@ -404,6 +405,12 @@ async fn directory_merges_lan_peers_and_tools_verify_blake3_and_port_conflicts()
         .find(|item| item.endpoint_id == lan_only_id)
         .expect("lan item");
     assert_eq!(lan_item.discovery_source, DeviceDiscoverySource::LanMdns);
+    let refreshed = dir.list_merged_devices().await.expect("refresh discovery");
+    assert!(
+        refreshed
+            .iter()
+            .any(|item| item.id == lan_item.id && item.endpoint_id == lan_only_id)
+    );
 
     let ticket = dir
         .generate_share_ticket(

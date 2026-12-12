@@ -448,6 +448,12 @@ impl HostPowerControlPort for SystemControlAdapter {
         launch_windows_remote_app(name, executable_path, args).map_err(AppError::from)
     }
 
+    /// 将阻塞式 Shell 查询留给按需入口，扫描目录时不分配 GDI 资源。
+    #[cfg(windows)]
+    fn extract_app_icon_png(&self, executable_path: &str) -> Result<Option<Vec<u8>>, AppError> {
+        super::win_apps::icons::extract_app_icon_png(executable_path)
+    }
+
     fn list_apps_catalog_v2(&self) -> Result<Vec<AppCatalogEntryV2>, AppError> {
         let entries = list_windows_installed_apps_v2().map_err(AppError::from)?;
         Ok(entries

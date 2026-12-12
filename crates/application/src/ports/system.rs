@@ -11,6 +11,67 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
+/// 标识使用启动入口而非易变的进程、标题或快捷方式目标，旧协议两端也能独立重建。
+pub fn stable_app_id(path: &str) -> String {
+    let normalized = path.trim().replace('/', "\\").to_lowercase();
+    let identity = normalized
+        .strip_prefix(r"\\?\unc\")
+        .map(|rest| format!(r"\\{rest}"))
+        .unwrap_or_else(|| normalized.trim_start_matches(r"\\?\").to_owned());
+    blake3::hash(identity.as_bytes()).to_hex()[..32].to_owned()
+}
+
+/// 应用层目录保留完整 V2 信息，稳定标识不依赖对端协议扩展。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteAppCatalogEntry {
+    pub app_id: String,
+    pub name: String,
+    pub english_name: Option<String>,
+    pub executable_path: String,
+    pub icon_key: Option<String>,
+    pub is_running: bool,
+    pub window_titles: Vec<String>,
+}
+
+impl From<AppCatalogEntryV2> for RemoteAppCatalogEntry {
+    /// 兼容没有 app_id 的原始 V2 消息，完整保留窗口信息。
+    fn from(app: AppCatalogEntryV2) -> Self {
+        Self {
+            app_id: stable_app_id(&app.executable_path),
+            name: app.name,
+            english_name: app.english_name,
+            executable_path: app.executable_path,
+            icon_key: app.icon_key,
+            is_running: app.is_running,
+            window_titles: app.window_titles,
+        }
+    }
+}
+
+impl From<InstalledAppDescriptor> for RemoteAppCatalogEntry {
+    /// 旧端仅提供基础描述符，缺失运行信息时不伪造窗口。
+    fn from(app: InstalledAppDescriptor) -> Self {
+        AppCatalogEntryV2 {
+            name: app.name,
+            executable_path: app.executable_path,
+            icon_key: app.icon_key,
+            ..Default::default()
+        }
+        .into()
+    }
+}
+
+impl From<RemoteAppCatalogEntry> for InstalledAppDescriptor {
+    /// 降维仅用于旧界面的展示副本，不修改 V2 缓存。
+    fn from(app: RemoteAppCatalogEntry) -> Self {
+        Self {
+            name: app.name,
+            executable_path: app.executable_path,
+            icon_key: app.icon_key,
+        }
+    }
+}
+
 /// 单项操作系统权限的授权状态（适配 macOS TCC、Linux Portal/uinput 与 Windows UIPI）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum PermissionStatus {
@@ -114,6 +175,11 @@ pub trait HostPowerControlPort: Send + Sync {
     /// 枚举被控端已安装的常用桌面应用列表，供控制端“快速启动”挑选。
     fn list_installed_apps(&self) -> Result<Vec<InstalledAppDescriptor>, AppError> {
         Ok(Vec::new())
+    }
+
+    /// 图标按需提取，未实现的平台不在目录枚举中生成占位图片。
+    fn extract_app_icon_png(&self, _executable_path: &str) -> Result<Option<Vec<u8>>, AppError> {
+        Ok(None)
     }
 
     /// 在被控端当前交互桌面启动指定的快速启动应用。

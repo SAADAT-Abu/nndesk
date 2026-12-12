@@ -52,7 +52,7 @@ pub(crate) fn is_valid_bulk_opening_frame(kind: BulkChannelKind, frame: &BulkFra
     )
 }
 
-/// 异步执行 `ListAppsCatalogV2` 并经 P2P 优先控制通道回发 `ControlMessage::AppsCatalogV2`。
+/// 枚举失败时不伪造空目录，允许主控按超时策略回退；图标不随目录打包。
 pub(crate) fn spawn_list_apps_catalog_v2_op(
     peer: Arc<IrohPeerTransport>,
     webrtc_slot: WebRtcSessionSlot,
@@ -67,21 +67,24 @@ pub(crate) fn spawn_list_apps_catalog_v2_op(
                 Ok(Ok(Ok(list))) => list,
                 Ok(Ok(Err(err))) => {
                     warn!("枚举被控端增强应用目录 V2 失败：{err}");
-                    Vec::new()
+                    return;
                 }
                 Ok(Err(err)) => {
                     warn!("增强应用目录 V2 任务异常：{err}");
-                    Vec::new()
+                    return;
                 }
                 Err(_) => {
                     warn!("增强应用目录 V2 枚举超时（6s）");
-                    Vec::new()
+                    return;
                 }
             }
         };
-        let _ = webrtc_slot
+        if let Err(err) = webrtc_slot
             .send_control_prefer_p2p(&peer, &ControlMessage::AppsCatalogV2 { apps })
-            .await;
+            .await
+        {
+            warn!("回发应用目录失败：{err}");
+        }
     });
 }
 

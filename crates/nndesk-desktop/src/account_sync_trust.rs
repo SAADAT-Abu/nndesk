@@ -149,7 +149,7 @@ impl AccountSyncManager {
             } else {
                 dev.mark_offline(now);
             }
-            if let Err(err) = self.device_repo.save_device(&dev).await {
+            if let Err(err) = self.device_repo.save_device_details(&dev).await {
                 warn!(endpoint = %ep.short_label(), "写入云端同步设备至本地 SQLite 失败：{err}");
             }
         }

@@ -92,11 +92,27 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
-/// 读取以 NUL 结尾的 ANSI 字符串（按 UTF-8 宽松解码；非 ASCII 目标在非 UTF-8 代码页可能被替换字符取代）。
+/// ANSI 字段按本机代码页解释；非 Windows 离线解析仅接受有效 UTF-8，不拼出错误路径。
 fn read_ansi_cstr(bytes: &[u8], offset: usize) -> Option<String> {
     let tail = bytes.get(offset..)?;
     let end = tail.iter().position(|&b| b == 0)?;
-    Some(String::from_utf8_lossy(&tail[..end]).into_owned())
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{CP_ACP, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+        if end == 0 {
+            return Some(String::new());
+        }
+        let mut units = vec![0u16; end];
+        let count = unsafe {
+            MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, &tail[..end], Some(&mut units))
+        };
+        if count <= 0 {
+            return None;
+        }
+        String::from_utf16(&units[..count as usize]).ok()
+    }
+    #[cfg(not(windows))]
+    std::str::from_utf8(&tail[..end]).ok().map(str::to_owned)
 }
 
 /// 读取以 NUL 结尾的 UTF-16LE 字符串。

@@ -49,6 +49,7 @@ pub enum WindowCommand {
     FocusConsoleWindow,
     OpenConsoleShortcutSettings,
     RefreshConsoleSnapshots,
+    AppEditFailed(String),
     RefreshTransferSnapshots,
     OpenFileTransferWindow {
         device_id: DeviceId,
@@ -307,7 +308,9 @@ impl DesktopRuntime {
                     let _ = repo.delete_device(id).await;
                 }
                 for dev in sanitized_legacy {
-                    let _ = repo.save_device(&dev).await;
+                    if let Err(err) = repo.save_device_details(&dev).await {
+                        tracing::warn!("保存设备名称失败：{err}");
+                    }
                 }
             });
         }
@@ -356,7 +359,7 @@ impl DesktopRuntime {
                 if let Some(os) = peer_os {
                     dev.os = os;
                 }
-                if rt.device_repo.save_device(&dev).await.is_ok() {
+                if rt.device_repo.save_device_details(&dev).await.is_ok() {
                     if let Ok(fresh) = rt.directory.list_merged_devices().await {
                         rt.set_cached_devices(fresh);
                     }
@@ -403,6 +406,7 @@ impl DesktopRuntime {
             .unwrap_or_else(|p| p.into_inner()) = Instant::now();
         let rt = Arc::clone(self);
         self.runtime_handle.spawn(async move {
+            let _guard = rt.app_edit_lock.lock().await;
             if let Ok(raw_fresh) = rt.directory.list_merged_devices().await {
                 let fresh = rt.filter_out_self_devices(raw_fresh);
                 let changed = {
