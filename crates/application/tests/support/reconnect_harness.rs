@@ -59,6 +59,7 @@ impl InputInjector for NoopInjector {
 /// 记录所有活跃虚拟屏槽位与历史卸载令牌的确定性测试桩。
 #[derive(Default)]
 pub struct SpyVirtualDisplayPort {
+    pub fail_restore: std::sync::atomic::AtomicBool,
     next_id: AtomicU16,
     active_by_id: Mutex<BTreeMap<u16, VirtualDisplaySpec>>,
 }
@@ -67,6 +68,7 @@ impl SpyVirtualDisplayPort {
     /// 创建起始 `display_id = 100` 的虚拟显示器探针桩。
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            fail_restore: Default::default(),
             next_id: AtomicU16::new(100),
             active_by_id: Mutex::new(BTreeMap::new()),
         })
@@ -92,8 +94,11 @@ impl VirtualDisplayPort for SpyVirtualDisplayPort {
         ))
     }
 
-    /// 按句柄精确还原单个虚拟显示器槽位。
+    /// 允许模拟驱动拒绝还原，以验证换主失败仍保留原持有者。
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+        if self.fail_restore.load(Ordering::Relaxed) {
+            return Err(AppError::InvalidState("模拟驱动恢复失败".into()));
+        }
         self.active_by_id
             .lock()
             .expect("spy lock")
@@ -252,7 +257,8 @@ pub fn build_host(vdd: Arc<SpyVirtualDisplayPort>) -> Arc<HostSessionOrchestrato
             Arc::new(DefaultHostAuthVerifier),
             Some(vdd),
         )
-        .expect("build host"),
+        .expect("build host")
+        .with_interactive_desktop(|| true),
     )
 }
 

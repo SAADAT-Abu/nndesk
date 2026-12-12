@@ -95,11 +95,21 @@ pub(crate) async fn send_system_control_ack(
 }
 
 /// 分发通过编排器权限校验后的控制消息异步 OS/媒体副作用；所有耗时操作均下沉至独立后台任务以保持 Plane 0 零阻塞。
+/// 应用质量和窗口命令不得复用桌面媒体管线，仅共享剪贴板处理。
 pub(super) fn dispatch_authorized_side_effects(
     ctx: &Arc<ControlRxContext>,
     clip_writer: Option<&LatestClipboardWriter>,
     msg: ControlMessage,
 ) {
+    if ctx.peer_ctrl.connection_purpose()
+        == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp
+        && !matches!(
+            msg,
+            ControlMessage::ClipboardUpdate(_) | ControlMessage::ClipboardVirtualFilesOffer { .. }
+        )
+    {
+        return;
+    }
     if ctx.peer_ctrl.route_p2p_control(&msg) {
         return;
     }

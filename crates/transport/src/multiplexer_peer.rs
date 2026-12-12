@@ -41,6 +41,11 @@ impl Drop for IrohPeerTransport {
 
 #[async_trait::async_trait]
 impl PeerTransport for IrohPeerTransport {
+    /// 主连接的用途不受媒体链路切换影响。
+    fn connection_purpose(&self) -> nndesk_application::ports::transport::ConnectionPurpose {
+        crate::quic_adapter::negotiated_purpose(&self.conn).expect("validated NNDesk ALPN")
+    }
+
     /// 手动强制中继会撤销在途探测并使已发布的直连进入回退。
     fn set_p2p_force_relay(&self, enabled: bool) {
         if let Some(actor) = &self.upgrade {

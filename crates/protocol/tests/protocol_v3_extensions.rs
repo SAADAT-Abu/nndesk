@@ -16,6 +16,21 @@ use nndesk_protocol::{
     try_decode_control_frame_tolerant, xorshift64_payload,
 };
 
+/// 逐个解码零值载荷并核对旧标签，防止中间交换两个变体却保持末尾编号不变。
+#[test]
+fn legacy_control_tags_are_frozen() {
+    let names = "Hello AuthChallenge AuthResponse AuthResult NegotiateStream UpdateProfile RequestIdr DisplayTopology SwitchDisplay RequestVirtualDisplay AttachVirtualDisplay DetachVirtualDisplay RestoreDisplays SubscribeDisplay UnsubscribeDisplay CursorShape InputReliable ClipboardUpdate PrivacyScreen LockRemoteInput PowerAction SessionClosing Ping Pong MuteHostAudio HostInfo SystemControlAck SetPrivacyMode SetRestoreHostAudio SetMicPassthrough SetHardwareCodec ListDisplayModes DisplayModesList SetDisplayMode SetDisplayScale SetDisplayDpiScale SetForceRelay SelectAudioOutputDevice SelectAudioInputDevice AudioDevicesUpdated ListInstalledApps InstalledAppsList LaunchRemoteApp SetVoiceIntercom RequestInputElevation PeerCapabilitiesExt DiagProbeRequest DiagProbeResponse RemoteFilesOffered MobileViewportFitRequest MobileViewportFitAck ListAppsCatalogV2 AppsCatalogV2 WebRtcSignal ClipboardVirtualFilesOffer P2pUpgradeSignal";
+    assert_eq!(names.split_whitespace().count(), 56);
+    for (tag, name) in names.split_whitespace().enumerate() {
+        let mut payload = [0u8; 512];
+        payload[0] = tag as u8;
+        let message: ControlMessage =
+            postcard::from_bytes(&payload).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(format!("{message:?}").split([' ', '(']).next(), Some(name));
+        assert_eq!(postcard::to_allocvec(&message).unwrap()[0], tag as u8);
+    }
+}
+
 /// 用固定字节锁住旧标签，后续新增变体时仍可识别错误插入。
 #[test]
 fn existing_variant_wire_indices_and_frame_flags_remain_100_percent_frozen() {

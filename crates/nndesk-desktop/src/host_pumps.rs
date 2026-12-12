@@ -67,7 +67,7 @@ pub struct SessionPumpHooks {
 }
 
 /// 为通过鉴权的单个入站会话拉起受管任务（自动识别免视频流轻量 Plane 0+3 会话与全量多屏桌面会话）。
-/// 主副屏共用连接配置，初始化后由同一个预算分配器驱动。
+/// 主副屏共用连接配置并由共享预算分配器驱动；应用连接仅挂控制与剪贴板，不启用桌面编码、全局输入或通用批量通道。
 pub async fn spawn_session_pumps(
     deps: &HostRuntimeDeps,
     parent_cancel: &CancellationToken,
@@ -87,7 +87,10 @@ pub async fn spawn_session_pumps(
     } = hooks;
     let session_cancel = parent_cancel.child_token();
     warm_local_net_env_async(&tokio::runtime::Handle::current());
-    let video_free = record.peer_capabilities.supported_codecs.is_empty();
+    let standalone = record.connection_purpose
+        == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp;
+    let interactive = record.owns_interactive_slot();
+    let video_free = !record.is_desktop_video_session();
     if !video_free && !deps.prefer_hardware_encoder {
         let _ = deps
             .orchestrator
@@ -181,7 +184,7 @@ pub async fn spawn_session_pumps(
 
     let active_hw_encode = Arc::new(AtomicBool::new(initial_hw_encode));
     // 音视频会话或对端握手中已发送 PeerCapabilitiesExt 的 v3 轻量池立即回发扩展能力；纯单发 RPC 保持静默按需回包。
-    let push_initial_ext = !video_free
+    let push_initial_ext = interactive
         || deps
             .orchestrator
             .peer_capabilities_ext(record.session_id)
@@ -224,7 +227,7 @@ pub async fn spawn_session_pumps(
     let selected_input_device = Arc::new(Mutex::new(None::<String>));
     let audio_rebind_notify = Arc::new(Notify::new());
     let clipboard_sync = Arc::new(AtomicBool::new(
-        !video_free && record.initial_profile.clipboard_sync,
+        interactive && record.initial_profile.clipboard_sync,
     ));
     let mut inherit_viewport_fit = false;
     if !video_free
@@ -320,32 +323,34 @@ pub async fn spawn_session_pumps(
     }));
 
     // 4. Plane 1 Datagram 接收泵（高频鼠标移动 + 相对游戏位移 + 反向虚拟麦克风/语音对讲 + 携带编码耗时的 RTT Pong）。
-    tasks.push(subordinate::spawn_datagram_rx_task(DatagramRxArgs {
-        peer_dgram: Arc::clone(&peer),
-        webrtc_slot: webrtc_slot.clone(),
-        webrtc_dgram_rx,
-        injector_dgram: Arc::clone(&injector),
-        runner_dgram: Arc::clone(&media_runner),
-        mic_enabled_dgram: Arc::clone(&mic_passthrough_enabled),
-        intercom_enabled_dgram: Arc::clone(&voice_intercom_enabled),
-        mic_player_dgram: Arc::clone(&mic_player),
-        input_uipi_blocked: Arc::clone(&input_uipi_blocked),
-        granted_mode: record.granted_mode,
-        cancel_dgram: session_cancel.clone(),
-    }));
+    if !standalone {
+        tasks.push(subordinate::spawn_datagram_rx_task(DatagramRxArgs {
+            peer_dgram: Arc::clone(&peer),
+            webrtc_slot: webrtc_slot.clone(),
+            webrtc_dgram_rx,
+            injector_dgram: Arc::clone(&injector),
+            runner_dgram: Arc::clone(&media_runner),
+            mic_enabled_dgram: Arc::clone(&mic_passthrough_enabled),
+            intercom_enabled_dgram: Arc::clone(&voice_intercom_enabled),
+            mic_player_dgram: Arc::clone(&mic_player),
+            input_uipi_blocked: Arc::clone(&input_uipi_blocked),
+            granted_mode: record.granted_mode,
+            cancel_dgram: session_cancel.clone(),
+        }));
 
-    tasks.push(spawn_bulk_rx_task(BulkRxConfig {
-        peer: Arc::clone(&peer),
-        file_transfer: Arc::clone(&deps.file_transfer),
-        download_dir_resolver: Arc::clone(&deps.download_dir_resolver),
-        drop_target_resolver,
-        allow_file_transfer: Arc::clone(&deps.allow_file_transfer),
-        file_guard: Some(Arc::clone(&file_guard)),
-        local_clip_shelf: Some(Arc::clone(&local_clip_shelf)),
-        terminal_port: deps.terminal_port.clone(),
-        granted_mode: record.granted_mode,
-        cancel: session_cancel.clone(),
-    }));
+        tasks.push(spawn_bulk_rx_task(BulkRxConfig {
+            peer: Arc::clone(&peer),
+            file_transfer: Arc::clone(&deps.file_transfer),
+            download_dir_resolver: Arc::clone(&deps.download_dir_resolver),
+            drop_target_resolver,
+            allow_file_transfer: Arc::clone(&deps.allow_file_transfer),
+            file_guard: Some(Arc::clone(&file_guard)),
+            local_clip_shelf: Some(Arc::clone(&local_clip_shelf)),
+            terminal_port: deps.terminal_port.clone(),
+            granted_mode: record.granted_mode,
+            cancel: session_cancel.clone(),
+        }));
+    }
 
     if !video_free {
         tasks.push(subordinate::spawn_abr_loop_task(
@@ -357,7 +362,8 @@ pub async fn spawn_session_pumps(
             Arc::clone(&active_enc_cfg),
             session_cancel.clone(),
         ));
-
+    }
+    if interactive {
         if let Some(clipboard) = deps.clipboard.clone()
             && record.granted_mode == AccessMode::FullControl
         {
@@ -377,7 +383,7 @@ pub async fn spawn_session_pumps(
         }
 
         // 8. 可热开关与热切设备的系统音频环回采集发送泵。
-        if deps.enable_audio_capture {
+        if !video_free && deps.enable_audio_capture {
             tasks.push(spawn_audio_tx_task(
                 Arc::clone(&peer),
                 webrtc_slot.clone(),
@@ -392,7 +398,7 @@ pub async fn spawn_session_pumps(
     Ok(RunningHostSession {
         session_id: record.session_id,
         granted_mode: record.granted_mode,
-        video_free,
+        video_free: !interactive,
         peer,
         webrtc_slot,
         cancel: session_cancel,

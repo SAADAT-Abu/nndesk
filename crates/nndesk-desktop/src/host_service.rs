@@ -240,8 +240,6 @@ impl HostRuntimeService {
 
     /// 对单条已建立的 Iroh 连接执行应用层握手、鉴权、协商，并在成功后拉起受管媒体与四平面任务。
     async fn handle_accepted_peer(self: Arc<Self>, peer: Arc<IrohPeerTransport>) {
-        self.reap_stale_sessions().await;
-
         let maybe_hook = self
             .pre_handshake_hook
             .lock()
@@ -275,13 +273,13 @@ impl HostRuntimeService {
         info!(
             session_id = %record.session_id,
             peer = %record.peer_endpoint.short_label(),
-            video_free = record.peer_capabilities.supported_codecs.is_empty(),
+            video_free = !record.owns_interactive_slot(),
             codec = ?record.negotiated.selected_codec,
             "被控端入站会话握手完成，启动受管管线"
         );
 
         let pump_hooks = self.snapshot_pump_hooks();
-        let is_video_session = !record.peer_capabilities.supported_codecs.is_empty();
+        let is_video_session = record.is_desktop_video_session();
         if is_video_session {
             peer.set_video_backpressure_hub(Arc::clone(&self.video_backpressure_hub));
         }

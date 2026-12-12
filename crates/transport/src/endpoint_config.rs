@@ -19,6 +19,7 @@ pub struct EndpointConfig {
     pub custom_relay_hint: CustomRelayHint,
     pub proxy_url: Option<String>,
     pub accept_incoming: bool,
+    pub accept_standalone_app: bool,
     pub enable_mdns: bool,
     pub online_timeout: Duration,
     pub strict_online_check: bool,
@@ -29,6 +30,7 @@ pub struct EndpointConfig {
 }
 
 impl Default for EndpointConfig {
+    /// 组合根确认交互环境后才打开应用 ALPN，避免服务进程隐式接受。
     fn default() -> Self {
         Self {
             secret_key: None,
@@ -37,6 +39,7 @@ impl Default for EndpointConfig {
             custom_relay_hint: CustomRelayHint::default(),
             proxy_url: None,
             accept_incoming: true,
+            accept_standalone_app: false,
             enable_mdns: true,
             online_timeout: DEFAULT_ONLINE_TIMEOUT,
             strict_online_check: false,
@@ -58,6 +61,7 @@ impl EndpointConfig {
             custom_relay_hint: CustomRelayHint::default(),
             proxy_url: None,
             accept_incoming: true,
+            accept_standalone_app: false,
             enable_mdns: false,
             online_timeout: Duration::ZERO,
             strict_online_check: false,

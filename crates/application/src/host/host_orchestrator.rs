@@ -57,6 +57,9 @@ pub struct HostSessionConfig {
 #[derive(Clone, Debug)]
 pub struct HostSessionRecord {
     pub session_id: SessionId,
+    pub logical_session_id: uuid::Uuid,
+    pub session_generation: u64,
+    pub connection_purpose: crate::ports::transport::ConnectionPurpose,
     pub peer_endpoint: EndpointIdentity,
     pub client_name: String,
     pub client_os: DeviceOs,
@@ -72,6 +75,20 @@ pub struct HostSessionRecord {
     pub selected_audio_output_device: Option<String>,
     pub selected_audio_input_device: Option<String>,
     pub accepted_at: DateTime<Utc>,
+}
+
+impl HostSessionRecord {
+    /// 只有桌面视频可以唤屏、枚举设备和挂载虚拟显示器。
+    pub fn is_desktop_video_session(&self) -> bool {
+        self.connection_purpose == crate::ports::transport::ConnectionPurpose::Desktop
+            && !self.peer_capabilities.supported_codecs.is_empty()
+    }
+
+    /// 应用即使尚未绑定窗口也独占交互桌面，轻量工具不占位。
+    pub fn owns_interactive_slot(&self) -> bool {
+        self.connection_purpose == crate::ports::transport::ConnectionPurpose::StandaloneApp
+            || self.is_desktop_video_session()
+    }
 }
 
 pub(crate) struct ActiveHostSession {
@@ -97,6 +114,8 @@ pub(crate) struct HostInternalState {
 
 /// 被控端核心编排器：强制执行访问策略、防爆破锁定、能力协商、多槽位虚拟屏归属隔离与同对端重连顶替回收。
 pub struct HostSessionOrchestrator {
+    pub(crate) admission: tokio::sync::Mutex<()>,
+    pub(crate) interactive_desktop: fn() -> bool,
     pub(crate) virtual_display_op_lock: Mutex<()>,
     pub(crate) peer_handshake_locks: Mutex<HashMap<EndpointIdentity, Weak<tokio::sync::Mutex<()>>>>,
     pub(crate) state: Mutex<HostInternalState>,
@@ -116,6 +135,8 @@ impl HostSessionOrchestrator {
         config.default_profile.validate()?;
         let last_physical_displays = extract_physical_displays(&config.displays);
         Ok(Self {
+            admission: tokio::sync::Mutex::new(()),
+            interactive_desktop: || false,
             virtual_display_op_lock: Mutex::new(()),
             peer_handshake_locks: Mutex::new(HashMap::new()),
             state: Mutex::new(HostInternalState {
@@ -133,6 +154,12 @@ impl HostSessionOrchestrator {
             verifier,
             virtual_display_port,
         })
+    }
+
+    /// 组合根注入实时检查，避免把启动时未锁屏误当成永久授权。
+    pub fn with_interactive_desktop(mut self, check: fn() -> bool) -> Self {
+        self.interactive_desktop = check;
+        self
     }
 
     /// 热更新远程协助鉴权模式（`TempPinOnly` / `UnattendedOnly` / `Both`）。

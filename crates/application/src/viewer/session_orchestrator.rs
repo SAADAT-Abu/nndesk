@@ -323,6 +323,7 @@ impl ViewerSessionOrchestrator {
         Ok(self.snapshot_locked(&guard))
     }
 
+    /// 首次登记逻辑身份，重连只递增代次，禁止以设备身份隐式抢占。
     async fn run_handshake_pipeline(
         &self,
         request: ViewerConnectRequest,
@@ -351,6 +352,18 @@ impl ViewerSessionOrchestrator {
         let handshake_result = async {
             let granted_mode = execute_viewer_auth(&transport, &request, deadline).await?;
             self.transition_if_current(expected_gen, SessionPhase::NegotiatingStream)?;
+            if !request.capabilities.supported_codecs.is_empty() {
+                let logical_session_id = self.snapshot().session_id.0;
+                super::handshake::send_control_with_deadline(
+                    &transport,
+                    &ControlMessage::SessionReconnectClaim {
+                        logical_session_id,
+                        session_generation: expected_gen.0,
+                    },
+                    deadline,
+                )
+                .await?;
+            }
             let bootstrap =
                 execute_viewer_stream_negotiation(&transport, &request, deadline).await?;
             Ok::<_, AppError>((granted_mode, bootstrap))

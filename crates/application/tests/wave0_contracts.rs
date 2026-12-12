@@ -69,6 +69,7 @@ fn sample_host_config(host_os: DeviceOs, host_name: &str) -> HostSessionConfig {
     }
 }
 
+/// 不同凭据用例之间主动释放桌面槽位，避免把互斥拒绝误判为认证失败。
 #[tokio::test]
 async fn assist_auth_mode_strictly_gates_pin_and_unattended_methods() {
     let viewer_id = make_endpoint_id("viewer-auth-mode");
@@ -184,7 +185,14 @@ async fn assist_auth_mode_strictly_gates_pin_and_unattended_methods() {
         .await
         .expect("unattended password should succeed");
     assert_eq!(snap.remote_os, Some(DeviceOs::Linux));
-    host_task.await.expect("join").expect("host accept");
+    let unattended = host_task.await.expect("join").expect("host accept");
+    host.disconnect_session(
+        unattended.session_id,
+        "unattended authentication verified",
+        ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+    )
+    .await
+    .expect("release desktop slot");
 
     // 3. 热切换到 TempPinOnly 后，无人值守密码必须被拦截，而临时 PIN 应立刻生效
     host.set_assist_auth_mode(AssistAuthMode::TempPinOnly);

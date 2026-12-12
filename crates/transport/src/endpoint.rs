@@ -12,13 +12,14 @@ use std::{
 };
 
 use iroh::{Endpoint, SecretKey, endpoint::VarInt};
+use nndesk_application::ports::transport::ConnectionPurpose;
 use nndesk_application::{
     AppError,
     executor::ShutdownDeadline,
     ports::transport::{PeerAddress, RelayPolicy},
 };
 use nndesk_domain::EndpointIdentity;
-use nndesk_protocol::PROTOCOL_ALPN;
+use nndesk_protocol::{APP_PROTOCOL_ALPN, PROTOCOL_ALPN};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 
@@ -332,6 +333,22 @@ impl IrohTransportEndpoint {
         options: PeerConnectOptions,
         deadline: Instant,
     ) -> Result<IrohPeerTransport, AppError> {
+        self.connect_peer_with_purpose(target, options, ConnectionPurpose::Desktop, deadline)
+            .await
+    }
+
+    /// 直连和强制中继只提供一个 ALPN，旧主机不支持应用时必须在建流前失败。
+    pub async fn connect_peer_with_purpose(
+        &self,
+        target: PeerAddress,
+        options: PeerConnectOptions,
+        purpose: ConnectionPurpose,
+        deadline: Instant,
+    ) -> Result<IrohPeerTransport, AppError> {
+        let alpn = match purpose {
+            ConnectionPurpose::Desktop => PROTOCOL_ALPN,
+            ConnectionPurpose::StandaloneApp => APP_PROTOCOL_ALPN,
+        };
         let budget = ShutdownDeadline::at(deadline);
         if budget.is_expired() {
             return Err(AppError::Timeout("建链开始前已超过截止时间".to_owned()));
@@ -359,7 +376,7 @@ impl IrohTransportEndpoint {
             let opts = build_force_relay_connect_options();
             tokio::time::timeout(budget.remaining(), async {
                 let connecting = endpoint
-                    .connect_with_opts(relay_only_addr, PROTOCOL_ALPN, opts)
+                    .connect_with_opts(relay_only_addr, alpn, opts)
                     .await
                     .map_err(|err| err.to_string())?;
                 connecting.await.map_err(|err| err.to_string())
@@ -369,7 +386,7 @@ impl IrohTransportEndpoint {
             let endpoint_addr = peer_address_to_endpoint_addr(&effective_target, allow_relay)?;
             tokio::time::timeout(budget.remaining(), async {
                 endpoint
-                    .connect(endpoint_addr, PROTOCOL_ALPN)
+                    .connect(endpoint_addr, alpn)
                     .await
                     .map_err(|err| err.to_string())
             })
@@ -397,6 +414,10 @@ impl IrohTransportEndpoint {
             }
         };
 
+        if conn.alpn() != alpn {
+            conn.close(VarInt::from_u32(1), b"unexpected alpn");
+            return Err(AppError::Transport("协商的 ALPN 与请求用途不一致".into()));
+        }
         match IrohPeerTransport::from_initiator(conn.clone(), self.config.video_queue, budget).await
         {
             Ok(mut transport) => {
@@ -410,7 +431,7 @@ impl IrohTransportEndpoint {
         }
     }
 
-    /// 等待并接受下一条入站 `nndesk/1` 四平面复用连接，返回具象 `IrohPeerTransport`。
+    /// 仅为已授权且用途已知的入站连接创建复用器。
     pub async fn accept_peer(&self) -> Result<IrohPeerTransport, AppError> {
         loop {
             let endpoint = self.current_endpoint()?;
@@ -433,7 +454,11 @@ impl IrohTransportEndpoint {
                 }
             };
 
-            if conn.alpn() != PROTOCOL_ALPN {
+            let purpose = crate::quic_adapter::negotiated_purpose(&conn);
+            if purpose.is_none()
+                || (purpose == Some(ConnectionPurpose::StandaloneApp)
+                    && !self.config.accept_standalone_app)
+            {
                 warn!(
                     alpn = %String::from_utf8_lossy(conn.alpn()),
                     "拒绝非 NNDesk ALPN 的入站连接"

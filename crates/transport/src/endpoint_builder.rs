@@ -17,7 +17,7 @@ use iroh::{
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use nndesk_application::AppError;
-use nndesk_protocol::PROTOCOL_ALPN;
+use nndesk_protocol::{APP_PROTOCOL_ALPN, PROTOCOL_ALPN};
 use tracing::{info, warn};
 
 pub use crate::relay_policy_utils::{
@@ -187,6 +187,7 @@ async fn probe_custom_relay_no_qad_flags(
 }
 
 /// 组装 `iroh::endpoint::Builder`，集中处理代理、自定义中继证书固定、环回与 STUN 端口复用绑定。
+/// 在 TLS 握手前限定用途，未授权的应用请求不能进入四平面分派。
 fn build_endpoint_builder(
     secret_key: &SecretKey,
     config: &EndpointConfig,
@@ -250,7 +251,11 @@ fn build_endpoint_builder(
         .transport_config(build_quic_transport_config());
 
     if config.accept_incoming {
-        builder = builder.alpns(vec![PROTOCOL_ALPN.to_vec()]);
+        let mut alpns = vec![PROTOCOL_ALPN.to_vec()];
+        if config.accept_standalone_app {
+            alpns.push(APP_PROTOCOL_ALPN.to_vec());
+        }
+        builder = builder.alpns(alpns);
     }
 
     if config.bind_loopback_only

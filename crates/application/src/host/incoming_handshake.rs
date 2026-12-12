@@ -19,7 +19,10 @@ use crate::{
             HostSessionRecord,
         },
     },
-    ports::{storage::clean_peer_display_name_for_os, transport::PeerTransport},
+    ports::{
+        storage::clean_peer_display_name_for_os,
+        transport::{ConnectionPurpose, PeerTransport},
+    },
     viewer::handshake::{recv_control_with_deadline, send_control_with_deadline},
 };
 
@@ -148,27 +151,15 @@ impl HostSessionOrchestrator {
         }
 
         let granted_mode = bootstrap.granted_mode;
-        let is_video_session = !hello.capabilities.supported_codecs.is_empty();
-
-        // 在新连接鉴权通过后、采样拓扑与流协商前，先行顶替同一 `peer_endpoint` 残留的旧视频会话：
-        // 同步还原旧会话持有的虚拟屏槽位并清洗缓存拓扑，随后以 200ms 有界预算关闭黑洞旧连接，
-        // 彻底根治切网重连（QUIC 20s idle timeout 前）虚拟屏泄漏、旧虚拟屏拓扑污染与新握手阻塞。
-        if is_video_session {
-            self.supersede_same_peer_video_sessions(&peer_id, deadline)
-                .await;
+        let purpose = transport.connection_purpose();
+        let standalone = purpose == ConnectionPurpose::StandaloneApp;
+        let interactive = standalone || !hello.capabilities.supported_codecs.is_empty();
+        if standalone && (granted_mode != AccessMode::FullControl || !(self.interactive_desktop)())
+        {
+            let reason = "独立应用需要完全控制权限和已解锁的交互桌面".to_owned();
+            reject_and_close(&transport, reason.clone(), "app unavailable", deadline).await;
+            return Err(AppError::PermissionDenied(reason));
         }
-
-        let (displays, host_caps, default_profile, host_os, host_name, platform_capabilities) = {
-            let guard = self.state.lock().expect("host state mutex poisoned");
-            (
-                guard.config.displays.clone(),
-                guard.config.capabilities.clone(),
-                guard.config.default_profile.clone(),
-                guard.config.host_os,
-                guard.config.host_name.clone(),
-                guard.platform_capabilities.clone(),
-            )
-        };
 
         send_control_with_deadline(
             &transport,
@@ -181,16 +172,28 @@ impl HostSessionOrchestrator {
         )
         .await?;
 
-        let mut requested_profile = default_profile;
+        let mut claim = None;
         let mut initial_peer_capabilities_ext = None;
-        for _ in 0..4 {
+        let requested_profile = loop {
             match recv_control_with_deadline(&transport, deadline).await? {
+                ControlMessage::SessionReconnectClaim {
+                    logical_session_id,
+                    session_generation,
+                } if interactive
+                    && claim.is_none()
+                    && !logical_session_id.is_nil()
+                    && session_generation > 0 =>
+                {
+                    claim = Some((logical_session_id, session_generation));
+                }
                 ControlMessage::PeerCapabilitiesExt {
                     feature_bits,
                     hw_encode,
                     capture_backend,
-                } => {
-                    transport.configure_p2p_upgrade(feature_bits);
+                } if initial_peer_capabilities_ext.is_none() => {
+                    if !standalone {
+                        transport.configure_p2p_upgrade(feature_bits);
+                    }
                     initial_peer_capabilities_ext = Some(crate::PeerCapabilitiesExtInfo {
                         feature_bits,
                         hw_encode,
@@ -199,12 +202,60 @@ impl HostSessionOrchestrator {
                 }
                 ControlMessage::UpdateProfile(profile) => {
                     profile.validate()?;
-                    requested_profile = profile;
-                    break;
+                    break profile;
                 }
-                _ => break,
+                _ => {
+                    let reason = "无效或重复的重连声明或协商消息".to_owned();
+                    reject_and_close(&transport, reason.clone(), "invalid negotiation", deadline)
+                        .await;
+                    return Err(AppError::AuthFailed(reason));
+                }
             }
+        };
+
+        let _admission = if interactive {
+            Some(
+                tokio::time::timeout(deadline.remaining(), self.admission.lock())
+                    .await
+                    .map_err(|_| AppError::Timeout("等待交互桌面准入超时".into()))?,
+            )
+        } else {
+            None
+        };
+        if standalone && !(self.interactive_desktop)() {
+            let reason = "交互桌面已锁定或断开".to_owned();
+            reject_and_close(&transport, reason.clone(), "desktop locked", deadline).await;
+            return Err(AppError::PermissionDenied(reason));
         }
+        let replaced = if interactive {
+            match self.check_slot_owner(&peer_id, purpose, claim) {
+                Ok(owner) => owner,
+                Err(err) => {
+                    reject_and_close(&transport, err.to_string(), "session conflict", deadline)
+                        .await;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let (displays, host_caps, host_os, host_name, platform_capabilities) = {
+            let guard = self.state.lock().expect("host state mutex poisoned");
+            let displays = if standalone {
+                Vec::new()
+            } else if replaced.is_some() {
+                guard.last_physical_displays.clone()
+            } else {
+                guard.config.displays.clone()
+            };
+            (
+                displays,
+                guard.config.capabilities.clone(),
+                guard.config.host_os,
+                guard.config.host_name.clone(),
+                guard.platform_capabilities.clone(),
+            )
+        };
 
         let negotiated = negotiate_stream_parameters(
             &requested_profile,
@@ -223,12 +274,14 @@ impl HostSessionOrchestrator {
             deadline,
         )
         .await?;
-        send_control_with_deadline(
-            &transport,
-            &ControlMessage::DisplayTopology(displays),
-            deadline,
-        )
-        .await?;
+        if !standalone {
+            send_control_with_deadline(
+                &transport,
+                &ControlMessage::DisplayTopology(displays),
+                deadline,
+            )
+            .await?;
+        }
         send_control_with_deadline(
             &transport,
             &ControlMessage::NegotiateStream(negotiated.clone()),
@@ -236,18 +289,22 @@ impl HostSessionOrchestrator {
         )
         .await?;
 
-        if is_video_session {
-            self.supersede_same_peer_video_sessions(&peer_id, deadline)
-                .await;
-        }
-
-        let display_slots = SessionVirtualDisplaySlots::with_primary_subscription(
-            negotiated.display_id,
-            requested_profile.clone(),
-        );
+        let display_slots = if standalone {
+            SessionVirtualDisplaySlots::default()
+        } else {
+            SessionVirtualDisplaySlots::with_primary_subscription(
+                negotiated.display_id,
+                requested_profile.clone(),
+            )
+        };
+        let session_id = SessionId::new();
+        let (logical_session_id, session_generation) = claim.unwrap_or((session_id.0, 1));
         let client_name = clean_peer_display_name_for_os(&hello.client_name, hello.os);
         let record = HostSessionRecord {
-            session_id: SessionId::new(),
+            session_id,
+            logical_session_id,
+            session_generation,
+            connection_purpose: purpose,
             peer_endpoint: peer_id,
             client_name,
             client_os: hello.os,
@@ -265,17 +322,23 @@ impl HostSessionOrchestrator {
             accepted_at: now,
         };
 
-        let mut guard = self.state.lock().expect("host state mutex poisoned");
-        guard.sessions.insert(
-            record.session_id,
-            ActiveHostSession {
-                record: record.clone(),
-                transport,
-                display_slots,
-                prefer_hardware_codec: true,
-                peer_capabilities_ext: initial_peer_capabilities_ext,
-            },
-        );
+        let incoming = ActiveHostSession {
+            record: record.clone(),
+            transport: Arc::clone(&transport),
+            display_slots,
+            prefer_hardware_codec: true,
+            peer_capabilities_ext: initial_peer_capabilities_ext,
+        };
+        match self.commit_admission(replaced, incoming) {
+            Ok(Some(stale)) => Self::retire_superseded(stale, deadline).await,
+            Ok(None) => {}
+            Err(err) => {
+                let _ = transport
+                    .close("display recovery failed", deadline.as_instant())
+                    .await;
+                return Err(err);
+            }
+        }
         Ok(record)
     }
 

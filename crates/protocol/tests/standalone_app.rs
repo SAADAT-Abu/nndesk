@@ -1,0 +1,131 @@
+//! 独立应用控制线缆回归。@author kongweiguang
+
+use nndesk_protocol::*;
+
+/// 锁住完整窗口元数据、消息编号及特性位，视频帧仍只引用原有显示槽位。
+#[test]
+fn standalone_messages_round_trip() {
+    let window = RemoteAppWindowDescriptor {
+        window_id: 7,
+        parent_window_id: Some(1),
+        app_id: "editor".into(),
+        title: "编辑".into(),
+        kind: RemoteAppWindowKind::ModalDialog,
+        x: -30,
+        y: 24,
+        width: 800,
+        height: 600,
+        dpi_scale_percent: 125,
+        minimized: false,
+        maximized: false,
+        focused: true,
+        stream_slot: Some(9),
+        generation: 2,
+        state: RemoteAppWindowState::Streaming,
+    };
+    let messages = [
+        ControlMessage::SessionReconnectClaim {
+            logical_session_id: uuid::Uuid::from_u128(42),
+            session_generation: 5,
+        },
+        ControlMessage::GetAppIcons {
+            paths: vec!["app.exe".into()],
+        },
+        ControlMessage::AppIconsResponse {
+            icons: vec![AppIconPayload {
+                path: "app.exe".into(),
+                png_bytes: vec![1, 2, 3],
+            }],
+        },
+        ControlMessage::AppLaunchOrAttach {
+            request_id: 1,
+            app_id: "editor".into(),
+            executable_path: "app.exe".into(),
+            args: vec!["file".into()],
+            target_window_id: Some(7),
+        },
+        ControlMessage::AppLaunchResult {
+            request_id: 1,
+            status: AppLaunchStatus::Attached,
+            windows: vec![window.clone()],
+            message: None,
+        },
+        ControlMessage::AppWindowCatalogUpdate {
+            windows: vec![window],
+        },
+        ControlMessage::AppWindowStreamBound {
+            window_id: 7,
+            stream_slot: 9,
+            generation: 2,
+            width: 800,
+            height: 600,
+            dpi_scale_percent: 125,
+        },
+        ControlMessage::AppWindowCommand {
+            window_id: 7,
+            generation: 2,
+            command: RemoteAppWindowCommand::Resize {
+                width: 500,
+                height: 400,
+                commit: true,
+            },
+        },
+        ControlMessage::AppWindowInput {
+            window_id: 7,
+            stream_slot: 9,
+            generation: 2,
+            event: AppWindowInputEvent::ReleaseAll,
+        },
+        ControlMessage::AppWindowPauseNotice {
+            window_id: 7,
+            generation: 2,
+            reason: AppWindowPauseReason::Locked,
+        },
+        ControlMessage::AppCancelLaunch { request_id: 2 },
+    ];
+    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 66);
+    assert_eq!((FEAT_STANDALONE_APP, FEAT_APP_ICONS), (128, 256));
+    for (index, message) in messages.into_iter().enumerate() {
+        let wire = encode_control_frame(&message).unwrap();
+        assert_eq!(wire[4], 56 + index as u8);
+        assert_eq!(
+            message.required_feature_bit(),
+            if matches!(index, 1 | 2) {
+                FEAT_APP_ICONS
+            } else {
+                FEAT_STANDALONE_APP
+            }
+        );
+        assert_eq!(decode_control_frame(&wire).unwrap(), message);
+    }
+    assert!(try_decode_control_frame_tolerant(&[0, 0, 0, 1, 56]).is_err());
+    assert_eq!(
+        try_decode_control_frame_tolerant(&[0, 0, 0, 1, 67]).unwrap(),
+        Some((None, 5))
+    );
+}
+
+/// 直接构造越界 postcard 载荷，确保恶意对端不能绕过发送侧预算。
+#[test]
+fn icon_limits_apply_in_both_directions() {
+    for message in [
+        ControlMessage::GetAppIcons {
+            paths: vec![String::new(); MAX_APP_ICONS + 1],
+        },
+        ControlMessage::GetAppIcons {
+            paths: vec!["x".repeat(MAX_APP_PATH_BYTES + 1)],
+        },
+        ControlMessage::AppIconsResponse {
+            icons: vec![AppIconPayload {
+                path: "app".into(),
+                png_bytes: vec![0; MAX_APP_ICON_BYTES + 1],
+            }],
+        },
+    ] {
+        assert!(encode_control_frame(&message).is_err());
+        let payload = postcard::to_allocvec(&message).unwrap();
+        let mut wire = (payload.len() as u32).to_be_bytes().to_vec();
+        wire.extend(payload);
+        assert!(try_decode_control_frame_tolerant(&wire).is_err());
+    }
+}

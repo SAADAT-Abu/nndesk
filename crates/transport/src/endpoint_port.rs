@@ -64,6 +64,20 @@ impl TransportEndpoint for IrohTransportEndpoint {
         Ok(Box::new(transport))
     }
 
+    /// 用途与中继策略正交，显式拨号也必须保留用户的强制中继选择。
+    async fn connect_with_purpose(
+        &self,
+        target: PeerAddress,
+        purpose: nndesk_application::ports::transport::ConnectionPurpose,
+        deadline: Instant,
+    ) -> Result<Box<dyn PeerTransport>, AppError> {
+        let options = crate::PeerConnectOptions::new(self.is_force_relay());
+        Ok(Box::new(
+            self.connect_peer_with_purpose(target, options, purpose, deadline)
+                .await?,
+        ))
+    }
+
     async fn accept(&self) -> Result<Box<dyn PeerTransport>, AppError> {
         let transport = self.accept_peer().await?;
         Ok(Box::new(transport))

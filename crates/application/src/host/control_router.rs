@@ -34,7 +34,9 @@ impl HostSessionOrchestrator {
             let Some(mut removed) = removed else {
                 return Ok(());
             };
-            if removed.record.granted_mode == AccessMode::FullControl {
+            if removed.record.is_desktop_video_session()
+                && removed.record.granted_mode == AccessMode::FullControl
+            {
                 let _ = input_injector.release_all_modifiers();
             }
             self.restore_session_owned_displays(session_id, &mut removed.display_slots)?;
@@ -57,6 +59,23 @@ impl HostSessionOrchestrator {
 
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let state = &mut *guard;
+        let entry = state
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
+        let purpose = entry.record.connection_purpose;
+        if !purpose.allows_host_control(message) {
+            return Err(AppError::PermissionDenied(
+                "该连接用途不允许此控制消息".into(),
+            ));
+        }
+        if purpose == crate::ports::transport::ConnectionPurpose::StandaloneApp {
+            if let ControlMessage::UpdateProfile(profile) = message {
+                profile.validate()?;
+                entry.record.current_profile = profile.clone();
+            }
+            return Ok(());
+        }
         let physical_display_count = state
             .config
             .displays
@@ -65,11 +84,6 @@ impl HostSessionOrchestrator {
             .count();
         let host_caps = state.config.capabilities.clone();
         let displays_snapshot = state.config.displays.clone();
-
-        let entry = state
-            .sessions
-            .get_mut(&session_id)
-            .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
 
         match message {
             ControlMessage::InputReliable(event) => {

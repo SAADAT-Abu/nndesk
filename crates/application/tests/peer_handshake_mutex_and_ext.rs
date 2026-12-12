@@ -149,6 +149,7 @@ impl PeerTransport for DelayedHostInfoTransport {
     }
 }
 
+/// 同设备第二个视频会话不能抢占，其他设备的免视频工具无需等交互槽位。
 #[tokio::test]
 async fn per_peer_handshake_mutex_prevents_concurrent_reconnect_dual_active_video_sessions() {
     let host = Arc::new(
@@ -182,40 +183,43 @@ async fn per_peer_handshake_mutex_prevents_concurrent_reconnect_dual_active_vide
         delay: Duration::from_millis(180),
     });
 
-    let spawn_client = |transport: MemoryPeerTransport, peer: EndpointIdentity, code: String| {
-        let ep: Arc<dyn TransportEndpoint> = OneShotEndpoint::new(peer, Box::new(transport));
-        let host_target = host_id.clone();
-        tokio::spawn(async move {
-            let viewer = ViewerSessionOrchestrator::new(
-                ep,
-                host_target.clone(),
-                None,
-                AccessMode::FullControl,
-                StreamProfile::balanced(),
-            )
-            .expect("viewer");
-            viewer
-                .connect(
-                    ViewerConnectRequest {
-                        target: PeerAddress::from_endpoint(host_target),
-                        device_id: None,
-                        access_mode: AccessMode::FullControl,
-                        profile: StreamProfile::balanced(),
-                        auth_method: AuthMethod::TemporaryPin,
-                        credential: code.into_bytes(),
-                        capabilities: CodecCapabilities::baseline(),
-                        client_name: "RaceClient".to_owned(),
-                        client_os: DeviceOs::Linux,
-                    },
-                    ShutdownDeadline::from_timeout(Duration::from_secs(5)),
+    let spawn_client =
+        |transport: MemoryPeerTransport, peer: EndpointIdentity, code: String, tool: bool| {
+            let ep: Arc<dyn TransportEndpoint> = OneShotEndpoint::new(peer, Box::new(transport));
+            let host_target = host_id.clone();
+            tokio::spawn(async move {
+                let viewer = ViewerSessionOrchestrator::new(
+                    ep,
+                    host_target.clone(),
+                    None,
+                    AccessMode::FullControl,
+                    StreamProfile::balanced(),
                 )
-                .await
-                .expect("client connect");
-            viewer
-        })
-    };
+                .expect("viewer");
+                let mut capabilities = CodecCapabilities::baseline();
+                if tool {
+                    capabilities.supported_codecs.clear();
+                }
+                viewer
+                    .connect(
+                        ViewerConnectRequest {
+                            target: PeerAddress::from_endpoint(host_target),
+                            device_id: None,
+                            access_mode: AccessMode::FullControl,
+                            profile: StreamProfile::balanced(),
+                            auth_method: AuthMethod::TemporaryPin,
+                            credential: code.into_bytes(),
+                            capabilities,
+                            client_name: "RaceClient".to_owned(),
+                            client_os: DeviceOs::Linux,
+                        },
+                        ShutdownDeadline::from_timeout(Duration::from_secs(5)),
+                    )
+                    .await
+            })
+        };
 
-    let c1 = spawn_client(v1_trans, same_peer.clone(), pin.code().to_owned());
+    let c1 = spawn_client(v1_trans, same_peer.clone(), pin.code().to_owned(), false);
     let h_task_1 = {
         let host = Arc::clone(&host);
         tokio::spawn(async move {
@@ -233,8 +237,8 @@ async fn per_peer_handshake_mutex_prevents_concurrent_reconnect_dual_active_vide
     // 此时同 peer 并发发起 C2，不同 peer 并发发起 C3。
     tokio::time::sleep(Duration::from_millis(25)).await;
     let c3_started = Instant::now();
-    let c2 = spawn_client(v2_trans, same_peer.clone(), pin.code().to_owned());
-    let c3 = spawn_client(v3_trans, other_peer, pin.code().to_owned());
+    let c2 = spawn_client(v2_trans, same_peer.clone(), pin.code().to_owned(), false);
+    let c3 = spawn_client(v3_trans, other_peer, pin.code().to_owned(), true);
 
     let h_task_2 = {
         let host = Arc::clone(&host);
@@ -245,7 +249,6 @@ async fn per_peer_handshake_mutex_prevents_concurrent_reconnect_dual_active_vide
                 ShutdownDeadline::from_timeout(Duration::from_secs(5)),
             )
             .await
-            .expect("h2 handshake")
         })
     };
     let h_task_3 = {
@@ -267,26 +270,24 @@ async fn per_peer_handshake_mutex_prevents_concurrent_reconnect_dual_active_vide
         "不同 peer_id 的握手绝不能被同锁阻塞，实测 {:?}",
         c3_started.elapsed()
     );
-    let _ = c3.await.expect("join c3");
+    c3.await.expect("join c3").expect("tool connected");
 
     let rec1 = h_task_1.await.expect("join h1");
     let rec2 = h_task_2.await.expect("join h2");
-    let _ = c1.await.expect("join c1");
-    let _ = c2.await.expect("join c2");
+    c1.await.expect("join c1").expect("first connected");
+    assert!(matches!(
+        c2.await.expect("join c2"),
+        Err(AppError::Conflict(_))
+    ));
+    assert!(matches!(rec2, Err(AppError::Conflict(_))));
 
     let active = host.active_sessions();
     let same_peer_sessions: Vec<_> = active
         .iter()
         .filter(|s| s.peer_endpoint == same_peer)
         .collect();
-    assert_eq!(
-        same_peer_sessions.len(),
-        1,
-        "同一 peer_id 并发重连后必须只剩唯一活跃视频会话，严禁双会话共存（rec1={}, rec2={}）",
-        rec1.session_id,
-        rec2.session_id
-    );
-    assert_eq!(same_peer_sessions[0].session_id, rec2.session_id);
+    assert_eq!(same_peer_sessions.len(), 1);
+    assert_eq!(same_peer_sessions[0].session_id, rec1.session_id);
     assert!(active.iter().any(|s| s.session_id == rec3.session_id));
 }
 

@@ -72,6 +72,7 @@ impl BulkStream for MemoryBulkStream {
 
 /// 内存成对模拟 `PeerTransport`，完整覆盖控制流、Datagram、视频帧与批量流四平面。
 pub struct MemoryPeerTransport {
+    pub purpose: nndesk_application::ports::transport::ConnectionPurpose,
     pub configured_bits: Arc<std::sync::atomic::AtomicU64>,
     remote_id: EndpointIdentity,
     ctrl_tx: mpsc::UnboundedSender<ControlMessage>,
@@ -98,6 +99,7 @@ impl MemoryPeerTransport {
         let (b_b_tx, b_a_rx) = mpsc::unbounded_channel();
 
         let viewer = Self {
+            purpose: Default::default(),
             configured_bits: Default::default(),
             remote_id: host_id,
             ctrl_tx: c_a_tx,
@@ -111,6 +113,7 @@ impl MemoryPeerTransport {
             closed: AtomicBool::new(false),
         };
         let host = Self {
+            purpose: Default::default(),
             configured_bits: Default::default(),
             remote_id: viewer_id,
             ctrl_tx: c_b_tx,
@@ -129,6 +132,11 @@ impl MemoryPeerTransport {
 
 #[async_trait::async_trait]
 impl PeerTransport for MemoryPeerTransport {
+    /// 模拟 TLS 已固定的连接用途，不以客户端 Hello 推断。
+    fn connection_purpose(&self) -> nndesk_application::ports::transport::ConnectionPurpose {
+        self.purpose
+    }
+
     /// 观察握手是否把能力传到当前连接，避免仅检查会话记录。
     fn configure_p2p_upgrade(&self, bits: u64) {
         self.configured_bits.store(bits, Ordering::Release);

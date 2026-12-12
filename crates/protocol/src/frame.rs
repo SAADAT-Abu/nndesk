@@ -8,6 +8,8 @@ use crate::error::ProtocolError;
 
 /// NNDesk QUIC TLS 1.3 ALPN 标识。
 pub const PROTOCOL_ALPN: &[u8] = b"nndesk/1";
+/// 独立应用不回退到桌面协议，旧主机在 TLS 层即拒绝。
+pub const APP_PROTOCOL_ALPN: &[u8] = b"nndesk-app/1";
 /// 当前协议主版本：v3 引入真 Opus 能力区分、显示器真实型号与系统 DPI、多虚拟屏槽位/多屏分窗订阅、
 /// 28 字节带单帧编码耗时的视频帧头以及最多 5 个命名持久化终端会话契约。
 /// 由于 `postcard` 为位置编码且 v2 裸 PCM16 曾误标 `supports_opus_audio = true`，显式升至 v3 彻底阻断新旧混连白噪声炸麦。

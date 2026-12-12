@@ -52,11 +52,29 @@ impl HeadlessHostRuntime {
         }
     }
 
+    /// 先完成鉴权和互斥准入，防止探测连接触发唤屏、音频探测或显示器变更。
     async fn handle_accepted_peer(self: Arc<Self>, peer: Arc<IrohPeerTransport>) {
-        self.reap_stale_sessions().await;
         if let Some(ref mgr) = self.cloud_sync {
             mgr.refresh_trust_for_incoming_peer(&peer.remote_endpoint_id())
                 .await;
+        }
+        let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(10));
+        let shared = Box::new(SharedPeerTransport::new(Arc::clone(&peer)));
+        let mut record = match self
+            .orchestrator
+            .handle_incoming_peer(shared, Utc::now(), deadline)
+            .await
+        {
+            Ok(record) => record,
+            Err(err) => {
+                debug!("无头被控端入站握手或鉴权未通过：{err}");
+                return;
+            }
+        };
+        let is_desktop_video_session = record.is_desktop_video_session();
+        if record.owns_interactive_slot() {
+            self.reap_stale_sessions().await;
+            self.sync_interactive_sleep();
         }
         let mut effective_deps = self.pump_deps.clone();
         effective_deps.allow_file_transfer = self.allow_file_transfer.load(Ordering::Relaxed);
@@ -68,9 +86,7 @@ impl HeadlessHostRuntime {
             effective_deps.download_dir =
                 resolve_runtime_download_dir(&self.pump_deps.download_dir);
         }
-        if self.sleep_inhibitor.is_some() {
-            let existing_count = self.active_sessions.lock().await.len();
-            self.sync_sleep_inhibition(existing_count.saturating_add(1));
+        if is_desktop_video_session && self.sleep_inhibitor.is_some() {
             let refresh_displays = effective_deps.displays_override.is_none();
             let enable_audio = effective_deps.enable_audio_capture;
             if let Ok((live_displays, sys_audio, mic_ok, intercom_ok)) =
@@ -103,24 +119,7 @@ impl HeadlessHostRuntime {
             }
         }
 
-        let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(10));
-        let shared = Box::new(SharedPeerTransport::new(Arc::clone(&peer)));
-        let mut record = match self
-            .orchestrator
-            .handle_incoming_peer(shared, Utc::now(), deadline)
-            .await
-        {
-            Ok(record) => record,
-            Err(err) => {
-                debug!("无头被控端入站握手或鉴权未通过：{err}");
-                let count = self.active_sessions.lock().await.len();
-                self.sync_sleep_inhibition(count);
-                return;
-            }
-        };
-
-        let is_video_session = !record.peer_capabilities.supported_codecs.is_empty();
-        if is_video_session {
+        if is_desktop_video_session {
             peer.set_video_backpressure_hub(Arc::clone(&self.video_backpressure_hub));
             self.prepare_headless_display_after_auth(
                 &mut record,
@@ -130,7 +129,6 @@ impl HeadlessHostRuntime {
             .await;
         }
 
-        self.reap_stale_sessions().await;
         match spawn_session_pumps(
             &effective_deps,
             &self.cancel,
@@ -142,12 +140,7 @@ impl HeadlessHostRuntime {
             Ok(running) => {
                 let sid = running.session_id();
                 let reclaim_notify = running.reclaim_token();
-                let (previous, count) = {
-                    let mut guard = self.active_sessions.lock().await;
-                    let prev = guard.insert(sid, running);
-                    (prev, guard.len())
-                };
-                self.sync_sleep_inhibition(count);
+                let previous = self.active_sessions.lock().await.insert(sid, running);
                 if let Some(old) = previous {
                     old.shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
                         .await;
@@ -159,9 +152,9 @@ impl HeadlessHostRuntime {
                 });
             }
             Err(err) => {
-                self.release_headless_display_for_session(record.session_id);
-                let count = self.active_sessions.lock().await.len();
-                self.sync_sleep_inhibition(count);
+                if is_desktop_video_session {
+                    self.release_headless_display_for_session(record.session_id);
+                }
                 let readable_reason = format_media_start_failure(&err);
                 warn!(session_id = %record.session_id, "启动无头被控端会话媒体管线失败：{err}");
                 let _ = tokio::time::timeout(
@@ -179,25 +172,39 @@ impl HeadlessHostRuntime {
                         ShutdownDeadline::from_timeout(Duration::from_secs(2)),
                     )
                     .await;
+                if record.owns_interactive_slot() {
+                    self.sync_interactive_sleep();
+                }
             }
         }
     }
 
-    pub(crate) async fn reclaim_session(&self, session_id: SessionId) {
-        let (removed, count) = {
-            let mut guard = self.active_sessions.lock().await;
-            let r = guard.remove(&session_id);
-            (r, guard.len())
-        };
+    /// 以已鉴权的所有权表为准，避免工具连接和旧泵延迟退出导致防休眠计数失真。
+    fn sync_interactive_sleep(&self) {
+        let count = self
+            .orchestrator
+            .active_sessions()
+            .iter()
+            .filter(|record| record.owns_interactive_slot())
+            .count();
         self.sync_sleep_inhibition(count);
-        self.release_headless_display_for_session(session_id);
+    }
+
+    /// 仅交互会话影响防休眠，避免工具断开覆盖正在启动的视频会话。
+    pub(crate) async fn reclaim_session(&self, session_id: SessionId) {
+        let removed = self.active_sessions.lock().await.remove(&session_id);
         if let Some(session) = removed {
+            if session.interactive {
+                self.sync_interactive_sleep();
+                self.release_headless_display_for_session(session_id);
+            }
             session
                 .shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
                 .await;
         }
     }
 
+    /// 旧泵可能与新代次短暂并存，因此不能按泵总数开启防休眠。
     async fn reap_stale_sessions(&self) {
         let live_ids: HashSet<SessionId> = self
             .orchestrator
@@ -205,20 +212,18 @@ impl HeadlessHostRuntime {
             .into_iter()
             .map(|rec| rec.session_id)
             .collect();
-        let (stale, count): (Vec<RunningHostSession>, usize) = {
+        let stale: Vec<RunningHostSession> = {
             let mut guard = self.active_sessions.lock().await;
             let stale_ids: Vec<SessionId> = guard
                 .iter()
                 .filter(|(sid, sess)| !live_ids.contains(sid) || sess.is_cancelled())
                 .map(|(sid, _)| *sid)
                 .collect();
-            let drained = stale_ids
+            stale_ids
                 .into_iter()
                 .filter_map(|sid| guard.remove(&sid))
-                .collect();
-            (drained, guard.len())
+                .collect()
         };
-        self.sync_sleep_inhibition(count);
         for session in stale {
             let sid = session.session_id();
             session
@@ -292,7 +297,7 @@ impl HeadlessHostRuntime {
                 orchestrator
                     .active_sessions()
                     .into_iter()
-                    .filter(|r| !r.peer_capabilities.supported_codecs.is_empty())
+                    .filter(|r| r.is_desktop_video_session())
                     .count()
             },
         );

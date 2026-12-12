@@ -28,11 +28,21 @@ use crate::{
 };
 
 /// 执行经 `HostSessionOrchestrator` 鉴权通过后的宿主机媒体、剪贴板、系统控制与拓扑副作用。
+/// 应用质量和窗口命令不得复用桌面媒体管线，仅共享剪贴板处理。
 pub(super) fn dispatch_authorized_control_side_effects(
     ctx: &Arc<ControlContext>,
     clip_writer: Option<&HostLatestClipboardWriter>,
     msg: ControlMessage,
 ) {
+    if ctx.peer.connection_purpose()
+        == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp
+        && !matches!(
+            msg,
+            ControlMessage::ClipboardUpdate(_) | ControlMessage::ClipboardVirtualFilesOffer { .. }
+        )
+    {
+        return;
+    }
     if ctx.peer.route_p2p_control(&msg) {
         return;
     }

@@ -6,8 +6,7 @@
 //!    绝不误拆新会话已挂载的虚拟屏；
 //! 2. 同对端伪造/错误凭据握手失败时，绝不干扰或驱逐既有活跃会话及其虚拟屏；
 //! 3. 同对端并发建立免视频 Plane 0+3 轻量工具连接（`supported_codecs = []`）时，与活跃视频远控会话互不误杀；
-//! 4. 不同对端并发远控时，`AUTO_VIRTUAL_DISPLAY_SLOT` 自动分配互不冲突的空闲槽位，禁止跨会话抢占槽位或超级屏，
-//!    且慢速 `transport.close()` 断连期间提前释放槽位供其他会话安全复用而不发生滞后误拆。
+//! 4. 不同对端禁止抢占交互桌面，原会话主动退出后允许安全复用虚拟屏槽位。
 //!
 //! @author kongweiguang
 
@@ -23,19 +22,106 @@ use std::{
 
 use chrono::Utc;
 use nndesk_application::{
-    AUTO_VIRTUAL_DISPLAY_SLOT, AppError, CodecCapabilities, ControlMessage, DisplayDescriptor,
-    ShutdownDeadline, ports::transport::TransportEndpoint,
+    AUTO_VIRTUAL_DISPLAY_SLOT, AppError, AuthMethod, CodecCapabilities, ControlMessage,
+    DisplayDescriptor, HostSessionOrchestrator, HostSessionRecord, ShutdownDeadline,
+    ViewerConnectRequest,
+    ports::transport::{ConnectionPurpose, PeerAddress, PeerTransport, TransportEndpoint},
+    viewer::handshake::execute_viewer_auth,
 };
-use nndesk_domain::VirtualDisplayMode;
+use nndesk_domain::{AccessMode, DeviceOs, EndpointIdentity, StreamProfile, VirtualDisplayMode};
 
 use crate::{
     reconnect_harness::{
         NoopInjector, SlowClosePeerTransport, SpyVirtualDisplayPort, build_host,
         connect_pair_with_host_transport, endpoint_id,
     },
-    support::{MemoryEndpoint, MemoryPeerTransport},
+    support::MemoryPeerTransport,
 };
 
+/// 旧端点未实现独立拨号时，默认方法必须在调用桌面 connect 之前拒绝。
+#[tokio::test]
+async fn legacy_endpoint_does_not_downgrade_app_dials() {
+    let target = endpoint_id("legacy_target");
+    let (client, _server) = support::MemoryEndpoint::pair(endpoint_id("viewer"), target.clone());
+    let result = client
+        .connect_with_purpose(
+            PeerAddress::from_endpoint(target),
+            ConnectionPurpose::StandaloneApp,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await;
+    assert!(matches!(result, Err(AppError::Transport(_))));
+}
+
+/// 直接驱动鉴权后窗口，既能模拟不发送声明的旧端点，也能检查真实拓扑发送行为。
+async fn handshake(
+    host: &HostSessionOrchestrator,
+    peer: EndpointIdentity,
+    pin: &str,
+    purpose: ConnectionPurpose,
+    mode: AccessMode,
+    claim: Option<(uuid::Uuid, u64)>,
+) -> Result<(HostSessionRecord, Vec<DisplayDescriptor>), AppError> {
+    let target = endpoint_id("host_target");
+    let (client, mut server) = MemoryPeerTransport::pair(peer, target.clone());
+    server.purpose = purpose;
+    let client: Arc<dyn PeerTransport> = Arc::new(client);
+    let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(3));
+    let request = ViewerConnectRequest {
+        target: PeerAddress::from_endpoint(target),
+        device_id: None,
+        access_mode: mode,
+        profile: StreamProfile::balanced(),
+        auth_method: AuthMethod::TemporaryPin,
+        credential: pin.as_bytes().to_vec(),
+        capabilities: CodecCapabilities::baseline(),
+        client_name: "test".into(),
+        client_os: DeviceOs::Windows,
+    };
+    let (client_result, record) = tokio::join!(
+        async {
+            execute_viewer_auth(&client, &request, deadline).await?;
+            if let Some((logical_session_id, session_generation)) = claim {
+                client
+                    .send_control(&ControlMessage::SessionReconnectClaim {
+                        logical_session_id,
+                        session_generation,
+                    })
+                    .await?;
+            }
+            client
+                .send_control(&ControlMessage::UpdateProfile(request.profile))
+                .await?;
+            let mut displays = Vec::new();
+            loop {
+                match nndesk_application::viewer::handshake::recv_control_with_deadline(
+                    &client, deadline,
+                )
+                .await?
+                {
+                    ControlMessage::DisplayTopology(list) => {
+                        assert_eq!(purpose, ConnectionPurpose::Desktop);
+                        displays = list;
+                    }
+                    ControlMessage::NegotiateStream(_) => break Ok::<_, AppError>(displays),
+                    ControlMessage::AuthResult {
+                        accepted: false,
+                        reason,
+                        ..
+                    } => {
+                        assert!(reason.unwrap().contains("SessionConflict"));
+                        break Err(AppError::Conflict("rejected".into()));
+                    }
+                    _ => {}
+                }
+            }
+        },
+        host.handle_incoming_peer(Box::new(server), Utc::now(), deadline)
+    );
+    Ok((record?, client_result?))
+}
+
+/// 换网只有携带显式新代次才可回收黑洞连接，旧泵滞后清理不能误拆新屏。
 #[tokio::test]
 async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields_new_session() {
     let vdd = SpyVirtualDisplayPort::new();
@@ -94,21 +180,38 @@ async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields
     }]);
     assert_eq!(vdd.active_specs().len(), 1);
 
+    vdd.fail_restore
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let failed = handshake(
+        &host,
+        mobile_id.clone(),
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        Some((rec1.logical_session_id, rec1.session_generation + 1)),
+    )
+    .await;
+    assert!(matches!(failed, Err(AppError::InvalidState(_))));
+    assert_eq!(host.active_sessions()[0].session_id, rec1.session_id);
+    assert_eq!(vdd.active_specs().len(), 1);
+    vdd.fail_restore
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+
     // 2. 切 5G 在 QUIC 20s 超时前用同一 peer_endpoint 重连 S2：
     //    必须有界（~200ms，远小于 1.5s 黑洞）完成顶替、立即还原 S1 虚拟屏并恢复物理主屏 0 协商！
     let reconnect_started = Instant::now();
-    let (v_t2, h_t2) = MemoryPeerTransport::pair(mobile_id.clone(), host_id.clone());
-    let (v2, res2) = connect_pair_with_host_transport(
+    let (rec2, displays) = handshake(
         &host,
-        mobile_id.clone(),
-        host_id.clone(),
-        Box::new(v_t2),
-        Box::new(h_t2),
+        mobile_id,
         pin.code(),
-        CodecCapabilities::baseline(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        Some((rec1.logical_session_id, rec1.session_generation + 1)),
     )
-    .await;
-    let rec2 = res2.expect("s2 connected");
+    .await
+    .expect("s2 connected");
+    assert_eq!(rec1.logical_session_id, rec2.logical_session_id);
+    assert_ne!(rec1.session_id, rec2.session_id);
     assert!(
         reconnect_started.elapsed() < Duration::from_millis(900),
         "黑洞旧连接绝不能阻塞新连接握手超过有界预算"
@@ -123,8 +226,8 @@ async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields
         rec2.negotiated.display_id, 0,
         "新会话 S2 必须回落协商到已恢复的物理主屏 0，不得命中已销毁虚拟屏"
     );
-    assert_eq!(v2.snapshot().displays.len(), 1);
-    assert!(!v2.snapshot().displays[0].is_virtual);
+    assert_eq!(displays.len(), 1);
+    assert!(!displays[0].is_virtual);
 
     // 3. S2 重新挂载槽位 0 虚拟屏；随后模拟 20s 后 S1 超时触发滞后清理与控制残留，绝不能误拆 S2 的屏幕！
     host.handle_control_message(
@@ -245,6 +348,7 @@ async fn failed_auth_and_video_free_tool_sessions_preserve_active_video_session(
     assert_eq!(vdd.active_specs().len(), 1);
 }
 
+/// 另一对端只能在原持有者主动退出后取得槽位，旧连接慢速关闭不影响新屏。
 #[tokio::test]
 async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassigned_slot() {
     let vdd = SpyVirtualDisplayPort::new();
@@ -273,47 +377,6 @@ async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassign
     .await;
     let rec_a = res_a.expect("peer A");
 
-    let (vb_ep, hb_ep) = MemoryEndpoint::pair(peer_b.clone(), host_id.clone());
-    let host_for_b = Arc::clone(&host);
-    let pin_b = pin.code().to_owned();
-    let hb_task = tokio::spawn(async move {
-        let incoming = hb_ep.accept().await.expect("accept B");
-        host_for_b
-            .handle_incoming_peer(
-                incoming,
-                Utc::now(),
-                ShutdownDeadline::from_timeout(Duration::from_secs(5)),
-            )
-            .await
-            .expect("peer B")
-    });
-    let viewer_b = nndesk_application::ViewerSessionOrchestrator::new(
-        vb_ep,
-        host_id.clone(),
-        None,
-        nndesk_domain::AccessMode::FullControl,
-        nndesk_domain::StreamProfile::balanced(),
-    )
-    .expect("viewer B");
-    viewer_b
-        .connect(
-            nndesk_application::ViewerConnectRequest {
-                target: nndesk_application::ports::transport::PeerAddress::from_endpoint(host_id),
-                device_id: None,
-                access_mode: nndesk_domain::AccessMode::FullControl,
-                profile: nndesk_domain::StreamProfile::balanced(),
-                auth_method: nndesk_application::AuthMethod::TemporaryPin,
-                credential: pin_b.into_bytes(),
-                capabilities: CodecCapabilities::baseline(),
-                client_name: "PeerB".to_owned(),
-                client_os: nndesk_domain::DeviceOs::Windows,
-            },
-            ShutdownDeadline::from_timeout(Duration::from_secs(5)),
-        )
-        .await
-        .expect("connect B");
-    let rec_b = hb_task.await.expect("join B");
-
     let mut inj = NoopInjector;
     host.handle_control_message(
         rec_a.session_id,
@@ -329,50 +392,17 @@ async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassign
     .expect("peer A auto slot");
     assert_eq!(host.session_virtual_displays(rec_a.session_id)[0].slot, 0);
 
-    // Peer B 请求 AUTO_VIRTUAL_DISPLAY_SLOT 必须自动跳过已被 Peer A 占用的槽位 0，分配槽位 1！
-    host.handle_control_message(
-        rec_b.session_id,
-        &ControlMessage::AttachVirtualDisplay {
-            slot: AUTO_VIRTUAL_DISPLAY_SLOT,
-            width: 1920,
-            height: 1080,
-            refresh_hz: 60,
-            mode: VirtualDisplayMode::Extend,
-        },
-        &mut inj,
+    let steal = handshake(
+        &host,
+        peer_b.clone(),
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        Some((rec_a.logical_session_id, rec_a.session_generation + 1)),
     )
-    .expect("peer B auto slot");
-    assert_eq!(host.session_virtual_displays(rec_b.session_id)[0].slot, 1);
-
-    // Peer B 企图强占槽位 0 或独占超级屏时必须返回 Conflict 拒绝。
-    let steal_slot = host.handle_control_message(
-        rec_b.session_id,
-        &ControlMessage::AttachVirtualDisplay {
-            slot: 0,
-            width: 1920,
-            height: 1080,
-            refresh_hz: 60,
-            mode: VirtualDisplayMode::Extend,
-        },
-        &mut inj,
-    );
-    assert!(matches!(steal_slot, Err(AppError::Conflict(_))));
-
-    let steal_super = host.handle_control_message(
-        rec_b.session_id,
-        &ControlMessage::AttachVirtualDisplay {
-            slot: 0,
-            width: 2560,
-            height: 1440,
-            refresh_hz: 120,
-            mode: VirtualDisplayMode::SuperScreenExclusive,
-        },
-        &mut inj,
-    );
-    assert!(matches!(steal_super, Err(AppError::Conflict(_))));
-
-    // 启动 Peer A 的慢速 disconnect_session（内部先同步释放槽位 0 再等待 250ms close）：
-    // Peer B 在 40ms 后即可合法挂载槽位 0，且 Peer A 在 250ms 结束时绝不会误拆 Peer B 的槽位 0！
+    .await;
+    assert!(matches!(steal, Err(AppError::Conflict(_))));
+    assert_eq!(vdd.active_specs().len(), 1);
     let host_for_disc = Arc::clone(&host);
     let disc_task = tokio::spawn(async move {
         host_for_disc
@@ -385,7 +415,23 @@ async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassign
             .expect("disconnect A")
     });
 
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !vdd.active_specs().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (rec_b, _) = handshake(
+        &host,
+        peer_b,
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        None,
+    )
+    .await
+    .unwrap();
     host.handle_control_message(
         rec_b.session_id,
         &ControlMessage::AttachVirtualDisplay {
@@ -401,10 +447,159 @@ async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassign
 
     assert!(disc_task.await.expect("join disc A"));
     let b_handles = host.session_virtual_displays(rec_b.session_id);
-    assert_eq!(b_handles.len(), 2);
+    assert_eq!(b_handles.len(), 1);
     assert_eq!(
         vdd.active_specs().len(),
-        2,
-        "Peer A 慢速 close 收尾后，Peer B 持有的槽位 0 与槽位 1 虚拟屏必须全部存活"
+        1,
+        "Peer A 慢速 close 收尾后，Peer B 持有的槽位 0 必须存活"
     );
+}
+
+/// 同一设备不是重连凭据；错误身份、跨用途以及过时代次都不能撤销正在使用的会话。
+#[tokio::test]
+async fn interactive_ownership_is_exclusive_in_both_directions() {
+    use ConnectionPurpose::{Desktop, StandaloneApp};
+    for (purpose, other) in [(Desktop, StandaloneApp), (StandaloneApp, Desktop)] {
+        let host = build_host(SpyVirtualDisplayPort::new());
+        let pin = host
+            .rotate_temporary_pin([1; 8], Utc::now(), 600, false)
+            .unwrap();
+        let peer = endpoint_id("interactive_owner");
+        let (owner, _) = handshake(
+            &host,
+            peer.clone(),
+            pin.code(),
+            purpose,
+            AccessMode::FullControl,
+            None,
+        )
+        .await
+        .unwrap();
+        let identity = owner.logical_session_id;
+        for (incoming, claim) in [
+            (purpose, None),
+            (purpose, Some((identity, 1))),
+            (purpose, Some((uuid::Uuid::new_v4(), 2))),
+            (other, None),
+            (other, Some((identity, 2))),
+        ] {
+            let result = handshake(
+                &host,
+                peer.clone(),
+                pin.code(),
+                incoming,
+                AccessMode::FullControl,
+                claim,
+            )
+            .await;
+            assert!(matches!(result, Err(AppError::Conflict(_))));
+            assert_eq!(host.active_sessions().len(), 1);
+            assert_eq!(host.active_sessions()[0].session_id, owner.session_id);
+        }
+        let (next, _) = handshake(
+            &host,
+            peer,
+            pin.code(),
+            purpose,
+            AccessMode::FullControl,
+            Some((identity, 2)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next.session_generation, 2);
+        assert_ne!(owner.session_id, next.session_id);
+    }
+}
+
+/// 未装配实时交互检查的无头宿主即使凭据正确也不准入应用。
+#[tokio::test]
+async fn noninteractive_host_refuses_standalone() {
+    let host = Arc::try_unwrap(build_host(SpyVirtualDisplayPort::new()))
+        .unwrap_or_else(|_| panic!("unexpected owner"))
+        .with_interactive_desktop(|| false);
+    let pin = host
+        .rotate_temporary_pin([2; 8], Utc::now(), 600, false)
+        .unwrap();
+    let result = handshake(
+        &host,
+        endpoint_id("locked"),
+        pin.code(),
+        ConnectionPurpose::StandaloneApp,
+        AccessMode::FullControl,
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(AppError::PermissionDenied(_))));
+    assert!(host.active_sessions().is_empty());
+}
+
+/// 应用不分配桌面订阅，禁止绕过窗口绑定直接输入、挂屏或触发系统命令。
+#[tokio::test]
+async fn app_requires_full_control_and_never_routes_desktop_actions() {
+    let vdd = SpyVirtualDisplayPort::new();
+    let host = build_host(vdd.clone());
+    let pin = host
+        .rotate_temporary_pin([2; 8], Utc::now(), 600, false)
+        .unwrap();
+    let peer = endpoint_id("app_viewer");
+    let purpose = ConnectionPurpose::StandaloneApp;
+    assert!(matches!(
+        handshake(
+            &host,
+            peer.clone(),
+            pin.code(),
+            purpose,
+            AccessMode::ViewOnly,
+            None
+        )
+        .await,
+        Err(AppError::PermissionDenied(_))
+    ));
+    let (record, displays) = handshake(
+        &host,
+        peer,
+        pin.code(),
+        purpose,
+        AccessMode::FullControl,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(displays.is_empty() && record.subscribed_displays.is_empty());
+    assert!(!record.is_desktop_video_session());
+    let mut injector = NoopInjector;
+    for message in [
+        ControlMessage::SwitchDisplay { display_id: 0 },
+        ControlMessage::RestoreDisplays,
+        ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 800,
+            height: 600,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        ControlMessage::InputReliable(nndesk_protocol::ReliableInputEvent::ReleaseAllModifiers),
+        ControlMessage::PowerAction(nndesk_protocol::RemotePowerAction::LockScreen),
+        ControlMessage::PrivacyScreen { enabled: true },
+        ControlMessage::RequestInputElevation,
+        ControlMessage::SubscribeDisplay {
+            display_id: 1,
+            profile: StreamProfile::balanced(),
+        },
+        ControlMessage::UnsubscribeDisplay { display_id: 1 },
+        ControlMessage::DetachVirtualDisplay { display_id: 1 },
+    ] {
+        assert!(matches!(
+            host.handle_control_message(record.session_id, &message, &mut injector),
+            Err(AppError::PermissionDenied(_))
+        ));
+    }
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::UpdateProfile(StreamProfile::balanced()),
+        &mut injector,
+    )
+    .unwrap();
+    assert!(host.subscribed_displays(record.session_id).is_empty());
+    assert!(vdd.active_specs().is_empty());
 }

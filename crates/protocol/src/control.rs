@@ -14,14 +14,16 @@ use nndesk_domain::{
 use serde::{Deserialize, Serialize};
 
 pub use crate::control_ext::{
-    AppCatalogEntryV2, FEAT_APPS_CATALOG_V2, FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_DIAG_PROBE,
-    FEAT_MOBILE_VIEWPORT_FIT, FEAT_OOB_P2P_UPGRADE, FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL,
-    KNOWN_FEATURE_BITS, MAX_DIAG_PROBE_PAYLOAD_BYTES, MAX_P2P_UPGRADE_CANDIDATES,
-    MAX_P2P_UPGRADE_REASON_BYTES, MAX_VIRTUAL_FILE_TREE_ENTRIES, MobileViewportFitParams,
-    OfferedRemoteFile, P2pUpgradeMessage, PeerCapabilitiesExtInfo, PunchMode,
-    VirtualClipboardTopItem, VirtualClipboardTreeEntry, WebRtcSignalKind, fill_xorshift64_payload,
-    negotiate_virtual_files_offer_for_peer, validate_wire_virtual_relative_path,
-    xorshift64_payload,
+    AppCatalogEntryV2, AppIconPayload, AppLaunchStatus, AppWindowInputEvent, AppWindowPauseReason,
+    FEAT_APP_ICONS, FEAT_APPS_CATALOG_V2, FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_DIAG_PROBE,
+    FEAT_MOBILE_VIEWPORT_FIT, FEAT_OOB_P2P_UPGRADE, FEAT_REMOTE_FILE_OFFER, FEAT_STANDALONE_APP,
+    FEAT_WEBRTC_SIGNAL, KNOWN_FEATURE_BITS, MAX_APP_ICON_BYTES, MAX_APP_ICONS, MAX_APP_PATH_BYTES,
+    MAX_DIAG_PROBE_PAYLOAD_BYTES, MAX_P2P_UPGRADE_CANDIDATES, MAX_P2P_UPGRADE_REASON_BYTES,
+    MAX_VIRTUAL_FILE_TREE_ENTRIES, MobileViewportFitParams, OfferedRemoteFile, P2pUpgradeMessage,
+    PeerCapabilitiesExtInfo, PunchMode, RemoteAppWindowCommand, RemoteAppWindowDescriptor,
+    RemoteAppWindowKind, RemoteAppWindowState, VirtualClipboardTopItem, VirtualClipboardTreeEntry,
+    WebRtcSignalKind, fill_xorshift64_payload, negotiate_virtual_files_offer_for_peer,
+    validate_wire_virtual_relative_path, xorshift64_payload,
 };
 pub use crate::control_types::{
     AuthMethod, AuthProof, ClipboardPayload, CodecCapabilities, CursorShapeUpdate,
@@ -32,9 +34,9 @@ use crate::{error::ProtocolError, input::ReliableInputEvent};
 
 /// Plane 0 单条控制帧长度上限（4 MiB），足以覆盖大图剪贴板与光标图像同时防止 OOM。
 pub const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
-/// 当前 `ControlMessage` 最后一个已知变体（`P2pUpgradeSignal`）的 0-based `postcard` 判别子序号。
+/// 当前 `ControlMessage` 最后一个已知变体（`AppCancelLaunch`）的 0-based `postcard` 判别子序号。
 /// 以后每次在末尾追加新变体时同步递增，供 `try_decode_control_frame_tolerant` 精确区分「新版未知变体」与「已知变体内部载荷损坏」。
-pub const MAX_CONTROL_MESSAGE_DISCRIMINANT: u32 = 55;
+pub const MAX_CONTROL_MESSAGE_DISCRIMINANT: u32 = 66;
 const LENGTH_PREFIX_BYTES: usize = 4;
 
 /// Plane 0 可靠控制消息枚举，使用 4 字节大端长度前缀 + `postcard` 编码。
@@ -258,6 +260,59 @@ pub enum ControlMessage {
     },
     /// 带外 P2P 升级信令仅可发往声明了对应能力位的对端。
     P2pUpgradeSignal(P2pUpgradeMessage),
+    SessionReconnectClaim {
+        logical_session_id: uuid::Uuid,
+        session_generation: u64,
+    },
+    GetAppIcons {
+        paths: Vec<String>,
+    },
+    AppIconsResponse {
+        icons: Vec<AppIconPayload>,
+    },
+    AppLaunchOrAttach {
+        request_id: u64,
+        app_id: String,
+        executable_path: String,
+        args: Vec<String>,
+        target_window_id: Option<u64>,
+    },
+    AppLaunchResult {
+        request_id: u64,
+        status: AppLaunchStatus,
+        windows: Vec<RemoteAppWindowDescriptor>,
+        message: Option<String>,
+    },
+    AppWindowCatalogUpdate {
+        windows: Vec<RemoteAppWindowDescriptor>,
+    },
+    AppWindowStreamBound {
+        window_id: u64,
+        stream_slot: u16,
+        generation: u64,
+        width: u32,
+        height: u32,
+        dpi_scale_percent: u16,
+    },
+    AppWindowCommand {
+        window_id: u64,
+        generation: u64,
+        command: RemoteAppWindowCommand,
+    },
+    AppWindowInput {
+        window_id: u64,
+        stream_slot: u16,
+        generation: u64,
+        event: AppWindowInputEvent,
+    },
+    AppWindowPauseNotice {
+        window_id: u64,
+        generation: u64,
+        reason: AppWindowPauseReason,
+    },
+    AppCancelLaunch {
+        request_id: u64,
+    },
 }
 
 impl ControlMessage {
@@ -274,11 +329,21 @@ impl ControlMessage {
             Self::WebRtcSignal { .. } => FEAT_WEBRTC_SIGNAL,
             Self::ClipboardVirtualFilesOffer { .. } => FEAT_BIDIR_VIRTUAL_FILE_TREE,
             Self::P2pUpgradeSignal(_) => FEAT_OOB_P2P_UPGRADE,
+            Self::GetAppIcons { .. } | Self::AppIconsResponse { .. } => FEAT_APP_ICONS,
+            Self::SessionReconnectClaim { .. }
+            | Self::AppLaunchOrAttach { .. }
+            | Self::AppLaunchResult { .. }
+            | Self::AppWindowCatalogUpdate { .. }
+            | Self::AppWindowStreamBound { .. }
+            | Self::AppWindowCommand { .. }
+            | Self::AppWindowInput { .. }
+            | Self::AppWindowPauseNotice { .. }
+            | Self::AppCancelLaunch { .. } => FEAT_STANDALONE_APP,
             _ => 0,
         }
     }
 
-    /// 校验扩展变体的载荷上限（诊断填充 ≤512 KiB、目录树条目数与路径穿越校验等），编码与解码两侧共用同一约束。
+    /// 编解码共用载荷预算，限制单图和批量大小，避免目录请求放大。
     fn validate_extension_limits(&self) -> Result<(), ProtocolError> {
         let check = |actual: usize, max: usize| {
             if actual > max {
@@ -288,6 +353,39 @@ impl ControlMessage {
             }
         };
         match self {
+            Self::GetAppIcons { paths } => {
+                check(paths.len(), MAX_APP_ICONS)?;
+                paths
+                    .iter()
+                    .try_for_each(|path| check(path.len(), MAX_APP_PATH_BYTES))
+            }
+            Self::AppIconsResponse { icons } => {
+                check(icons.len(), MAX_APP_ICONS)?;
+                for icon in icons {
+                    check(icon.path.len(), MAX_APP_PATH_BYTES)?;
+                    check(icon.png_bytes.len(), MAX_APP_ICON_BYTES)?;
+                }
+                Ok(())
+            }
+            Self::AppLaunchOrAttach {
+                app_id,
+                executable_path,
+                args,
+                ..
+            } => {
+                check(app_id.len(), MAX_APP_PATH_BYTES)?;
+                check(executable_path.len(), MAX_APP_PATH_BYTES)?;
+                check(args.len(), 128)?;
+                args.iter()
+                    .try_for_each(|arg| check(arg.len(), MAX_APP_PATH_BYTES))
+            }
+            Self::AppLaunchResult { windows, .. } | Self::AppWindowCatalogUpdate { windows } => {
+                check(windows.len(), 256)
+            }
+            Self::AppWindowInput {
+                event: AppWindowInputEvent::Text { text },
+                ..
+            } => check(text.len(), 64 * 1024),
             Self::DiagProbeRequest {
                 echo_bytes,
                 uplink_payload,

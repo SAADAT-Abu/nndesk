@@ -344,12 +344,15 @@ impl DesktopRuntime {
             default_profile: settings.default_profile.clone(),
         };
         let vdisp_port: Arc<dyn VirtualDisplayPort> = virtual_display.clone();
-        let host_orchestrator = Arc::new(HostSessionOrchestrator::new(
-            settings.access_policy.clone(),
-            host_config,
-            Arc::new(DefaultHostAuthVerifier),
-            Some(vdisp_port),
-        )?);
+        let host_orchestrator = Arc::new(
+            HostSessionOrchestrator::new(
+                settings.access_policy.clone(),
+                host_config,
+                Arc::new(DefaultHostAuthVerifier),
+                Some(vdisp_port),
+            )?
+            .with_interactive_desktop(bootstrap::interactive_app_desktop),
+        );
         let (initial_peripheral_drivers, initial_driver_report) =
             probe_drivers_and_apply_host_capabilities(
                 &ui_prefs,

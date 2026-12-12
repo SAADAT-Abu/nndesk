@@ -27,8 +27,9 @@ use nndesk_transport::{
 
 use crate::host_ext_handlers::WebRtcSessionSlot;
 
-/// 无头被控端对外声明支持的扩展特性位全集。
-pub const HOST_EXT_FEATURE_BITS: u64 = nndesk_protocol::KNOWN_FEATURE_BITS;
+/// 无头端点不监听独立应用协议，不能让客户端把已知协议误认为可用能力。
+pub const HOST_EXT_FEATURE_BITS: u64 = nndesk_protocol::KNOWN_FEATURE_BITS
+    & !(nndesk_protocol::FEAT_STANDALONE_APP | nndesk_protocol::FEAT_APP_ICONS);
 
 const STATIC_NIC_REFRESH_TTL: Duration = Duration::from_secs(15);
 const STUN_ENV_CACHE_TTL: Duration = Duration::from_secs(30);

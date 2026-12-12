@@ -95,7 +95,7 @@ pub struct SessionPumpDeps {
 }
 
 /// 为通过鉴权的单条入站连接拉起受管任务（自动识别 `supported_codecs.is_empty()` 免视频轻量会话）。
-/// 主副屏共用连接配置，初始化后由同一个预算分配器驱动。
+/// 主副屏共用连接配置并由共享预算分配器驱动；应用连接不隐式拉起桌面视频、全局输入或批量工具。
 pub async fn spawn_session_pumps(
     deps: &SessionPumpDeps,
     parent_cancel: &CancellationToken,
@@ -104,7 +104,10 @@ pub async fn spawn_session_pumps(
 ) -> Result<RunningHostSession, AppError> {
     let session_cancel = parent_cancel.child_token();
     warm_local_net_env_async(&tokio::runtime::Handle::current());
-    let video_free = record.peer_capabilities.supported_codecs.is_empty();
+    let standalone = record.connection_purpose
+        == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp;
+    let interactive = record.owns_interactive_slot();
+    let video_free = !record.is_desktop_video_session();
     if !video_free && !deps.prefer_hardware_encoder {
         let _ = deps
             .orchestrator
@@ -192,7 +195,7 @@ pub async fn spawn_session_pumps(
     };
 
     let active_hw_encode = Arc::new(AtomicBool::new(initial_hw_encode));
-    let push_initial_ext = !video_free
+    let push_initial_ext = interactive
         || deps
             .orchestrator
             .peer_capabilities_ext(record.session_id)
@@ -224,7 +227,7 @@ pub async fn spawn_session_pumps(
     let runner_bridge_cancel = Arc::new(Mutex::new(initial_bridge_cancel));
     let abr = Arc::new(Mutex::new(AbrController::new(abr_cfg)));
     let clipboard_sync_enabled = Arc::new(AtomicBool::new(
-        !video_free && negotiated_profile.clipboard_sync,
+        interactive && record.initial_profile.clipboard_sync,
     ));
     let audio_enabled = Arc::new(AtomicBool::new(
         !video_free && record.negotiated.audio_enabled && deps.enable_audio_capture,
@@ -316,7 +319,7 @@ pub async fn spawn_session_pumps(
         reclaim_notify: reclaim_notify.clone(),
     }));
 
-    if !video_free
+    if interactive
         && record.granted_mode == AccessMode::FullControl
         && let Some(clip) = &deps.clipboard
     {
@@ -334,31 +337,33 @@ pub async fn spawn_session_pumps(
         }));
     }
 
-    tasks.push(spawn_datagram_rx_task(DatagramRxArgs {
-        peer: Arc::clone(&peer),
-        webrtc_slot: webrtc_slot.clone(),
-        webrtc_dgram_rx,
-        injector: Arc::clone(&injector),
-        media_runner: Arc::clone(&media_runner),
-        mic_passthrough_enabled: Arc::clone(&mic_passthrough_enabled),
-        voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
-        mic_player: Arc::clone(&mic_player),
-        input_uipi_blocked: Arc::clone(&input_uipi_blocked),
-        granted_mode: record.granted_mode,
-        cancel: session_cancel.clone(),
-    }));
+    if !standalone {
+        tasks.push(spawn_datagram_rx_task(DatagramRxArgs {
+            peer: Arc::clone(&peer),
+            webrtc_slot: webrtc_slot.clone(),
+            webrtc_dgram_rx,
+            injector: Arc::clone(&injector),
+            media_runner: Arc::clone(&media_runner),
+            mic_passthrough_enabled: Arc::clone(&mic_passthrough_enabled),
+            voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
+            mic_player: Arc::clone(&mic_player),
+            input_uipi_blocked: Arc::clone(&input_uipi_blocked),
+            granted_mode: record.granted_mode,
+            cancel: session_cancel.clone(),
+        }));
 
-    tasks.push(spawn_bulk_rx_task(BulkRxDeps {
-        peer: Arc::clone(&peer),
-        file_transfer: Arc::clone(&deps.file_transfer),
-        download_dir: deps.download_dir.clone(),
-        file_guard: Some(file_guard),
-        virtual_clip_shelf: Some(Arc::clone(&virtual_clip_shelf)),
-        terminal_backend: deps.terminal_backend.clone(),
-        granted_mode: record.granted_mode,
-        allow_file_transfer: deps.allow_file_transfer,
-        cancel: session_cancel.clone(),
-    }));
+        tasks.push(spawn_bulk_rx_task(BulkRxDeps {
+            peer: Arc::clone(&peer),
+            file_transfer: Arc::clone(&deps.file_transfer),
+            download_dir: deps.download_dir.clone(),
+            file_guard: Some(file_guard),
+            virtual_clip_shelf: Some(Arc::clone(&virtual_clip_shelf)),
+            terminal_backend: deps.terminal_backend.clone(),
+            granted_mode: record.granted_mode,
+            allow_file_transfer: deps.allow_file_transfer,
+            cancel: session_cancel.clone(),
+        }));
+    }
 
     if !video_free {
         tasks.push(spawn_abr_task(
@@ -384,6 +389,7 @@ pub async fn spawn_session_pumps(
     }
 
     Ok(RunningHostSession {
+        interactive,
         session_id: record.session_id,
         peer,
         webrtc_slot,

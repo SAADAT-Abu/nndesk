@@ -41,6 +41,11 @@ impl SharedPeerTransport {
 
 #[async_trait::async_trait]
 impl PeerTransport for SharedPeerTransport {
+    /// 共享包装不得把应用连接误判为桌面。
+    fn connection_purpose(&self) -> nndesk_application::ports::transport::ConnectionPurpose {
+        self.inner.connection_purpose()
+    }
+
     /// 策略热更新作用于底层会话，不需要重建包装器。
     fn set_p2p_force_relay(&self, enabled: bool) {
         self.inner.set_p2p_force_relay(enabled);

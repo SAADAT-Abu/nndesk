@@ -23,6 +23,8 @@ pub const FEAT_WEBRTC_SIGNAL: u64 = 1 << 4;
 pub const FEAT_BIDIR_VIRTUAL_FILE_TREE: u64 = 1 << 5;
 /// 特性位：双方可经既有控制流协商带外 UDP 直连升级。
 pub const FEAT_OOB_P2P_UPGRADE: u64 = 1 << 6;
+pub const FEAT_STANDALONE_APP: u64 = 1 << 7;
+pub const FEAT_APP_ICONS: u64 = 1 << 8;
 /// 当前版本已定义的全部特性位（未来新增位只许追加更高位）。
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER
@@ -30,7 +32,120 @@ pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_APPS_CATALOG_V2
     | FEAT_WEBRTC_SIGNAL
     | FEAT_BIDIR_VIRTUAL_FILE_TREE
-    | FEAT_OOB_P2P_UPGRADE;
+    | FEAT_OOB_P2P_UPGRADE
+    | FEAT_STANDALONE_APP
+    | FEAT_APP_ICONS;
+
+pub const MAX_APP_ICONS: usize = 32;
+pub const MAX_APP_ICON_BYTES: usize = 64 * 1024;
+pub const MAX_APP_PATH_BYTES: usize = 4096;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AppIconPayload {
+    pub path: String,
+    pub png_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AppLaunchStatus {
+    Attached,
+    StartedAndAttached,
+    MultipleCandidates,
+    Cancelled,
+    Rejected,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RemoteAppWindowKind {
+    Main,
+    Secondary,
+    ModalDialog,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RemoteAppWindowState {
+    Streaming,
+    PausedMinimized,
+    PausedBudget,
+    PausedBlocked,
+    Closed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoteAppWindowDescriptor {
+    pub window_id: u64,
+    pub parent_window_id: Option<u64>,
+    pub app_id: String,
+    pub title: String,
+    pub kind: RemoteAppWindowKind,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub dpi_scale_percent: u16,
+    pub minimized: bool,
+    pub maximized: bool,
+    pub focused: bool,
+    pub stream_slot: Option<u16>,
+    pub generation: u64,
+    pub state: RemoteAppWindowState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RemoteAppWindowCommand {
+    Focus,
+    Restore,
+    Resize {
+        width: u32,
+        height: u32,
+        commit: bool,
+    },
+    RestoreOriginalBounds,
+    Detach,
+    CloseRemoteHint,
+    RequestIdr,
+}
+
+/// 坐标只在绑定窗口内归一化，不允许注入相对位移或另选桌面显示器。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AppWindowInputEvent {
+    Pointer {
+        pos: crate::NormalizedCoord,
+    },
+    Button {
+        pos: crate::NormalizedCoord,
+        button: crate::MouseButton,
+        state: crate::KeyState,
+    },
+    Wheel {
+        pos: crate::NormalizedCoord,
+        delta_x: i16,
+        delta_y: i16,
+        high_resolution: bool,
+    },
+    Key {
+        scancode: u32,
+        hid_usage: Option<u16>,
+        state: crate::KeyState,
+        modifiers: crate::ModifierFlags,
+    },
+    Text {
+        text: String,
+    },
+    ReleaseAll,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AppWindowPauseReason {
+    Minimized,
+    Occluded,
+    FocusLost,
+    UacOrSecureDesktop,
+    Locked,
+    BudgetSuspended,
+    CaptureError,
+}
 
 /// 限制一次协商可以提交的候选地址数，约束对端探测开销。
 pub const MAX_P2P_UPGRADE_CANDIDATES: usize = 32;

@@ -17,6 +17,7 @@ use nndesk_protocol::{
     FEAT_WEBRTC_SIGNAL, FileBrowserFrame, PeerCapabilitiesExtInfo,
 };
 
+/// 无头端能力必须与仅接受桌面用途的监听器保持一致。
 #[test]
 fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
     let backend = default_platform_capture_backend_label();
@@ -25,6 +26,8 @@ fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
     let hw_msg = build_host_peer_capabilities_ext(true, backend);
     let hw_info = PeerCapabilitiesExtInfo::from_message(&hw_msg).expect("PeerCapabilitiesExt");
     assert_eq!(hw_info.feature_bits, HOST_EXT_FEATURE_BITS);
+    assert!(!hw_info.supports(nndesk_protocol::FEAT_STANDALONE_APP));
+    assert!(!hw_info.supports(nndesk_protocol::FEAT_APP_ICONS));
     assert!(hw_info.hw_encode);
     assert_eq!(hw_info.capture_backend, backend);
     for bit in [

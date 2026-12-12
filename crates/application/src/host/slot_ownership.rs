@@ -1,9 +1,7 @@
 //! 被控端跨会话虚拟显示器槽位归属表、物理拓扑快照自愈与同对端断线重连顶替回收。
 //!
 //! 根因设计说明：
-//! 1. **同对端重连顶替（Supersede）**：移动端/桌面端因 Wi-Fi↔5G 切网在 QUIC 20s idle timeout 之前用同一
-//!    `peer_endpoint` 重新完成鉴权握手时，立即摘除同角色（带视频 vs 纯 Plane 0+3 免视频）的僵尸旧会话，
-//!    先行同步还原旧会话独占的虚拟屏并清洗残留虚拟屏拓扑，再有界（200ms）关闭旧传输，杜绝双编码器并存与新握手阻塞；
+//! 1. 仅在同端点、同用途、同逻辑会话的新代次完成协商后原子换主；失败时原有虚拟屏与传输保持不变。
 //! 2. **全局槽位归属保护（`VirtualDisplaySlotRegistry`）**：记录每个扩展槽位 `0..3` 与 `SuperScreenExclusive`
 //!    当前归属的权威 `SessionId`，任何滞后到达的旧会话清理或跨会话并发请求均无法误拆其他活跃会话已接管的虚拟屏；
 //! 3. **严格单向锁序**：凡同时涉及硬件拓扑操作与内存状态更新时，统一遵循 `virtual_display_op_lock -> state` 单向锁序，
@@ -267,45 +265,92 @@ impl HostSessionOrchestrator {
         }
     }
 
-    /// 当同一 `peer_endpoint` 的新视频远控会话（`!supported_codecs.is_empty()`）完成鉴权后，
-    /// 立即顶替并回收该对端残留的旧视频会话（同步还原其独占虚拟屏、净化拓扑并有界 200ms 关闭黑洞旧连接），
-    /// 同时保留同对端并发打开的免视频 Plane 0+3 轻量工具连接不受影响。
-    pub(crate) async fn supersede_same_peer_video_sessions(
+    /// 在准入锁内只读检查所有权，握手写失败时无需回滚驱动或恢复旧连接。
+    pub(crate) fn check_slot_owner(
         &self,
         peer_id: &EndpointIdentity,
-        deadline: ShutdownDeadline,
-    ) {
-        let superseded: Vec<ActiveHostSession> = {
-            let mut guard = self.state.lock().expect("host state mutex poisoned");
-            let stale_ids: Vec<SessionId> = guard
-                .sessions
-                .iter()
-                .filter_map(|(&sid, entry)| {
-                    (entry.record.peer_endpoint == *peer_id
-                        && !entry.record.peer_capabilities.supported_codecs.is_empty())
-                    .then_some(sid)
-                })
-                .collect();
-            stale_ids
-                .into_iter()
-                .filter_map(|sid| guard.sessions.remove(&sid))
-                .collect()
+        purpose: crate::ports::transport::ConnectionPurpose,
+        claim: Option<(uuid::Uuid, u64)>,
+    ) -> Result<Option<SessionId>, AppError> {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        let Some(owner) = guard
+            .sessions
+            .values()
+            .map(|entry| &entry.record)
+            .find(|record| record.owns_interactive_slot())
+        else {
+            return Ok(None);
         };
-
-        for mut stale in superseded {
-            let _ = self
-                .restore_session_owned_displays(stale.record.session_id, &mut stale.display_slots);
-            let close_until = deadline
-                .as_instant()
-                .min(Instant::now() + SUPERSEDED_TRANSPORT_CLOSE_BUDGET);
-            let _ = tokio::time::timeout(
-                SUPERSEDED_TRANSPORT_CLOSE_BUDGET,
-                stale.transport.close(
-                    "superseded by newer desktop session from same peer",
-                    close_until,
-                ),
-            )
-            .await;
+        if owner.peer_endpoint == *peer_id
+            && owner.connection_purpose == purpose
+            && claim.is_some_and(|(id, generation)| {
+                id == owner.logical_session_id && generation > owner.session_generation
+            })
+        {
+            Ok(Some(owner.session_id))
+        } else {
+            Err(AppError::Conflict(format!(
+                "SessionConflict {{ active_kind: {:?} }}",
+                owner.connection_purpose
+            )))
         }
+    }
+
+    /// 先按驱动锁序恢复旧屏，再于同一临界区换主。驱动失败时保留旧连接与未成功卸载的槽位。
+    pub(crate) fn commit_admission(
+        &self,
+        replaced: Option<SessionId>,
+        incoming: ActiveHostSession,
+    ) -> Result<Option<ActiveHostSession>, AppError> {
+        let _hardware = replaced.map(|_| {
+            self.virtual_display_op_lock
+                .lock()
+                .expect("virtual display op mutex poisoned")
+        });
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let state = &mut *guard;
+        if let Some(id) = replaced
+            && let Some(owner) = state.sessions.get_mut(&id)
+            && owner.record.is_desktop_video_session()
+            && let Some(port) = self.virtual_display_port.as_deref()
+        {
+            let before = owner.display_slots.active_handles();
+            let result = owner.display_slots.restore_all_for_session(port);
+            let remaining = owner.display_slots.active_handles();
+            let detached: Vec<_> = before
+                .iter()
+                .filter(|handle| {
+                    !remaining
+                        .iter()
+                        .any(|current| current.display_id == handle.display_id)
+                })
+                .filter(|handle| state.slot_registry.release_detached_handle(id, handle))
+                .map(|handle| handle.display_id)
+                .collect();
+            purge_detached_virtual_displays(
+                &mut state.config.displays,
+                &state.last_physical_displays,
+                &detached,
+            );
+            owner.record.subscribed_displays = owner.display_slots.subscribed_displays().clone();
+            result?;
+        }
+        let stale = replaced.and_then(|id| state.sessions.remove(&id));
+        state.sessions.insert(incoming.record.session_id, incoming);
+        Ok(stale)
+    }
+
+    /// 仅关闭已经原子摘出的精确旧连接，黑洞网络不得无限拖住新连接。
+    pub(crate) async fn retire_superseded(stale: ActiveHostSession, deadline: ShutdownDeadline) {
+        let close_until = deadline
+            .as_instant()
+            .min(Instant::now() + SUPERSEDED_TRANSPORT_CLOSE_BUDGET);
+        let _ = tokio::time::timeout(
+            SUPERSEDED_TRANSPORT_CLOSE_BUDGET,
+            stale
+                .transport
+                .close("superseded by authenticated reconnect", close_until),
+        )
+        .await;
     }
 }

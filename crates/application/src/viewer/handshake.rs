@@ -128,7 +128,7 @@ pub struct NegotiatedSessionBootstrap {
     pub remote_capabilities_ext: Option<PeerCapabilitiesExtInfo>,
 }
 
-/// 执行主控端 `UpdateProfile` → `HostInfo` + `DisplayTopology` + `NegotiateStream` 流参数协商子流程。
+/// 凭据通过不代表已占有交互桌面，协商期必须向调用方透传冲突原因。
 pub async fn execute_viewer_stream_negotiation(
     transport: &Arc<dyn PeerTransport>,
     request: &ViewerConnectRequest,
@@ -173,6 +173,18 @@ pub async fn execute_viewer_stream_negotiation(
                 });
             }
             ControlMessage::DisplayTopology(list) => displays = list,
+            ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            } => {
+                let reason = reason.unwrap_or_else(|| "主机拒绝会话".into());
+                return Err(if reason.contains("SessionConflict") {
+                    AppError::Conflict(reason)
+                } else {
+                    AppError::PermissionDenied(reason)
+                });
+            }
             ControlMessage::NegotiateStream(negotiation) => break negotiation,
             ControlMessage::SessionClosing { reason } => {
                 return Err(AppError::Transport(format!("对端关闭协商：{reason}")));

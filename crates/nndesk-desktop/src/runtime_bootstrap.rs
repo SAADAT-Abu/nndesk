@@ -347,6 +347,16 @@ pub(super) fn build_and_start_host_service(
     host_service
 }
 
+/// 只在 Windows 交互进程提供应用协议，安全桌面和 Session 0 默认拒绝。
+pub(super) fn interactive_app_desktop() -> bool {
+    if !cfg!(windows) || !crate::virtual_clip_bridge::is_interactive_desktop_session() {
+        return false;
+    }
+    let snapshot = nndesk_infrastructure::platform::query_host_session_snapshot();
+    !snapshot.session_locked
+        && snapshot.desktop == nndesk_infrastructure::platform::DesktopKind::InteractiveDefault
+}
+
 /// 构造桌面端 Iroh P2P 端点启动配置（服务委派模式下关闭本进程入站监听防双监听脑裂）。
 pub(super) fn build_startup_endpoint_config(
     loopback_only: bool,
@@ -367,6 +377,8 @@ pub(super) fn build_startup_endpoint_config(
     };
     if is_service_delegated {
         ep_config.accept_incoming = false;
+    } else {
+        ep_config.accept_standalone_app = interactive_app_desktop();
     }
     ep_config
 }

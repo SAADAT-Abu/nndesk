@@ -221,6 +221,7 @@ impl From<ControlRxArgs> for ControlRxContext {
 }
 
 /// 生成单会话 Plane 0 非阻塞控制消息接收任务。
+/// 在显示操作快速路径前按握手用途过滤，避免绕过应用层权限。
 pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
     let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
     let ctx = Arc::new(ControlRxContext::from(args));
@@ -260,6 +261,9 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 }
             };
 
+            if !ctx.peer_ctrl.connection_purpose().allows_host_control(&msg) {
+                continue;
+            }
             if let ControlMessage::Ping { seq, client_ts_us } = msg {
                 let _ = ctx.webrtc_slot.try_enqueue_or_p2p(
                     &ctx.peer_ctrl,

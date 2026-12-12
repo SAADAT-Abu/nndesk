@@ -38,6 +38,7 @@ use crate::{
 /// 单个入站会话运行句柄。
 pub struct RunningHostSession {
     pub(super) session_id: SessionId,
+    pub(crate) interactive: bool,
     pub(super) peer: Arc<IrohPeerTransport>,
     pub(super) webrtc_slot: WebRtcSessionSlot,
     pub(super) granted_mode: AccessMode,

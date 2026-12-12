@@ -321,9 +321,9 @@ fn wire_validation_rejects_traversal_backslashes_drive_letters_and_corrupted_kno
         try_decode_control_frame_tolerant(&truncated_54),
         Err(ProtocolError::Codec(_))
     ));
-    let future_56 = [0_u8, 0, 0, 2, 56, 0x00];
+    let future = [0_u8, 0, 0, 2, 67, 0x00];
     assert_eq!(
-        try_decode_control_frame_tolerant(&future_56).expect("future 56 skipped"),
+        try_decode_control_frame_tolerant(&future).expect("future skipped"),
         Some((None, 6))
     );
 }
