@@ -65,6 +65,7 @@ pub(super) fn render(
     cx: &mut Context<StandaloneAppWindowView>,
 ) -> AnyElement {
     let weak = cx.weak_entity();
+    let paint_weak = cx.weak_entity();
     let previous = view.viewport;
     let resolution = view.frames.resolution();
     let frame = view
@@ -82,7 +83,7 @@ pub(super) fn render(
                 });
             }
         },
-        move |bounds, (), window, _| {
+        move |bounds, (), window, app| {
             let Some(((image, painted), presentation)) = frame else {
                 return;
             };
@@ -98,7 +99,21 @@ pub(super) fn render(
             match window.paint_image(bounds, rect, Corners::default(), image, 0, false) {
                 Ok(()) => {
                     painted.store(true, Ordering::Release);
-                    presentation.mark_painted();
+                    if !presentation.is_painted() {
+                        app.defer(move |app| {
+                            if let Some(entity) = paint_weak.upgrade() {
+                                entity.update(app, |view, cx| {
+                                    if view.interaction.presentation().is_some_and(|current| {
+                                        current.same_generation(&presentation)
+                                    }) {
+                                        presentation.mark_painted();
+                                        view.first_frame_timer = None;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                    }
                 }
                 Err(error) => tracing::warn!(%error, "独立应用画面绘制失败"),
             }
@@ -142,14 +157,12 @@ pub(super) fn render(
                 button,
                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                     window.focus(&view.focus, cx);
-                    if let Some(pos) = view.map(event.position) {
-                        view.interaction.bridge.request_focus();
+                    if let Some(pos) = view.map(event.position)
+                        && view
+                            .interaction
+                            .press_button(pos, map_mouse_button(event.button))
+                    {
                         view.pressed.push(event.button);
-                        view.interaction.send_input(AppWindowInputEvent::Button {
-                            pos,
-                            button: map_mouse_button(event.button),
-                            state: KeyState::Pressed,
-                        });
                     }
                 }),
             )

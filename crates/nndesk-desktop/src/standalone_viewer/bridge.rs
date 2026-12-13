@@ -23,7 +23,7 @@ pub(crate) enum Intent {
     Clipboard(bool),
     Reconnect(SessionId),
     Relaunch(SessionId),
-    Select(SessionId, u64),
+    Select(SessionId, Option<u64>, u64),
     Cancel(SessionId),
     Detach(SessionId),
 }
@@ -32,6 +32,7 @@ pub(crate) struct Bridge {
     pub shell_id: SessionId,
     pub sender: UnboundedSender<Intent>,
     pub ticket: Option<Ticket>,
+    pub candidate_request: Option<u64>,
 }
 
 impl Bridge {
@@ -39,11 +40,13 @@ impl Bridge {
     pub fn new(
         shell_id: SessionId,
         ticket: Option<Ticket>,
+        candidate_request: Option<u64>,
         sender: UnboundedSender<Intent>,
     ) -> Arc<Self> {
         Arc::new(Self {
             shell_id,
             ticket,
+            candidate_request,
             sender,
         })
     }
@@ -110,7 +113,11 @@ impl StandaloneAppWindowBridge for Bridge {
     }
     /// 候选编号只在本次连接有效，消息消费者还需检查当前请求。
     fn select_candidate(&self, window_id: u64) {
-        let _ = self.sender.send(Intent::Select(self.shell_id, window_id));
+        let _ = self.sender.send(Intent::Select(
+            self.shell_id,
+            self.candidate_request,
+            window_id,
+        ));
     }
     /// 取消只撤销请求，不能终止远端已经创建的进程。
     fn cancel_launch(&self) {

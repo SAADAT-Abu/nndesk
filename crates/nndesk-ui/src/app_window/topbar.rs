@@ -110,29 +110,34 @@ pub(super) fn render(
                     )
                 }),
         )
-        .when(view.interaction.streaming(), |bar| {
-            bar.child(
-                div()
-                    .id("app-menu")
-                    .role(Role::Button)
-                    .aria_label("更多操作")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .size(metrics.control_height_sm)
-                    .mx(metrics.gap_sm)
-                    .rounded(theme.radius_sm)
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(theme.hover))
-                    .when(view.interaction.menu_open, |button| {
-                        button.bg(theme.selected)
-                    })
-                    .tooltip(|window, cx| Tooltip::new("更多操作 (Ctrl+Alt+M)").build(window, cx))
-                    .on_click(cx.listener(|view, _, window, cx| view.toggle_menu(window, cx)))
-                    .child(Icon::new(IconName::Ellipsis).size(metrics.icon_size)),
-            )
-        })
+        .when(
+            view.interaction.streaming() && !view.waiting_for_frame(),
+            |bar| {
+                bar.child(
+                    div()
+                        .id("app-menu")
+                        .role(Role::Button)
+                        .aria_label("更多操作")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .size(metrics.control_height_sm)
+                        .mx(metrics.gap_sm)
+                        .rounded(theme.radius_sm)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(theme.hover))
+                        .when(view.interaction.menu_open, |button| {
+                            button.bg(theme.selected)
+                        })
+                        .tooltip(|window, cx| {
+                            Tooltip::new("更多操作 (Ctrl+Alt+M)").build(window, cx)
+                        })
+                        .on_click(cx.listener(|view, _, window, cx| view.toggle_menu(window, cx)))
+                        .child(Icon::new(IconName::Ellipsis).size(metrics.icon_size)),
+                )
+            },
+        )
         .child(native_window_controls(
             "standalone",
             metrics.session_topbar_height,

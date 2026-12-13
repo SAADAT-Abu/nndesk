@@ -20,6 +20,7 @@ use crate::theme::{ThemeTokens, ui_popup::popup_surface};
 /// 两种弹窗共享同一布局预算，短窗口仅收缩中间区域。
 pub(super) fn frame(
     title: String,
+    compact: bool,
     theme: ThemeTokens,
     window: &Window,
     cx: &mut Context<MainConsoleView>,
@@ -28,7 +29,8 @@ pub(super) fn frame(
     let unit = theme.metrics.icon_size;
     let margin = unit * 3.;
     let width = (viewport.width - margin).max(px(0.)).min(unit * 31.);
-    let height = (viewport.height - margin).max(px(0.)).min(unit * 37.5);
+    let preferred_height = unit * if compact { 16.0 } else { 37.5 };
+    let height = (viewport.height - margin).max(px(0.)).min(preferred_height);
     popup_surface(theme, width)
         .h(height)
         .p(theme.metrics.panel_padding)
@@ -83,7 +85,7 @@ fn row(
     let picker = &view.picker;
     let app = &picker.catalog[picker.visible[index]];
     let checked = picker.selected.contains(&app.app_id);
-    let disabled = picker.saving || (!checked && picker.selected.len() >= picker.quota);
+    let disabled = picker.saving || (!checked && picker.remaining() == 0);
     let size = theme.metrics.icon_size;
     let alias = app
         .english_name
@@ -263,7 +265,7 @@ fn catalog(
     .into_any_element()
 }
 
-/// 搜索投影变化只改计数与内容；手动子页保留原查询与勾选。
+/// 搜索结果和跨搜索勾选共享同一份配额；手动子页保留原查询与勾选。
 pub(super) fn render(
     view: &MainConsoleView,
     id: DeviceId,
@@ -275,13 +277,17 @@ pub(super) fn render(
     let manual = picker.manual;
     let online = view.apps_online(id);
     let count = picker.selected.len();
+    let unavailable = !manual && (!online || picker.quota == 0);
     let mut card = frame(
         format!("添加到「{}」", mode_label(picker.mode)),
+        unavailable,
         theme,
         window,
         cx,
     );
-    if manual {
+    if unavailable {
+        card = card.child(catalog(view, id, theme, cx));
+    } else if manual {
         card = card.child(
             div()
                 .flex_1()
@@ -296,25 +302,16 @@ pub(super) fn render(
                 .child(Input::new(&view.quick_app_path_input).disabled(picker.saving)),
         );
     } else {
-        let status = if picker.quota == 0 {
-            "已满 24/24".into()
-        } else if !online {
-            "设备离线".into()
-        } else if picker.loading {
-            "正在加载…".into()
-        } else if picker.load_error.is_some() {
-            "目录不可用".into()
-        } else if count == picker.quota {
-            "已达本页 24 个应用上限".into()
+        let status = if picker.remaining() == 0 {
+            "已达本组上限".into()
         } else {
-            format!("可添加 {} 个应用", picker.visible.len().min(picker.quota))
+            format!("还可选 {} 个", picker.remaining())
         };
         card = card
             .child(
-                div().flex_shrink_0().child(
-                    Input::new(&view.quick_app_search)
-                        .disabled(picker.saving || picker.quota == 0 || !online),
-                ),
+                div()
+                    .flex_shrink_0()
+                    .child(Input::new(&view.quick_app_search).disabled(picker.saving)),
             )
             .child(
                 div()
@@ -332,9 +329,7 @@ pub(super) fn render(
                             .xsmall()
                             .icon(IconName::RefreshCw)
                             .tooltip("刷新应用目录")
-                            .disabled(
-                                !online || picker.loading || picker.saving || picker.quota == 0,
-                            )
+                            .disabled(picker.loading || picker.saving)
                             .on_click(
                                 cx.listener(move |view, _, _, cx| view.refresh_catalog(id, cx)),
                             ),
@@ -388,19 +383,21 @@ pub(super) fn render(
                     Button::new("app-cancel")
                         .outline()
                         .small()
-                        .label("取消")
+                        .label(if unavailable { "关闭" } else { "取消" })
                         .disabled(picker.saving)
                         .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
                 )
-                .child(
-                    Button::new("app-submit")
-                        .primary()
-                        .small()
-                        .w(theme.metrics.icon_size * 5.5)
-                        .label(label)
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |view, _, _, cx| view.submit_apps(id, cx))),
-                ),
+                .when(!unavailable, |bar| {
+                    bar.child(
+                        Button::new("app-submit")
+                            .primary()
+                            .small()
+                            .w(theme.metrics.icon_size * 5.5)
+                            .label(label)
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |view, _, _, cx| view.submit_apps(id, cx))),
+                    )
+                }),
         )
         .child(div().absolute().track_focus(&view.app_modal_end))
         .into_any_element()

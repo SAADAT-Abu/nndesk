@@ -17,6 +17,14 @@ impl MainConsoleView {
         }
         self.picker.manual = manual;
         self.picker.save_error = None;
+        if !manual
+            && (self.picker.quota == 0
+                || matches!(self.active_modal, Some(ConsoleModal::QuickAppPicker { device_id }) if !self.apps_online(device_id)))
+        {
+            window.focus(&self.app_modal_focus, cx);
+            cx.notify();
+            return;
+        }
         let input = if manual {
             &self.quick_app_name_input
         } else {

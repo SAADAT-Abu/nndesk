@@ -17,7 +17,13 @@ use nndesk_protocol::{
     AppWindowInputEvent as Event, AppWindowPauseReason as Pause, KeyState, ModifierFlags as Mods,
     MouseButton, NormalizedCoord,
 };
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use windows::Win32::{
     Foundation::{HWND, POINT},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
@@ -149,9 +155,124 @@ pub struct WindowInputEngine {
     buttons: HashSet<MouseButton>,
     held: Option<HeldTarget>,
     retry: bool,
+    desktop_owners: AtomicUsize,
+    pending_desktop: Mutex<Vec<(HashSet<ResolvedWinKey>, HashSet<MouseButton>)>>,
+}
+
+static SHARED_INPUT: OnceLock<RwLock<WindowInputEngine>> = OnceLock::new();
+
+/// 按账本逐项补释放，失败时保留未完成项以便下次接手继续重试。
+fn release_pending_desktop(
+    pending: &mut Vec<(HashSet<ResolvedWinKey>, HashSet<MouseButton>)>,
+    mut release: impl FnMut(
+        &mut HashSet<ResolvedWinKey>,
+        &mut HashSet<MouseButton>,
+    ) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    while let Some((keys, buttons)) = pending.last_mut() {
+        release(keys, buttons)?;
+        pending.pop();
+    }
+    Ok(())
+}
+
+/// 独立应用独占输入代次，旧账本释放失败时不交出新的窗口输入许可。
+fn acquire_window(
+    shared: &RwLock<WindowInputEngine>,
+    release: impl FnOnce(&mut WindowInputEngine) -> Result<(), AppError>,
+) -> Result<RwLockWriteGuard<'_, WindowInputEngine>, AppError> {
+    let mut engine = shared
+        .try_write()
+        .map_err(|_| AppError::PermissionDenied("输入交接尚未完成，请重试".into()))?;
+    if engine.desktop_owners.load(Ordering::Acquire) != 0 {
+        return Err(AppError::PermissionDenied(
+            "桌面持键尚未释放，请重试".into(),
+        ));
+    }
+    release(&mut engine)?;
+    Ok(engine)
+}
+
+/// 桌面输入只共享读锁；存在窗口遗留按键时先独占补释放，再允许任何桌面注入。
+fn acquire_desktop(
+    shared: &RwLock<WindowInputEngine>,
+    release: impl FnOnce(&mut WindowInputEngine) -> Result<(), AppError>,
+) -> Result<RwLockReadGuard<'_, WindowInputEngine>, AppError> {
+    let engine = shared
+        .try_read()
+        .map_err(|_| AppError::PermissionDenied("输入交接尚未完成，请重试".into()))?;
+    let pending = !engine
+        .pending_desktop
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_empty();
+    if engine.keys.is_empty()
+        && engine.buttons.is_empty()
+        && (!pending || engine.desktop_owners.load(Ordering::Acquire) != 0)
+    {
+        return Ok(engine);
+    }
+    drop(engine);
+    Ok(RwLockWriteGuard::downgrade(acquire_window(
+        shared, release,
+    )?))
+}
+
+/// 窗口会话在整个工作期持有写锁，避免旧回调跨入新的输入代次。
+pub fn acquire_window_input() -> Result<RwLockWriteGuard<'static, WindowInputEngine>, AppError> {
+    acquire_window(SHARED_INPUT.get_or_init(RwLock::default), |engine| {
+        engine.recover_desktop_inputs()?;
+        engine.release_all_modifiers()
+    })
+}
+
+/// 仅在实际投递期间持有读锁，不改变多个合法桌面注入器之间的并发。
+pub(super) fn acquire_desktop_input()
+-> Result<RwLockReadGuard<'static, WindowInputEngine>, AppError> {
+    acquire_desktop(SHARED_INPUT.get_or_init(RwLock::default), |engine| {
+        engine.recover_desktop_inputs()?;
+        engine.release_all_modifiers()
+    })
+}
+
+/// 注入器销毁前转移未释放账本，避免失败导致永久占用或遗漏后续重试。
+pub(super) fn retain_desktop_inputs(keys: HashSet<ResolvedWinKey>, buttons: HashSet<MouseButton>) {
+    let shared = SHARED_INPUT.get_or_init(RwLock::default);
+    let engine = shared.read().unwrap_or_else(|error| error.into_inner());
+    engine
+        .pending_desktop
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push((keys, buttons));
+    engine.update_desktop_ownership(true, false);
 }
 
 impl WindowInputEngine {
+    /// 接手前重试销毁注入器留下的账本；失败时保留当前和后续账本。
+    fn recover_desktop_inputs(&mut self) -> Result<(), AppError> {
+        let pending = self
+            .pending_desktop
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        release_pending_desktop(pending, |keys, buttons| {
+            super::win_sendinput::held::release(keys, buttons, |batch| {
+                self.worker.dispatch_inputs(batch)?;
+                UipiTargetProbe::new().check_foreground()
+            })
+        })
+    }
+    /// 桌面账本在读锁保护下改变所有权，确保窗口接手不会抢在旧桌面释放之前。
+    pub(super) fn update_desktop_ownership(&self, had_inputs: bool, has_inputs: bool) {
+        match (had_inputs, has_inputs) {
+            (false, true) => {
+                self.desktop_owners.fetch_add(1, Ordering::AcqRel);
+            }
+            (true, false) => {
+                self.desktop_owners.fetch_sub(1, Ordering::AcqRel);
+            }
+            _ => {}
+        }
+    }
     /// 即使没有后续输入，也必须对拖动和长按进行失焦巡检。
     pub fn held_target(&self) -> Option<(u64, u16, u64)> {
         self.held

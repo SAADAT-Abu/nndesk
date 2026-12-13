@@ -33,9 +33,10 @@ impl Render for StandaloneAppWindowView {
                     .min_h_0()
                     .overflow_hidden()
                     .child(canvas::render(self, theme, cx))
-                    .when(!self.interaction.streaming(), |body| {
-                        body.child(overlays::render(self, theme, cx))
-                    }),
+                    .when(
+                        !self.interaction.streaming() || self.waiting_for_frame(),
+                        |body| body.child(overlays::render(self, theme, cx)),
+                    ),
             )
             .when(self.interaction.menu_open, |root| {
                 root.child(menu::render(self, window, theme, cx))

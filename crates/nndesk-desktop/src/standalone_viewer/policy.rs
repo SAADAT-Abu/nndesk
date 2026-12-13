@@ -14,6 +14,61 @@ pub(crate) fn close_requires_disconnect(write_failed: bool, has_remaining: bool)
     write_failed || !has_remaining
 }
 
+/// 首帧恢复借助焦点操作请求关键帧；暂停状态没有有效流时不能请求旧槽。
+pub(crate) fn focus_needs_keyframe(
+    command: &nndesk_protocol::RemoteAppWindowCommand,
+    slot: Option<u16>,
+) -> bool {
+    slot.is_some() && matches!(command, nndesk_protocol::RemoteAppWindowCommand::Focus)
+}
+
+/// 只将已投递或已附着的应用转为只附着，断线期间新建的壳保留启动资格。
+pub(crate) fn reconnect_reattach(previous: bool, requested: bool, attached: bool) -> bool {
+    previous || requested || attached
+}
+
+/// 返回候选即说明远端已有实例，今后重试只能附着，避免选窗过期时另起进程。
+pub(crate) fn request_mode_after_result(
+    previous: bool,
+    status: nndesk_protocol::AppLaunchStatus,
+) -> bool {
+    previous || matches!(status, nndesk_protocol::AppLaunchStatus::MultipleCandidates)
+}
+
+/// 应用失败属于单窗终态，连接层错误不能把它改成可自动重连的状态。
+pub(crate) fn preserve_launch_failure(status: &nndesk_ui::StandaloneAppWindowStatus) -> bool {
+    matches!(
+        status,
+        nndesk_ui::StandaloneAppWindowStatus::LaunchFailed { .. }
+    )
+}
+
+/// 只接受仍在失败终态且没有在途请求的重试，过滤重复和迟到的界面事件。
+pub(crate) fn may_retry_app(status: &nndesk_ui::StandaloneAppWindowStatus, pending: bool) -> bool {
+    !pending
+        && matches!(
+            status,
+            nndesk_ui::StandaloneAppWindowStatus::LaunchFailed { .. }
+                | nndesk_ui::StandaloneAppWindowStatus::RemoteClosed { .. }
+        )
+}
+
+/// 只有当前请求发出的候选回调才能选窗，避免复用的远端编号跨连接命中。
+pub(crate) fn candidate_request_allowed(current: Option<u64>, callback: Option<u64>) -> bool {
+    current.is_some() && current == callback
+}
+
+/// 只有成功发送提交尺寸或恢复命令后才更新恢复入口，预览尺寸不改变该状态。
+pub(crate) fn restore_bounds_after_command(
+    command: &nndesk_protocol::RemoteAppWindowCommand,
+) -> Option<bool> {
+    match command {
+        nndesk_protocol::RemoteAppWindowCommand::Resize { commit: true, .. } => Some(true),
+        nndesk_protocol::RemoteAppWindowCommand::RestoreOriginalBounds => Some(false),
+        _ => None,
+    }
+}
+
 /// 限制控制消息写入时间，避免拥塞时阻塞窗口关闭和会话回收。
 pub(crate) async fn bounded_control_write<F>(
     write: F,

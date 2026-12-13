@@ -137,6 +137,7 @@ pub(super) fn render(
     }
     frame(
         format!("管理应用 · {}", mode_label(mode)),
+        apps.is_empty(),
         theme,
         window,
         cx,

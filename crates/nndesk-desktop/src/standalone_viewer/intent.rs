@@ -50,7 +50,11 @@ impl Actor {
                         .windows
                         .get(&shell)
                         .is_some_and(|state| state.ticket == Some(ticket))
-                    && send_control(
+                {
+                    let restore = policy::restore_bounds_after_command(&command);
+                    let request_keyframe =
+                        policy::focus_needs_keyframe(&command, ticket.stream_slot);
+                    if send_control(
                         transport,
                         &ControlMessage::AppWindowCommand {
                             window_id: ticket.window_id,
@@ -60,19 +64,39 @@ impl Actor {
                     )
                     .await
                     .is_err()
-                {
-                    return false;
-                }
-            }
-            Intent::Select(shell, target) => {
-                if self
-                    .windows
-                    .get(&shell)
-                    .is_some_and(|state| policy::candidate_allowed(&state.candidates, target))
-                    && self
-                        .request(shell, Some(target), false, transport)
+                    {
+                        return false;
+                    }
+                    if request_keyframe
+                        && send_control(
+                            transport,
+                            &ControlMessage::AppWindowCommand {
+                                window_id: ticket.window_id,
+                                generation: ticket.generation,
+                                command: nndesk_protocol::RemoteAppWindowCommand::RequestIdr,
+                            },
+                        )
                         .await
                         .is_err()
+                    {
+                        return false;
+                    }
+                    if let Some(value) = restore
+                        && let Some(state) = self.windows.get_mut(&shell)
+                    {
+                        state.snapshot.can_restore_original_bounds = value;
+                        self.publish(shell);
+                    }
+                }
+            }
+            Intent::Select(shell, candidate_request, target) => {
+                if self.windows.get(&shell).is_some_and(|state| {
+                    policy::candidate_request_allowed(state.candidate_request, candidate_request)
+                        && policy::candidate_allowed(&state.candidates, target)
+                }) && self
+                    .request(shell, Some(target), false, transport)
+                    .await
+                    .is_err()
                 {
                     return false;
                 }
@@ -80,7 +104,10 @@ impl Actor {
             Intent::Cancel(shell) | Intent::Detach(shell) => {
                 let mut write_failed = false;
                 if let Some(state) = self.windows.remove(&shell) {
-                    if let Some(id) = state.request {
+                    if state.request.is_some() || state.candidate_request.is_some() {
+                        self.close_unattached_siblings(shell);
+                    }
+                    if let Some(id) = state.request.or(state.candidate_request) {
                         self.requests.remove(&id);
                         self.cancelled_requests.insert(id);
                         if let Err(error) = send_control(
@@ -123,7 +150,7 @@ impl Actor {
                             StandaloneCommand::Close { shell_id: shell },
                         )));
                 }
-                if policy::close_requires_disconnect(write_failed, !self.router.is_empty()) {
+                if policy::close_requires_disconnect(write_failed, self.has_active_shells()) {
                     return false;
                 }
             }
@@ -147,10 +174,17 @@ impl Actor {
                 }
             }
             Intent::Relaunch(shell) => {
+                let Some(retry_reattach) = self.prepare_retry(shell) else {
+                    return true;
+                };
                 if let Some(remote_id) = self.router.detach(shell) {
                     video.unbind(remote_id);
                 }
-                if self.request(shell, None, false, transport).await.is_err() {
+                if self
+                    .request(shell, None, retry_reattach, transport)
+                    .await
+                    .is_err()
+                {
                     return false;
                 }
             }
@@ -200,8 +234,9 @@ impl Actor {
             tokio::select! {
                 _ = self.cancel.cancelled() => return false,
                 intent = self.receiver.recv() => match intent {
-                    Some(Intent::Reconnect(shell) | Intent::Relaunch(shell)) if self.windows.contains_key(&shell) => return true,
-                    Some(Intent::Launch(app)) => { self.add(app); return true; },
+                    Some(Intent::Reconnect(shell)) if self.windows.contains_key(&shell) && self.has_active_shells() => return true,
+                    Some(Intent::Relaunch(shell)) => if self.prepare_retry(shell).is_some() { return true; },
+                    Some(Intent::Launch(app)) => { self.add(app); if self.has_active_shells() { return true; } },
                     Some(Intent::Detach(shell) | Intent::Cancel(shell)) => {
                         self.router.remove(shell);
                         self.windows.remove(&shell);

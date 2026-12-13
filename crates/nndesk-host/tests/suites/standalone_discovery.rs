@@ -18,3 +18,186 @@ fn reconnect_tree_excludes_ancestors_and_siblings() {
     );
     assert!(selected_descendants(&HashSet::new(), &edges).is_empty());
 }
+
+/// 系统入口和微软包族须同时成立，快捷方式、自定义路径与伪造包族均不扩权。
+#[test]
+fn packaged_notepad_requires_system_entry_and_package_identity() {
+    let system = r"c:\windows\system32\notepad.exe";
+    assert!(is_system_notepad_entry(
+        &stable_app_id(system),
+        system,
+        system
+    ));
+    assert!(!is_system_notepad_entry(
+        &stable_app_id(r"c:\users\user\note.lnk"),
+        system,
+        system
+    ));
+    assert!(!is_system_notepad_entry(
+        &stable_app_id(system),
+        r"c:\custom\notepad.exe",
+        system
+    ));
+    assert!(!is_system_notepad_entry(
+        &stable_app_id(system),
+        r"c:\windows\system32\..\system32\notepad.exe",
+        system
+    ));
+    let family = "Microsoft.WindowsNotepad_8wekyb3d8bbwe";
+    assert!(is_system_notepad_candidate(true, Some(family)));
+    assert!(!is_system_notepad_candidate(false, Some(family)));
+    assert!(!is_system_notepad_candidate(
+        true,
+        Some("Other.Notepad_8wekyb3d8bbwe")
+    ));
+    assert!(!is_system_notepad_candidate(true, None));
+}
+
+/// PID 重用不得继承已核验进程的窗口授权。
+#[test]
+fn process_identity_requires_matching_creation_time() {
+    assert!(identity_matches(Some(&123), 123));
+    assert!(!identity_matches(Some(&123), 124));
+    assert!(!identity_matches(Some(&0), 0));
+    assert!(!identity_matches(None, 123));
+}
+
+/// 同一镜像的不同入口不得抢占既有应用的窗口目录。
+#[test]
+fn duplicate_image_rejects_other_app_only() {
+    let apps = BTreeMap::from([("one".to_owned(), "image".to_owned())]);
+    assert!(!duplicate_image(&apps, "one", "image"));
+    assert!(duplicate_image(&apps, "two", "image"));
+    assert!(!duplicate_image(&apps, "two", "other"));
+}
+
+/// 系统入口和包内入口即使尚无进程，也不能同时取得启动许可。
+#[test]
+fn notepad_system_and_package_entries_conflict_before_launch() {
+    let system = r"c:\windows\system32\notepad.exe";
+    let packaged = r"c:\program files\windowsapps\microsoft.windowsnotepad_11.2412.21.0_x64__8wekyb3d8bbwe\notepad\notepad.exe";
+    let system_apps = BTreeMap::from([("system".to_owned(), system.to_owned())]);
+    let package_apps = BTreeMap::from([("package".to_owned(), packaged.to_owned())]);
+    assert!(duplicate_image_with_system(
+        &system_apps,
+        "package",
+        packaged,
+        Some(system)
+    ));
+    assert!(duplicate_image_with_system(
+        &package_apps,
+        "system",
+        system,
+        Some(system)
+    ));
+    assert!(!duplicate_image_with_system(
+        &system_apps,
+        "system",
+        packaged,
+        Some(system)
+    ));
+    assert!(!duplicate_image_with_system(
+        &system_apps,
+        "other",
+        r"c:\custom\notepad.exe",
+        Some(system)
+    ));
+    assert!(duplicate_image_with_system(
+        &system_apps,
+        "package",
+        packaged,
+        None
+    ));
+}
+
+/// 同一进程实例只能属于已有入口，PID 复用后的新实例不继承旧归属。
+#[test]
+fn process_owner_preserves_existing_entry_and_rejects_alias() {
+    let mut owners = BTreeMap::from([((42, 100), "system-notepad".to_owned())]);
+    assert!(!claim_process_owner(
+        &mut owners,
+        42,
+        100,
+        "package-shortcut"
+    ));
+    assert!(claim_process_owner(&mut owners, 42, 100, "system-notepad"));
+    assert_eq!(
+        owners.get(&(42, 100)).map(String::as_str),
+        Some("system-notepad")
+    );
+    assert!(claim_process_owner(
+        &mut owners,
+        42,
+        101,
+        "package-shortcut"
+    ));
+    assert_eq!(
+        launch_discovery_decision(false, true, false),
+        LaunchDiscoveryDecision::Reject
+    );
+}
+
+/// 重连允许选择子窗和模态框，但拒绝瞬态弹层及无尺寸窗口。
+#[test]
+fn reconnect_accepts_secondary_and_modal_windows() {
+    use nndesk_application::{DiscoveredWindowRect, NativeWindowHandle, WindowInstanceToken};
+    let rect = DiscoveredWindowRect {
+        width: 100,
+        height: 100,
+        ..Default::default()
+    };
+    let mut window = Window {
+        window_id: 1,
+        parent_window_id: None,
+        token: WindowInstanceToken {
+            handle: NativeWindowHandle(1),
+            pid: 1,
+            process_create_time_100ns: 1,
+            class_name: "class".into(),
+        },
+        app_id: "app".into(),
+        title: String::new(),
+        kind: Kind::Secondary,
+        rect,
+        client_rect: rect,
+        dpi_scale_percent: 100,
+        minimized: false,
+        maximized: false,
+        focused: false,
+        z_order: 0,
+    };
+    assert!(!eligible_window(&window, "app", false));
+    assert!(eligible_window(&window, "app", true));
+    window.kind = Kind::ModalDialog;
+    assert!(eligible_window(&window, "app", true));
+    window.kind = Kind::TransientPopup;
+    assert!(!eligible_window(&window, "app", true));
+    window.kind = Kind::Main;
+    window.rect.width = 0;
+    assert!(!eligible_window(&window, "app", true));
+}
+
+/// 后台进程不阻止一次启动；发现异常和重连均不得触发启动。
+#[test]
+fn launch_requires_successful_discovery_and_a_missing_main_window() {
+    assert_eq!(
+        launch_discovery_decision(false, false, false),
+        LaunchDiscoveryDecision::Start
+    );
+    assert_eq!(
+        launch_discovery_decision(true, false, false),
+        LaunchDiscoveryDecision::Attach
+    );
+    assert_eq!(
+        launch_discovery_decision(false, true, false),
+        LaunchDiscoveryDecision::Reject
+    );
+    assert_eq!(
+        launch_discovery_decision(false, false, true),
+        LaunchDiscoveryDecision::Reject
+    );
+    assert_eq!(
+        launch_discovery_decision(true, false, true),
+        LaunchDiscoveryDecision::Attach
+    );
+}

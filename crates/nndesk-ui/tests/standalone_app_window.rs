@@ -6,6 +6,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+use nndesk_application::{KeyState, MouseButton, NormalizedCoord};
 use nndesk_ui::{
     AppWindowInputEvent as Input, AppWindowPauseReason as Pause, AppWindowQualityPreset, ScaleMode,
     StandaloneAppWindowBridge, StandaloneAppWindowSnapshot as Snapshot,
@@ -16,6 +17,7 @@ use nndesk_ui::{
 #[derive(Default)]
 struct Recorder {
     inputs: Mutex<Vec<Input>>,
+    candidates: Mutex<Vec<u64>>,
     closes: AtomicUsize,
 }
 
@@ -64,8 +66,8 @@ impl StandaloneAppWindowBridge for Recorder {
         panic!("自动重启");
     }
     /// 多窗口场景不得替用户选择。
-    fn select_candidate(&self, _: u64) {
-        panic!("自动选择窗口");
+    fn select_candidate(&self, window_id: u64) {
+        self.candidates.lock().unwrap().push(window_id);
     }
     /// 关闭窗口不等于取消启动。
     fn cancel_launch(&self) {
@@ -75,6 +77,30 @@ impl StandaloneAppWindowBridge for Recorder {
     fn detach_and_close(&self) {
         self.closes.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// 旧候选回调即使编号相同也不得落到新的启动请求。
+#[test]
+fn stale_candidate_callback_cannot_select_new_bridge() {
+    let (mut view, old) = setup();
+    let status = Status::SelectCandidate {
+        app_name: "应用".into(),
+        candidates: vec![nndesk_ui::app_window::AppWindowCandidate {
+            window_id: 7,
+            title: "窗口".into(),
+        }],
+    };
+    view.apply_snapshot(snapshot(status.clone()));
+    let old_bridge: Arc<dyn StandaloneAppWindowBridge> = old.clone();
+    let next = Arc::new(Recorder::default());
+    let next_bridge: Arc<dyn StandaloneAppWindowBridge> = next.clone();
+    assert!(view.replace_bridge(next_bridge.clone()));
+    view.apply_snapshot(snapshot(status));
+    assert!(!view.select_candidate_from(&old_bridge, 7));
+    assert!(old.candidates.lock().unwrap().is_empty());
+    assert!(next.candidates.lock().unwrap().is_empty());
+    assert!(view.select_candidate_from(&next_bridge, 7));
+    assert_eq!(*next.candidates.lock().unwrap(), [7]);
 }
 
 /// 使用真实的非空窗口绑定，便于独立变更代次模拟槽位复用。
@@ -181,6 +207,9 @@ fn blocked_states_require_a_fresh_presentation() {
             Status::Failed {
                 message: "连接中断".into(),
             },
+            Status::LaunchFailed {
+                message: "打开失败".into(),
+            },
             Status::Launching {
                 app_name: "微信".into(),
                 can_cancel: true,
@@ -201,6 +230,37 @@ fn blocked_states_require_a_fresh_presentation() {
         assert_eq!(recorder.take(), [Input::ReleaseAllModifiers]);
     }
     assert_eq!(recorder.closes.load(Ordering::SeqCst), 0);
+}
+
+/// 常规点击不得请求焦点换代，按下和释放必须落在同一绑定。
+#[test]
+fn ordinary_click_preserves_binding_without_focus_request() {
+    let (mut view, recorder) = setup();
+    view.apply_snapshot(snapshot(Status::Streaming));
+    let pos = NormalizedCoord::from_unit_f32(0.5, 0.5);
+    assert!(!view.press_button(pos, MouseButton::Left));
+    view.presentation().unwrap().mark_painted();
+    assert!(view.press_button(pos, MouseButton::Left));
+    view.send_input(Input::Button {
+        pos,
+        button: MouseButton::Left,
+        state: KeyState::Released,
+    });
+    assert_eq!(
+        recorder.take(),
+        [
+            Input::Button {
+                pos,
+                button: MouseButton::Left,
+                state: KeyState::Pressed
+            },
+            Input::Button {
+                pos,
+                button: MouseButton::Left,
+                state: KeyState::Released
+            },
+        ]
+    );
 }
 
 /// 失焦与菜单覆盖必须释放按键；本地关闭不得重复解绑或重启远端应用。

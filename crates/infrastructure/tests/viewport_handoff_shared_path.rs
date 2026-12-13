@@ -22,6 +22,86 @@ use nndesk_infrastructure::{
 
 type TestResult = Result<(), Box<dyn Error>>;
 
+/// 持锁期间撤销的新会话不得迟到接管、改窗或移除恢复记录。
+#[test]
+fn app_viewport_rechecks_authorization_after_waiting_for_ledger() -> TestResult {
+    use nndesk_application::{NativeWindowHandle, WindowInstanceToken};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    let directory = tempfile::tempdir()?;
+    let backend = FakeWindowBackend::single(7, WindowRect::new(10, 20, 1200, 800));
+    let controller = Arc::new(HostViewportFitController::with_backend_and_path(
+        backend.clone(),
+        directory.path().join("ledger.json"),
+    ));
+    let owner = ("peer:session".to_owned(), 1);
+    let token = WindowInstanceToken {
+        handle: NativeWindowHandle(7),
+        pid: 9001,
+        process_create_time_100ns: 1,
+        class_name: "test".into(),
+    };
+    controller.open_app_windows(owner.clone())?;
+    controller.resize_app_window(&owner, &token, 800, 600)?;
+    let placed = backend.rect(7);
+
+    for operation in 0..3 {
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holding_controller = Arc::clone(&controller);
+        let holding_owner = owner.clone();
+        let holder = std::thread::spawn(move || {
+            holding_controller
+                .open_app_windows_if(holding_owner, || {
+                    locked_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    false
+                })
+                .unwrap()
+        });
+        locked_rx.recv()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_controller = Arc::clone(&controller);
+        let worker_owner = owner.clone();
+        let worker_token = token.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            match operation {
+                0 => !worker_controller
+                    .open_app_windows_if(("other".into(), 1), || {
+                        !worker_cancelled.load(Ordering::Acquire)
+                    })
+                    .unwrap(),
+                1 => worker_controller
+                    .resize_app_window_if(&worker_owner, &worker_token, 400, 300, || {
+                        !worker_cancelled.load(Ordering::Acquire)
+                    })
+                    .unwrap()
+                    .is_none(),
+                _ => worker_controller
+                    .restore_app_window_if(&worker_owner, &worker_token, || {
+                        !worker_cancelled.load(Ordering::Acquire)
+                    })
+                    .unwrap()
+                    .is_none(),
+            }
+        });
+        ready_rx.recv()?;
+        cancelled.store(true, Ordering::Release);
+        release_tx.send(())?;
+        assert!(!holder.join().unwrap());
+        assert!(worker.join().unwrap());
+        assert_eq!(backend.rect(7), placed);
+        assert_eq!(controller.active_record_count(), 1);
+    }
+    Ok(())
+}
+
 struct FakeWindowBackend {
     windows: Mutex<BTreeMap<u64, WindowState>>,
 }

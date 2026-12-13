@@ -54,18 +54,20 @@ impl MainConsoleView {
         .detach();
     }
 
-    /// 点击时复核实际在线状态，独立模式绝不降级为桌面启动。
+    /// 独立窗口自行反馈进度；重复点击只聚焦，不提示用户已经再次启动程序。
     fn launch_app(&mut self, id: DeviceId, app: QuickLaunchApp, cx: &mut Context<Self>) {
         if !self.apps_online(id) {
             self.show_notice(NoticeKind::Info, "设备离线，无法启动远端应用", cx);
             return;
         }
+        if app.launch_mode == QuickAppLaunchMode::StandaloneApp {
+            if let Err(error) = self.bridge.launch_standalone_app(id, app) {
+                self.show_notice(NoticeKind::Error, error, cx);
+            }
+            return;
+        }
         let name = app.name.clone();
-        let result = match app.launch_mode {
-            QuickAppLaunchMode::DesktopQuick => self.bridge.launch_quick_app(id, app),
-            QuickAppLaunchMode::StandaloneApp => self.bridge.launch_standalone_app(id, app),
-        };
-        match result {
+        match self.bridge.launch_quick_app(id, app) {
             Ok(()) => {
                 self.refresh_snapshots(cx);
                 self.show_notice(NoticeKind::Info, format!("正在远端启动「{name}」"), cx);

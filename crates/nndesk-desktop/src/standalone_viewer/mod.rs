@@ -10,6 +10,10 @@ mod policy;
 mod routing;
 mod video;
 
+#[cfg(test)]
+#[path = "../../tests/suites/standalone_viewer_candidate_epoch.rs"]
+mod candidate_tests;
+
 use self::{
     bridge::{Bridge, Intent, Ticket, wire_input},
     routing::{Binding, Router},
@@ -30,7 +34,10 @@ use nndesk_ui::{
 };
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
@@ -51,6 +58,7 @@ async fn send_control(
 
 pub(crate) struct Session {
     sender: UnboundedSender<Intent>,
+    accepting: Arc<AtomicBool>,
     cancel: CancellationToken,
     done: tokio::sync::watch::Receiver<bool>,
 }
@@ -62,8 +70,82 @@ struct WindowState {
     ticket: Option<Ticket>,
     paused_slot: Option<u16>,
     request: Option<u64>,
+    request_reattach: bool,
+    candidate_request: Option<u64>,
     candidates: Vec<u64>,
     bridge: Arc<Bridge>,
+}
+
+impl WindowState {
+    /// 进入候选阶段后只允许用户选择远端已有窗口，不允许再次隐式启动。
+    fn set_candidates(&mut self, request_id: u64, list: Vec<RemoteAppWindowDescriptor>) {
+        self.candidate_request = Some(request_id);
+        self.candidates = list.iter().map(|item| item.window_id).collect();
+        self.snapshot.status = Status::SelectCandidate {
+            app_name: self.app.name.clone(),
+            candidates: list
+                .into_iter()
+                .map(|item| AppWindowCandidate {
+                    window_id: item.window_id,
+                    title: item.title,
+                })
+                .collect(),
+        };
+    }
+
+    /// 候选属于旧连接，撤销后保留失败入口供用户决定是否重试。
+    fn expire_candidates(&mut self) -> bool {
+        let expired = self.candidate_request.take().is_some();
+        if expired {
+            self.candidates.clear();
+            self.snapshot.status = Status::LaunchFailed {
+                message: "选窗已过期，请重试".into(),
+            };
+        }
+        expired
+    }
+
+    /// 占用单窗重试资格，避免连接中重复事件再次发送请求。
+    fn prepare_retry(&mut self) -> Option<bool> {
+        if !policy::may_retry_app(&self.snapshot.status, self.request.is_some()) {
+            return None;
+        }
+        if matches!(self.snapshot.status, Status::RemoteClosed { .. }) {
+            self.request_reattach = false;
+        }
+        let reattach = self.request_reattach;
+        self.snapshot.status = Status::Connecting {
+            stage: "正在连接设备".into(),
+        };
+        Some(reattach)
+    }
+}
+
+/// 同应用旧副壳无法安全对应候选实例，进入候选时一并回收。
+fn take_unattached_siblings(
+    router: &mut Router,
+    windows: &mut BTreeMap<SessionId, WindowState>,
+    root: SessionId,
+) -> Vec<SessionId> {
+    let siblings = router.unattached_siblings(root);
+    for shell in &siblings {
+        router.remove(*shell);
+        windows.remove(shell);
+    }
+    siblings
+}
+
+/// 每个活跃应用最多发送一个请求，失败壳只能由用户显式重试。
+fn request_roots(windows: &BTreeMap<SessionId, WindowState>) -> Vec<(SessionId, bool)> {
+    let mut selected = std::collections::HashSet::new();
+    windows
+        .iter()
+        .filter_map(|(id, state)| {
+            (!policy::preserve_launch_failure(&state.snapshot.status)
+                && selected.insert(state.app.app_id.clone()))
+            .then_some((*id, state.request_reattach))
+        })
+        .collect()
 }
 
 struct Actor {
@@ -72,6 +154,7 @@ struct Actor {
     logical_id: SessionId,
     generation: u64,
     sender: UnboundedSender<Intent>,
+    accepting: Arc<AtomicBool>,
     receiver: UnboundedReceiver<Intent>,
     router: Router,
     windows: BTreeMap<SessionId, WindowState>,
@@ -95,9 +178,11 @@ impl Session {
     ) -> Arc<Self> {
         let (sender, receiver) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
+        let accepting = Arc::new(AtomicBool::new(true));
         let (done, done_rx) = tokio::sync::watch::channel(false);
         let session = Arc::new(Self {
             sender: sender.clone(),
+            accepting: accepting.clone(),
             cancel: cancel.clone(),
             done: done_rx,
         });
@@ -112,6 +197,7 @@ impl Session {
             logical_id: SessionId::new(),
             generation: 0,
             sender,
+            accepting,
             receiver,
             router: Router::default(),
             windows: BTreeMap::new(),
@@ -143,8 +229,11 @@ impl Session {
             let _ = tokio::time::timeout_at(deadline.into(), done.changed()).await;
         }
     }
-    /// 只向当前连接投递启动意图；应用相同则由运行时聚焦既有壳。
+    /// 调用方持有设备会话注册表锁，和关闭入口串行决定请求归属。
     pub(crate) fn launch(&self, app: QuickLaunchApp) -> Result<(), String> {
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err("应用会话正在关闭，请稍后从设备列表重新打开".into());
+        }
         self.sender
             .send(Intent::Launch(app))
             .map_err(|_| "应用会话已关闭，请重试".into())
@@ -152,6 +241,95 @@ impl Session {
 }
 
 impl Actor {
+    /// 先在注册表锁下停止接收，再处理此前已确认入队的启动，确保关闭竞态可见。
+    fn stop_accepting(&mut self) {
+        {
+            let _sessions = self
+                .runtime
+                .standalone_sessions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.accepting.store(false, Ordering::Release);
+        }
+        while let Ok(intent) = self.receiver.try_recv() {
+            match intent {
+                Intent::Launch(app) => {
+                    let shell = self.add(app);
+                    if let Some(state) = self.windows.get_mut(&shell) {
+                        state.snapshot.status = Status::SessionEnded {
+                            message: "应用会话正在关闭，请从设备列表重新打开".into(),
+                        };
+                    }
+                    self.publish(shell);
+                }
+                Intent::Cancel(shell) | Intent::Detach(shell) => {
+                    self.router.remove(shell);
+                    self.windows.remove(&shell);
+                    let _ = self
+                        .runtime
+                        .window_command_sender()
+                        .send(WindowCommand::Standalone(Box::new(
+                            StandaloneCommand::Close { shell_id: shell },
+                        )));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 撤权后的旧壳只显示终态，新的授权只能由设备列表发起新逻辑会话。
+    fn end_revoked(&mut self, message: String) {
+        self.stop_accepting();
+        self.revoke_bindings();
+        for state in self.windows.values_mut() {
+            state.snapshot.status = Status::SessionEnded {
+                message: format!("{message}。如需重新连接，请从设备列表重新打开应用"),
+            };
+        }
+        for shell in self.windows.keys().copied().collect::<Vec<_>>() {
+            self.publish(shell);
+        }
+    }
+
+    /// 根请求终止后回收同应用尚未选定的旧壳，避免它们永久占用连接。
+    fn close_unattached_siblings(&mut self, root: SessionId) {
+        for shell in take_unattached_siblings(&mut self.router, &mut self.windows, root) {
+            let _ = self
+                .runtime
+                .window_command_sender()
+                .send(WindowCommand::Standalone(Box::new(
+                    StandaloneCommand::Close { shell_id: shell },
+                )));
+        }
+    }
+
+    /// 失败壳仅供用户重试或关闭，不应独占连接和剪贴板资源。
+    fn has_active_shells(&self) -> bool {
+        self.windows
+            .values()
+            .any(|state| !policy::preserve_launch_failure(&state.snapshot.status))
+    }
+
+    /// 连接错误只覆盖连接相关状态，单应用失败保持原来的重试语义。
+    fn publish_connection_status(&mut self, status: Status) {
+        for state in self.windows.values_mut() {
+            if !policy::preserve_launch_failure(&state.snapshot.status) {
+                state.snapshot.status = status.clone();
+            }
+        }
+        for shell in self.windows.keys().copied().collect::<Vec<_>>() {
+            self.publish(shell);
+        }
+    }
+
+    /// 先原子占用失败壳的重试资格，避免等待连接期间重复点击产生多次请求。
+    fn prepare_retry(&mut self, shell: SessionId) -> Option<bool> {
+        let state = self.windows.get_mut(&shell)?;
+        let reattach = state.prepare_retry()?;
+        self.publish(shell);
+        Some(reattach)
+    }
+
     /// 每个显式启动入口分配稳定壳，多个远端窗口仍共用设备连接。
     fn add(&mut self, app: QuickLaunchApp) -> SessionId {
         let app_id = app.app_id.clone().unwrap_or_default();
@@ -165,6 +343,13 @@ impl Actor {
             return shell;
         }
         let shell = self.router.create_shell(app_id);
+        let quality_preset = self
+            .windows
+            .values()
+            .next()
+            .map_or_else(nndesk_ui::AppWindowQualityPreset::default, |state| {
+                state.snapshot.quality_preset
+            });
         let snapshot = Snapshot {
             app_name: app.name.clone(),
             device_name: self.runtime.resolve_device_display_name(self.device),
@@ -172,6 +357,7 @@ impl Actor {
                 stage: "正在连接设备".into(),
             },
             clipboard_enabled: self.profile.clipboard_sync,
+            quality_preset,
             ..Default::default()
         };
         self.windows.insert(
@@ -183,8 +369,10 @@ impl Actor {
                 ticket: None,
                 paused_slot: None,
                 request: None,
+                request_reattach: false,
+                candidate_request: None,
                 candidates: Vec::new(),
-                bridge: Bridge::new(shell, None, self.sender.clone()),
+                bridge: Bridge::new(shell, None, None, self.sender.clone()),
             },
         );
         self.publish(shell);
@@ -196,8 +384,15 @@ impl Actor {
         let Some(state) = self.windows.get_mut(&shell) else {
             return;
         };
-        if state.bridge.ticket != state.ticket {
-            state.bridge = Bridge::new(shell, state.ticket, self.sender.clone());
+        if state.bridge.ticket != state.ticket
+            || state.bridge.candidate_request != state.candidate_request
+        {
+            state.bridge = Bridge::new(
+                shell,
+                state.ticket,
+                state.candidate_request,
+                self.sender.clone(),
+            );
         }
         let bridge = state.bridge.clone();
         let _ = self
@@ -215,25 +410,15 @@ impl Actor {
 
     /// 重连期间撤销全部输入与帧槽，不清理用户仍可看到的窗口。
     fn disconnected(&mut self, attempt: u32) {
+        self.revoke_bindings();
         for state in self.windows.values_mut() {
-            state.ticket = None;
-            state.frames = None;
-            state.paused_slot = None;
-            state.request = None;
-            state.candidates.clear();
-            state.snapshot.window_id = 0;
-            state.snapshot.stream_slot = None;
-            state.snapshot.generation = 0;
-            state.snapshot.status = Status::Reconnecting {
-                attempt,
-                max_attempts: 3,
-            };
+            if !matches!(state.snapshot.status, Status::LaunchFailed { .. }) {
+                state.snapshot.status = Status::Reconnecting {
+                    attempt,
+                    max_attempts: 3,
+                };
+            }
         }
-        self.requests.clear();
-        self.cancelled_requests.clear();
-        self.detached_windows.clear();
-        self.requested_icons.clear();
-        self.supports_icons = false;
         for shell in self.windows.keys().copied().collect::<Vec<_>>() {
             self.publish(shell);
         }
@@ -242,10 +427,27 @@ impl Actor {
     /// 关闭连接前立即撤销帧与输入票据，避免异步清理期间继续操作旧窗口。
     fn revoke_bindings(&mut self) {
         for state in self.windows.values_mut() {
+            state.request_reattach = policy::reconnect_reattach(
+                state.request_reattach,
+                state.request.is_some(),
+                state.snapshot.window_id != 0,
+            );
+            state.expire_candidates();
+            state.candidates.clear();
+            state.request = None;
             state.ticket = None;
             state.frames = None;
+            state.paused_slot = None;
+            state.snapshot.window_id = 0;
             state.snapshot.stream_slot = None;
+            state.snapshot.generation = 0;
+            state.snapshot.can_restore_original_bounds = false;
         }
+        self.requests.clear();
+        self.cancelled_requests.clear();
+        self.detached_windows.clear();
+        self.requested_icons.clear();
+        self.supports_icons = false;
         for shell in self.windows.keys().copied().collect::<Vec<_>>() {
             self.publish(shell);
         }
@@ -265,6 +467,10 @@ impl Actor {
         self.next_request = self.next_request.saturating_add(1);
         let id = self.next_request;
         state.request = Some(id);
+        if target.is_none() {
+            state.request_reattach = reattach;
+        }
+        state.candidate_request = None;
         state.candidates.clear();
         state.snapshot.status = Status::Launching {
             app_name: state.app.name.clone(),
@@ -294,6 +500,7 @@ impl Actor {
             return;
         }
         state.request = None;
+        state.request_reattach = policy::request_mode_after_result(state.request_reattach, status);
         match status {
             AppLaunchStatus::Attached | AppLaunchStatus::StartedAndAttached if list.len() == 1 => {
                 if self.router.attach(shell, list[0].window_id) {
@@ -304,29 +511,25 @@ impl Actor {
                         can_cancel: false,
                     };
                 } else {
-                    state.snapshot.status = Status::Failed {
+                    state.snapshot.status = Status::LaunchFailed {
                         message: "远端窗口绑定冲突".into(),
                     };
                 }
             }
             AppLaunchStatus::MultipleCandidates if !list.is_empty() => {
-                state.candidates = list.iter().map(|item| item.window_id).collect();
-                state.snapshot.status = Status::SelectCandidate {
-                    app_name: state.app.name.clone(),
-                    candidates: list
-                        .into_iter()
-                        .map(|item| AppWindowCandidate {
-                            window_id: item.window_id,
-                            title: item.title,
-                        })
-                        .collect(),
-                };
+                state.set_candidates(request_id, list);
             }
             _ => {
-                state.snapshot.status = Status::Failed {
+                state.snapshot.status = Status::LaunchFailed {
                     message: message.unwrap_or_else(|| "远端应用无法打开或已取消".into()),
                 }
             }
+        }
+        if matches!(
+            state.snapshot.status,
+            Status::LaunchFailed { .. } | Status::SelectCandidate { .. }
+        ) {
+            self.close_unattached_siblings(shell);
         }
         self.publish(shell);
     }
@@ -390,6 +593,13 @@ impl Actor {
                 app_name: template.name.clone(),
                 device_name: self.runtime.resolve_device_display_name(self.device),
                 clipboard_enabled: self.profile.clipboard_sync,
+                quality_preset: self
+                    .windows
+                    .values()
+                    .next()
+                    .map_or_else(nndesk_ui::AppWindowQualityPreset::default, |state| {
+                        state.snapshot.quality_preset
+                    }),
                 icon_png,
                 ..Default::default()
             };
@@ -402,8 +612,10 @@ impl Actor {
                     ticket: None,
                     paused_slot: None,
                     request: None,
+                    request_reattach: false,
+                    candidate_request: None,
                     candidates: Vec::new(),
-                    bridge: Bridge::new(shell, None, self.sender.clone()),
+                    bridge: Bridge::new(shell, None, None, self.sender.clone()),
                 },
             );
         }

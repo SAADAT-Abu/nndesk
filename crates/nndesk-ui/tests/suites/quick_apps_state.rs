@@ -47,6 +47,7 @@ fn multilingual_filter_and_selection_survive_search_refresh_and_failed_save() {
     picker.filter("没有匹配");
     assert!(picker.visible.is_empty());
     assert_eq!(picker.batch().len(), 2);
+    assert_eq!(picker.remaining(), MAX_QUICK_LAUNCH_APPS - 2);
     picker.loaded(Err("连接失败".into()), "");
     assert_eq!(picker.selected.len(), 2);
     picker.loaded(Ok(vec![entry("音乐"), chat]), "");
@@ -88,6 +89,9 @@ fn current_mode_only_excludes_existing_paths_and_enforces_quota() {
     last.toggle(0);
     last.toggle(1);
     assert_eq!(last.selected.len(), 1);
+    assert_eq!(last.remaining(), 0);
+    last.toggle(0);
+    assert_eq!(last.remaining(), 1);
     device.last_app_tab = QuickAppLaunchMode::StandaloneApp;
     let mut other = Picker::new(&device);
     other.loaded(Ok(catalog), "");

@@ -6,10 +6,22 @@ use super::*;
 use nndesk_application::WindowInstanceToken;
 
 impl HostViewportFitController {
-    /// 仅在同设备同逻辑会话的递增代次下继承；其他连接先归还旧窗口。
+    /// 兼容既有调用方；无需取消检查时沿用原有同步接管行为。
     pub fn open_app_windows(&self, owner: (String, u64)) -> Result<(), InfraError> {
-        let now = current_unix_ms();
+        self.open_app_windows_if(owner, || true).map(|_| ())
+    }
+
+    /// 等到账本锁后复核授权，防止已撤销的会话迟到接管或还原窗口。
+    pub fn open_app_windows_if(
+        &self,
+        owner: (String, u64),
+        allowed: impl FnOnce() -> bool,
+    ) -> Result<bool, InfraError> {
         let mut guard = self.lock_ledger("open_app_windows")?;
+        if !allowed() {
+            return Ok(false);
+        }
+        let now = current_unix_ms();
         self.ensure_started_locked(&mut guard, now)?;
         let ledger = guard.as_mut().expect("账本已启动");
         if !ledger.app_owner.as_ref().is_some_and(|old| {
@@ -24,10 +36,10 @@ impl HostViewportFitController {
         ledger.app_owner = Some(owner);
         ledger.pending_switch.clear();
         ledger.on_reconnect();
-        Ok(())
+        Ok(true)
     }
 
-    /// 提交时从系统重读原点，宽高由窗口自身最小尺寸约束裁决并回读。
+    /// 兼容既有调用方；无需取消检查时仍同步回读实际落位。
     pub fn resize_app_window(
         &self,
         owner: &(String, u64),
@@ -35,12 +47,28 @@ impl HostViewportFitController {
         width: u32,
         height: u32,
     ) -> Result<FitOutcome, InfraError> {
+        self.resize_app_window_if(owner, token, width, height, || true)
+            .map(|outcome| outcome.expect("无条件授权必须返回改窗结果"))
+    }
+
+    /// 等到账本锁后再验证会话及窗口，避免排队期间撤权导致迟到改窗。
+    pub fn resize_app_window_if(
+        &self,
+        owner: &(String, u64),
+        token: &WindowInstanceToken,
+        width: u32,
+        height: u32,
+        allowed: impl FnOnce() -> bool,
+    ) -> Result<Option<FitOutcome>, InfraError> {
         let mut guard = self.lock_ledger("resize_app_window")?;
+        if !allowed() {
+            return Ok(None);
+        }
         let Some(ledger) = guard
             .as_mut()
             .filter(|ledger| ledger.app_owner.as_ref() == Some(owner))
         else {
-            return Ok(FitOutcome::WindowGone);
+            return Ok(Some(FitOutcome::WindowGone));
         };
         let window_id = token.handle.0;
         let backend = self.shared.backend.as_ref();
@@ -48,13 +76,13 @@ impl HostViewportFitController {
             .window_state(window_id)?
             .filter(|state| state.pid == token.pid && !state.minimized)
         else {
-            return Ok(FitOutcome::WindowGone);
+            return Ok(Some(FitOutcome::WindowGone));
         };
         let identity = (token.process_create_time_100ns, token.class_name.clone());
         if ledger.record(window_id).is_some_and(|record| {
             record.pid != token.pid || record.app_identity.as_ref() != Some(&identity)
         }) {
-            return Ok(FitOutcome::WindowGone);
+            return Ok(Some(FitOutcome::WindowGone));
         }
         let target = visible_rect(WindowRect::new(
             state.rect.x,
@@ -73,27 +101,43 @@ impl HostViewportFitController {
             current_unix_ms(),
         );
         ledger.pending_identity = None;
-        result
+        result.map(Some)
     }
 
-    /// 单窗摘除不触发其他窗口的切换计时器。
+    /// 兼容既有调用方；单窗摘除不触发其他窗口的切换计时器。
     pub fn restore_app_window(
         &self,
         owner: &(String, u64),
         token: &WindowInstanceToken,
     ) -> Result<Option<RestoreOutcome>, InfraError> {
+        self.restore_app_window_if(owner, token, || true)
+            .map(|outcome| outcome.expect("无条件授权必须返回还原结果"))
+    }
+
+    /// 等到账本锁后复核会话和实例，避免取消后还原不再授权的窗口。
+    pub fn restore_app_window_if(
+        &self,
+        owner: &(String, u64),
+        token: &WindowInstanceToken,
+        allowed: impl FnOnce() -> bool,
+    ) -> Result<Option<Option<RestoreOutcome>>, InfraError> {
         let mut guard = self.lock_ledger("restore_app_window")?;
+        if !allowed() {
+            return Ok(None);
+        }
         let Some(ledger) = guard
             .as_mut()
             .filter(|ledger| ledger.app_owner.as_ref() == Some(owner))
         else {
-            return Ok(None);
+            return Ok(Some(None));
         };
-        ledger.restore_window(
-            self.shared.backend.as_ref(),
-            token.handle.0,
-            current_unix_ms(),
-        )
+        ledger
+            .restore_window(
+                self.shared.backend.as_ref(),
+                token.handle.0,
+                current_unix_ms(),
+            )
+            .map(Some)
     }
 
     /// 旧泵的延迟关闭不得撤销已被重连继承的账本。

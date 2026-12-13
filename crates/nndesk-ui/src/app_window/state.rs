@@ -62,6 +62,12 @@ pub enum StandaloneAppWindowStatus {
     UpgradeRequired {
         message: String,
     },
+    SessionEnded {
+        message: String,
+    },
+    LaunchFailed {
+        message: String,
+    },
     Failed {
         message: String,
     },
@@ -112,6 +118,16 @@ impl Presentation {
     pub fn mark_painted(&self) {
         self.0.set(true);
     }
+
+    /// 首帧状态独立于本地焦点，避免未激活窗口一直显示等待遮罩。
+    pub fn is_painted(&self) -> bool {
+        self.0.get()
+    }
+
+    /// 延迟绘制回调只允许影响它所属的代次。
+    pub fn same_generation(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 pub struct WindowInteraction {
@@ -124,6 +140,26 @@ pub struct WindowInteraction {
 }
 
 impl WindowInteraction {
+    /// 旧候选行可能在新请求后才收到点击；必须同时校验桥和当前候选集合。
+    pub fn select_candidate_from(
+        &self,
+        bridge: &Arc<dyn StandaloneAppWindowBridge>,
+        window_id: u64,
+    ) -> bool {
+        if self.closed || !Arc::ptr_eq(&self.bridge, bridge) {
+            return false;
+        }
+        if let StandaloneAppWindowStatus::SelectCandidate { candidates, .. } = &self.snapshot.status
+            && candidates
+                .iter()
+                .any(|candidate| candidate.window_id == window_id)
+        {
+            bridge.select_candidate(window_id);
+            return true;
+        }
+        false
+    }
+
     /// 桥接绑定随窗口代次变化，必须先向旧绑定释放按键。
     pub fn replace_bridge(&mut self, bridge: Arc<dyn StandaloneAppWindowBridge>) -> bool {
         if !Arc::ptr_eq(&self.bridge, &bridge) {
@@ -179,6 +215,23 @@ impl WindowInteraction {
     /// 焦点、遮罩与首帧缺一不可，窗口激活本身不等于画面就绪。
     pub fn accepts_input(&self) -> bool {
         self.streaming() && self.focused && !self.menu_open && self.presentation.0.get()
+    }
+
+    /// 普通按下只投递当前绑定，主动申请焦点会触发换代并丢失这次按键。
+    pub fn press_button(
+        &self,
+        pos: nndesk_application::NormalizedCoord,
+        button: nndesk_application::MouseButton,
+    ) -> bool {
+        if !self.accepts_input() {
+            return false;
+        }
+        self.bridge.send_input(AppWindowInputEvent::Button {
+            pos,
+            button,
+            state: nndesk_application::KeyState::Pressed,
+        });
+        true
     }
 
     /// 所有普通键鼠输入走同一出口，拒绝黑屏期和遮罩后的迟到事件。

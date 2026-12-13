@@ -32,6 +32,15 @@ pub(super) enum Action {
     Close,
 }
 
+/// 首帧超时前不暴露无效操作，超时后只请求本窗口恢复画面。
+pub(super) fn first_frame_actions(timed_out: bool) -> Vec<(Action, String)> {
+    if timed_out {
+        vec![(Action::Focus, "重试".into())]
+    } else {
+        Vec::new()
+    }
+}
+
 impl StandaloneAppWindowView {
     /// 通过同一个入口收放菜单，保证鼠标和快捷键都先释放远端按键。
     pub(super) fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -46,6 +55,9 @@ impl StandaloneAppWindowView {
 
     /// 仅列出当前可执行的操作，避免键盘绕过恢复权限或选中已失效的候选项。
     pub(super) fn actions(&self) -> Vec<(Action, String)> {
+        if self.waiting_for_frame() {
+            return first_frame_actions(self.first_frame_timed_out);
+        }
         if !self.interaction.menu_open {
             return overlays::actions(&self.interaction.snapshot.status);
         }
@@ -56,7 +68,7 @@ impl StandaloneAppWindowView {
             (Action::Quality(Quality::High), "高画质".into()),
             (Action::Clipboard, "双向剪贴板".into()),
         ];
-        if self.interaction.snapshot.can_restore_original_bounds {
+        if self.interaction.streaming() && self.interaction.snapshot.can_restore_original_bounds {
             rows.push((Action::Bounds, "恢复远端原尺寸".into()));
         }
         rows.push((Action::Reconnect, "重新连接".into()));
@@ -85,7 +97,13 @@ impl StandaloneAppWindowView {
             Action::Cancel => bridge.cancel_launch(),
             Action::Select(id) => bridge.select_candidate(id),
             Action::Restore => bridge.request_restore_window(),
-            Action::Focus => bridge.request_focus(),
+            Action::Focus => {
+                bridge.request_focus();
+                if self.waiting_for_frame() {
+                    self.start_first_frame_timer(cx);
+                    cx.notify();
+                }
+            }
             Action::Relaunch => bridge.relaunch(),
             Action::Close => {
                 self.close(window);
@@ -95,7 +113,19 @@ impl StandaloneAppWindowView {
     }
 }
 
-/// 右上锚点扣除原生按钮区，小窗只滚动操作列表，摘要不随遥测更新挤压布局。
+/// 路径和遥测独立到达，未测得的数据不显示单位或占位行。
+fn connection_summary(snapshot: &super::StandaloneAppWindowSnapshot) -> Option<String> {
+    let path = snapshot.path_label.trim();
+    let parts = [
+        (!path.is_empty()).then(|| path.to_owned()),
+        snapshot.rtt_ms.map(|value| format!("{value} ms")),
+        snapshot.fps.map(|value| format!("{value} FPS")),
+    ];
+    let summary = parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    (!summary.is_empty()).then_some(summary)
+}
+
+/// 右上锚点扣除原生按钮区，小窗只滚动操作列表，无连接数据时把页脚空间留给操作。
 pub(super) fn render(
     view: &StandaloneAppWindowView,
     window: &Window,
@@ -169,28 +199,23 @@ pub(super) fn render(
             row.on_click(cx.listener(move |view, _, window, cx| view.activate(action, window, cx))),
         );
     }
-    let metric = |value: Option<u32>| value.map_or_else(|| "—".into(), |number| number.to_string());
-    let summary = format!(
-        "{} · {} ms · {} FPS",
-        snapshot.path_label,
-        metric(snapshot.rtt_ms),
-        metric(snapshot.fps)
-    );
     let mut panel = popup_surface(theme, metrics.cc_menu_width)
         .occlude()
         .max_h(viewport.height - metrics.session_topbar_height - metrics.gap * 2.0)
         .child(submenu_group_title(theme, "画质档位"))
         .child(list)
-        .child(
-            div()
-                .px(metrics.gap)
-                .py(metrics.gap_sm)
-                .flex_shrink_0()
-                .truncate()
-                .text_size(theme.text_xs)
-                .text_color(theme.muted)
-                .child(summary),
-        );
+        .when_some(connection_summary(snapshot), |panel, summary| {
+            panel.child(
+                div()
+                    .px(metrics.gap)
+                    .py(metrics.gap_sm)
+                    .flex_shrink_0()
+                    .truncate()
+                    .text_size(theme.text_xs)
+                    .text_color(theme.muted)
+                    .child(summary),
+            )
+        });
     let mut backdrop = div().id("app-backdrop").absolute().inset_0().occlude();
     for button in MouseButton::all() {
         panel = panel.on_mouse_down(button, |_, _, cx| cx.stop_propagation());
@@ -215,3 +240,7 @@ pub(super) fn render(
         ))
         .into_any_element()
 }
+
+#[cfg(test)]
+#[path = "../../tests/suites/app_window_menu.rs"]
+mod tests;

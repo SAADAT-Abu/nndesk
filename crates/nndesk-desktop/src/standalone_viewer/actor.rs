@@ -9,6 +9,12 @@ impl Actor {
         let mut attempt = 0;
         let mut reattach = false;
         'connections: loop {
+            if !self.has_active_shells() {
+                if self.windows.is_empty() || !self.wait_retry().await {
+                    break;
+                }
+                attempt = 0;
+            }
             self.generation = self.generation.saturating_add(1);
             self.router.begin_connection(self.generation);
             let connect_runtime = self.runtime.clone();
@@ -27,37 +33,41 @@ impl Actor {
             let connected = loop {
                 tokio::select! {
                     _ = self.cancel.cancelled() => break 'connections,
-                    result = &mut connecting => break result,
+                    result = &mut connecting => break Some(result),
                     intent = self.receiver.recv() => match intent {
                         Some(Intent::Launch(app)) => { self.add(app); },
-                        Some(Intent::Detach(shell) | Intent::Cancel(shell)) => { self.router.remove(shell); self.windows.remove(&shell); let _ = self.runtime.window_command_sender().send(WindowCommand::Standalone(Box::new(StandaloneCommand::Close { shell_id: shell }))); if self.windows.is_empty() { break 'connections; } },
+                        Some(Intent::Relaunch(shell)) => { self.prepare_retry(shell); },
+                        Some(Intent::Detach(shell) | Intent::Cancel(shell)) => { self.router.remove(shell); self.windows.remove(&shell); let _ = self.runtime.window_command_sender().send(WindowCommand::Standalone(Box::new(StandaloneCommand::Close { shell_id: shell }))); if !self.has_active_shells() { break None; } },
                         None => break 'connections,
                         _ => {},
                     }
                 }
             };
+            let Some(connected) = connected else {
+                continue;
+            };
             let connected = match connected {
                 Ok(value) => value,
                 Err(error) => {
+                    if let connection::ConnectError::Failure(
+                        error @ (nndesk_application::AppError::AuthFailed(_)
+                        | nndesk_application::AppError::PermissionDenied(_)),
+                    ) = &error
+                    {
+                        self.end_revoked(error.to_string());
+                        break 'connections;
+                    }
                     let (status, retry) = match error {
                         connection::ConnectError::UpgradeRequired => (
                             Status::UpgradeRequired {
-                                message: "远端未声明单应用远控能力，请升级远端".into(),
+                                message: "请确认远端已升级，并在已登录的 Windows 桌面运行 nnDesk。"
+                                    .into(),
                             },
                             false,
                         ),
                         connection::ConnectError::Failure(
                             nndesk_application::AppError::Conflict(reason),
                         ) => (policy::conflict_status(reason), false),
-                        connection::ConnectError::Failure(
-                            error @ (nndesk_application::AppError::AuthFailed(_)
-                            | nndesk_application::AppError::PermissionDenied(_)),
-                        ) => (
-                            Status::Failed {
-                                message: error.to_string(),
-                            },
-                            false,
-                        ),
                         connection::ConnectError::Failure(error) => (
                             Status::Failed {
                                 message: error.to_string(),
@@ -70,12 +80,7 @@ impl Actor {
                         self.disconnected(attempt);
                         continue;
                     }
-                    for state in self.windows.values_mut() {
-                        state.snapshot.status = status.clone();
-                    }
-                    for shell in self.windows.keys().copied().collect::<Vec<_>>() {
-                        self.publish(shell);
-                    }
+                    self.publish_connection_status(status);
                     if self.wait_retry().await {
                         attempt = 0;
                         continue;
@@ -112,17 +117,11 @@ impl Actor {
                     capture_backend: info.capture_backend,
                 });
             }
-            let mut selected_apps = std::collections::HashSet::new();
-            let mut roots = Vec::new();
-            for (id, state) in &self.windows {
-                if selected_apps.insert(state.app.app_id.clone()) {
-                    roots.push(*id);
-                }
-            }
+            let roots = request_roots(&self.windows);
             let mut failure = false;
-            for shell in roots {
+            for (shell, request_reattach) in roots {
                 if self
-                    .request(shell, None, reattach, &transport)
+                    .request(shell, None, request_reattach, &transport)
                     .await
                     .is_err()
                 {
@@ -135,6 +134,7 @@ impl Actor {
                 failure = true;
             }
             let mut retry = failure;
+            let mut revoked = false;
             loop {
                 if failure {
                     break;
@@ -148,15 +148,15 @@ impl Actor {
                             reason = policy::video_disconnect_reason(|| transport.recv_control(), std::time::Duration::from_millis(300)) => reason,
                         };
                         if let Some(message) = reason {
-                            for state in self.windows.values_mut() { state.snapshot.status = Status::Failed { message: message.clone() }; }
-                            for shell in self.windows.keys().copied().collect::<Vec<_>>() { self.publish(shell); }
+                            self.end_revoked(message);
+                            revoked = true;
                         } else {
                             retry = !self.windows.is_empty() && !self.cancel.is_cancelled();
                         }
                         break;
                     },
                     event = self.receiver.recv() => match event {
-                        Some(intent) => if !self.intent(intent, &transport, &mut clipboard, &mut video).await { retry = !self.windows.is_empty(); break; },
+                        Some(intent) => if !self.intent(intent, &transport, &mut clipboard, &mut video).await { retry = self.has_active_shells(); break; },
                         None => break,
                     },
                     incoming = transport.recv_control() => match incoming {
@@ -176,6 +176,7 @@ impl Actor {
                                         if retry { break; }
                                     } else {
                                         self.launch_result(request_id, status, windows, message);
+                                        if !self.has_active_shells() { break; }
                                     }
                                 },
                                 ControlMessage::AppWindowCatalogUpdate { windows } => { self.catalog(windows, &mut video); if self.windows.is_empty() { break; } },
@@ -196,20 +197,20 @@ impl Actor {
                                 }
                                 ControlMessage::AuthResult { accepted: false, reason, .. } => {
                                     let message = reason.unwrap_or_else(|| "远端拒绝授权".into());
-                                    for state in self.windows.values_mut() { state.snapshot.status = Status::Failed { message: message.clone() }; state.frames = None; state.ticket = None; }
-                                    for shell in self.windows.keys().copied().collect::<Vec<_>>() { self.publish(shell); }
+                                    self.end_revoked(message);
+                                    revoked = true;
                                     break;
                                 }
                                 ControlMessage::SessionClosing { reason } => {
-                                    for state in self.windows.values_mut() { state.snapshot.status = Status::Failed { message: reason.clone() }; state.frames = None; state.ticket = None; }
-                                    for shell in self.windows.keys().copied().collect::<Vec<_>>() { self.publish(shell); }
+                                    self.end_revoked(reason);
+                                    revoked = true;
                                     break;
                                 }
                                 _ => {}
                             }
                         }
-                        Err(error @ (nndesk_application::AppError::AuthFailed(_) | nndesk_application::AppError::PermissionDenied(_))) => { for state in self.windows.values_mut() { state.snapshot.status = Status::Failed { message: error.to_string() }; state.frames = None; state.ticket = None; } for shell in self.windows.keys().copied().collect::<Vec<_>>() { self.publish(shell); } break; },
-                        Ok(None) | Err(_) => { retry = !self.windows.is_empty(); break; }
+                        Err(error @ (nndesk_application::AppError::AuthFailed(_) | nndesk_application::AppError::PermissionDenied(_))) => { self.end_revoked(error.to_string()); revoked = true; break; },
+                        Ok(None) | Err(_) => { retry = self.has_active_shells(); break; }
                     }
                 }
             }
@@ -223,10 +224,10 @@ impl Actor {
                     std::time::Instant::now() + std::time::Duration::from_secs(2),
                 )
                 .await;
-            if self.windows.is_empty() || self.cancel.is_cancelled() {
+            if revoked || self.windows.is_empty() || self.cancel.is_cancelled() {
                 break;
             }
-            if !retry {
+            if !retry || !self.has_active_shells() {
                 if self.wait_retry().await {
                     attempt = 0;
                     reattach = true;
@@ -235,14 +236,9 @@ impl Actor {
                 break;
             }
             if attempt >= 3 {
-                for state in self.windows.values_mut() {
-                    state.snapshot.status = Status::Failed {
-                        message: "重连次数已用尽，请重试".into(),
-                    };
-                }
-                for shell in self.windows.keys().copied().collect::<Vec<_>>() {
-                    self.publish(shell);
-                }
+                self.publish_connection_status(Status::Failed {
+                    message: "重连次数已用尽，请重试".into(),
+                });
                 if self.wait_retry().await {
                     attempt = 0;
                     reattach = true;
@@ -254,6 +250,7 @@ impl Actor {
             attempt += 1;
             self.disconnected(attempt);
         }
+        self.stop_accepting();
         let _ = self.done.send(true);
         let mut sessions = self
             .runtime

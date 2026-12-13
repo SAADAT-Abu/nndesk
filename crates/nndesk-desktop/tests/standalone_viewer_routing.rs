@@ -182,3 +182,42 @@ fn repeated_app_focus_and_last_window_cleanup() {
     router.remove(second);
     assert!(router.is_empty());
 }
+
+#[test]
+/// 重附着根请求失败或取消只回收同应用未绑定的旧壳，其他应用继续运行。
+fn failed_root_identifies_only_unattached_siblings() {
+    let mut router = Router::default();
+    assert!(router.begin_connection(1));
+    let (shells, _) = router.reconcile(&[window(1, "a"), window(2, "a"), window(3, "b")]);
+    let root = router.shell_for_window(1).unwrap();
+    let sibling = router.shell_for_window(2).unwrap();
+    let other = router.shell_for_window(3).unwrap();
+    assert_eq!(shells.len(), 3);
+    assert!(router.begin_connection(2));
+    assert_eq!(router.unattached_siblings(root), vec![sibling]);
+    for shell in router.unattached_siblings(root) {
+        router.remove(shell);
+    }
+    assert!(router.shell(root).is_some());
+    assert!(router.shell(other).is_some());
+    router.remove(root);
+    assert!(!router.is_empty());
+}
+
+#[test]
+/// 目录出现旧窗口号时，未获选择的旧壳不能按编号或顺序被新窗口复用。
+fn reconnect_never_reuses_an_unselected_old_shell() {
+    let mut router = Router::default();
+    assert!(router.begin_connection(1));
+    router.reconcile(&[window(1, "a"), window(2, "a"), window(3, "b")]);
+    let root = router.shell_for_window(1).unwrap();
+    let old_child = router.shell_for_window(2).unwrap();
+    let other = router.shell_for_window(3).unwrap();
+    assert!(router.begin_connection(2));
+    assert!(router.attach(root, 1));
+    let (created, removed) = router.reconcile(&[window(1, "a"), window(2, "a")]);
+    assert!(removed.contains(&old_child));
+    assert!(created.contains(&router.shell_for_window(2).unwrap()));
+    assert_ne!(router.shell_for_window(2), Some(old_child));
+    assert!(router.shell(other).is_some());
+}

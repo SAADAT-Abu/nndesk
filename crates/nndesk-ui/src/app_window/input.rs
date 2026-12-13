@@ -5,8 +5,21 @@ use gpui_kit::{Context, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, Window}
 use nndesk_application::ReliableInputEvent;
 use nndesk_domain::AccessMode;
 
-use super::{AppWindowInputEvent, StandaloneAppWindowView};
+use super::{AppWindowInputEvent, StandaloneAppWindowView, menu::Action};
 use crate::KeyDispatchOutcome;
+
+/// 键盘只激活当前可见动作，按住回车或空格不得重复提交。
+pub(super) fn keyboard_activation(
+    key: &str,
+    held: bool,
+    actions: &[(Action, String)],
+    selection: usize,
+) -> Option<Action> {
+    if held || !matches!(key, "enter" | "space") || actions.is_empty() {
+        return None;
+    }
+    Some(actions[selection % actions.len()].0)
+}
 
 impl StandaloneAppWindowView {
     /// 只提取键盘事件，拒绝所有带桌面显示器标识的输入类型。
@@ -43,24 +56,34 @@ impl StandaloneAppWindowView {
         if mods.alt && key == "f4" {
             self.close(window);
             window.remove_window();
-        } else if mods.control && mods.alt && key == "m" && self.interaction.streaming() {
+        } else if mods.control
+            && mods.alt
+            && key == "m"
+            && self.interaction.streaming()
+            && !self.waiting_for_frame()
+        {
             if !event.is_held {
                 self.toggle_menu(window, cx);
             }
-        } else if self.interaction.menu_open || !self.interaction.streaming() {
+        } else if self.interaction.menu_open
+            || !self.interaction.streaming()
+            || self.waiting_for_frame()
+        {
             let actions = self.actions();
             if key == "escape" && self.interaction.menu_open {
                 self.toggle_menu(window, cx);
             } else if !actions.is_empty() {
                 let count = actions.len();
+                if let Some(action) =
+                    keyboard_activation(key, event.is_held, &actions, self.selection)
+                {
+                    self.activate(action, window, cx);
+                    return;
+                }
                 match key {
                     "up" | "left" => self.selection = (self.selection + count - 1) % count,
                     "tab" if mods.shift => self.selection = (self.selection + count - 1) % count,
                     "down" | "right" | "tab" => self.selection = (self.selection + 1) % count,
-                    "enter" | "space" if !event.is_held => {
-                        self.activate(actions[self.selection % count].0, window, cx);
-                        return;
-                    }
                     _ => return,
                 }
                 self.scroll.scroll_to_item(self.selection);

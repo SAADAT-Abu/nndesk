@@ -97,6 +97,11 @@ impl Picker {
             .collect();
     }
 
+    /// 名额按整组勾选计算；搜索改变可见行数，但不能改变剩余额度。
+    pub fn remaining(&self) -> usize {
+        self.quota.saturating_sub(self.selected.len())
+    }
+
     /// 键盘和鼠标共享同一上限，满额仍允许取消选择。
     pub fn toggle(&mut self, index: usize) {
         if self.saving || self.loading || self.manual {
@@ -108,7 +113,7 @@ impl Picker {
         self.cursor = index;
         self.save_error = None;
         let id = &self.catalog[row].app_id;
-        if !self.selected.remove(id) && self.selected.len() < self.quota {
+        if !self.selected.remove(id) && self.remaining() > 0 {
             self.selected.insert(id.clone());
         }
     }

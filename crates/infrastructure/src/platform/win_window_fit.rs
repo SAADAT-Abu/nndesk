@@ -10,7 +10,8 @@ use std::{ffi::c_void, mem::size_of};
 
 #[cfg(windows)]
 use windows::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
+    System::Threading::GetCurrentThreadId,
     UI::{
         Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
@@ -18,8 +19,9 @@ use windows::Win32::{
         },
         WindowsAndMessaging::{
             BringWindowToTop, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-            IsIconic, IsWindow, IsZoomed, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE,
-            SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
+            IsIconic, IsWindow, IsZoomed, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,
+            SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
+            SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_NULL,
         },
     },
 };
@@ -32,6 +34,41 @@ use crate::{
 /// 单次字号调整允许发送的最大快捷键步数，避免异常参数触发长时间输入风暴。
 #[cfg(windows)]
 const MAX_ZOOM_KEY_REPEAT: u32 = 12;
+
+/// 同步窗口操作前只等待短暂的跨线程响应，避免长期持有账本锁。
+#[cfg(windows)]
+const WINDOW_RESPONSE_TIMEOUT_MS: u32 = 300;
+
+/// 探测前后核对线程及进程，防止销毁后复用的句柄通过旧探测。
+#[cfg(windows)]
+fn guarded_window_operation(
+    action: &'static str,
+    current_thread: u32,
+    mut identity: impl FnMut() -> (u32, u32),
+    probe: impl FnOnce() -> bool,
+    operation: impl FnOnce() -> Result<(), InfraError>,
+) -> Result<(), InfraError> {
+    let before = identity();
+    if before.0 == 0 || before.1 == 0 || before.0 == current_thread {
+        return Err(InfraError::SystemControl {
+            action,
+            reason: "目标窗口不存在或与当前线程相同，无法安全限时探测".into(),
+        });
+    }
+    if !probe() {
+        return Err(InfraError::SystemControl {
+            action,
+            reason: format!("目标窗口在 {WINDOW_RESPONSE_TIMEOUT_MS} 毫秒内未响应或已退出"),
+        });
+    }
+    if identity() != before {
+        return Err(InfraError::SystemControl {
+            action,
+            reason: "探测期间目标窗口的线程或进程已改变".into(),
+        });
+    }
+    operation()
+}
 
 /// 将 Win32 的 `(left, top, right, bottom)` 矩形转换为左上角 + 宽高表示。
 ///
@@ -84,6 +121,39 @@ impl WindowsWindowFitBackend {
             });
         }
         Ok(hwnd)
+    }
+
+    /// 在同一 HWND 的消息线程响应后才执行同步操作，保持调用方的落位回读语义。
+    #[cfg(windows)]
+    fn with_responsive_hwnd(
+        window_id: u64,
+        action: &'static str,
+        operation: impl FnOnce(HWND) -> Result<(), InfraError>,
+    ) -> Result<(), InfraError> {
+        let hwnd = Self::resolve_live_hwnd(window_id, action)?;
+        let identity = || {
+            let mut pid = 0;
+            let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            (thread, pid)
+        };
+        guarded_window_operation(
+            action,
+            unsafe { GetCurrentThreadId() },
+            identity,
+            || unsafe {
+                SendMessageTimeoutW(
+                    hwnd,
+                    WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                    WINDOW_RESPONSE_TIMEOUT_MS,
+                    None,
+                )
+                .0 != 0
+            },
+            || operation(hwnd),
+        )
     }
 
     /// 构造单个键盘事件的 `INPUT` 结构（按下或抬起），附带扫描码以兼容依赖扫描码的终端与编辑器。
@@ -188,24 +258,25 @@ impl WindowFitBackend for WindowsWindowFitBackend {
 
     /// 移动并调整窗口尺寸，保持 Z 序且不抢占前台焦点。
     fn set_rect(&self, window_id: u64, rect: WindowRect) -> Result<(), InfraError> {
-        let hwnd = Self::resolve_live_hwnd(window_id, "win_set_rect")?;
         let width = rect.width.max(1);
         let height = rect.height.max(1);
         // SAFETY: `hwnd` 已校验为存活窗口，使用 `SWP_NOZORDER | SWP_NOACTIVATE` 不改 Z 序不抢焦点。
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                None,
-                rect.x,
-                rect.y,
-                width,
-                height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-        }
-        .map_err(|err| InfraError::SystemControl {
-            action: "win_set_rect",
-            reason: format!("SetWindowPos 失败：{err}"),
+        Self::with_responsive_hwnd(window_id, "win_set_rect", |hwnd| {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.x,
+                    rect.y,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            }
+            .map_err(|err| InfraError::SystemControl {
+                action: "win_set_rect",
+                reason: format!("SetWindowPos 失败：{err}"),
+            })
         })
     }
 
@@ -213,26 +284,26 @@ impl WindowFitBackend for WindowsWindowFitBackend {
     ///
     /// 注意：`ShowWindow` 的布尔返回值表示调用前窗口是否可见而非成败，故仅前置校验窗口存活。
     fn restore_normal(&self, window_id: u64) -> Result<(), InfraError> {
-        let hwnd = Self::resolve_live_hwnd(window_id, "win_restore_normal")?;
-        // SAFETY: `hwnd` 已校验存活，`SW_RESTORE` 为标准窗口显示命令。
-        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
-        Ok(())
+        Self::with_responsive_hwnd(window_id, "win_restore_normal", |hwnd| {
+            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            Ok(())
+        })
     }
 
     /// 将窗口恢复为最大化态。
     fn set_maximized(&self, window_id: u64) -> Result<(), InfraError> {
-        let hwnd = Self::resolve_live_hwnd(window_id, "win_set_maximized")?;
-        // SAFETY: `hwnd` 已校验存活，`SW_MAXIMIZE` 为标准窗口显示命令。
-        let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
-        Ok(())
+        Self::with_responsive_hwnd(window_id, "win_set_maximized", |hwnd| {
+            let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+            Ok(())
+        })
     }
 
     /// 将窗口恢复为最小化态。
     fn set_minimized(&self, window_id: u64) -> Result<(), InfraError> {
-        let hwnd = Self::resolve_live_hwnd(window_id, "win_set_minimized")?;
-        // SAFETY: `hwnd` 已校验存活，`SW_MINIMIZE` 为标准窗口显示命令。
-        let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
-        Ok(())
+        Self::with_responsive_hwnd(window_id, "win_set_minimized", |hwnd| {
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            Ok(())
+        })
     }
 
     /// 向目标窗口发送 `Ctrl++` / `Ctrl+-` 字号调节按键序列。
@@ -333,6 +404,10 @@ fn dispatch_zoom(
 #[cfg(all(test, windows))]
 #[path = "../../tests/unit/zoom_dispatch.rs"]
 mod zoom_tests;
+
+#[cfg(all(test, windows))]
+#[path = "../../tests/unit/window_response.rs"]
+mod response_tests;
 
 #[cfg(not(windows))]
 impl WindowFitBackend for WindowsWindowFitBackend {

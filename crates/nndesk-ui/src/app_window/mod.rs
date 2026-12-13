@@ -11,7 +11,7 @@ mod resize;
 pub mod state;
 mod topbar;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use gpui_kit::{
     Bounds, Context, FocusHandle, Pixels, RenderImage, ScrollHandle, Subscription, Task, Window,
@@ -37,6 +37,8 @@ pub struct StandaloneAppWindowView {
     resize: ResizeSync,
     preview: Option<Task<()>>,
     commit: Option<Task<()>>,
+    first_frame_timer: Option<Task<()>>,
+    first_frame_timed_out: bool,
     on_close: Option<Box<dyn FnOnce()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -94,7 +96,7 @@ impl StandaloneAppWindowView {
         let mut interaction = WindowInteraction::new(snapshot, bridge);
         window.focus(&focus, cx);
         interaction.set_focused(window.is_window_active());
-        Self {
+        let mut view = Self {
             interaction,
             focus,
             keyboard: InputBridge::new(),
@@ -107,9 +109,41 @@ impl StandaloneAppWindowView {
             resize: ResizeSync::default(),
             preview: None,
             commit: None,
+            first_frame_timer: None,
+            first_frame_timed_out: false,
             on_close: None,
             _subscriptions: subscriptions,
+        };
+        view.start_first_frame_timer(cx);
+        view
+    }
+
+    /// 每次绑定独立计时，撤销旧任务以免旧流超时覆盖新流。
+    fn start_first_frame_timer(&mut self, cx: &mut Context<Self>) {
+        self.first_frame_timer = None;
+        self.first_frame_timed_out = false;
+        if !self.interaction.streaming() {
+            return;
         }
+        let binding = self.interaction.snapshot.binding();
+        self.first_frame_timer = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            if let Some(entity) = weak.upgrade() {
+                entity.update(cx, |view, cx| {
+                    if view.interaction.snapshot.binding() == binding && view.waiting_for_frame() {
+                        view.first_frame_timed_out = true;
+                        cx.notify();
+                    }
+                });
+            }
+        }));
+    }
+
+    /// 首帧实际绘制后才结束等待，避免解码完成但画布尚不可见。
+    fn waiting_for_frame(&self) -> bool {
+        self.interaction
+            .presentation()
+            .is_some_and(|frame| !frame.is_painted())
     }
 
     /// 组合根持有原生资源，所有本地关窗路径都应在 HWND 销毁前通知它。
@@ -134,6 +168,10 @@ impl StandaloneAppWindowView {
             self.scroll = ScrollHandle::new();
             self.cancel_resize();
             drop_images(window, self.frames.drain_all());
+            self.start_first_frame_timer(cx);
+        }
+        if self.waiting_for_frame() && self.first_frame_timer.is_none() {
+            self.start_first_frame_timer(cx);
         }
         cx.notify();
     }
@@ -145,6 +183,8 @@ impl StandaloneAppWindowView {
         window: &mut Window,
     ) {
         if self.interaction.replace_bridge(bridge) {
+            self.first_frame_timer = None;
+            self.first_frame_timed_out = false;
             self.reset_input();
             self.cancel_resize();
             drop_images(window, self.frames.drain_all());

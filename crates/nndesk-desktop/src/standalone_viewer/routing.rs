@@ -125,24 +125,8 @@ impl Router {
             if self.windows.contains_key(&window.window_id) {
                 continue;
             }
-            let attached_app = self.windows.values().any(|id| {
-                self.shells
-                    .get(id)
-                    .is_some_and(|shell| shell.app_id == window.app_id)
-            });
-            let reusable = attached_app
-                .then(|| {
-                    self.shells
-                        .values()
-                        .find(|shell| shell.app_id == window.app_id && shell.remote_id.is_none())
-                        .map(|shell| shell.id)
-                })
-                .flatten();
-            let shell = reusable.unwrap_or_else(|| {
-                let id = self.create_shell(window.app_id.clone());
-                created.push(id);
-                id
-            });
+            let shell = self.create_shell(window.app_id.clone());
+            created.push(shell);
             self.attach(shell, window.window_id);
         }
         let mut removed = removed;
@@ -228,6 +212,20 @@ impl Router {
         }
         self.expected.remove(&remote_id);
         Some(remote_id)
+    }
+
+    /// 根请求失效时定位同应用尚未重新选定的旧壳，不影响其他应用或已绑定实例。
+    pub fn unattached_siblings(&self, shell_id: SessionId) -> Vec<SessionId> {
+        let Some(root) = self.shells.get(&shell_id) else {
+            return Vec::new();
+        };
+        self.shells
+            .values()
+            .filter(|shell| {
+                shell.id != shell_id && shell.app_id == root.app_id && shell.remote_id.is_none()
+            })
+            .map(|shell| shell.id)
+            .collect()
     }
     /// 用户关闭仅移除本地壳；由调用者发送 Detach，不终止远端进程。
     pub fn remove(&mut self, shell_id: SessionId) -> Option<Shell> {

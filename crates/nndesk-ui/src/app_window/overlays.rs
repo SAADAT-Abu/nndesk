@@ -9,10 +9,15 @@ use super::{
 };
 use crate::ThemeTokens;
 
+#[cfg(test)]
+#[path = "../../tests/suites/app_window_overlays.rs"]
+mod tests;
+
 /// 只提供用户可以主动执行的恢复路径，冲突不抢占，远端关闭不自动启动。
 pub(super) fn actions(status: &Status) -> Vec<(Action, String)> {
     let (action, label) = match status {
         Status::Connecting { .. }
+        | Status::Reconnecting { .. }
         | Status::Launching {
             can_cancel: true, ..
         } => (Action::Cancel, "取消"),
@@ -23,7 +28,7 @@ pub(super) fn actions(status: &Status) -> Vec<(Action, String)> {
                     let title = if candidate.title.trim().is_empty() {
                         format!("窗口 {}", candidate.window_id)
                     } else {
-                        candidate.title.clone()
+                        format!("{} · 窗口 {}", candidate.title, candidate.window_id)
                     };
                     (Action::Select(candidate.window_id), title)
                 })
@@ -49,7 +54,10 @@ pub(super) fn actions(status: &Status) -> Vec<(Action, String)> {
         }
         | Status::Failed { .. } => (Action::Reconnect, "重新连接"),
         Status::RemoteClosed { .. } => (Action::Relaunch, "重新打开"),
-        Status::Conflict { .. } | Status::UpgradeRequired { .. } => (Action::Close, "关闭此窗口"),
+        Status::LaunchFailed { .. } => (Action::Relaunch, "重试"),
+        Status::Conflict { .. } | Status::UpgradeRequired { .. } | Status::SessionEnded { .. } => {
+            (Action::Close, "关闭此窗口")
+        }
         _ => return Vec::new(),
     };
     vec![(action, label.into())]
@@ -84,6 +92,8 @@ fn message(status: &Status) -> (&'static str, String) {
         Status::RemoteClosed { app_name } => ("应用已关闭", app_name.clone()),
         Status::Conflict { message } => ("已有会话正在使用，未抢占连接", message.clone()),
         Status::UpgradeRequired { message } => ("请先升级远端客户端", message.clone()),
+        Status::SessionEnded { message } => ("会话已结束", message.clone()),
+        Status::LaunchFailed { message } => ("应用打开失败", message.clone()),
         Status::Failed { message } => ("无法连接应用", message.clone()),
         Status::Streaming => ("", String::new()),
     }
@@ -95,7 +105,12 @@ pub(super) fn render(
     theme: ThemeTokens,
     cx: &mut Context<StandaloneAppWindowView>,
 ) -> AnyElement {
-    let (title, detail) = message(&view.interaction.snapshot.status);
+    let waiting = view.waiting_for_frame();
+    let (title, detail) = if waiting {
+        ("正在等待画面", String::new())
+    } else {
+        message(&view.interaction.snapshot.status)
+    };
     let metrics = theme.metrics;
     let mut list = div()
         .id("app-recovery")
@@ -106,8 +121,14 @@ pub(super) fn render(
         .overflow_y_scroll()
         .track_scroll(&view.scroll)
         .gap(metrics.gap_sm);
-    for (index, (action, label)) in view.actions().into_iter().enumerate() {
+    let rows = if waiting {
+        view.actions()
+    } else {
+        actions(&view.interaction.snapshot.status)
+    };
+    for (index, (action, label)) in rows.into_iter().enumerate() {
         let selected = index == view.selection;
+        let bridge = view.interaction.bridge.clone();
         list = list.child(
             div()
                 .id(("app-choice", index))
@@ -119,10 +140,11 @@ pub(super) fn render(
                 .flex_shrink_0()
                 .cursor_pointer()
                 .rounded(theme.radius_ctrl)
-                .h(metrics.control_height)
+                .min_h(metrics.control_height)
+                .py(metrics.gap_sm)
                 .px(metrics.panel_padding)
                 .when(matches!(action, Action::Select(_)), |row| {
-                    row.w(metrics.hero_preview_height)
+                    row.w(metrics.hero_preview_height * 2.0)
                         .max_w_full()
                         .justify_start()
                 })
@@ -137,8 +159,14 @@ pub(super) fn render(
                     theme.foreground
                 })
                 .hover(move |style| style.bg(theme.hover))
-                .on_click(cx.listener(move |view, _, window, cx| view.activate(action, window, cx)))
-                .child(div().truncate().child(label)),
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if let Action::Select(window_id) = action {
+                        view.interaction.select_candidate_from(&bridge, window_id);
+                    } else {
+                        view.activate(action, window, cx);
+                    }
+                }))
+                .child(div().child(label)),
         );
     }
     div()

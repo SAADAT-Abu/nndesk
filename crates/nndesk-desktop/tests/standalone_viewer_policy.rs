@@ -155,3 +155,100 @@ fn local_close_disconnects_on_write_failure_or_last_shell() {
     assert!(policy::close_requires_disconnect(false, false));
     assert!(!policy::close_requires_disconnect(false, true));
 }
+
+#[test]
+/// 断线期间才创建的壳没有投递过请求，必须仍可正常启动应用。
+fn reconnect_keeps_new_apps_launchable_and_old_apps_attach_only() {
+    assert!(!policy::reconnect_reattach(false, false, false));
+    assert!(policy::reconnect_reattach(false, true, false));
+    assert!(policy::reconnect_reattach(false, false, true));
+    assert!(policy::reconnect_reattach(true, false, false));
+    assert!(matches!(
+        policy::request(1, &app(), None, false),
+        ControlMessage::AppLaunchOrAttach { .. }
+    ));
+    assert!(matches!(
+        policy::request(2, &app(), None, true),
+        ControlMessage::AppReattach { .. }
+    ));
+}
+
+#[test]
+/// 新旧连接复用窗口编号时，只有当前候选请求的回调有资格选窗。
+fn candidate_request_identity_must_match() {
+    assert!(!policy::candidate_request_allowed(Some(11), Some(10)));
+    assert!(policy::candidate_request_allowed(Some(11), Some(11)));
+    assert!(!policy::candidate_request_allowed(None, None));
+}
+
+#[test]
+/// 尺寸预览不能开启恢复入口；提交和恢复分别设置相反的状态。
+fn restore_bounds_availability_changes_only_for_committed_commands() {
+    use nndesk_protocol::RemoteAppWindowCommand as Command;
+    assert_eq!(
+        policy::restore_bounds_after_command(&Command::Resize {
+            width: 640,
+            height: 480,
+            commit: false
+        }),
+        None
+    );
+    assert_eq!(
+        policy::restore_bounds_after_command(&Command::Resize {
+            width: 640,
+            height: 480,
+            commit: true
+        }),
+        Some(true)
+    );
+    assert_eq!(
+        policy::restore_bounds_after_command(&Command::RestoreOriginalBounds),
+        Some(false)
+    );
+}
+
+#[test]
+/// 已发现候选后即使选窗失败或过期，用户重试也只能查找已有实例。
+fn candidates_permanently_change_retry_to_reattach() {
+    let mode = policy::request_mode_after_result(
+        false,
+        nndesk_protocol::AppLaunchStatus::MultipleCandidates,
+    );
+    let mode_after_failure =
+        policy::request_mode_after_result(mode, nndesk_protocol::AppLaunchStatus::Rejected);
+    assert!(matches!(
+        policy::request(3, &app(), None, mode_after_failure),
+        ControlMessage::AppReattach { .. }
+    ));
+}
+
+#[test]
+/// 连接终止必须保留单窗失败；旧重试事件不能重启处理中或健康的应用。
+fn failure_is_preserved_and_only_terminal_apps_can_retry() {
+    use nndesk_ui::StandaloneAppWindowStatus as Status;
+    let failed = Status::LaunchFailed {
+        message: "failed".into(),
+    };
+    let closed = Status::RemoteClosed {
+        app_name: "app".into(),
+    };
+    let connecting = Status::Connecting {
+        stage: "connecting".into(),
+    };
+    assert!(policy::preserve_launch_failure(&failed));
+    assert!(!policy::preserve_launch_failure(&connecting));
+    assert!(policy::may_retry_app(&failed, false));
+    assert!(policy::may_retry_app(&closed, false));
+    assert!(!policy::may_retry_app(&failed, true));
+    assert!(!policy::may_retry_app(&connecting, false));
+    assert!(!policy::may_retry_app(&Status::Streaming, false));
+}
+
+#[test]
+/// 首帧超时重试应请求当前流关键帧，软暂停且无槽时不能引用旧流。
+fn focus_requests_keyframe_only_for_bound_stream() {
+    use nndesk_protocol::RemoteAppWindowCommand as Command;
+    assert!(policy::focus_needs_keyframe(&Command::Focus, Some(4)));
+    assert!(!policy::focus_needs_keyframe(&Command::Focus, None));
+    assert!(!policy::focus_needs_keyframe(&Command::Restore, Some(4)));
+}
