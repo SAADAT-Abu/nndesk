@@ -166,9 +166,93 @@ async fn headless_guard_releases_refs_when_kept_and_reclaims_when_switch_turned_
     assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 0);
     assert_eq!(port.active_handles().expect("handles").len(), 1);
 
-    assert!(guard.schedule_deferred_reclaim_if_idle(cancel, || 0));
+    assert!(guard.schedule_deferred_reclaim_if_idle(cancel, || 0, || false));
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 1);
+    assert!(port.active_handles().expect("handles").is_empty());
+}
+
+/// 回归锁死无头服务宽限期内「关后再开」取消回收，以及末次会话释放与关闭开关并发交错不落空。
+#[tokio::test]
+async fn headless_guard_cancels_reclaim_on_reenable_and_handles_concurrent_release_toggle() {
+    use std::sync::atomic::AtomicBool;
+
+    let backend = Arc::new(FakeHeadlessHostBackend::default());
+    let port = Arc::new(SystemVirtualDisplayPort::with_backend(backend.clone()));
+    let guard = HeadlessDisplayGuard::with_reclaim_grace(
+        Some(Arc::clone(&port)),
+        Duration::from_millis(80),
+    );
+    let keep_flag = Arc::new(AtomicBool::new(true));
+
+    let s1 = SessionId::new();
+    assert!(
+        guard
+            .ensure_display_after_auth(s1, 1920, 1080, 60, false)
+            .await
+            .expect("mount s1")
+    );
+    let cancel = CancellationToken::new();
+    let keep_for_release = Arc::clone(&keep_flag);
+    guard.release_session_with_keep_probe(
+        s1,
+        move || keep_for_release.load(Ordering::SeqCst),
+        cancel.clone(),
+        || 0,
+    );
+    assert_eq!(guard.held_session_count(), 0);
+
+    // 关闭常驻后在宽限期内重新开启常驻 -> 取消回收
+    keep_flag.store(false, Ordering::SeqCst);
+    let keep_for_sched = Arc::clone(&keep_flag);
+    assert!(guard.schedule_deferred_reclaim_if_idle(
+        cancel.clone(),
+        || 0,
+        move || keep_for_sched.load(Ordering::SeqCst),
+    ));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    keep_flag.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(port.active_handles().expect("handles").len(), 1);
+
+    // 再次关闭常驻 -> 正常回收
+    keep_flag.store(false, Ordering::SeqCst);
+    let keep_for_sched2 = Arc::clone(&keep_flag);
+    assert!(guard.schedule_deferred_reclaim_if_idle(
+        cancel.clone(),
+        || 0,
+        move || keep_for_sched2.load(Ordering::SeqCst),
+    ));
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 1);
+    assert!(port.active_handles().expect("handles").is_empty());
+
+    // 末次会话释放与关闭开关并发交错 -> 不落空、正常回收
+    let s2 = SessionId::new();
+    keep_flag.store(true, Ordering::SeqCst);
+    assert!(
+        guard
+            .ensure_display_after_auth(s2, 1920, 1080, 60, false)
+            .await
+            .expect("mount s2")
+    );
+    keep_flag.store(false, Ordering::SeqCst);
+    let keep_for_race = Arc::clone(&keep_flag);
+    assert!(!guard.schedule_deferred_reclaim_if_idle(
+        cancel.clone(),
+        || 0,
+        move || keep_for_race.load(Ordering::SeqCst),
+    ));
+    let keep_for_rel2 = Arc::clone(&keep_flag);
+    guard.release_session_with_keep_probe(
+        s2,
+        move || keep_for_rel2.load(Ordering::SeqCst),
+        cancel,
+        || 0,
+    );
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 2);
     assert!(port.active_handles().expect("handles").is_empty());
 }
 

@@ -1039,3 +1039,150 @@ async fn disabling_keep_virtual_displays_cleans_retained_super_screen_before_fir
             .contains_key(&super_handle.display_id)
     );
 }
+
+/// 回归锁死重编号场景下按稳定设备名精准清理暂存虚拟屏：
+/// 暂存屏 A（旧 id=2）重编号变为 id=1、另一块屏 B 复用 id=2 后，关闭常驻开关必须仅按稳定设备名清除 A，
+/// 绝不能拿旧数字 ID=2 误清 B，重连客户端收到的拓扑中只保留物理屏与 B。
+#[tokio::test]
+async fn disabling_keep_virtual_displays_purges_renumbered_retained_display_by_device_name_only() {
+    let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
+    let mut host_caps = CodecCapabilities::baseline();
+    host_caps.supports_virtual_display = true;
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: "win-renumber-keep".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: host_caps,
+                displays: vec![physical_display(0, true)],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(spy_vdd.clone()),
+        )
+        .expect("create host"),
+    );
+    host.set_keep_virtual_displays_on_disconnect(true);
+
+    let now = Utc::now();
+    let pin = host
+        .rotate_temporary_pin([6, 7, 8, 9, 1, 2, 3, 4], now, 600, false)
+        .expect("pin");
+    let s1 = connect_test_session(&host, "host_renum_1", "viewer_renum_1", pin.code()).await;
+    let mut injector = NoopInjector;
+
+    // 1. 挂载虚拟屏 A（初始驱动编号 100），经拓扑刷新重绑为 id=2
+    host.handle_control_message(
+        s1.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("attach display A");
+    let dev_a = host
+        .session_virtual_displays(s1.session_id)
+        .pop()
+        .and_then(|h| h.device_name().map(str::to_owned))
+        .expect("display A device name");
+    host.update_displays(vec![
+        physical_display(0, true),
+        virtual_display_desc(2, &dev_a),
+    ]);
+    assert_eq!(
+        host.session_virtual_displays(s1.session_id)[0].display_id,
+        2
+    );
+
+    // 2. 开启常驻断开，A（记录着旧 id=2）进入 retained_virtual_displays
+    host.handle_control_message(
+        s1.session_id,
+        &ControlMessage::SessionClosing {
+            reason: "viewer closed".to_owned(),
+        },
+        &mut injector,
+    )
+    .expect("s1 closing");
+    assert_eq!(host.retained_virtual_displays().len(), 1);
+
+    // 3. 系统发生重编号：A 变为 id=1，另一块虚拟屏 B（\\\\.\\DISPLAY_B）复用了 id=2
+    let dev_b = "\\\\.\\DISPLAY_B";
+    host.update_displays(vec![
+        physical_display(0, true),
+        virtual_display_desc(1, &dev_a),
+        virtual_display_desc(2, dev_b),
+    ]);
+
+    // 4. 关闭常驻开关：底层按 token 卸载 A，缓存拓扑必须按稳定设备名只移除 A（id=1），完整保留 B（id=2）
+    host.set_keep_virtual_displays_on_disconnect(false);
+    assert!(host.retained_virtual_displays().is_empty());
+    assert!(spy_vdd.active.lock().expect("lock").is_empty());
+    let cached_after = host.displays();
+    assert!(
+        !cached_after
+            .iter()
+            .any(|d| d.name.eq_ignore_ascii_case(&dev_a)),
+        "已卸载的暂存屏 A 必须从缓存拓扑移除"
+    );
+    assert!(
+        cached_after.iter().any(|d| d.id == 2 && d.name == dev_b),
+        "复用旧 ID=2 的虚拟屏 B 绝不能被误删"
+    );
+
+    // 5. 重连验证客户端收到的 DisplayTopology 只保留物理屏与 B，不包含已卸载的 A
+    let viewer_id = endpoint("viewer_renum_reconnect");
+    let host_id = endpoint("host_renum_reconnect");
+    let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
+    let host_clone = Arc::clone(&host);
+    let host_ep_clone = Arc::clone(&host_ep);
+    let accept_task = tokio::spawn(async move {
+        let incoming = host_ep_clone.accept().await.expect("accept");
+        host_clone
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+            .expect("host handshake")
+    });
+    let viewer = ViewerSessionOrchestrator::new(
+        viewer_ep,
+        host_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer");
+    viewer
+        .connect(
+            ViewerConnectRequest {
+                target: PeerAddress::from_endpoint(host_id),
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin.code().as_bytes().to_vec(),
+                capabilities: CodecCapabilities::baseline(),
+                client_name: "RenumberViewer".to_owned(),
+                client_os: DeviceOs::MacOs,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+        )
+        .await
+        .expect("viewer connected");
+    let _s2 = accept_task.await.expect("host record");
+    let snap = viewer.snapshot();
+    assert!(
+        !snap
+            .displays
+            .iter()
+            .any(|d| d.name.eq_ignore_ascii_case(&dev_a))
+    );
+    assert!(snap.displays.iter().any(|d| d.id == 2 && d.name == dev_b));
+}

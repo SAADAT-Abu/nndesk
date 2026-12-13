@@ -349,6 +349,16 @@ impl HostSessionOrchestrator {
                 }
             }
         }
+        // 同步按稳定设备名对齐暂存的常驻虚拟屏句柄编号，防止重编号后旧 ID 被其他虚拟屏复用导致误清。
+        for handle in &mut guard.retained_virtual_displays {
+            if let Some(dev) = handle.device_name()
+                && let Some(live) = displays
+                    .iter()
+                    .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+            {
+                handle.display_id = live.id;
+            }
+        }
         guard.config.displays = displays;
     }
 

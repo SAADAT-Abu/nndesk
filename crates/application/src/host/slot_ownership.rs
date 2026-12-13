@@ -229,6 +229,30 @@ pub(crate) fn purge_detached_virtual_displays(
     }
 }
 
+/// 按稳定设备名在最新拓扑中解析实际被卸载虚拟屏的真实 `display_id`，避免重编号后按旧数字 ID 误清复用该编号的其他虚拟屏。
+fn resolve_detached_display_ids_in_topology(
+    current_displays: &[DisplayDescriptor],
+    detached_handles: &[VirtualDisplayHandle],
+) -> Vec<u16> {
+    let mut ids = Vec::with_capacity(detached_handles.len());
+    for handle in detached_handles {
+        let resolved_id = if let Some(dev) = handle.device_name() {
+            current_displays
+                .iter()
+                .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+                .map(|d| d.id)
+        } else {
+            Some(handle.display_id)
+        };
+        if let Some(id) = resolved_id
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 impl HostSessionOrchestrator {
     /// 按 `virtual_display_op_lock -> state` 锁序原子认领并还原指定会话仍持有的全部虚拟显示器，同步净化缓存拓扑。
     ///
@@ -314,7 +338,8 @@ impl HostSessionOrchestrator {
 
         let Some(port) = self.virtual_display_port.as_deref() else {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
-            let detached_ids: Vec<u16> = stale_retained.iter().map(|h| h.display_id).collect();
+            let detached_ids =
+                resolve_detached_display_ids_in_topology(&guard.config.displays, &stale_retained);
             let last_physical = guard.last_physical_displays.clone();
             purge_detached_virtual_displays(
                 &mut guard.config.displays,
@@ -324,17 +349,17 @@ impl HostSessionOrchestrator {
             return Ok(());
         };
 
-        let mut detached_ids = Vec::with_capacity(stale_retained.len());
+        let mut detached_handles = Vec::with_capacity(stale_retained.len());
         let mut retry_handles = Vec::new();
         let mut first_error: Option<AppError> = None;
         for handle in stale_retained {
             if handle.token.trim().is_empty() {
-                detached_ids.push(handle.display_id);
+                detached_handles.push(handle);
                 continue;
             }
             match port.restore_physical_topology(&handle) {
                 Ok(()) | Err(AppError::NotFound(_)) => {
-                    detached_ids.push(handle.display_id);
+                    detached_handles.push(handle);
                 }
                 Err(err) => {
                     if first_error.is_none() {
@@ -347,6 +372,8 @@ impl HostSessionOrchestrator {
 
         {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
+            let detached_ids =
+                resolve_detached_display_ids_in_topology(&guard.config.displays, &detached_handles);
             let last_physical = guard.last_physical_displays.clone();
             purge_detached_virtual_displays(
                 &mut guard.config.displays,
