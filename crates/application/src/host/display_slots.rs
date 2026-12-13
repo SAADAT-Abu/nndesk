@@ -7,7 +7,7 @@
 //!
 //! @author kongweiguang
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nndesk_domain::{
     MAX_EXTEND_VIRTUAL_DISPLAYS, MAX_TOTAL_DISPLAYS, StreamProfile, VirtualDisplayMode,
@@ -143,42 +143,65 @@ impl SessionVirtualDisplaySlots {
     }
 
     /// 在新会话重连时重新纳管此前因「断开远控后保留虚拟显示器」留存的虚拟屏句柄，
-    /// 并优先按设备名对齐当前实时显示器拓扑中的真实 `display_id`。
+    /// 返回 `(adopted, still_retained)`。
     ///
-    /// 设计约束：仅纳管当前槽位空闲且未与既有独占超级屏冲突的句柄，返回实际纳管成功的句柄列表以登记跨会话归属。
+    /// 严格安全约束：
+    /// 1. 仅接管能在 `live_displays` 中按稳定设备名精确确认在线身份的虚拟屏，并刷新为实时 `display_id`；
+    ///    若原设备已离线或已被外部移除（即便旧数字 ID 被另一块屏复用），绝不按旧 ID 误纳管，直接丢弃失效记录；
+    /// 2. 若目标槽位或独占超级屏正被其他活跃会话占用（归属冲突），绝不抢占，也绝不丢失该句柄，
+    ///    而是原样放入 `still_retained` 交由上层放回 `retained_virtual_displays`。
     pub(crate) fn adopt_retained_handles(
         &mut self,
         handles: Vec<VirtualDisplayHandle>,
         live_displays: &[DisplayDescriptor],
-    ) -> Vec<VirtualDisplayHandle> {
+        occupied_extend_slots: &BTreeSet<u8>,
+        other_session_has_super_screen: bool,
+        other_session_has_any_virtual: bool,
+    ) -> (Vec<VirtualDisplayHandle>, Vec<VirtualDisplayHandle>) {
         let mut adopted = Vec::new();
+        let mut still_retained = Vec::new();
         for mut handle in handles {
-            if let Some(dev) = handle.device_name()
-                && let Some(live) = live_displays
-                    .iter()
-                    .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
-            {
-                handle.display_id = live.id;
-            }
+            let Some(dev) = handle.device_name() else {
+                continue;
+            };
+            let Some(live) = live_displays
+                .iter()
+                .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+            else {
+                // 原虚拟屏已离线或被外部移除：直接放弃该失效句柄，杜绝复用旧 ID 误操作其他屏幕。
+                continue;
+            };
+            handle.display_id = live.id;
             match handle.mode {
                 VirtualDisplayMode::SuperScreenExclusive => {
-                    if self.super_screen.is_none() && self.extend_slots.is_empty() {
+                    if other_session_has_any_virtual
+                        || self.super_screen.is_some()
+                        || !self.extend_slots.is_empty()
+                    {
+                        still_retained.push(handle);
+                    } else {
                         self.super_screen = Some(handle.clone());
                         adopted.push(handle);
                     }
                 }
                 VirtualDisplayMode::Extend => {
-                    if self.super_screen.is_none()
-                        && usize::from(handle.slot) < MAX_EXTEND_VIRTUAL_DISPLAYS
-                        && !self.extend_slots.contains_key(&handle.slot)
+                    if usize::from(handle.slot) >= MAX_EXTEND_VIRTUAL_DISPLAYS {
+                        continue;
+                    }
+                    if other_session_has_super_screen
+                        || occupied_extend_slots.contains(&handle.slot)
+                        || self.super_screen.is_some()
+                        || self.extend_slots.contains_key(&handle.slot)
                     {
+                        still_retained.push(handle);
+                    } else {
                         self.extend_slots.insert(handle.slot, handle.clone());
                         adopted.push(handle);
                     }
                 }
             }
         }
-        adopted
+        (adopted, still_retained)
     }
 
     /// 摘出本会话持有的超级屏与逆序扩展屏句柄并同步清理对应分窗订阅，供编排器按全局归属表执行安全还原。

@@ -272,7 +272,23 @@ impl HostSessionOrchestrator {
         {
             let retained = std::mem::take(&mut guard.retained_virtual_displays);
             let live_displays = guard.config.displays.clone();
-            let adopted = display_slots.adopt_retained_handles(retained, &live_displays);
+            let occupied_extend_slots = guard
+                .slot_registry
+                .occupied_slots_excluding(record.session_id);
+            let other_has_super = guard
+                .slot_registry
+                .has_other_session_super_screen(record.session_id);
+            let other_has_any = guard
+                .slot_registry
+                .has_other_session_virtual_displays(record.session_id);
+            let (adopted, still_retained) = display_slots.adopt_retained_handles(
+                retained,
+                &live_displays,
+                &occupied_extend_slots,
+                other_has_super,
+                other_has_any,
+            );
+            guard.retained_virtual_displays = still_retained;
             for handle in &adopted {
                 guard
                     .slot_registry

@@ -666,3 +666,137 @@ async fn keep_virtual_displays_on_disconnect_retains_and_readopts_on_reconnect()
             .is_empty()
     );
 }
+
+/// 回归锁死常驻虚拟屏重连纳管的三类安全边界：
+/// 1. 设备离线：原虚拟屏断开后被外部移除，重连绝不按旧 ID 盲目纳管，自动丢弃失效句柄；
+/// 2. ID 复用：原虚拟屏离线后另一块不同设备名的虚拟屏复用了相同数字 ID，重连绝不误纳管到新屏上；
+/// 3. 槽位冲突：另一活跃会话正占用同一槽位时，重连绝不抢占，且原保留句柄继续留存在 `retained_virtual_displays` 不丢失。
+#[tokio::test]
+async fn keep_virtual_displays_readopt_rejects_offline_id_reuse_and_preserves_slot_conflicts() {
+    let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
+    let mut host_caps = CodecCapabilities::baseline();
+    host_caps.supports_virtual_display = true;
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: "win-server-readopt-safety".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: host_caps,
+                displays: vec![physical_display(0, true)],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(spy_vdd.clone()),
+        )
+        .expect("create host"),
+    );
+    host.set_keep_virtual_displays_on_disconnect(true);
+
+    let pin = host
+        .rotate_temporary_pin([5, 4, 3, 2, 1, 6, 7, 8], Utc::now(), 600, false)
+        .expect("pin");
+    let mut injector = NoopInjector;
+
+    // 场景 1 & 2：设备离线 + 旧 ID 被另一块不同设备名的虚拟屏复用
+    let s1 = connect_test_session(&host, "host_safe_1", "viewer_safe_1", pin.code()).await;
+    host.handle_control_message(
+        s1.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("s1 attach");
+    host.handle_control_message(
+        s1.session_id,
+        &ControlMessage::SessionClosing {
+            reason: "disconnect".to_owned(),
+        },
+        &mut injector,
+    )
+    .expect("s1 closing");
+    assert_eq!(host.retained_virtual_displays().len(), 1);
+
+    // 原设备 \\.\DISPLAY100 已离线，另一块新设备 \\.\DISPLAY200 复用了数字 ID=100
+    host.update_displays(vec![
+        physical_display(0, true),
+        virtual_display_desc(100, "\\\\.\\DISPLAY200"),
+    ]);
+    let s2 = connect_test_session(&host, "host_safe_2", "viewer_safe_2", pin.code()).await;
+    assert!(
+        host.session_virtual_displays(s2.session_id).is_empty(),
+        "原设备已离线且 ID 被他屏复用时绝不能误纳管"
+    );
+    assert!(host.retained_virtual_displays().is_empty());
+
+    // 场景 3：槽位冲突 —— s2 与 s3 同时在线，s2 挂载 slot 0（\\.\DISPLAY101）后断开保留；
+    // 随后活跃会话 s3 占用了 slot 0（\\.\DISPLAY102）；此时 s4 连入不得抢占 slot 0，
+    // 且 \\.\DISPLAY101 句柄必须继续保留在 retained_virtual_displays 中绝不丢失。
+    let s3 = connect_test_session(&host, "host_safe_3", "viewer_safe_3", pin.code()).await;
+    host.handle_control_message(
+        s2.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("s2 attach slot 0");
+    let retained_dev = host
+        .session_virtual_displays(s2.session_id)
+        .pop()
+        .and_then(|h| h.device_name().map(str::to_owned))
+        .expect("s2 device name");
+    host.handle_control_message(
+        s2.session_id,
+        &ControlMessage::SessionClosing {
+            reason: "disconnect s2".to_owned(),
+        },
+        &mut injector,
+    )
+    .expect("s2 closing");
+    assert_eq!(host.retained_virtual_displays().len(), 1);
+
+    // 活跃会话 s3 占用 slot 0
+    host.handle_control_message(
+        s3.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("s3 attach slot 0");
+    let s3_dev = host
+        .session_virtual_displays(s3.session_id)
+        .pop()
+        .and_then(|h| h.device_name().map(str::to_owned))
+        .expect("s3 device name");
+
+    host.update_displays(vec![
+        physical_display(0, true),
+        virtual_display_desc(1, &retained_dev),
+        virtual_display_desc(2, &s3_dev),
+    ]);
+
+    // s4 连入：slot 0 已被 s3 占用，s4 不得纳管且 retained_virtual_displays 不得丢弃原句柄
+    let s4 = connect_test_session(&host, "host_safe_4", "viewer_safe_4", pin.code()).await;
+    assert!(
+        host.session_virtual_displays(s4.session_id).is_empty(),
+        "目标槽位正被其他活跃会话占用时绝不能抢占纳管"
+    );
+    let still_retained = host.retained_virtual_displays();
+    assert_eq!(still_retained.len(), 1);
+    assert_eq!(still_retained[0].device_name(), Some(retained_dev.as_str()));
+}

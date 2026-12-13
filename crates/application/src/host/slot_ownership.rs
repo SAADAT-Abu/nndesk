@@ -53,6 +53,12 @@ impl VirtualDisplaySlotRegistry {
             .collect()
     }
 
+    /// 判断是否存在其他活跃会话正持有独占超级屏。
+    pub(crate) fn has_other_session_super_screen(&self, session_id: SessionId) -> bool {
+        self.super_screen_owner
+            .is_some_and(|owner| owner != session_id)
+    }
+
     /// 判断是否存在其他活跃会话正持有超级屏或任意扩展虚拟屏。
     pub(crate) fn has_other_session_virtual_displays(&self, session_id: SessionId) -> bool {
         self.super_screen_owner
