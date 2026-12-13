@@ -335,7 +335,7 @@ impl DesktopUiBridge {
         device_id: DeviceId,
         app: QuickLaunchApp,
     ) -> Result<Device, String> {
-        self.batch_add_quick_apps(device_id, vec![app])
+        self.batch_add_quick_apps(device_id, app.launch_mode, vec![app])
     }
 
     /// 没有该行时向调用者返回真实错误，不把缓存中的缺失当作删除成功。
@@ -353,9 +353,16 @@ impl DesktopUiBridge {
     pub fn batch_add_quick_apps(
         &self,
         device_id: DeviceId,
+        mode: QuickAppLaunchMode,
         apps: Vec<QuickLaunchApp>,
     ) -> Result<Device, String> {
         for app in &apps {
+            if app.launch_mode != mode
+                || (mode == QuickAppLaunchMode::StandaloneApp
+                    && app.app_id.as_deref().is_none_or(|id| id.trim().is_empty()))
+            {
+                return Err("应用模式不匹配或缺少远端目录标识".into());
+            }
             app.validate().map_err(|err| err.to_string())?;
         }
         self.persist_apps(device_id, async move |directory, id| {
@@ -380,13 +387,14 @@ impl DesktopUiBridge {
         &self,
         device_id: DeviceId,
         tab: QuickAppLaunchMode,
-    ) -> Result<Device, String> {
+    ) -> Result<(), String> {
         self.persist_apps(device_id, async move |directory, id| {
             directory.set_device_last_app_tab(id, tab).await
         })
+        .map(|_| ())
     }
 
-    /// 旧同步 UI 只能立即取得提交前的快照；后台调用则直接返回已提交结果，失败不改缓存。
+    /// 统一在后台等待真实事务结果，误从 GUI 调用时拒绝而非把旧快照冒充成功。
     fn persist_apps<F, Fut>(&self, device_id: DeviceId, apply: F) -> Result<Device, String>
     where
         F: FnOnce(Arc<nndesk_application::DeviceDirectoryService>, DeviceId) -> Fut
@@ -394,9 +402,9 @@ impl DesktopUiBridge {
             + 'static,
         Fut: Future<Output = Result<Device, nndesk_application::AppError>> + Send + 'static,
     {
-        let original = self.runtime.resolve_device_record(device_id);
-        let discovered = original
-            .clone()
+        let discovered = self
+            .runtime
+            .resolve_device_record(device_id)
             .filter(|dev| dev.discovery_source == DeviceDiscoverySource::LanMdns);
         let rt = Arc::clone(&self.runtime);
         let work = async move {
@@ -430,24 +438,7 @@ impl DesktopUiBridge {
             }
             Ok(updated)
         };
-        if !is_real_gui_thread() {
-            return await_off_gui(&self.runtime.runtime_handle, Duration::from_secs(12), work);
-        }
-        let original = original.ok_or_else(|| "未找到目标设备".to_owned())?;
-        let commands = self.runtime.window_command_sender();
-        self.runtime.runtime_handle.spawn(async move {
-            let command = match work.await {
-                Ok(_) => WindowCommand::RefreshConsoleSnapshots,
-                Err(err) => {
-                    warn!("保存应用失败：{err}");
-                    WindowCommand::AppEditFailed(err)
-                }
-            };
-            if commands.send(command).is_err() {
-                warn!("应用编辑结果无法送达控制台");
-            }
-        });
-        Ok(original)
+        await_off_gui(&self.runtime.runtime_handle, Duration::from_secs(12), work)
     }
 
     /// 旧界面继续使用基础描述符，底层仍优先请求增强目录。
@@ -489,6 +480,29 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(28),
             async move { rt.query_apps_v2(device_id).await },
+        )
+    }
+
+    /// 独立模式尚未装配时明确拒绝，绝不向桌面发送未经预期的启动请求。
+    pub fn launch_standalone_app(
+        &self,
+        _device_id: DeviceId,
+        _app: QuickLaunchApp,
+    ) -> Result<(), String> {
+        Err("单独打开尚不可用：未接入独立窗口会话管理器".into())
+    }
+
+    /// 图标属于可选资源，网络等待与批量缓存命中都只在后台执行。
+    pub fn fetch_remote_app_icons(
+        &self,
+        device_id: DeviceId,
+        paths: Vec<String>,
+    ) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+        let runtime = Arc::clone(&self.runtime);
+        await_off_gui(
+            &self.runtime.runtime_handle,
+            Duration::from_secs(28),
+            async move { runtime.query_app_icons(device_id, paths).await },
         )
     }
 

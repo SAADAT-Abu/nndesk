@@ -3,6 +3,72 @@
 use super::{AppCatalog, AppError, ControlMessage, FEAT_APPS_CATALOG_V2};
 use nndesk_application::{AppCatalogEntryV2, InstalledAppDescriptor};
 
+/// 图标不支持时连请求都不能发出，明确空结果供界面回退。
+#[tokio::test]
+async fn legacy_icons_do_not_send() {
+    let catalog = AppCatalog::new(Some(FEAT_APPS_CATALOG_V2));
+    let result = catalog
+        .request_icons(vec!["a.exe".into()], |_| {
+            std::future::ready(Err(AppError::InvalidState("旧端不应收到请求".into())))
+        })
+        .await
+        .unwrap();
+    assert!(result.is_empty());
+}
+
+/// 即时响应不能抢跑，跨批去重、跨设备隔离，缓存全中时不允许重新建链。
+#[tokio::test]
+async fn bounded_icon_requests_are_correlated_and_cached_per_device() {
+    use super::{AppIconPayload, AppResources, FEAT_APP_ICONS, MAX_APP_ICONS, cached_icons};
+    use nndesk_domain::DeviceId;
+    let resources = AppResources::default();
+    let device = DeviceId::new();
+    let catalog = AppCatalog::new(Some(FEAT_APP_ICONS));
+    let mut paths: Vec<_> = (0..=MAX_APP_ICONS)
+        .map(|number| format!("app{number}"))
+        .collect();
+    paths.push("app0".into());
+    let mut batches = vec![];
+    let mut cache = resources.for_device(device).await;
+    let icons = cached_icons(&mut cache, paths.clone(), |missing| {
+        catalog.request_icons(missing, |request| {
+            let ControlMessage::GetAppIcons { paths } = request else {
+                panic!("应发送图标请求")
+            };
+            batches.push(paths.len());
+            let mut response: Vec<_> = paths
+                .into_iter()
+                .map(|path| AppIconPayload {
+                    path,
+                    png_bytes: vec![1, 2, 3],
+                })
+                .collect();
+            if response.len() == 1 {
+                response.push(AppIconPayload {
+                    path: "other".into(),
+                    png_bytes: vec![4],
+                });
+            }
+            catalog.publish_icons(response);
+            std::future::ready(Ok(()))
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(batches, [MAX_APP_ICONS, 1]);
+    assert_eq!(icons.len(), MAX_APP_ICONS + 1);
+    assert!(!icons.contains_key("other"));
+    drop(cache);
+    let mut cache = resources.for_device(device).await;
+    let reused = cached_icons(&mut cache, paths, |_| {
+        std::future::ready(Err("不应建链".into()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(reused, icons);
+    assert!(resources.for_device(DeviceId::new()).await.is_empty());
+}
+
 /// 已声明能力的空 V2 列表也是有效结果，不能因此重发旧指令。
 #[tokio::test]
 async fn advertised_v2_accepts_empty_response() {

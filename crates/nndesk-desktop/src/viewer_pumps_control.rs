@@ -228,6 +228,9 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                         args.session.notify_all_session_windows();
                     }
                 }
+                ControlMessage::AppIconsResponse { icons } => {
+                    args.session.catalog.publish_icons(icons)
+                }
                 ControlMessage::AppsCatalogV2 { apps } => {
                     args.session.update_apps_catalog_v2(apps);
                 }

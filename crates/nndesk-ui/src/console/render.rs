@@ -20,7 +20,11 @@ impl Render for MainConsoleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_root_focus {
             self.pending_root_focus = false;
-            window.focus(&self.focus_handle, cx);
+            let target = self
+                .app_return_focus
+                .take()
+                .unwrap_or_else(|| self.focus_handle.clone());
+            window.focus(&target, cx);
         }
         if self.settings_ui_sync_dirty {
             self.settings_ui_sync_dirty = false;
@@ -53,9 +57,18 @@ impl Render for MainConsoleView {
             .overflow_hidden()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                view.app_keys(event, window, cx);
+            }))
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.to_ascii_lowercase();
                 if matches!(key.as_str(), "escape" | "esc") {
+                    if matches!(
+                        view.active_modal,
+                        Some(modals::ConsoleModal::QuickAppPicker { .. })
+                    ) {
+                        return;
+                    }
                     let mut handled = false;
                     if view.active_modal.is_some() {
                         view.close_modal(cx);

@@ -25,11 +25,18 @@ use crate::{
 
 /// 渲染单台选中设备的原生工作台主内容区，并在上下文菜单展开时挂载防穿透拦截层。
 pub fn render_device_detail(
-    view: &MainConsoleView,
+    view: &mut MainConsoleView,
     device_id: DeviceId,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
+    if let Some(device) = view.devices.iter().find(|item| item.id == device_id) {
+        let paths = device
+            .quick_apps_for_mode(device.last_app_tab)
+            .map(|app| app.executable_path.clone())
+            .collect();
+        view.request_icons(device_id, paths, cx);
+    }
     let Some(device) = view.devices.iter().find(|item| item.id == device_id) else {
         return div()
             .flex_1()

@@ -1,11 +1,4 @@
-//! 设备详情页「常用应用」区与业务动作协调：一键拉起、远端应用刷新与增删管理。
-//!
-//! 弹窗渲染拆分至 `quick_apps_modal.rs`，保持单文件简洁高内聚；
-//! 采用 Apple 风格紧凑水平圆角微卡片布局，离线时诚实降透并阻止无效拉起，刷新失败时保留旧缓存不误清。
-//!
-//! @author kongweiguang
-
-use std::sync::Arc;
+//! 设备应用页签及启动入口，持久化和网络操作不占用渲染线程。@author kongweiguang
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, Role, SharedString, Window,
@@ -15,427 +8,260 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use nndesk_domain::{Device, DeviceId, DeviceStatus, QuickLaunchApp};
-use uuid::Uuid;
+use nndesk_domain::{Device, DeviceId, DeviceStatus, QuickAppLaunchMode, QuickLaunchApp};
 
-use crate::{
-    bridge::InstalledAppDescriptor,
-    console::{MainConsoleView, NoticeKind, modals::ConsoleModal},
-    theme::ThemeTokens,
-};
+use super::{MainConsoleView, NoticeKind, modals::ConsoleModal, quick_apps_state::Picker};
+use crate::theme::ThemeTokens;
+
+/// 标题、页签共用模式文案，避免同一应用在两种入口下语义不一致。
+pub(super) fn mode_label(mode: QuickAppLaunchMode) -> &'static str {
+    match mode {
+        QuickAppLaunchMode::DesktopQuick => "快速启动",
+        QuickAppLaunchMode::StandaloneApp => "单独打开",
+    }
+}
 
 impl MainConsoleView {
-    /// 打开指定设备的「常用应用管理」弹层，并异步刷新远端已安装应用列表。
-    pub(crate) fn open_quick_app_manager_modal(
-        &mut self,
-        device_id: DeviceId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.device_menu_open = false;
-        self.more_actions_open = false;
-        self.quick_app_error = None;
-        self.quick_app_name_input.update(cx, |state, cx| {
-            state.set_value(String::new(), window, cx);
-        });
-        self.quick_app_path_input.update(cx, |state, cx| {
-            state.set_value(String::new(), window, cx);
-        });
-        if self.remote_installed_apps_device != Some(device_id) {
-            self.remote_installed_apps.clear();
-            self.remote_installed_apps_error = None;
-            self.remote_installed_apps_device = Some(device_id);
-        }
-        self.active_modal = Some(ConsoleModal::QuickAppManager { device_id });
-        window.focus(&self.focus_handle, cx);
-        self.refresh_remote_installed_apps(device_id, window, cx);
-        cx.notify();
+    /// 活跃会话可先于设备心跳更新，因此也视作可达。
+    pub(super) fn apps_online(&self, id: DeviceId) -> bool {
+        self.devices
+            .iter()
+            .any(|device| device.id == id && device.status == DeviceStatus::Online)
+            || self.bridge.active_session_count(&id) > 0
     }
 
-    /// 后台非阻塞拉取目标远端设备已安装应用列表；刷新失败时保留已有缓存列表不误清。
-    pub(crate) fn refresh_remote_installed_apps(
-        &mut self,
-        device_id: DeviceId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.remote_installed_apps_loading
-            && self.remote_installed_apps_device == Some(device_id)
-        {
+    /// 仅在数据库确认后切换快照，避免连续点击导致旧提交覆盖较新的视图。
+    fn change_tab(&mut self, device: DeviceId, mode: QuickAppLaunchMode, cx: &mut Context<Self>) {
+        if self.tab_pending.is_some() {
             return;
         }
-        self.remote_installed_apps_device = Some(device_id);
-        self.remote_installed_apps_loading = true;
-        self.remote_installed_apps_error = None;
+        self.tab_pending = Some((device, mode));
+        let bridge = self.bridge.clone();
         cx.notify();
-
-        let bridge = Arc::clone(&self.bridge);
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { bridge.list_remote_installed_apps(device_id) })
+                .spawn(async move { bridge.set_device_last_app_tab(device, mode) })
                 .await;
-            let _ = this.update_in(cx, |view, _window, cx| {
-                if view.remote_installed_apps_device != Some(device_id) {
-                    return;
-                }
-                view.remote_installed_apps_loading = false;
+            let _ = this.update(cx, |view, cx| {
+                view.tab_pending = None;
                 match result {
-                    Ok(apps) => {
-                        view.remote_installed_apps = apps;
-                        view.remote_installed_apps_error = None;
-                    }
-                    Err(err) => {
-                        // 瞬时查询失败时保留同设备旧缓存，仅提示错误原因，避免白屏闪空。
-                        view.remote_installed_apps_error = Some(err);
-                    }
+                    Ok(()) => view.refresh_snapshots(cx),
+                    Err(error) => view.show_notice(NoticeKind::Error, error, cx),
                 }
-                cx.notify();
             });
         })
         .detach();
     }
 
-    /// 一键调用 `bridge.launch_quick_app` 在远端设备启动指定常用应用并弹出轻提示反馈。
-    pub(crate) fn launch_quick_app(
-        &mut self,
-        device_id: DeviceId,
-        app: QuickLaunchApp,
-        cx: &mut Context<Self>,
-    ) {
-        let app_name = app.name.clone();
-        match self.bridge.launch_quick_app(device_id, app) {
+    /// 点击时复核实际在线状态，独立模式绝不降级为桌面启动。
+    fn launch_app(&mut self, id: DeviceId, app: QuickLaunchApp, cx: &mut Context<Self>) {
+        if !self.apps_online(id) {
+            self.show_notice(NoticeKind::Info, "设备离线，无法启动远端应用", cx);
+            return;
+        }
+        let name = app.name.clone();
+        let result = match app.launch_mode {
+            QuickAppLaunchMode::DesktopQuick => self.bridge.launch_quick_app(id, app),
+            QuickAppLaunchMode::StandaloneApp => self.bridge.launch_standalone_app(id, app),
+        };
+        match result {
             Ok(()) => {
                 self.refresh_snapshots(cx);
-                self.show_notice(
-                    NoticeKind::Success,
-                    format!("正在远端启动「{app_name}」"),
-                    cx,
-                );
+                self.show_notice(NoticeKind::Info, format!("正在远端启动「{name}」"), cx);
             }
-            Err(err) => self.show_notice(NoticeKind::Error, err, cx),
+            Err(error) => self.show_notice(NoticeKind::Error, error, cx),
         }
     }
 
-    /// 将远端枚举发现的 `InstalledAppDescriptor` 立即保存为设备的常用应用。
-    pub(crate) fn add_quick_app_from_descriptor(
+    /// 两个弹窗固定打开时的页签；管理本地条目不依赖远端目录或在线状态。
+    fn open_apps(
         &mut self,
-        device_id: DeviceId,
-        descriptor: InstalledAppDescriptor,
-        cx: &mut Context<Self>,
-    ) {
-        let app = QuickLaunchApp {
-            launch_mode: Default::default(),
-            app_id: None,
-            id: Uuid::new_v4(),
-            name: descriptor.name,
-            executable_path: descriptor.executable_path,
-            args: Vec::new(),
-            icon_key: descriptor.icon_key,
-        };
-        let app_name = app.name.clone();
-        match self.bridge.upsert_quick_app(device_id, app) {
-            Ok(_) => {
-                self.quick_app_error = None;
-                self.refresh_snapshots(cx);
-                self.show_notice(NoticeKind::Success, format!("已添加「{app_name}」"), cx);
-            }
-            Err(err) => {
-                self.quick_app_error = Some(err);
-                cx.notify();
-            }
-        }
-    }
-
-    /// 校验手动填写的名称与路径后保存常用应用，成功后清空输入框。
-    pub(crate) fn submit_manual_quick_app(
-        &mut self,
-        device_id: DeviceId,
+        id: DeviceId,
+        manage: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = self.quick_app_name_input.read(cx).value().trim().to_owned();
-        let path = self.quick_app_path_input.read(cx).value().trim().to_owned();
-        if name.is_empty() {
-            self.quick_app_error = Some("请输入应用显示名称".to_owned());
-            cx.notify();
+        let Some(device) = self.devices.iter().find(|device| device.id == id) else {
             return;
-        }
-        if path.is_empty() {
-            self.quick_app_error = Some("请输入远端可执行文件路径或命令名".to_owned());
-            cx.notify();
-            return;
-        }
-        let app = QuickLaunchApp {
-            launch_mode: Default::default(),
-            app_id: None,
-            id: Uuid::new_v4(),
-            name: name.clone(),
-            executable_path: path,
-            args: Vec::new(),
-            icon_key: None,
         };
-        match self.bridge.upsert_quick_app(device_id, app) {
-            Ok(_) => {
-                self.quick_app_error = None;
-                self.quick_app_name_input.update(cx, |state, cx| {
-                    state.set_value(String::new(), window, cx);
-                });
-                self.quick_app_path_input.update(cx, |state, cx| {
-                    state.set_value(String::new(), window, cx);
-                });
-                self.refresh_snapshots(cx);
-                self.show_notice(NoticeKind::Success, format!("已添加「{name}」"), cx);
+        self.device_menu_open = false;
+        self.more_actions_open = false;
+        self.pending_root_focus = false;
+        self.app_return_focus = window.focused(cx);
+        self.picker = Picker::new(device);
+        self.app_generation += 1;
+        if manage {
+            self.active_modal = Some(ConsoleModal::QuickAppManager { device_id: id });
+            window.focus(&self.app_modal_focus, cx);
+        } else {
+            self.active_modal = Some(ConsoleModal::QuickAppPicker { device_id: id });
+            for input in [
+                &self.quick_app_search,
+                &self.quick_app_name_input,
+                &self.quick_app_path_input,
+            ] {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
             }
-            Err(err) => {
-                self.quick_app_error = Some(err);
-                cx.notify();
-            }
+            self.set_manual(false, window, cx);
+            self.refresh_catalog(id, cx);
         }
-    }
-
-    /// 从设备簿移除指定常用应用并刷新设备详情展示。
-    pub(crate) fn remove_quick_app(
-        &mut self,
-        device_id: DeviceId,
-        app_id: Uuid,
-        cx: &mut Context<Self>,
-    ) {
-        match self.bridge.remove_quick_app(device_id, app_id) {
-            Ok(_) => {
-                self.quick_app_error = None;
-                self.refresh_snapshots(cx);
-                self.show_notice(NoticeKind::Info, "已移除常用应用", cx);
-            }
-            Err(err) => {
-                self.quick_app_error = Some(err.clone());
-                self.show_notice(NoticeKind::Error, err, cx);
-            }
-        }
+        cx.notify();
     }
 }
 
-/// 渲染设备详情页下方的「常用应用」区：标题行 + 紧凑水平圆角微卡片网格 + 末尾同规格 `+ 添加应用` 卡片。
-///
-/// 当目标设备离线且无活跃会话时，应用卡片整体诚实降透并拦截点击，给出清晰提示而非盲目下发启动指令。
+/// 同心圆角由内外间距推导，选中态只替换填充、字号和命中区保持不变。
+fn tabs(
+    view: &MainConsoleView,
+    device: &Device,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let inset = px(2.0);
+    let mut strip = div()
+        .flex()
+        .p(inset)
+        .bg(theme.surface_subtle)
+        .rounded(theme.radius_ctrl + inset);
+    let id = device.id;
+    for mode in [
+        QuickAppLaunchMode::DesktopQuick,
+        QuickAppLaunchMode::StandaloneApp,
+    ] {
+        let selected = device.last_app_tab == mode;
+        strip = strip.child(
+            div()
+                .id(mode.as_str())
+                .role(Role::Tab)
+                .aria_selected(selected)
+                .tab_index(0)
+                .focus_visible(move |style| style.bg(theme.accent_soft).text_color(theme.accent))
+                .aria_label(mode_label(mode))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme.radius_ctrl)
+                .px(theme.metrics.gap)
+                .h(theme.metrics.control_height_sm)
+                .text_size(theme.text_sm)
+                .font_weight(FontWeight::MEDIUM)
+                .when(selected, |tab| {
+                    tab.bg(theme.selected).text_color(theme.accent)
+                })
+                .when(!selected, |tab| {
+                    tab.text_color(theme.muted)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(theme.hover))
+                        .on_click(cx.listener(move |view, _, _, cx| view.change_tab(id, mode, cx)))
+                })
+                .when(view.tab_pending == Some((id, mode)), |tab| {
+                    tab.text_color(theme.accent)
+                })
+                .child(mode_label(mode)),
+        );
+    }
+    strip.into_any_element()
+}
+
+/// 保留原有微卡片预算，离线时仍允许查看目录状态与管理本地配置。
 pub fn render_quick_apps_section(
     view: &MainConsoleView,
     device: &Device,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let device_id = device.id;
-    let reachable =
-        device.status == DeviceStatus::Online || view.bridge.active_session_count(&device.id) > 0;
-    let card_bg = if theme.is_dark() {
-        theme.surface
-    } else {
-        theme.surface_subtle
-    };
-
-    let mut tiles = div()
-        .id("quick-apps-tile-row")
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(10.0));
-
-    for app in &device.quick_apps {
-        let app_clone = app.clone();
-        let tile_icon = icon_for_quick_app(app);
-        tiles = tiles.child(
-            div()
-                .id(SharedString::from(format!("quick-app-tile-{}", app.id)))
-                .role(Role::Button)
-                .aria_label(SharedString::from(app.name.clone()))
-                .w(px(176.0))
-                .h(px(44.0))
-                .px(px(10.0))
-                .rounded(theme.radius_ctrl)
-                .border_1()
-                .border_color(theme.border)
-                .bg(card_bg)
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .when(reachable, |card| {
-                    card.cursor_pointer()
-                        .hover(move |style| style.bg(theme.hover).border_color(theme.border_strong))
-                })
-                .when(!reachable, |card| card.opacity(0.48).cursor_not_allowed())
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if reachable {
-                        view.launch_quick_app(device_id, app_clone.clone(), cx);
-                    } else {
-                        view.show_notice(NoticeKind::Info, "设备离线，无法启动远端应用", cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .w(px(28.0))
-                        .h(px(28.0))
-                        .flex_shrink_0()
-                        .rounded(px(6.0))
-                        .bg(if reachable {
-                            theme.accent_soft
-                        } else {
-                            theme.hover
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(tile_icon)
-                                .size(px(15.0))
-                                .text_color(if reachable {
-                                    theme.accent
-                                } else {
-                                    theme.subtle
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(theme.text_sm)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .truncate()
-                        .child(app.name.clone()),
-                ),
-        );
-    }
-
-    tiles = tiles.child(
+    let id = device.id;
+    let online = view.apps_online(id);
+    let tile = || {
         div()
-            .id("quick-app-add-tile")
-            .role(Role::Button)
-            .aria_label("添加应用")
             .w(px(176.0))
             .h(px(44.0))
-            .px(px(10.0))
+            .px(theme.metrics.gap)
             .rounded(theme.radius_ctrl)
             .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.background)
-            .cursor_pointer()
+            .border_color(theme.border)
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(theme.metrics.gap)
+            .text_size(theme.text_sm)
+    };
+    let mut tiles = div().flex().flex_wrap().gap(theme.metrics.gap);
+    for app in device.quick_apps_for_mode(device.last_app_tab) {
+        let item = app.clone();
+        tiles = tiles.child(
+            tile()
+                .id(SharedString::from(format!("quick-app-{}", app.id)))
+                .role(Role::Button)
+                .aria_label(app.name.clone())
+                .when(online, |tile| {
+                    tile.tab_index(0)
+                        .focus_visible(move |style| style.border_color(theme.accent))
+                })
+                .bg(theme.surface_subtle)
+                .when(online, |tile| {
+                    tile.cursor_pointer()
+                        .hover(move |style| style.bg(theme.hover).border_color(theme.border_strong))
+                })
+                .when(!online, |tile| tile.opacity(0.5).cursor_not_allowed())
+                .on_click(cx.listener(move |view, _, _, cx| view.launch_app(id, item.clone(), cx)))
+                .child(view.app_icons.slot(
+                    id,
+                    &app.executable_path,
+                    &app.name,
+                    app.icon_key.as_deref(),
+                    px(24.0),
+                    theme,
+                ))
+                .child(div().flex_1().min_w_0().truncate().child(app.name.clone())),
+        );
+    }
+    tiles = tiles.child(
+        tile()
+            .id("quick-app-add-tile")
+            .role(Role::Button)
+            .tab_index(0)
+            .focus_visible(move |style| style.border_color(theme.accent))
+            .aria_label("添加应用")
+            .text_color(theme.muted)
+            .cursor_pointer()
             .hover(move |style| style.bg(theme.hover).border_color(theme.accent))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.open_quick_app_manager_modal(device_id, window, cx);
-            }))
-            .child(
-                div()
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .flex_shrink_0()
-                    .rounded(px(6.0))
-                    .bg(theme.surface_subtle)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(IconName::Plus)
-                            .size(px(15.0))
-                            .text_color(theme.muted),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(theme.text_sm)
-                    .text_color(theme.muted)
-                    .truncate()
-                    .child("添加应用"),
+            .child(Icon::new(IconName::Plus).size(theme.metrics.icon_size))
+            .child("添加应用")
+            .on_click(
+                cx.listener(move |view, _, window, cx| view.open_apps(id, false, window, cx)),
             ),
     );
-
     div()
-        .id("device-quick-apps-section")
+        .tab_group()
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(theme.metrics.gap)
         .child(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(8.0))
+                .gap(theme.metrics.gap)
+                .child(tabs(view, device, theme, cx))
                 .child(
                     div()
-                        .text_size(theme.text_sm)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("常用应用"),
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme.text_xs)
+                        .text_color(theme.muted)
+                        .when(!online, |label| label.child("设备离线，无法启动")),
                 )
                 .child(
                     Button::new("quick-apps-manage-btn")
                         .outline()
                         .xsmall()
-                        .label("管理应用")
+                        .label("管理应用…")
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.open_quick_app_manager_modal(device_id, window, cx);
+                            view.open_apps(id, true, window, cx)
                         })),
                 ),
         )
         .child(tiles)
         .into_any_element()
-}
-
-/// 按常用应用的 `icon_key`、显示名或可执行文件名挑选语义匹配的内置图标。
-pub(crate) fn icon_for_quick_app(app: &QuickLaunchApp) -> IconName {
-    icon_for_name_or_path(app.icon_key.as_deref(), &app.name, &app.executable_path)
-}
-
-/// 根据图标键、应用名称与可执行路径匹配清晰的 Lucide 语义图标，避免空洞统一占位。
-pub(crate) fn icon_for_name_or_path(icon_key: Option<&str>, name: &str, path: &str) -> IconName {
-    let probe = format!("{} {} {}", icon_key.unwrap_or_default(), name, path).to_ascii_lowercase();
-    if probe.contains("edge")
-        || probe.contains("chrome")
-        || probe.contains("firefox")
-        || probe.contains("safari")
-        || probe.contains("browser")
-    {
-        IconName::Globe
-    } else if probe.contains("code")
-        || probe.contains("studio")
-        || probe.contains("idea")
-        || probe.contains("rustrover")
-        || probe.contains("cursor")
-    {
-        IconName::Code
-    } else if probe.contains("terminal")
-        || probe.contains("powershell")
-        || probe.contains("pwsh")
-        || probe.contains("cmd")
-        || probe.contains("bash")
-        || probe.contains("iterm")
-    {
-        IconName::SquareTerminal
-    } else if probe.contains("steam") || probe.contains("game") || probe.contains("epic") {
-        IconName::Gamepad2
-    } else if probe.contains("wechat")
-        || probe.contains("weixin")
-        || probe.contains("qq")
-        || probe.contains("slack")
-        || probe.contains("discord")
-        || probe.contains("teams")
-        || probe.contains("feishu")
-    {
-        IconName::MessageSquare
-    } else if probe.contains("music") || probe.contains("spotify") {
-        IconName::Music
-    } else if probe.contains("obs") || probe.contains("vlc") || probe.contains("video") {
-        IconName::Film
-    } else if probe.contains("explorer") || probe.contains("finder") || probe.contains("folder") {
-        IconName::Folder
-    } else {
-        IconName::AppWindow
-    }
 }

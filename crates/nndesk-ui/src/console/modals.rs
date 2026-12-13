@@ -21,7 +21,9 @@ use nndesk_application::RemotePowerAction;
 use nndesk_domain::DeviceId;
 
 use crate::{
-    console::{MainConsoleView, NoticeKind, port_forward_drawer, quick_apps_modal},
+    console::{
+        MainConsoleView, NoticeKind, port_forward_drawer, quick_apps_manage, quick_apps_picker,
+    },
     theme::{ThemeTokens, ui_popup::popup_surface},
 };
 
@@ -29,7 +31,9 @@ use crate::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ConsoleModal {
     /// 设备重命名输入框（自动聚焦，回车保存、Esc 取消）。
-    RenameDevice { device_id: DeviceId },
+    RenameDevice {
+        device_id: DeviceId,
+    },
     /// 本机对外显示名称修改弹层（同步更新设置、被控编排器、云端注册与 mDNS）。
     RenameLocalDevice,
     /// 删除设备二次确认弹层。
@@ -43,10 +47,17 @@ pub(crate) enum ConsoleModal {
         device_name: String,
         action: RemotePowerAction,
     },
-    /// 快速启动应用管理弹层（远端已安装列表挑选 + 手动路径录入 + 已添加移除）。
-    QuickAppManager { device_id: DeviceId },
+    /// 远端目录多选独立于本地排序，离线也能进入管理页。
+    QuickAppPicker {
+        device_id: DeviceId,
+    },
+    QuickAppManager {
+        device_id: DeviceId,
+    },
     /// 居中端口映射管理弹层（支持自定义规则名称与内网跳板）。
-    PortForward { device_id: Option<DeviceId> },
+    PortForward {
+        device_id: Option<DeviceId>,
+    },
 }
 
 impl MainConsoleView {
@@ -99,7 +110,7 @@ impl MainConsoleView {
     pub(crate) fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.active_modal = None;
         self.rename_error = None;
-        self.quick_app_error = None;
+        self.picker = Default::default();
         self.port_forward_error = None;
         self.pending_root_focus = true;
         cx.notify();
@@ -428,7 +439,10 @@ pub fn render_console_modal(
                 .into_any_element()
         }
         ConsoleModal::QuickAppManager { device_id } => {
-            quick_apps_modal::render_quick_app_manager_modal(view, *device_id, theme, window, cx)
+            quick_apps_manage::render(view, *device_id, theme, window, cx)
+        }
+        ConsoleModal::QuickAppPicker { device_id } => {
+            quick_apps_picker::render(view, *device_id, theme, window, cx)
         }
         ConsoleModal::PortForward { device_id } => {
             port_forward_drawer::render_port_forward_modal_card(view, *device_id, theme, window, cx)
@@ -445,6 +459,23 @@ pub fn render_console_modal(
         .flex()
         .items_center()
         .justify_center()
-        .child(div().id("console-modal-card-wrapper").occlude().child(card))
+        .child(
+            div()
+                .id("console-modal-card-wrapper")
+                .occlude()
+                .when(
+                    matches!(
+                        modal,
+                        ConsoleModal::QuickAppPicker { .. } | ConsoleModal::QuickAppManager { .. }
+                    ),
+                    |wrapper| {
+                        wrapper
+                            .track_focus(&view.app_modal_focus)
+                            .tab_group()
+                            .role(gpui_kit::Role::Dialog)
+                    },
+                )
+                .child(card),
+        )
         .into_any_element()
 }

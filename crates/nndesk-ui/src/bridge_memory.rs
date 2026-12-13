@@ -11,8 +11,8 @@ use nndesk_application::{
     ports::{storage::AppSettings, system::PlatformPermissionState, transport::DiscoveredLanPeer},
 };
 use nndesk_domain::{
-    Device, DeviceId, EndpointIdentity, QuickLaunchApp, QuickLaunchPreset, SessionId,
-    TransferDirection, TransferId, TransferState,
+    Device, DeviceId, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset,
+    SessionId, TransferDirection, TransferId, TransferState,
 };
 use uuid::Uuid;
 
@@ -353,6 +353,73 @@ impl UiAppBridge for InMemoryUiBridge {
     fn open_permission_settings(&self, permission: &str) -> Result<(), String> {
         self.with_mut(|guard| {
             guard.opened_permission_settings.push(permission.to_owned());
+            Ok(())
+        })
+    }
+
+    /// 在草稿上执行全部领域校验，模拟数据库事务的失败回滚。
+    fn batch_add_quick_apps(
+        &self,
+        device_id: DeviceId,
+        mode: QuickAppLaunchMode,
+        apps: Vec<QuickLaunchApp>,
+    ) -> Result<Device, String> {
+        self.with_mut(|guard| {
+            let device = guard
+                .devices
+                .iter_mut()
+                .find(|device| device.id == device_id)
+                .ok_or("未找到目标设备")?;
+            let mut draft = device.clone();
+            for app in apps {
+                if app.launch_mode != mode
+                    || (mode == QuickAppLaunchMode::StandaloneApp
+                        && app.app_id.as_deref().is_none_or(|id| id.trim().is_empty()))
+                {
+                    return Err("应用模式不匹配或缺少远端目录标识".into());
+                }
+                draft
+                    .upsert_quick_app(app, chrono::Utc::now())
+                    .map_err(|err| err.to_string())?;
+            }
+            device.clone_from(&draft);
+            Ok(draft)
+        })
+    }
+
+    /// 使用领域排列校验拒绝过期快照或跨页行号。
+    fn reorder_quick_apps(
+        &self,
+        device_id: DeviceId,
+        mode: QuickAppLaunchMode,
+        ordered_ids: Vec<Uuid>,
+    ) -> Result<Device, String> {
+        self.with_mut(|guard| {
+            let device = guard
+                .devices
+                .iter_mut()
+                .find(|device| device.id == device_id)
+                .ok_or("未找到目标设备")?;
+            device
+                .reorder_quick_apps_for_mode(mode, &ordered_ids, chrono::Utc::now())
+                .map_err(|err| err.to_string())?;
+            Ok(device.clone())
+        })
+    }
+
+    /// 页签随设备保存，切换设备不共享临时偏好。
+    fn set_device_last_app_tab(
+        &self,
+        device_id: DeviceId,
+        mode: QuickAppLaunchMode,
+    ) -> Result<(), String> {
+        self.with_mut(|guard| {
+            let device = guard
+                .devices
+                .iter_mut()
+                .find(|device| device.id == device_id)
+                .ok_or("未找到目标设备")?;
+            device.last_app_tab = mode;
             Ok(())
         })
     }

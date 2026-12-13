@@ -26,7 +26,7 @@ use nndesk_domain::{Device, DeviceId, TransferId};
 
 use crate::{
     bridge::{
-        AccountSessionSnapshot, IncomingControllerSession, InstalledAppDescriptor, LocalNodeStatus,
+        AccountSessionSnapshot, IncomingControllerSession, LocalNodeStatus,
         PeripheralDriverSnapshot, PortForwardRuleView, TransferProgressItem, UiAppBridge,
         UiExtraPreferences, UpdateStatusSnapshot,
     },
@@ -46,7 +46,11 @@ pub mod file_drawer;
 mod modals;
 pub mod port_forward_drawer;
 pub mod quick_apps;
-mod quick_apps_modal;
+mod quick_apps_actions;
+mod quick_apps_icons;
+mod quick_apps_manage;
+mod quick_apps_picker;
+mod quick_apps_state;
 pub mod quick_assist;
 mod quick_assist_lan;
 pub mod quick_assist_local;
@@ -168,11 +172,15 @@ pub struct MainConsoleView {
     pub(crate) rename_error: Option<String>,
     pub(crate) quick_app_name_input: Entity<InputState>,
     pub(crate) quick_app_path_input: Entity<InputState>,
-    pub(crate) quick_app_error: Option<String>,
-    pub(crate) remote_installed_apps: Vec<InstalledAppDescriptor>,
-    pub(crate) remote_installed_apps_device: Option<DeviceId>,
-    pub(crate) remote_installed_apps_loading: bool,
-    pub(crate) remote_installed_apps_error: Option<String>,
+    quick_app_search: Entity<InputState>,
+    app_modal_focus: FocusHandle,
+    app_modal_end: FocusHandle,
+    app_return_focus: Option<FocusHandle>,
+    picker: quick_apps_state::Picker,
+    picker_scroll: gpui_kit::UniformListScrollHandle,
+    app_generation: u64,
+    app_icons: quick_apps_icons::AppIcons,
+    tab_pending: Option<(DeviceId, nndesk_domain::QuickAppLaunchMode)>,
     pub(crate) file_drawer_open: bool,
     pub(crate) file_drawer_device_id: Option<DeviceId>,
     pub(crate) file_upload_busy: bool,
@@ -304,15 +312,21 @@ impl MainConsoleView {
         let quick_app_path_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(r"C:\Program Files\... 或 msedge.exe")
         });
+        let quick_app_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用…"));
         let quick_app_sub = cx.subscribe_in(
-            &quick_app_path_input,
+            &quick_app_search,
             window,
-            |view, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. })
-                    && let Some(modals::ConsoleModal::QuickAppManager { device_id }) =
-                        view.active_modal
+            |view, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change)
+                    && matches!(
+                        view.active_modal,
+                        Some(modals::ConsoleModal::QuickAppPicker { .. })
+                    )
                 {
-                    view.submit_manual_quick_app(device_id, window, cx);
+                    view.picker.filter(&input.read(cx).value());
+                    view.picker_scroll
+                        .scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
+                    cx.notify();
                 }
             },
         );
@@ -434,11 +448,15 @@ impl MainConsoleView {
             rename_error: None,
             quick_app_name_input,
             quick_app_path_input,
-            quick_app_error: None,
-            remote_installed_apps: Vec::new(),
-            remote_installed_apps_device: None,
-            remote_installed_apps_loading: false,
-            remote_installed_apps_error: None,
+            quick_app_search,
+            app_modal_focus: cx.focus_handle().tab_stop(false),
+            app_modal_end: cx.focus_handle().tab_stop(false),
+            app_return_focus: None,
+            picker: Default::default(),
+            picker_scroll: Default::default(),
+            app_generation: 0,
+            app_icons: Default::default(),
+            tab_pending: None,
             file_drawer_open: false,
             file_drawer_device_id: None,
             file_upload_busy: false,

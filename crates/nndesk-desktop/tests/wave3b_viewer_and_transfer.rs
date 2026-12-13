@@ -261,6 +261,52 @@ fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
     assert_eq!(reloaded.quick_apps.len(), 1);
     assert_eq!(reloaded.quick_apps[0].id, app_id);
 
+    let standalone = nndesk_domain::QuickAppLaunchMode::StandaloneApp;
+    let first = QuickLaunchApp {
+        id: Uuid::new_v4(),
+        launch_mode: standalone,
+        app_id: Some("notepad".into()),
+        ..quick_app.clone()
+    };
+    let second = QuickLaunchApp {
+        id: Uuid::new_v4(),
+        name: "编辑器".into(),
+        executable_path: "editor.exe".into(),
+        app_id: Some("editor".into()),
+        ..first.clone()
+    };
+    bridge
+        .batch_add_quick_apps(device.id, standalone, vec![first.clone(), second.clone()])
+        .unwrap();
+    bridge
+        .set_device_last_app_tab(device.id, standalone)
+        .unwrap();
+    assert!(
+        bridge
+            .reorder_quick_apps(device.id, standalone, vec![first.id])
+            .is_err()
+    );
+    let sorted = bridge
+        .reorder_quick_apps(device.id, standalone, vec![second.id, first.id])
+        .unwrap();
+    assert_eq!(sorted.last_app_tab, standalone);
+    assert_eq!(
+        sorted.quick_apps_for_mode(standalone).next().unwrap().id,
+        second.id
+    );
+    assert!(
+        bridge
+            .launch_standalone_app(device.id, first.clone())
+            .unwrap_err()
+            .contains("未接入")
+    );
+    bridge.remove_quick_app(device.id, first.id).unwrap();
+    let remaining = bridge.remove_quick_app(device.id, second.id).unwrap();
+    assert_eq!(remaining.quick_apps, vec![quick_app.clone()]);
+    bridge
+        .set_device_last_app_tab(device.id, Default::default())
+        .unwrap();
+
     // 删除快速启动应用并验证持久化同步移除。
     let after_remove = bridge
         .remove_quick_app(device.id, app_id)

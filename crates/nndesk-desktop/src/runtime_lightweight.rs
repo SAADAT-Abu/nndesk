@@ -172,6 +172,47 @@ impl DesktopRuntime {
         self: &Arc<Self>,
         device_id: DeviceId,
     ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
+        let _guard = self.app_resources.for_device(device_id).await;
+        self.with_catalog(device_id, |catalog, transport| {
+            Box::pin(async move { catalog.query(transport.as_ref()).await })
+        })
+        .await
+    }
+
+    /// 缓存命中不拨号；一次建链服务所有缺失图标批次。
+    pub async fn query_app_icons(
+        self: &Arc<Self>,
+        device_id: DeviceId,
+        paths: Vec<String>,
+    ) -> Result<crate::app_catalog::Icons, String> {
+        let mut cache = self.app_resources.for_device(device_id).await;
+        crate::app_catalog::cached_icons(&mut cache, paths, |missing| async move {
+            self.with_catalog(device_id, move |catalog, transport| {
+                Box::pin(async move {
+                    catalog
+                        .request_icons(missing, |request| {
+                            let transport = transport.clone();
+                            async move { transport.send_control(&request).await }
+                        })
+                        .await
+                })
+            })
+            .await
+        })
+        .await
+    }
+
+    /// 把请求绑定到实际接收泵，确保两类查询在失败时也回收空闲轻量连接。
+    async fn with_catalog<Output>(
+        self: &Arc<Self>,
+        device_id: DeviceId,
+        query: impl for<'request> FnOnce(
+            &'request crate::app_catalog::AppCatalog,
+            Arc<dyn PeerTransport>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<Output, String>> + Send + 'request>,
+        >,
+    ) -> Result<Output, String> {
         let (endpoint_id, transport, lightweight) = self
             .get_or_connect_file_transport(device_id)
             .await
@@ -193,7 +234,7 @@ impl DesktopRuntime {
                     .remote_capabilities_ext()
                     .map(|info| info.feature_bits),
             );
-            return session.catalog.query(transport.as_ref()).await;
+            return query(&session.catalog, transport).await;
         }
 
         let result = async {
@@ -210,7 +251,7 @@ impl DesktopRuntime {
                     .ok_or_else(|| "轻量会话连接已断开，请重试或手动填写应用路径".to_owned())?;
                 Arc::clone(&entry.catalog)
             };
-            catalog.query(transport.as_ref()).await
+            query(&catalog, transport).await
         }
         .await;
         self.reclaim_idle_file_transport(device_id);
@@ -338,7 +379,8 @@ impl DesktopRuntime {
             }
             transport
                 .send_control(&ControlMessage::PeerCapabilitiesExt {
-                    feature_bits: nndesk_application::FEAT_APPS_CATALOG_V2,
+                    feature_bits: nndesk_application::FEAT_APPS_CATALOG_V2
+                        | nndesk_protocol::FEAT_APP_ICONS,
                     hw_encode: false,
                     capture_backend: String::new(),
                 })
@@ -421,6 +463,7 @@ impl DesktopRuntime {
                     res = drain_transport.recv_control() => match res {
                         Ok(Some(ControlMessage::InstalledAppsList { apps })) => catalog.publish(apps),
                         Ok(Some(ControlMessage::AppsCatalogV2 { apps })) => catalog.publish(apps),
+                        Ok(Some(ControlMessage::AppIconsResponse { icons })) => catalog.publish_icons(icons),
                         Ok(Some(ControlMessage::PeerCapabilitiesExt { feature_bits, .. })) => {
                             catalog.capabilities.send_replace(Some(feature_bits));
                         }

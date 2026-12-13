@@ -31,8 +31,8 @@ use nndesk_application::{
     ports::{storage::AppSettings, system::PlatformPermissionState, transport::DiscoveredLanPeer},
 };
 use nndesk_domain::{
-    Device, DeviceId, LinkDiagReport, PeerNetEnvSnapshot, QuickLaunchApp, QuickLaunchPreset,
-    SessionId, TransferId,
+    Device, DeviceId, LinkDiagReport, PeerNetEnvSnapshot, QuickAppLaunchMode, QuickLaunchApp,
+    QuickLaunchPreset, SessionId, TransferId,
 };
 use nndesk_ui::{
     AccountSessionSnapshot, ConsoleLinkDiagOutcome, FsDirectoryListing, HostServiceStatusSnapshot,
@@ -342,6 +342,61 @@ impl UiAppBridge for DesktopUiBridge {
             .permission_checker
             .open_permission_settings(permission)
             .map_err(|err| err.to_string())
+    }
+
+    /// 直接转交完整目录，避免旧描述符丢失检索字段。
+    fn list_remote_apps_v2(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<Vec<nndesk_application::ports::system::RemoteAppCatalogEntry>, String> {
+        DesktopUiBridge::list_remote_apps_v2(self, device_id)
+    }
+
+    /// 图标与目录独立，图标失败不阻塞勾选。
+    fn fetch_remote_app_icons(
+        &self,
+        device_id: DeviceId,
+        paths: Vec<String>,
+    ) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+        DesktopUiBridge::fetch_remote_app_icons(self, device_id, paths)
+    }
+
+    /// 委托单笔事务，失败时选择器仍持有原始选择。
+    fn batch_add_quick_apps(
+        &self,
+        device_id: DeviceId,
+        mode: QuickAppLaunchMode,
+        apps: Vec<QuickLaunchApp>,
+    ) -> Result<Device, String> {
+        DesktopUiBridge::batch_add_quick_apps(self, device_id, mode, apps)
+    }
+
+    /// 仅改动目标模式，禁止回写整份设备快照。
+    fn reorder_quick_apps(
+        &self,
+        device_id: DeviceId,
+        mode: QuickAppLaunchMode,
+        ordered_ids: Vec<Uuid>,
+    ) -> Result<Device, String> {
+        DesktopUiBridge::reorder_quick_apps(self, device_id, mode, ordered_ids)
+    }
+
+    /// 以持久化成功作为页签切换的确认。
+    fn set_device_last_app_tab(
+        &self,
+        device_id: DeviceId,
+        mode: QuickAppLaunchMode,
+    ) -> Result<(), String> {
+        DesktopUiBridge::set_device_last_app_tab(self, device_id, mode)
+    }
+
+    /// 独立会话拥有独立入口，不隐式复用桌面启动。
+    fn launch_standalone_app(
+        &self,
+        device_id: DeviceId,
+        app: QuickLaunchApp,
+    ) -> Result<(), String> {
+        DesktopUiBridge::launch_standalone_app(self, device_id, app)
     }
 
     fn upsert_quick_app(&self, device_id: DeviceId, app: QuickLaunchApp) -> Result<Device, String> {

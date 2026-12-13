@@ -5,6 +5,9 @@
 //!
 //! @author kongweiguang
 
+use std::collections::HashMap;
+
+pub use nndesk_application::ports::system::RemoteAppCatalogEntry;
 pub use nndesk_application::{
     CursorShapeUpdate, DisplayModeDescriptor, HostPlatformCapabilities, InstalledAppDescriptor,
     MacKeyMapping, MacModifierTarget, RemoteFsEntry, RemoteFsEntryKind, SystemControlKind,
@@ -18,7 +21,9 @@ use nndesk_application::{
         transport::DiscoveredLanPeer,
     },
 };
-use nndesk_domain::{Device, DeviceId, QuickLaunchApp, QuickLaunchPreset, SessionId, TransferId};
+use nndesk_domain::{
+    Device, DeviceId, QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset, SessionId, TransferId,
+};
 use uuid::Uuid;
 
 #[path = "bridge_memory.rs"]
@@ -41,6 +46,62 @@ pub use types::{
 
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。
 pub trait UiAppBridge: Send + Sync {
+    /// 旧桥也能提供稳定标识，不能凭空补全窗口或运行状态。
+    fn list_remote_apps_v2(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
+        self.list_remote_installed_apps(device_id)
+            .map(|apps| apps.into_iter().map(Into::into).collect())
+    }
+
+    /// 缺少图标能力时保留语义图标，不将可选能力当作目录错误。
+    fn fetch_remote_app_icons(
+        &self,
+        _device_id: DeviceId,
+        _paths: Vec<String>,
+    ) -> Result<HashMap<String, Vec<u8>>, String> {
+        Ok(HashMap::new())
+    }
+
+    /// 批量保存必须整体提交，旧桥不可循环单写制造部分成功。
+    fn batch_add_quick_apps(
+        &self,
+        _device_id: DeviceId,
+        _mode: QuickAppLaunchMode,
+        _apps: Vec<QuickLaunchApp>,
+    ) -> Result<Device, String> {
+        Err("当前环境不支持批量添加应用".into())
+    }
+
+    /// 仅传当前模式的行主键，避免覆盖另一模式的并发修改。
+    fn reorder_quick_apps(
+        &self,
+        _device_id: DeviceId,
+        _mode: QuickAppLaunchMode,
+        _ordered_ids: Vec<Uuid>,
+    ) -> Result<Device, String> {
+        Err("当前环境不支持应用排序".into())
+    }
+
+    /// 设备偏好独立于应用列表，空列表也需记忆。
+    fn set_device_last_app_tab(
+        &self,
+        _device_id: DeviceId,
+        _mode: QuickAppLaunchMode,
+    ) -> Result<(), String> {
+        Err("当前环境不支持保存应用页签".into())
+    }
+
+    /// 单独窗口不可隐式降级成整桌面会话。
+    fn launch_standalone_app(
+        &self,
+        _device_id: DeviceId,
+        _app: QuickLaunchApp,
+    ) -> Result<(), String> {
+        Err("单独打开尚不可用：未接入独立窗口会话管理器".into())
+    }
+
     /// 返回本机节点状态胶囊数据与 `EndpointIdentity`。
     fn local_node_status(&self) -> LocalNodeStatus;
     /// 返回本机可分享的完整协助票据（`nnd1:...`）。
