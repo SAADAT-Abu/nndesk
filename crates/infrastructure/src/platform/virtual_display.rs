@@ -485,6 +485,7 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
 
     /// 分离 Windows 虚拟显示路径并通知 IddCx 控制器拔除对应槽位；
     /// 若句柄不含 `slot=`（孤儿/预存在虚拟屏兜底卸载），则按适配器驱动家族同步通知底层 IddCx 下调屏数/拔槽位。
+    /// 当 CCD 明确拒绝分离唯一活跃显示器时，立即中止并阻止任何后续驱动写入（包含有槽位与无槽位分支），防止整机黑屏。
     fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
         let device_name = device_name_from_token(&handle.token);
         let untracked_protocol = if slot_from_token(&handle.token).is_none() {
@@ -492,29 +493,12 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         } else {
             None
         };
-        let detach_res = device_name.map(detach_windows_virtual_adapter).transpose();
-        if let Some(slot) = slot_from_token(&handle.token) {
-            self.idd_controller.unplug_slot(slot)?;
-        } else if let Some((protocol, other_active_same_protocol)) = untracked_protocol {
-            // 仅当同协议已无其他活跃屏时才同步通知底层 IddCx 归零，且绝不静默吞掉驱动写入失败，
-            // 避免 CCD 分离成功但重启后复现时用户无感知。
-            if let Err(driver_err) = self
-                .idd_controller
-                .unplug_untracked_protocol(protocol, other_active_same_protocol)
-            {
-                return match detach_res {
-                    Ok(_) => Err(InfraError::VirtualDisplay {
-                        reason: format!(
-                            "已分离显示路径，但同步更新底层虚拟屏驱动失败（重启后可能复现）：{driver_err}"
-                        ),
-                    }),
-                    Err(ccd_err) => Err(InfraError::VirtualDisplay {
-                        reason: format!("{ccd_err}；且同步更新底层虚拟屏驱动失败：{driver_err}"),
-                    }),
-                };
-            }
-        }
-        detach_res.map(|_| ())
+        execute_windows_virtual_display_destroy(
+            handle,
+            untracked_protocol,
+            &self.idd_controller,
+            detach_windows_virtual_adapter,
+        )
     }
     /// 批量拔除跨进程持久化的遗留 IddCx 虚拟屏槽位。
     fn unplug_persisted_idd_slots(&self, slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
@@ -524,6 +508,57 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
     fn set_preferred_driver(&self, preferred: Option<String>) {
         self.idd_controller.set_preferred_driver(preferred);
     }
+}
+
+/// 判断 CCD 分离错误是否属于「拒绝分离唯一活跃显示器」保护性拒绝。
+pub fn is_protective_sole_display_rejection(err: &InfraError) -> bool {
+    matches!(
+        err,
+        InfraError::VirtualDisplay { reason } if reason.contains("拒绝分离唯一活跃显示器")
+    )
+}
+
+/// 执行 Windows 虚拟屏分离与底层 IddCx 驱动同步的可测内核：
+/// - 若 CCD 明确返回「拒绝分离唯一活跃显示器」保护性拒绝，立即短路返回该错误，
+///   严禁继续调用 `unplug_slot` 或 `unplug_untracked_protocol` 改写驱动（如 `count=0`）导致黑屏；
+/// - 其余路径下同步更新驱动，并在 CCD 成功但驱动写入失败时显式返回部分失败错误。
+pub fn execute_windows_virtual_display_destroy<F>(
+    handle: &VirtualDisplayHandle,
+    untracked_protocol: Option<(IddDriverProtocol, usize)>,
+    idd_controller: &IddDriverController,
+    detach_adapter: F,
+) -> Result<(), InfraError>
+where
+    F: FnOnce(&str) -> Result<(), InfraError>,
+{
+    let device_name = device_name_from_token(&handle.token);
+    let detach_res = device_name.map(detach_adapter).transpose();
+    if let Err(ref ccd_err) = detach_res
+        && is_protective_sole_display_rejection(ccd_err)
+    {
+        return detach_res.map(|_| ());
+    }
+    if let Some(slot) = slot_from_token(&handle.token) {
+        idd_controller.unplug_slot(slot)?;
+    } else if let Some((protocol, other_same_protocol_adapters)) = untracked_protocol {
+        // 仅当同协议已无其他适配器时才同步通知底层 IddCx 归零，且绝不静默吞掉驱动写入失败，
+        // 避免 CCD 分离成功但重启后复现时用户无感知。
+        if let Err(driver_err) =
+            idd_controller.unplug_untracked_protocol(protocol, other_same_protocol_adapters)
+        {
+            return match detach_res {
+                Ok(_) => Err(InfraError::VirtualDisplay {
+                    reason: format!(
+                        "已分离显示路径，但同步更新底层虚拟屏驱动失败（重启后可能复现）：{driver_err}"
+                    ),
+                }),
+                Err(ccd_err) => Err(InfraError::VirtualDisplay {
+                    reason: format!("{ccd_err}；且同步更新底层虚拟屏驱动失败：{driver_err}"),
+                }),
+            };
+        }
+    }
+    detach_res.map(|_| ())
 }
 
 /// 判断给定用户首选虚拟屏驱动选择器是否属于非主动插屏协议的已挂载第三方适配器。

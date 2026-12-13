@@ -952,3 +952,60 @@ fn idd_controller_unplug_untracked_protocol_lowers_mtt_count_and_amyuni_slot() -
     assert!(write_err.to_string().contains("access denied"));
     Ok(())
 }
+
+/// 回归锁死唯一活跃屏保护性拒绝防黑屏：
+/// 无论目标虚拟屏是未登记孤儿 MttVDD（无 `slot=`）还是已登记受管槽位（有 `slot=`），
+/// 一旦 CCD 明确返回「拒绝分离唯一活跃显示器」，必须立即中止并保证底层驱动写入次数为 0，原槽位状态完整保留。
+#[test]
+fn protective_sole_display_ccd_rejection_blocks_driver_writes_for_tracked_and_untracked()
+-> TestResult {
+    use nndesk_infrastructure::platform::virtual_display::execute_windows_virtual_display_destroy;
+
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+
+    let ccd_reject = |dev: &str| {
+        Err(InfraError::VirtualDisplay {
+            reason: format!("拒绝分离唯一活跃显示器 {dev}"),
+        })
+    };
+
+    // 1. 未登记孤儿 MttVDD 为唯一活跃屏（other_same_protocol_adapters = 0）：
+    //    CCD 保护性拒绝后必须阻止写入 MttVDD count=0，驱动写入次数严格为 0。
+    let untracked_handle = VirtualDisplayHandle::new(1, r"device=\\.\DISPLAY2");
+    let err_untracked = execute_windows_virtual_display_destroy(
+        &untracked_handle,
+        Some((IddDriverProtocol::MttVdd, 0)),
+        &ctrl,
+        ccd_reject,
+    )
+    .expect_err("CCD 拒绝分离唯一活跃孤儿屏必须返回错误");
+    assert!(err_untracked.to_string().contains("拒绝分离唯一活跃显示器"));
+    assert!(
+        transport.events().is_empty(),
+        "拒绝分离唯一活跃孤儿屏时驱动写入次数必须为 0，不得写 count=0 导致黑屏"
+    );
+
+    // 2. 已登记受管 MttVDD（slot=0）为唯一活跃屏：
+    //    CCD 保护性拒绝后同样不得调用 unplug_slot 写入 count=0，且已登记槽位必须保留。
+    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    let events_after_plug = transport.events().len();
+    let tracked_handle = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
+    let err_tracked =
+        execute_windows_virtual_display_destroy(&tracked_handle, None, &ctrl, ccd_reject)
+            .expect_err("CCD 拒绝分离唯一活跃受管屏必须返回错误");
+    assert!(err_tracked.to_string().contains("拒绝分离唯一活跃显示器"));
+    assert_eq!(
+        transport.events().len(),
+        events_after_plug,
+        "拒绝分离唯一活跃受管屏时驱动写入次数必须为 0"
+    );
+    assert_eq!(
+        ctrl.active_slots_and_heartbeat().0.len(),
+        1,
+        "拒绝分离后原受管槽位状态必须完整保留"
+    );
+    Ok(())
+}
