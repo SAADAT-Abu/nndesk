@@ -176,6 +176,8 @@ impl ViewerMediaRunner {
         let join_handle = thread::Builder::new()
             .name("nndesk-viewer-media".to_owned())
             .spawn(move || {
+                #[cfg(windows)]
+                let _com_scope = crate::codec::win_mf_common::MediaThreadComScope;
                 let _timer_guard = HighResTimerGuard::acquire();
                 elevate_current_thread_priority();
                 run_viewer_loop(ctx);

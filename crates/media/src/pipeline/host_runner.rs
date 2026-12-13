@@ -87,6 +87,9 @@ impl HostMediaRunner {
         let join_handle = thread::Builder::new()
             .name("nndesk-host-media".to_owned())
             .spawn(move || {
+                #[cfg(windows)]
+                let _com_scope = crate::codec::win_mf_common::MediaThreadComScope;
+                let encoder = encoder;
                 let _timer_guard = HighResTimerGuard::acquire();
                 elevate_current_thread_priority();
                 let capturer = match capturer_builder() {

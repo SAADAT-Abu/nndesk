@@ -9,8 +9,8 @@ use crate::{
     },
 };
 use nndesk_application::{
-    AppError, WindowCaptureOutcome as Outcome, WindowCaptureTarget, WindowCapturer,
-    WindowDiscoveryPort,
+    AppError, ShutdownDeadline, WindowCaptureOutcome as Outcome, WindowCaptureTarget,
+    WindowCapturer, WindowDiscoveryPort,
     ports::media::{CapturedFrame, EncodedFrame, EncoderConfig, VideoEncoder},
 };
 use nndesk_domain::VideoCodecKind;
@@ -56,7 +56,6 @@ struct Control {
 pub struct WindowMediaRunner {
     control: Arc<Control>,
     worker: Option<JoinHandle<()>>,
-    done: crossbeam_channel::Receiver<()>,
 }
 
 impl WindowMediaRunner {
@@ -69,10 +68,10 @@ impl WindowMediaRunner {
             config: Mutex::new(spec.config.clone()),
         });
         let state = control.clone();
-        let (completed, done) = crossbeam_channel::bounded(1);
         let worker = thread::Builder::new()
             .name(format!("app-video-{}", spec.slot))
             .spawn(move || {
+                let com_scope = crate::codec::win_mf_common::MediaThreadComScope;
                 let status = run(&spec, &state).unwrap_or_else(|error| {
                     tracing::warn!(%error,"窗口编码失败");
                     WindowMediaStatus::Failed
@@ -81,13 +80,12 @@ impl WindowMediaRunner {
                     (spec.status)(status);
                 }
                 drop(spec);
-                drop(completed);
+                drop(com_scope);
             })
             .map_err(|error| AppError::Media(error.to_string()))?;
         Ok(Self {
             control,
             worker: Some(worker),
-            done,
         })
     }
 
@@ -120,19 +118,15 @@ impl WindowMediaRunner {
         };
         self.control.stop.store(true, Ordering::Release);
         worker.thread().unpark();
-        if matches!(
-            self.done.recv_timeout(Duration::from_secs(2)),
-            Err(crossbeam_channel::RecvTimeoutError::Timeout)
-        ) {
+        let result = super::join_with_deadline(
+            &mut self.worker,
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+            "窗口编码器",
+        );
+        if result.is_err() {
             self.worker.take();
-            return Err(AppError::Timeout("窗口编码器退出超时".into()));
         }
-        if let Some(worker) = self.worker.take() {
-            worker
-                .join()
-                .map_err(|_| AppError::Media("窗口编码线程异常退出".into()))?;
-        }
-        Ok(())
+        result
     }
 }
 

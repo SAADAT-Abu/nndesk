@@ -8,6 +8,9 @@ pub mod host_runner;
 pub mod mac_vram_host;
 pub mod still_keepalive;
 pub mod stream_budget;
+#[cfg(all(test, windows))]
+#[path = "../../tests/suites/pipeline_thread_exit.rs"]
+mod thread_exit_tests;
 mod viewer_codec_switch;
 mod viewer_recovery;
 pub mod viewer_runner;
@@ -16,6 +19,8 @@ pub mod win_vram_host;
 #[cfg(windows)]
 pub mod win_window_host;
 
+#[cfg(not(windows))]
+use std::time::Instant;
 use std::{
     fmt,
     sync::{
@@ -23,7 +28,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use nndesk_application::{
@@ -221,6 +226,30 @@ pub(crate) fn join_with_deadline(
     let Some(handle) = handle_slot.as_ref() else {
         return Ok(());
     };
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::WaitForSingleObject,
+        };
+
+        let millis = deadline.remaining().as_millis().saturating_add(1);
+        let timeout = millis.min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: JoinHandle 保持所有权，等待期间系统句柄有效。
+        let result = unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), timeout) };
+        if result == WAIT_TIMEOUT {
+            return Err(AppError::Timeout(format!(
+                "媒体线程 {thread_label} 未能在关闭截止时间内退出"
+            )));
+        }
+        if result != WAIT_OBJECT_0 {
+            return Err(AppError::Internal(format!(
+                "等待媒体线程 {thread_label} 退出失败：{result:?}"
+            )));
+        }
+    }
+    #[cfg(not(windows))]
     while !handle.is_finished() {
         if deadline.is_expired() {
             return Err(AppError::Timeout(format!(

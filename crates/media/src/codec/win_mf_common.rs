@@ -44,11 +44,22 @@ struct ThreadComGuard {
 }
 
 impl Drop for ThreadComGuard {
+    /// 仅撤销本线程成功取得的 COM 引用，避免破坏外部套间。
     fn drop(&mut self) {
         if self.owned {
             // SAFETY: 该守卫仅在创建它的同一 OS 线程退出时析构，与本线程 `CoInitializeEx` 严格配对。
             unsafe { CoUninitialize() };
         }
+    }
+}
+
+/// 在线程函数返回前释放套间，避开 Windows 线程退出时的加载器锁。
+pub(crate) struct MediaThreadComScope;
+
+impl Drop for MediaThreadComScope {
+    /// 媒体对象应先于此守卫销毁，以免对象释放时套间已经失效。
+    fn drop(&mut self) {
+        THREAD_COM_GUARD.with(|slot| drop(slot.borrow_mut().take()));
     }
 }
 

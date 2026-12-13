@@ -88,9 +88,10 @@ fn spawn_vram_runner(
     let join_handle = thread::Builder::new()
         .name("nndesk-host-vram".to_owned())
         .spawn(move || {
+            let _com_scope = crate::codec::win_mf_common::MediaThreadComScope;
+            let encoder = encoder;
             let _timer_guard = HighResTimerGuard::acquire();
             elevate_current_thread_priority();
-            let _ = crate::codec::win_mf_common::ensure_thread_com_initialized();
             let shared_dev = encoder.d3d11_device().cloned();
             let capturer = match DxgiScreenCapturer::new_with_device(
                 Some(config.initial_display_id),
