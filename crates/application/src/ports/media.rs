@@ -488,6 +488,20 @@ pub trait VirtualDisplayPort: Send + Sync {
         self.restore_physical_topology(handle)
     }
 
+    /// 兜底拔除尚未登记在当前会话槽位表中的孤儿/预存在虚拟显示器（如驱动默认屏或外部工具遗留屏）。
+    ///
+    /// 约束：仅在确认目标 `display_id` 不归属其他活跃会话且当前拓扑确实存在对应虚拟屏时调用；
+    /// 默认返回 `AppError::NotFound` 以保持轻量测试替身的向后兼容。
+    fn detach_untracked_virtual_display(
+        &self,
+        display_id: u16,
+        _device_name: &str,
+    ) -> Result<(), AppError> {
+        Err(AppError::NotFound(format!(
+            "未找到已激活的虚拟显示器 #{display_id}"
+        )))
+    }
+
     /// 还原指定虚拟显示器句柄并恢复原物理主屏拓扑。
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError>;
 

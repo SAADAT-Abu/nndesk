@@ -457,38 +457,60 @@ impl IddDriverController {
         })
     }
 
-    /// 按槽位精确拔除单块虚拟显示器；最后一个 Parsec 槽位拔除后自动停止 100ms 保活线程。
+    /// 插屏失败回滚时可能尚无设备名，直接按本次申请的槽位清理。
     pub fn unplug_slot(&self, slot: u8) -> Result<(), InfraError> {
+        self.unplug_slot_if(slot, |_| true)
+    }
+
+    /// CCD 查询期间不占用控制器锁，写入前在同一临界区复核绑定并计算屏数，防止旧请求误拔复用槽位。
+    /// 写入成功后才移除绑定，末个 Parsec 心跳在锁外停止，失败时保留原索引与心跳供重试。
+    pub(super) fn unplug_slot_if(
+        &self,
+        slot: u8,
+        still_bound: impl FnOnce(&PluggedIddSlot) -> bool,
+    ) -> Result<(), InfraError> {
         let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
             reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
         })?;
         let Some(pos) = guard.active_slots.iter().position(|item| item.slot == slot) else {
             return Ok(());
         };
-        let removed = guard.active_slots.remove(pos);
+        if !still_bound(&guard.active_slots[pos]) {
+            return Err(InfraError::VirtualDisplay {
+                reason: "虚拟屏槽位已重新绑定，已保留新设备，请刷新显示器列表".to_owned(),
+            });
+        }
         let remaining_mtt = guard
             .active_slots
             .iter()
-            .filter(|s| s.protocol == IddDriverProtocol::MttVdd)
+            .filter(|entry| entry.slot != slot && entry.protocol == IddDriverProtocol::MttVdd)
             .count() as u8;
+        self.unplug_driver_entry(&guard.active_slots[pos], remaining_mtt)?;
+        guard.active_slots.remove(pos);
         let has_remaining_parsec = guard
             .active_slots
             .iter()
             .any(|s| s.protocol == IddDriverProtocol::ParsecVdd);
-        if !has_remaining_parsec && let Some(mut hb) = guard.parsec_keepalive.take() {
-            hb.stop();
+        if !has_remaining_parsec && let Some(heartbeat) = guard.parsec_keepalive.take() {
+            drop(guard);
+            drop(heartbeat);
         }
-        drop(guard);
-        self.unplug_driver_entry(&removed, remaining_mtt)
+        Ok(())
     }
 
-    /// 拔除指定的持久化槽位记录（供冷启动自愈回收）。
+    /// 冷启动记录不能覆盖进程内新挂载或待重试的绑定。批量写入可能将整组屏数归零，
+    /// 因此必须与插拔操作互斥，遇到活跃绑定时保留恢复记录，等待单屏清理完成。
     pub fn unplug_persisted_slots(&self, slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.active_slots.clear();
-            if let Some(mut hb) = guard.parsec_keepalive.take() {
-                hb.stop();
-            }
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+        })?;
+        if !guard.active_slots.is_empty() {
+            return Err(InfraError::VirtualDisplay {
+                reason: "仍有受管虚拟屏，已暂停批量清理，请在释放后重试".to_owned(),
+            });
         }
         let mut errors = Vec::new();
         let mut mtt_done = false;
@@ -537,6 +559,32 @@ impl IddDriverController {
             .lock()
             .map(|g| (g.active_slots.clone(), g.parsec_keepalive.is_some()))
             .unwrap_or_default()
+    }
+
+    /// 仅 MttVDD 在没有其他同协议适配器时允许全局归零，未知槽位的其他驱动仅分离 CCD 路径。
+    /// GPU 探测放在锁外，之后与插屏共用同一临界区核验绑定并写入，保护探测期间新挂载的屏。
+    pub fn unplug_untracked_protocol(
+        &self,
+        protocol: IddDriverProtocol,
+        other_same_protocol_adapters: usize,
+    ) -> Result<(), InfraError> {
+        if protocol != IddDriverProtocol::MttVdd || other_same_protocol_adapters > 0 {
+            return Ok(());
+        }
+        let gpu = self.transport.probe_encode_gpu();
+        let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+        })?;
+        if guard
+            .active_slots
+            .iter()
+            .any(|entry| entry.protocol == protocol)
+        {
+            return Ok(());
+        }
+        self.transport
+            .mtt_set_display_count(0, gpu.as_ref(), None)
+            .map_err(MttVddOpError::into_infra_error)
     }
 
     fn unplug_driver_entry(

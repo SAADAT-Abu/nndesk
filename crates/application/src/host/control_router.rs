@@ -66,6 +66,15 @@ impl HostSessionOrchestrator {
         let host_caps = state.config.capabilities.clone();
         let displays_snapshot = state.config.displays.clone();
 
+        let detach_owned_by_other_session = match message {
+            ControlMessage::DetachVirtualDisplay { display_id } => {
+                state.sessions.iter().any(|(&sid, other)| {
+                    sid != session_id && other.display_slots.contains_display_id(*display_id)
+                })
+            }
+            _ => false,
+        };
+
         let entry = state
             .sessions
             .get_mut(&session_id)
@@ -172,12 +181,32 @@ impl HostSessionOrchestrator {
                 let port = self.virtual_display_port.as_deref().ok_or_else(|| {
                     AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned())
                 })?;
-                let removed = entry
-                    .display_slots
-                    .detach_by_display_id(port, *display_id)?;
-                state
-                    .slot_registry
-                    .release_detached_handle(session_id, &removed);
+                match entry.display_slots.detach_by_display_id(port, *display_id) {
+                    Ok(removed) => {
+                        state
+                            .slot_registry
+                            .release_detached_handle(session_id, &removed);
+                    }
+                    Err(AppError::NotFound(not_found_msg)) => {
+                        if detach_owned_by_other_session {
+                            return Err(AppError::Conflict(format!(
+                                "虚拟显示器 #{display_id} 正被另一活跃远控会话占用，无法单独关闭"
+                            )));
+                        }
+                        let Some(untracked_virtual) = displays_snapshot
+                            .iter()
+                            .find(|d| d.id == *display_id && d.is_virtual)
+                        else {
+                            return Err(AppError::NotFound(not_found_msg));
+                        };
+                        port.detach_untracked_virtual_display(
+                            *display_id,
+                            &untracked_virtual.name,
+                        )?;
+                        entry.display_slots.unsubscribe_display(*display_id);
+                    }
+                    Err(err) => return Err(err),
+                }
                 purge_detached_virtual_displays(
                     &mut state.config.displays,
                     &state.last_physical_displays,
@@ -248,18 +277,36 @@ impl HostSessionOrchestrator {
             ControlMessage::RestoreDisplays => {
                 require_full_control(entry.record.granted_mode, "还原远端显示器拓扑")?;
                 if let Some(port) = self.virtual_display_port.as_deref() {
+                    let prev_subscriptions = entry.display_slots.subscribed_displays().clone();
+                    // 批量还原严格限定于当前会话已确认归属的虚拟屏句柄；
+                    // 归属不明或可能由其他进程实例持有的虚拟屏不纳入批量卸载，留给用户显式单屏操作。
                     let owned_handles = state
                         .slot_registry
                         .claim_owned_handles_for_teardown(session_id, &mut entry.display_slots);
-                    let detached_ids: Vec<u16> =
-                        owned_handles.iter().map(|h| h.display_id).collect();
+                    let mut detached_ids: Vec<u16> = Vec::with_capacity(owned_handles.len());
+                    let mut failed_handles = Vec::new();
                     let mut first_error: Option<AppError> = None;
-                    for handle in &owned_handles {
-                        match port.restore_physical_topology(handle) {
-                            Ok(()) | Err(AppError::NotFound(_)) => {}
-                            Err(err) if first_error.is_none() => first_error = Some(err),
-                            Err(_) => {}
+                    for handle in owned_handles {
+                        match port.restore_physical_topology(&handle) {
+                            // 仅在真正卸载成功或底层已确认设备离线（NotFound）时移除订阅与缓存拓扑；
+                            // 身份无法确认（InvalidState）或其他错误必须保留原状态并明确反馈。
+                            Ok(()) | Err(AppError::NotFound(_)) => {
+                                detached_ids.push(handle.display_id);
+                            }
+                            Err(err) => {
+                                if first_error.is_none() {
+                                    first_error = Some(err);
+                                }
+                                failed_handles.push(handle);
+                            }
                         }
+                    }
+                    for failed in failed_handles {
+                        let prev_sub = prev_subscriptions.get(&failed.display_id).cloned();
+                        state.slot_registry.record_attached(session_id, &failed);
+                        entry
+                            .display_slots
+                            .restore_handle_after_failed_teardown(failed, prev_sub);
                     }
                     purge_detached_virtual_displays(
                         &mut state.config.displays,
@@ -270,7 +317,17 @@ impl HostSessionOrchestrator {
                     let fallback_primary_id = resolve_fallback_primary_id(&updated_displays);
                     entry.record.subscribed_displays =
                         entry.display_slots.subscribed_displays().clone();
-                    entry.record.active_display_id = fallback_primary_id;
+                    if detached_ids.contains(&entry.record.active_display_id)
+                        || !updated_displays
+                            .iter()
+                            .any(|d| d.id == entry.record.active_display_id)
+                    {
+                        entry.record.active_display_id = entry
+                            .display_slots
+                            .active_handles()
+                            .last()
+                            .map_or(fallback_primary_id, |h| h.display_id);
+                    }
                     recompute_session_negotiation(entry, None, &host_caps, &updated_displays, None);
                     if let Some(err) = first_error {
                         return Err(err);

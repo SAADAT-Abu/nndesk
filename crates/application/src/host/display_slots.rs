@@ -142,6 +142,17 @@ impl SessionVirtualDisplaySlots {
         remapped
     }
 
+    /// 判断本会话是否持有指定 `display_id` 对应的活跃虚拟显示器（含扩展槽位与独占超级屏）。
+    pub(crate) fn contains_display_id(&self, display_id: u16) -> bool {
+        self.super_screen
+            .as_ref()
+            .is_some_and(|h| h.display_id == display_id)
+            || self
+                .extend_slots
+                .values()
+                .any(|h| h.display_id == display_id)
+    }
+
     /// 摘出本会话持有的超级屏与逆序扩展屏句柄并同步清理对应分窗订阅，供编排器按全局归属表执行安全还原。
     pub(crate) fn take_all_handles_for_teardown(
         &mut self,
@@ -162,6 +173,26 @@ impl SessionVirtualDisplaySlots {
             }
         }
         (super_handle, extend_handles)
+    }
+
+    /// 批量还原部分失败或目标身份无法核实时，将未成功卸载的句柄及原分窗订阅原样恢复到槽位表。
+    pub(crate) fn restore_handle_after_failed_teardown(
+        &mut self,
+        handle: VirtualDisplayHandle,
+        previous_subscription: Option<StreamProfile>,
+    ) {
+        let display_id = handle.display_id;
+        match handle.mode {
+            VirtualDisplayMode::SuperScreenExclusive => {
+                self.super_screen = Some(handle);
+            }
+            VirtualDisplayMode::Extend => {
+                self.extend_slots.insert(handle.slot, handle);
+            }
+        }
+        if let Some(profile) = previous_subscription {
+            self.subscribed_displays.insert(display_id, profile);
+        }
     }
 
     /// 返回当前单会话内所有已订阅的 `(display_id -> StreamProfile)` 映射快照。

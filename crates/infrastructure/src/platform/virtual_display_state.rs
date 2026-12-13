@@ -30,7 +30,7 @@ use crate::{
     platform::{
         virtual_display::{
             DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologySnapshot,
-            SystemVirtualDisplayPort, VirtualDisplayProbeReport,
+            SystemVirtualDisplayPort, VirtualDisplayProbeReport, idd_slot_handle,
         },
         virtual_display_ccd_restore::CcdActiveTopologySnapshot,
         win_idd_driver::{MAX_EXTENDED_VIRTUAL_DISPLAYS, PluggedIddSlot},
@@ -170,15 +170,40 @@ impl VirtualDisplayRuntimeState {
     }
 }
 
-/// 编排 `SystemVirtualDisplayPort::restore_all` 的全量物理基线恢复与虚拟屏槽位排空流程。
+/// 磁盘记录不可用时，仅正在防窥的实例有可靠的会前基线。锁外尝试点亮物理屏并保留所有虚拟屏。
+fn relight_from_live_takeover(port: &SystemVirtualDisplayPort) -> Result<(), InfraError> {
+    let (baseline, ccd, preserved) = {
+        let state = port.lock_state()?;
+        let Some(base) = &state.baseline_snapshot else {
+            return Ok(());
+        };
+        if state.privacy_takeover_refs == 0 || base.active_physical_count() == 0 {
+            return Ok(());
+        }
+        let devices = state
+            .active_handles
+            .iter()
+            .filter_map(|handle| handle.device_name().map(str::to_owned))
+            .collect::<Vec<_>>();
+        (base.clone(), state.baseline_ccd_snapshot.clone(), devices)
+    };
+    port.backend()
+        .restore_topology_preserving_virtuals(&baseline, ccd.as_ref(), &preserved)
+}
+
+/// 恢复文件加载失败时尝试解除防窥熄屏，禁止拔屏或覆盖重试依据。
+/// 批量拔屏会将 MttVDD 全局屏数归零，任一单屏失败都必须推迟整批操作。
+/// 先前已分离但尚未完成驱动清理的设备可能重新上线，每轮都要补齐临时句柄重新核验 CCD。
 pub(crate) fn drain_all_virtual_displays_on_port(
     port: &SystemVirtualDisplayPort,
 ) -> Result<(), AppError> {
-    let mut failures = Vec::new();
-    if let Err(err) = port.merge_persisted() {
-        failures.push(format!("load_persisted_state: {err}"));
+    if let Err(load_error) = port.merge_persisted() {
+        relight_from_live_takeover(port).map_err(|restore_error| {
+            state_err(format!("{load_error}，物理屏恢复失败，{restore_error}"))
+        })?;
+        return Err(load_error.into());
     }
-    let (handles, idd_slots, in_proc_slots, baseline, ccd_base) = {
+    let (mut handles, idd_slots, in_proc_slots, baseline, ccd_base) = {
         let g = port.lock_state()?;
         (
             g.active_handles.clone(),
@@ -188,7 +213,27 @@ pub(crate) fn drain_all_virtual_displays_on_port(
             g.baseline_ccd_snapshot.clone(),
         )
     };
-    if (!handles.is_empty() || !idd_slots.is_empty())
+    let mut failures = Vec::new();
+    for entry in &idd_slots {
+        let mut matched = false;
+        for handle in &handles {
+            let same_slot = VirtualDisplayRuntimeState::effective_slot(handle) == entry.slot;
+            let same_device = handle
+                .device_name()
+                .is_some_and(|device| device.eq_ignore_ascii_case(&entry.device_name));
+            if same_slot != same_device {
+                return Err(AppError::InvalidState(format!(
+                    "虚拟屏槽位 {} 的设备记录冲突，已停止清理并保留恢复记录",
+                    entry.slot
+                )));
+            }
+            matched |= same_slot;
+        }
+        if !matched {
+            handles.push(idd_slot_handle(entry));
+        }
+    }
+    if !handles.is_empty()
         && let Some(ref snap) = baseline
         && let Err(e) =
             port.backend()
@@ -196,6 +241,7 @@ pub(crate) fn drain_all_virtual_displays_on_port(
     {
         failures.push(format!("topology_restore: {e}"));
     }
+    let handle_count = handles.len();
     let (mut restored, mut destroyed_in_proc) = (Vec::new(), Vec::new());
     for handle in handles {
         let slot_id = VirtualDisplayRuntimeState::effective_slot(&handle);
@@ -213,8 +259,9 @@ pub(crate) fn drain_all_virtual_displays_on_port(
         .into_iter()
         .filter(|s| !destroyed_in_proc.contains(&s.slot))
         .collect();
-    let rem_ok = rem_idd.is_empty()
-        || port
+    let batch_completed = restored.len() == handle_count
+        && !rem_idd.is_empty()
+        && port
             .backend()
             .unplug_persisted_idd_slots(&rem_idd)
             .map_err(|e| failures.push(format!("unplug_idd_slots: {e}")))
@@ -228,11 +275,10 @@ pub(crate) fn drain_all_virtual_displays_on_port(
         g.active_handles.retain(|x| !restored.contains(x));
         g.in_process_slots
             .retain(|s| !destroyed_in_proc.contains(s));
-        g.active_idd_slots
-            .retain(|s| !destroyed_in_proc.contains(&s.slot));
-        if rem_ok {
-            g.active_idd_slots.clear();
-        }
+        g.active_idd_slots.retain(|entry| {
+            !destroyed_in_proc.contains(&entry.slot)
+                && !(batch_completed && rem_idd.contains(entry))
+        });
         g.clear_all_if_drained();
     }
     if let Err(err) = port.sync_persisted() {

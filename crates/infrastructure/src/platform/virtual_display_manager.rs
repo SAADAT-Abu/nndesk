@@ -35,11 +35,30 @@ use crate::{
 /// 最后一个认证会话断开后，无头自动主虚拟屏保留等待断线重连的宽限期（15 秒）。
 pub const HEADLESS_RECLAIM_GRACE: Duration = Duration::from_secs(15);
 
+/// 只接受平台生成的正十进制后缀，避免将合成名或带符号的伪设备名判为已离线。
+fn valid_device_number(number: &str) -> bool {
+    !number.starts_with(['+', '0']) && number.parse::<u32>().is_ok()
+}
+
+/// macOS 句柄与枚举分别使用短名和带 virtual 的长名，比较时保留完整 CG 设备号，避免截断为会话编号。
+fn cg_virtual_device(name: &str) -> Option<&str> {
+    let suffix = name.strip_prefix("cgdisplay:")?;
+    let number = suffix.strip_prefix("virtual:").unwrap_or(suffix);
+    valid_device_number(number).then_some(number)
+}
+
+/// Windows 设备名不区分大小写，macOS 仅允许同一虚拟设备的两种官方后端表示互认。
+fn same_device_name(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+        || cg_virtual_device(left).is_some_and(|id| cg_virtual_device(right) == Some(id))
+}
+
 /// 实现 `VirtualDisplayPort` 的多槽位虚拟屏与超级屏拓扑安全管理器。
 #[derive(Clone)]
 pub struct SystemVirtualDisplayPort {
     backend: Arc<dyn VirtualDisplayDriverBackend>,
     state: Arc<Mutex<VirtualDisplayRuntimeState>>,
+    mount_lock: Arc<Mutex<()>>,
     state_path: Option<PathBuf>,
     uses_os_backend: bool,
 }
@@ -52,23 +71,22 @@ impl Default for SystemVirtualDisplayPort {
 }
 
 impl SystemVirtualDisplayPort {
-    /// 构造绑定当前操作系统默认生产虚拟显示器驱动后端的管理器。
+    /// 同一驱动的挂载串行执行，避免等待设备到达期间阻塞状态查询。
     pub fn new() -> Self {
         Self {
             backend: Self::default_platform_backend(),
             state: Arc::new(Mutex::new(VirtualDisplayRuntimeState::default())),
+            mount_lock: Arc::default(),
             state_path: None,
             uses_os_backend: true,
         }
     }
 
-    /// 构造启用跨进程恢复状态落盘（`virtual_display_state.json`）的虚拟显示器管理器。
+    /// 落盘仅改变恢复路径，沿用生产后端及同一套挂载互斥约束。
     pub fn with_state_file(state_path: PathBuf) -> Self {
         Self {
-            backend: Self::default_platform_backend(),
-            state: Arc::new(Mutex::new(VirtualDisplayRuntimeState::default())),
             state_path: Some(state_path),
-            uses_os_backend: true,
+            ..Self::new()
         }
     }
 
@@ -80,26 +98,25 @@ impl SystemVirtualDisplayPort {
         Arc::new(crate::platform::virtual_display::WindowsDisplayBackend::new())
     }
 
-    /// 注入自定义驱动后端。
+    /// 注入后端仍需共享挂载锁，保证克隆端口不会同时认领一个槽位。
     pub fn with_backend(backend: Arc<dyn VirtualDisplayDriverBackend>) -> Self {
         Self {
             backend,
             state: Arc::new(Mutex::new(VirtualDisplayRuntimeState::default())),
+            mount_lock: Arc::default(),
             state_path: None,
             uses_os_backend: false,
         }
     }
 
-    /// 注入自定义驱动后端并启用跨进程持久化状态文件。
+    /// 保留注入后端的挂载约束，仅额外打开持久化恢复。
     pub fn with_backend_and_state_file(
         backend: Arc<dyn VirtualDisplayDriverBackend>,
         state_path: PathBuf,
     ) -> Self {
         Self {
-            backend,
-            state: Arc::new(Mutex::new(VirtualDisplayRuntimeState::default())),
             state_path: Some(state_path),
-            uses_os_backend: false,
+            ..Self::with_backend(backend)
         }
     }
 
@@ -283,7 +300,7 @@ impl SystemVirtualDisplayPort {
         self.attach_slot_with_owner(slot, spec, mode, owner)
     }
 
-    /// 按显式所有权角色动态挂载虚拟屏槽位。
+    /// 在驱动调用前拒绝复用已登记的槽位，串行覆盖检查到登记，避免新请求覆盖旧屏所有权。
     pub fn attach_slot_with_owner(
         &self,
         slot: u8,
@@ -292,10 +309,25 @@ impl SystemVirtualDisplayPort {
         owner: VirtualDisplayOwnerKind,
     ) -> Result<VirtualDisplayHandle, AppError> {
         validate_virtual_display_spec(spec)?;
+        let _mount = self
+            .mount_lock
+            .lock()
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "虚拟显示器挂载锁已中毒".to_owned(),
+            })?;
         self.merge_persisted()?;
         let live_snapshot = self.backend.capture_topology_snapshot()?;
         let (virt_count, claimed, need_base) = {
             let g = self.lock_state()?;
+            if g.active_handles
+                .iter()
+                .any(|handle| VirtualDisplayRuntimeState::effective_slot(handle) == slot)
+                || g.active_idd_slots.iter().any(|entry| entry.slot == slot)
+            {
+                return Err(AppError::Conflict(format!(
+                    "虚拟屏槽位 {slot} 已被占用，请选择其他槽位"
+                )));
+            }
             let c = g
                 .active_handles
                 .iter()
@@ -364,6 +396,41 @@ impl SystemVirtualDisplayPort {
         self.restore_physical_topology(&target)
     }
 
+    /// 两条卸载路径共用离线判据，只有唯一在线虚拟设备可继续操作，歧义和查询失败都须保留状态。
+    fn require_online_virtual_device(&self, device: &str) -> Result<(), AppError> {
+        let adapters = self
+            .backend
+            .enumerate_adapters()
+            .map_err(|err| AppError::InvalidState(format!("无法核验虚拟屏 {device}：{err}")))?;
+        let mut matches = adapters
+            .iter()
+            .filter(|item| same_device_name(&item.device_name, device));
+        let offline = match (matches.next(), matches.next()) {
+            (Some(adapter), None) if adapter.detected_virtual_driver.is_some() => {
+                if adapter.active {
+                    return Ok(());
+                }
+                true
+            }
+            (Some(_), _) => false,
+            (None, _) => {
+                device
+                    .to_ascii_uppercase()
+                    .strip_prefix(r"\\.\DISPLAY")
+                    .is_some_and(valid_device_number)
+                    || cg_virtual_device(device).is_some()
+            }
+        };
+        if offline {
+            return Err(AppError::NotFound(format!(
+                "虚拟显示设备 {device} 已确认离线"
+            )));
+        }
+        Err(AppError::InvalidState(format!(
+            "无法确认虚拟屏 {device} 的设备身份，请刷新显示器列表后重试"
+        )))
+    }
+
     /// 获取虚拟显示器运行时状态互斥锁守卫。
     pub(crate) fn lock_state(
         &self,
@@ -399,11 +466,12 @@ impl SystemVirtualDisplayPort {
 }
 
 impl VirtualDisplayPort for SystemVirtualDisplayPort {
-    /// 创建或激活用户手动请求的扩展/独占虚拟显示器。
+    /// 手动请求先合并恢复记录再选空槽，避免默认槽与已持久化的内部屏冲突。
     fn create_or_activate(
         &self,
         mut spec: VirtualDisplaySpec,
     ) -> Result<VirtualDisplayHandle, AppError> {
+        self.merge_persisted()?;
         let slot = {
             let g = self.lock_state()?;
             let free = usize::from(spec.slot) < MAX_EXTENDED_VIRTUAL_DISPLAYS
@@ -422,24 +490,35 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
         self.attach_slot_with_owner(slot, spec, mode, VirtualDisplayOwnerKind::UserManual)
     }
 
-    /// 销毁指定虚拟显示器句柄，并在最后一块虚拟屏卸载时恢复物理显示拓扑基线。
+    /// 受管和孤儿入口都在选定目标时核验实时占用，保留无引用时的回收与防窥初始化失败回滚路径。
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
         self.merge_persisted()?;
         let (matched, restore_base, restore_ccd) = {
             let g = self.lock_state()?;
-            let has_stable_token = !handle.token.trim().is_empty();
-            let found = if has_stable_token {
-                // 有稳定令牌时严格全表按 token 精确匹配，绝不回退到可能已被其他虚拟屏复用的数字 display_id。
-                g.active_handles
-                    .iter()
-                    .find(|x| x.token == handle.token)
-                    .cloned()
-            } else {
-                g.active_handles
-                    .iter()
-                    .find(|x| *x == handle || x.display_id == handle.display_id)
-                    .cloned()
-            };
+            let found = g
+                .active_handles
+                .iter()
+                .find(|item| !handle.token.trim().is_empty() && item.token == handle.token)
+                .cloned();
+            if let Some(target) = &found {
+                let slot = VirtualDisplayRuntimeState::effective_slot(target);
+                let owner = g.slot_owners.get(&slot);
+                if owner == Some(&VirtualDisplayOwnerKind::HeadlessPrimary)
+                    && g.headless_session_refs > 0
+                {
+                    return Err(AppError::InvalidState(
+                        "无头会话正在使用此屏，最后一个会话断开后将自动回收".to_owned(),
+                    ));
+                }
+                if g.privacy_reused_slot == Some(slot)
+                    || (owner == Some(&VirtualDisplayOwnerKind::PrivacyTakeover)
+                        && g.privacy_takeover_refs > 0)
+                {
+                    return Err(AppError::InvalidState(
+                        "防窥模式正在使用此屏，请先退出防窥模式".to_owned(),
+                    ));
+                }
+            }
             let last = g.active_handles.len() == 1 && found.is_some();
             (
                 found,
@@ -447,8 +526,15 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
                 last.then(|| g.baseline_ccd_snapshot.clone()).flatten(),
             )
         };
-        let target = matched
-            .ok_or_else(|| AppError::NotFound(format!("未找到句柄 id={}", handle.display_id)))?;
+        let Some(target) = matched else {
+            let device = handle.device_name().ok_or_else(|| {
+                AppError::InvalidState("虚拟屏令牌缺少设备身份，请刷新显示器列表后重试".to_owned())
+            })?;
+            self.require_online_virtual_device(device)?;
+            return Err(AppError::InvalidState(format!(
+                "设备 {device} 仍在线，但句柄已失效，请刷新显示器列表后重试"
+            )));
+        };
         if let Some(ref base) = restore_base {
             self.backend
                 .restore_topology_preserving_virtuals(base, restore_ccd.as_ref(), &[])?;
@@ -457,6 +543,56 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
         let slot = VirtualDisplayRuntimeState::effective_slot(&target);
         self.lock_state()?.remove_slot_records(&target, slot);
         self.sync_persisted()?;
+        Ok(())
+    }
+
+    /// 受管屏统一走句柄保护检查，避免孤儿卸载绕过占用约束或将会话编号作为 macOS 托管键。
+    fn detach_untracked_virtual_display(
+        &self,
+        display_id: u16,
+        device_name: &str,
+    ) -> Result<(), AppError> {
+        self.merge_persisted()?;
+        let trimmed_dev = device_name.trim();
+        if trimmed_dev.is_empty() {
+            return Err(AppError::InvalidState(format!(
+                "无法确认虚拟显示器 #{display_id} 的设备身份（设备名为空），已保留当前状态"
+            )));
+        }
+        // 严格按句柄稳定设备名匹配活跃/持久化句柄，绝不回退到可能复用的数字 display_id。
+        let matched = {
+            let g = self.lock_state()?;
+            let mut matches = g.active_handles.iter().filter(|item| {
+                item.device_name()
+                    .is_some_and(|dev| same_device_name(dev, trimmed_dev))
+            });
+            let matched = matches.next();
+            if let Some(handle) = matched {
+                let slot = VirtualDisplayRuntimeState::effective_slot(handle);
+                if matches.next().is_some() {
+                    return Err(AppError::InvalidState(format!(
+                        "多个槽位对应设备 {trimmed_dev}，请刷新显示器列表后重试"
+                    )));
+                }
+                if g.slot_owners.get(&slot) == Some(&VirtualDisplayOwnerKind::PrivacyTakeover) {
+                    return Err(AppError::InvalidState(
+                        "防窥专用屏将由防窥模式自动释放".to_owned(),
+                    ));
+                }
+            }
+            matched.cloned()
+        };
+        if let Some(found) = matched {
+            return self.restore_physical_topology(&found);
+        }
+        self.require_online_virtual_device(trimmed_dev)?;
+        if cg_virtual_device(&trimmed_dev.to_ascii_lowercase()).is_some() {
+            return Err(AppError::InvalidState(
+                "未找到此 macOS 虚拟屏的托管句柄，请刷新显示器列表后重试".to_owned(),
+            ));
+        }
+        let fallback = VirtualDisplayHandle::new(display_id, format!("device={trimmed_dev}"));
+        self.backend.destroy_virtual_display(&fallback)?;
         Ok(())
     }
 
