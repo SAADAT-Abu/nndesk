@@ -563,13 +563,18 @@ impl Session {
                     permit.cancel();
                 }
                 if let Message::AppLaunchResult {
+                    request_id,
                     status: Launch::Attached | Launch::StartedAndAttached,
                     windows,
                     ..
                 } = &reply
                 {
                     let id = windows[0].window_id;
-                    self.discovery.attach(id);
+                    if self.book.take_reattach_attachment(*request_id) {
+                        self.discovery.attach_window_tree(id);
+                    } else {
+                        self.discovery.attach(id);
+                    }
                     self.session.attach(id);
                     self.attached = true;
                 }

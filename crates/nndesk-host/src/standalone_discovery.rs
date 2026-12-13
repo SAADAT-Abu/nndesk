@@ -9,6 +9,26 @@ use nndesk_infrastructure::platform::win_apps::{
 };
 use std::path::Path;
 
+#[cfg(test)]
+#[path = "../tests/suites/standalone_discovery.rs"]
+mod tests;
+
+/// 只沿归属边向下扩展已授权根节点，避免重连时包含祖先或同级窗口。
+fn selected_descendants(roots: &HashSet<u64>, edges: &[(u64, Option<u64>)]) -> HashSet<u64> {
+    let mut selected = roots.clone();
+    loop {
+        let before = selected.len();
+        for (id, parent) in edges {
+            if parent.is_some_and(|parent| selected.contains(&parent)) {
+                selected.insert(*id);
+            }
+        }
+        if selected.len() == before {
+            return selected;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Discovery {
     pub apps: BTreeMap<String, String>,
@@ -16,6 +36,8 @@ pub(super) struct Discovery {
     next: u64,
     pub windows: BTreeMap<u64, (Window, Arc<dyn WindowDiscoveryPort>)>,
     pub selected: HashSet<u64>,
+    selected_roots: HashSet<u64>,
+    selected_tree: HashSet<u64>,
 }
 
 #[derive(Default)]
@@ -104,7 +126,23 @@ impl Discovery {
             root.ids.retain(|local, _| ids.contains(local));
             true
         });
+        for id in self.selected_tree.drain() {
+            if !self
+                .roots
+                .values()
+                .any(|root| root.attached && root.ids.values().any(|value| *value == id))
+            {
+                self.selected.remove(&id);
+            }
+        }
         self.selected.retain(|id| next.contains_key(id));
+        self.selected_roots.retain(|id| next.contains_key(id));
+        let edges = next
+            .iter()
+            .map(|(id, (window, _))| (*id, window.parent_window_id))
+            .collect::<Vec<_>>();
+        self.selected_tree = selected_descendants(&self.selected_roots, &edges);
+        self.selected.extend(self.selected_tree.iter().copied());
         self.windows = next;
     }
 
@@ -115,6 +153,14 @@ impl Discovery {
                 root.attached = true;
                 self.selected.extend(root.ids.values().copied());
             }
+        }
+    }
+
+    /// 重连只恢复用户确认的窗口及后代，避免重新暴露已关闭的祖先窗口。
+    pub fn attach_window_tree(&mut self, id: u64) {
+        if self.windows.contains_key(&id) {
+            self.selected_roots.insert(id);
+            self.selected.insert(id);
         }
     }
 

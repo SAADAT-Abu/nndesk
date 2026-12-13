@@ -8,6 +8,13 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 pub const LAUNCH_TIMEOUT_MS: u64 = 15000;
 
+struct CandidateSelection {
+    app: String,
+    deadline: u64,
+    windows: HashSet<u64>,
+    reattach: bool,
+}
+
 #[derive(Default)]
 pub struct LaunchPermit(AtomicU8);
 
@@ -29,11 +36,13 @@ impl LaunchPermit {
 
 #[derive(Default)]
 pub struct LaunchBook {
-    waiting: BTreeMap<u64, (String, Option<u64>, u64)>,
+    waiting: BTreeMap<u64, (String, Option<u64>, u64, Option<u64>)>,
     started: HashSet<String>,
     completed: BTreeMap<u64, Status>,
     reattach: HashSet<u64>,
-    candidates: BTreeMap<u64, (String, u64)>,
+    candidates: BTreeMap<u64, CandidateSelection>,
+    selected_reattach: HashSet<u64>,
+    attached_reattach: HashSet<u64>,
 }
 
 impl LaunchBook {
@@ -49,20 +58,29 @@ impl LaunchBook {
         if self.completed.contains_key(&id) || self.waiting.contains_key(&id) {
             return false;
         }
-        if target.is_some()
-            && let Some(previous) = self
+        self.candidates
+            .retain(|_, candidate| now < candidate.deadline);
+        let authorization_deadline = target.and_then(|target| {
+            let previous = self
                 .candidates
                 .iter()
-                .find_map(|(request, (name, _))| (name == app).then_some(*request))
-        {
-            self.candidates.remove(&previous);
-        }
+                .find_map(|(request, candidate)| (candidate.app == app).then_some(*request))?;
+            let candidate = self.candidates.remove(&previous)?;
+            if !candidate.windows.contains(&target) {
+                return None;
+            }
+            if candidate.reattach {
+                self.selected_reattach.insert(id);
+            }
+            Some(candidate.deadline)
+        });
         self.waiting.insert(
             id,
             (
                 app.to_owned(),
                 target,
                 now.saturating_add(LAUNCH_TIMEOUT_MS),
+                authorization_deadline,
             ),
         );
         target.is_none() && !running && self.started.insert(app.to_owned())
@@ -91,7 +109,7 @@ impl LaunchBook {
 
     /// 只有确认启动调用失败时释放许可；超时可能仍在后台启动，不能盲目重试。
     pub fn launch_failed(&mut self, id: u64) -> Option<Message> {
-        let (app, _, _) = self.waiting.remove(&id)?;
+        let (app, _, _, _) = self.waiting.remove(&id)?;
         self.started.remove(&app);
         Some(self.finish(id, Status::Failed, Vec::new()))
     }
@@ -103,7 +121,7 @@ impl LaunchBook {
 
     /// 已确认尚未启动的取消可以释放本次启动许可，下一次用户请求可重试。
     pub fn cancel_unstarted(&mut self, id: u64) -> Option<Message> {
-        let (app, _, _) = self.waiting.get(&id)?;
+        let (app, _, _, _) = self.waiting.get(&id)?;
         self.started.remove(app);
         self.cancel(id)
     }
@@ -119,43 +137,62 @@ impl LaunchBook {
         self.finish(id, status, Vec::new())
     }
 
-    /// 单次扫描结算所有等待者；多个主窗口必须由调用方重新提交选窗请求。
+    /// 重连选择只附着所选窗口树，消费标记避免后续请求误用旧授权。
+    pub fn take_reattach_attachment(&mut self, id: u64) -> bool {
+        self.attached_reattach.remove(&id)
+    }
+
+    /// 候选选择独立计时，避免启动耗时挤占用户选窗时间。
     pub fn poll(&mut self, app: &str, windows: &[Window], now: u64) -> Vec<Message> {
-        self.candidates.retain(|_, (_, deadline)| now < *deadline);
+        self.candidates
+            .retain(|_, candidate| now < candidate.deadline);
         let mut ready = Vec::new();
-        self.waiting.retain(|&id, (name, target, deadline)| {
-            if name != app {
-                return true;
-            }
-            let choices: Vec<_> = windows
-                .iter()
-                .filter(|window| {
-                    window.app_id == app
-                        && window.kind != Kind::TransientPopup
-                        && window.rect.width > 0
-                        && window.rect.height > 0
-                        && target.map_or(window.kind == Kind::Main, |selected| {
-                            selected == window.window_id
-                        })
-                })
-                .take(256)
-                .map(descriptor)
-                .collect();
-            let status = match choices.len() {
-                0 if target.is_some() => Status::Rejected,
-                0 if now < *deadline => return true,
-                0 => Status::Failed,
-                _ if self.reattach.contains(&id) => Status::MultipleCandidates,
-                1 if self.started.contains(app) => Status::StartedAndAttached,
-                1 => Status::Attached,
-                _ => Status::MultipleCandidates,
-            };
-            if status == Status::MultipleCandidates {
-                self.candidates.insert(id, (name.clone(), *deadline));
-            }
-            ready.push((id, status, choices));
-            false
-        });
+        self.waiting
+            .retain(|&id, (name, target, deadline, authorization_deadline)| {
+                if name != app {
+                    return true;
+                }
+                let choices: Vec<_> = windows
+                    .iter()
+                    .filter(|window| {
+                        window.app_id == app
+                            && window.kind != Kind::TransientPopup
+                            && window.rect.width > 0
+                            && window.rect.height > 0
+                            && target.map_or(
+                                self.reattach.contains(&id) || window.kind == Kind::Main,
+                                |selected| {
+                                    selected == window.window_id
+                                        && authorization_deadline.is_some_and(|until| now < until)
+                                },
+                            )
+                    })
+                    .take(256)
+                    .map(descriptor)
+                    .collect();
+                let status = match choices.len() {
+                    0 if target.is_some() => Status::Rejected,
+                    0 if now < *deadline => return true,
+                    0 => Status::Failed,
+                    _ if self.reattach.contains(&id) => Status::MultipleCandidates,
+                    1 if self.started.contains(app) => Status::StartedAndAttached,
+                    1 => Status::Attached,
+                    _ => Status::MultipleCandidates,
+                };
+                if status == Status::MultipleCandidates {
+                    self.candidates.insert(
+                        id,
+                        CandidateSelection {
+                            app: name.clone(),
+                            deadline: now.saturating_add(LAUNCH_TIMEOUT_MS),
+                            windows: choices.iter().map(|window| window.window_id).collect(),
+                            reattach: self.reattach.contains(&id),
+                        },
+                    );
+                }
+                ready.push((id, status, choices));
+                false
+            });
         ready
             .into_iter()
             .map(|(id, status, windows)| self.finish(id, status, windows))
@@ -170,6 +207,11 @@ impl LaunchBook {
         windows: Vec<super::Descriptor>,
     ) -> Message {
         self.reattach.remove(&request_id);
+        if self.selected_reattach.remove(&request_id)
+            && matches!(status, Status::Attached | Status::StartedAndAttached)
+        {
+            self.attached_reattach.insert(request_id);
+        }
         if self.completed.len() >= 4096 {
             self.completed.pop_first();
         }

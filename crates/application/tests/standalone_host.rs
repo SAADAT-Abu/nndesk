@@ -172,7 +172,29 @@ fn candidate_selection_keeps_connection_until_resolved() {
     assert!(!book.has_waiters());
     book.begin(4, "app", None, true, 5);
     book.poll("app", &[window(1), window(2)], 6);
-    book.poll("app", &[], LAUNCH_TIMEOUT_MS + 5);
+    book.poll("app", &[], LAUNCH_TIMEOUT_MS + 6);
+    assert!(!book.has_waiters());
+}
+
+/// 临近启动超时才发现候选时，选择窗口仍需完整的独立等待时间。
+#[test]
+fn late_candidates_receive_full_selection_timeout() {
+    let mut book = LaunchBook::default();
+    let discovered = LAUNCH_TIMEOUT_MS - 1;
+    book.begin(1, "app", None, true, 0);
+    assert!(matches!(
+        book.poll("app", &[window(1), window(2)], discovered)
+            .as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::MultipleCandidates,
+            ..
+        }]
+    ));
+    book.poll("app", &[], LAUNCH_TIMEOUT_MS);
+    assert!(book.has_waiters());
+    book.poll("app", &[], discovered + LAUNCH_TIMEOUT_MS - 1);
+    assert!(book.has_waiters());
+    book.poll("app", &[], discovered + LAUNCH_TIMEOUT_MS);
     assert!(!book.has_waiters());
 }
 
@@ -243,6 +265,111 @@ fn reconnect_does_not_implicitly_choose_an_instance() {
     book.begin_reattach(17, "app", 0);
     assert!(matches!(book.poll("app", &[window(1)], 1).as_slice(),
         [Message::AppLaunchResult { status: Launch::MultipleCandidates, windows, .. }] if windows.len() == 1));
+}
+
+/// 重连候选覆盖次窗和模态框，但选择只能引用本次经过验证的快照。
+#[test]
+fn reconnect_selects_verified_secondary_or_dialog_only() {
+    let mut book = LaunchBook::default();
+    let main = window(1);
+    let mut secondary = window(2);
+    secondary.kind = Kind::Secondary;
+    secondary.parent_window_id = Some(1);
+    let mut dialog = window(3);
+    dialog.kind = Kind::ModalDialog;
+    dialog.parent_window_id = Some(2);
+    let mut popup = window(4);
+    popup.kind = Kind::TransientPopup;
+    let windows = [main, secondary, dialog, popup];
+    book.begin_reattach(10, "app", 0);
+    assert!(matches!(book.poll("app", &windows, 1).as_slice(),
+        [Message::AppLaunchResult { status: Launch::MultipleCandidates, windows, .. }]
+            if windows.iter().map(|item| item.window_id).collect::<Vec<_>>() == [1, 2, 3]));
+    book.begin(11, "app", Some(2), true, 2);
+    assert!(matches!(book.poll("app", &windows, 3).as_slice(),
+        [Message::AppLaunchResult { status: Launch::Attached, windows, .. }] if windows[0].window_id == 2));
+    assert!(book.take_reattach_attachment(11));
+    assert!(!book.take_reattach_attachment(11));
+
+    book.begin_reattach(12, "app", 4);
+    book.poll("app", &windows[..2], 5);
+    book.begin(13, "app", Some(3), true, 6);
+    assert!(matches!(
+        book.poll("app", &windows, 7).as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::Rejected,
+            ..
+        }]
+    ));
+    assert!(!book.take_reattach_attachment(13));
+
+    book.begin_reattach(14, "app", 8);
+    book.poll("app", &windows, 9);
+    book.begin(15, "app", Some(2), true, LAUNCH_TIMEOUT_MS + 9);
+    assert!(matches!(
+        book.poll("app", &windows, LAUNCH_TIMEOUT_MS + 10)
+            .as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::Rejected,
+            ..
+        }]
+    ));
+    assert!(!book.take_reattach_attachment(15));
+
+    book.begin(16, "app", None, true, LAUNCH_TIMEOUT_MS + 11);
+    assert!(
+        matches!(book.poll("app", &windows, LAUNCH_TIMEOUT_MS + 12).as_slice(),
+        [Message::AppLaunchResult { status: Launch::Attached, windows, .. }] if windows[0].window_id == 1)
+    );
+}
+
+/// 过期候选不能因次窗被重新识别为主窗而重新获得实例授权。
+#[test]
+fn expired_candidate_cannot_attach_promoted_secondary() {
+    let mut book = LaunchBook::default();
+    let mut secondary = window(2);
+    secondary.kind = Kind::Secondary;
+    book.begin_reattach(1, "app", 0);
+    book.poll("app", &[window(1), secondary.clone()], 1);
+    secondary.kind = Kind::Main;
+    book.begin(2, "app", Some(2), true, LAUNCH_TIMEOUT_MS + 1);
+    assert!(matches!(
+        book.poll("app", &[secondary], LAUNCH_TIMEOUT_MS + 1)
+            .as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::Rejected,
+            ..
+        }]
+    ));
+    assert!(!book.take_reattach_attachment(2));
+}
+
+/// 普通选窗也必须引用当前候选快照，新增窗口不能借已有会话绕过授权。
+#[test]
+fn ordinary_selection_requires_unexpired_candidate_membership() {
+    let mut book = LaunchBook::default();
+    book.begin(1, "app", None, true, 0);
+    book.poll("app", &[window(1), window(2)], 1);
+    book.begin(2, "app", Some(3), true, 2);
+    assert!(matches!(
+        book.poll("app", &[window(1), window(2), window(3)], 3)
+            .as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::Rejected,
+            ..
+        }]
+    ));
+    book.begin(3, "app", None, true, 4);
+    book.poll("app", &[window(1), window(2)], 5);
+    book.begin(4, "app", Some(2), true, LAUNCH_TIMEOUT_MS + 4);
+    assert!(matches!(
+        book.poll("app", &[window(1), window(2)], LAUNCH_TIMEOUT_MS + 5)
+            .as_slice(),
+        [Message::AppLaunchResult {
+            status: Launch::Rejected,
+            ..
+        }]
+    ));
 }
 
 /// 同一连接不回收槽位，直到耗尽关闭，旧视频帧不能命中新窗口。
