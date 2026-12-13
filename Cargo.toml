@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.22"
+version = "0.1.23"
 edition = "2024"
 rust-version = "1.98"
 authors = ["kongweiguang"]
@@ -24,13 +24,13 @@ repository = "https://github.com/kongweiguang/nndesk.git"
 
 [workspace.dependencies]
 # 工作区内部 Crate
-nndesk-domain = { path = "crates/domain", version = "0.1.22" }
-nndesk-protocol = { path = "crates/protocol", version = "0.1.22" }
-nndesk-application = { path = "crates/application", version = "0.1.22" }
-nndesk-transport = { path = "crates/transport", version = "0.1.22" }
-nndesk-media = { path = "crates/media", version = "0.1.22" }
-nndesk-infrastructure = { path = "crates/infrastructure", version = "0.1.22" }
-nndesk-ui = { path = "crates/nndesk-ui", version = "0.1.22" }
+nndesk-domain = { path = "crates/domain", version = "0.1.23" }
+nndesk-protocol = { path = "crates/protocol", version = "0.1.23" }
+nndesk-application = { path = "crates/application", version = "0.1.23" }
+nndesk-transport = { path = "crates/transport", version = "0.1.23" }
+nndesk-media = { path = "crates/media", version = "0.1.23" }
+nndesk-infrastructure = { path = "crates/infrastructure", version = "0.1.23" }
+nndesk-ui = { path = "crates/nndesk-ui", version = "0.1.23" }
 
 # 核心基础与序列化
 anyhow = "1"
