@@ -112,6 +112,9 @@ pub struct HostServiceConfigPatch {
     /// `None` 表示不修改；`Some(enabled)` 表示同步用户「硬件编解码加速」开关偏好。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware_codec_enabled: Option<bool>,
+    /// `None` 表示不修改；`Some(enabled)` 表示同步用户「断开远控后保留虚拟显示器」开关偏好。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_virtual_displays_on_disconnect: Option<bool>,
 }
 
 /// 首次开启系统服务时的平滑身份移交载荷（保留老用户原 `EndpointId`、云端绑定与全部安全策略）。

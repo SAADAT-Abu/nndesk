@@ -413,6 +413,14 @@ async fn apply_config_patch(
             prefs_dirty = true;
             hw_pref_changed = true;
         }
+        if let Some(keep_vdd) = patch.keep_virtual_displays_on_disconnect {
+            host.orchestrator
+                .set_keep_virtual_displays_on_disconnect(keep_vdd);
+            if prefs.keep_virtual_displays_on_disconnect != keep_vdd {
+                prefs.keep_virtual_displays_on_disconnect = keep_vdd;
+                prefs_dirty = true;
+            }
+        }
         prefs.clone()
     };
     if prefs_dirty {

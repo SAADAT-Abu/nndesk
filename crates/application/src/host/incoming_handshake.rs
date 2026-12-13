@@ -241,7 +241,7 @@ impl HostSessionOrchestrator {
                 .await;
         }
 
-        let display_slots = SessionVirtualDisplaySlots::with_primary_subscription(
+        let mut display_slots = SessionVirtualDisplaySlots::with_primary_subscription(
             negotiated.display_id,
             requested_profile.clone(),
         );
@@ -266,6 +266,19 @@ impl HostSessionOrchestrator {
         };
 
         let mut guard = self.state.lock().expect("host state mutex poisoned");
+        if is_video_session
+            && granted_mode == AccessMode::FullControl
+            && !guard.retained_virtual_displays.is_empty()
+        {
+            let retained = std::mem::take(&mut guard.retained_virtual_displays);
+            let live_displays = guard.config.displays.clone();
+            let adopted = display_slots.adopt_retained_handles(retained, &live_displays);
+            for handle in &adopted {
+                guard
+                    .slot_registry
+                    .record_attached(record.session_id, handle);
+            }
+        }
         guard.sessions.insert(
             record.session_id,
             ActiveHostSession {

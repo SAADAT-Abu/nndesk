@@ -337,6 +337,9 @@ impl HeadlessHostRuntime {
             unattended_secret_loaded,
         );
         orchestrator.set_assist_auth_mode(effective_auth_mode);
+        orchestrator.set_keep_virtual_displays_on_disconnect(
+            persisted_prefs.keep_virtual_displays_on_disconnect,
+        );
 
         let terminal_enabled = !matches!(
             config.terminal_backend,

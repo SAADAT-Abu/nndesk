@@ -69,6 +69,9 @@ impl HostRuntimeService {
             session_id,
             self.cancel.clone(),
             move || {
+                if orchestrator.keep_virtual_displays_on_disconnect() {
+                    return 1;
+                }
                 orchestrator
                     .active_sessions()
                     .into_iter()

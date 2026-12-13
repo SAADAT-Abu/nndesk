@@ -239,6 +239,17 @@ impl HostSessionOrchestrator {
             let handles = guard
                 .slot_registry
                 .claim_owned_handles_for_teardown(session_id, display_slots);
+            if guard.keep_virtual_displays_on_disconnect {
+                for handle in handles {
+                    if !guard.retained_virtual_displays.iter().any(|existing| {
+                        (!handle.token.is_empty() && existing.token == handle.token)
+                            || (existing.mode == handle.mode && existing.slot == handle.slot)
+                    }) {
+                        guard.retained_virtual_displays.push(handle);
+                    }
+                }
+                return Ok(());
+            }
             let detached_ids: Vec<u16> = handles.iter().map(|h| h.display_id).collect();
             let last_physical = guard.last_physical_displays.clone();
             purge_detached_virtual_displays(

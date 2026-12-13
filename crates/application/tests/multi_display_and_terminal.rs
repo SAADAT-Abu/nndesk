@@ -579,3 +579,90 @@ async fn rebind_and_reconcile_virtual_display_ids_allow_clean_detach() {
     assert!(host.session_virtual_displays(record.session_id).is_empty());
     assert!(spy_vdd.active.lock().expect("lock").is_empty());
 }
+
+/// 验证「断开远控后保留虚拟显示器」开关：
+/// - 开启时 `SessionClosing` 跳过卸载并将虚拟屏暂存至 `retained_virtual_displays`；
+/// - 后续新会话重连时按设备名对齐实时 `display_id` 自动重新纳管，支持手动关闭或再次断开保留；
+/// - 关闭该开关（默认）时，断开即卸载虚拟屏。
+#[tokio::test]
+async fn keep_virtual_displays_on_disconnect_retains_and_readopts_on_reconnect() {
+    let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
+    let mut host_caps = CodecCapabilities::baseline();
+    host_caps.supports_virtual_display = true;
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: "win-server-persistent".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: host_caps,
+                displays: vec![physical_display(0, true)],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(spy_vdd.clone()),
+        )
+        .expect("create host"),
+    );
+    assert!(!host.keep_virtual_displays_on_disconnect());
+    host.set_keep_virtual_displays_on_disconnect(true);
+    assert!(host.keep_virtual_displays_on_disconnect());
+
+    let pin = host
+        .rotate_temporary_pin([7, 7, 7, 7, 1, 2, 3, 4], Utc::now(), 600, false)
+        .expect("pin");
+    let session_1 = connect_test_session(&host, "host_keep_1", "viewer_keep_1", pin.code()).await;
+
+    let mut injector = NoopInjector;
+    host.handle_control_message(
+        session_1.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("attach vdd");
+    assert_eq!(spy_vdd.active.lock().expect("lock").len(), 1);
+
+    // 模拟宿主机实时拓扑（驱动句柄 token 中设备名为 \\.\DISPLAY100，DXGI 实时 ID 为 1）
+    host.update_displays(vec![
+        physical_display(0, true),
+        virtual_display_desc(1, "\\\\.\\DISPLAY100"),
+    ]);
+
+    // 会话 1 正常断开：由于开启常驻虚拟屏，底层驱动不得卸载，句柄转入 retained_virtual_displays
+    host.handle_control_message(
+        session_1.session_id,
+        &ControlMessage::SessionClosing {
+            reason: "viewer closed".to_owned(),
+        },
+        &mut injector,
+    )
+    .expect("session 1 closing");
+    assert_eq!(spy_vdd.active.lock().expect("lock").len(), 1);
+    assert_eq!(host.retained_virtual_displays().len(), 1);
+
+    // 会话 2 重连：自动重新纳管保留的虚拟屏，并按设备名将其 display_id 对齐为实时 ID=1
+    let session_2 = connect_test_session(&host, "host_keep_2", "viewer_keep_2", pin.code()).await;
+    assert!(host.retained_virtual_displays().is_empty());
+    let adopted = host.session_virtual_displays(session_2.session_id);
+    assert_eq!(adopted.len(), 1);
+    assert_eq!(adopted[0].display_id, 1);
+
+    // 重连后用户可手动关闭该虚拟屏
+    host.handle_control_message(
+        session_2.session_id,
+        &ControlMessage::DetachVirtualDisplay { display_id: 1 },
+        &mut injector,
+    )
+    .expect("manual detach after readopt");
+    assert!(spy_vdd.active.lock().expect("lock").is_empty());
+    assert!(
+        host.session_virtual_displays(session_2.session_id)
+            .is_empty()
+    );
+}

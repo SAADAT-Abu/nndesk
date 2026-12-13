@@ -248,9 +248,16 @@ impl HostSessionOrchestrator {
             ControlMessage::RestoreDisplays => {
                 require_full_control(entry.record.granted_mode, "还原远端显示器拓扑")?;
                 if let Some(port) = self.virtual_display_port.as_deref() {
-                    let owned_handles = state
+                    let mut owned_handles = state
                         .slot_registry
                         .claim_owned_handles_for_teardown(session_id, &mut entry.display_slots);
+                    if !state
+                        .slot_registry
+                        .has_other_session_virtual_displays(session_id)
+                        && !state.retained_virtual_displays.is_empty()
+                    {
+                        owned_handles.extend(std::mem::take(&mut state.retained_virtual_displays));
+                    }
                     let detached_ids: Vec<u16> =
                         owned_handles.iter().map(|h| h.display_id).collect();
                     let mut first_error: Option<AppError> = None;

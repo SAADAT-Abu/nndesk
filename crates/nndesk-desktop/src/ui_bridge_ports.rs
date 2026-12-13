@@ -330,6 +330,9 @@ impl DesktopUiBridge {
             .host_orchestrator
             .set_assist_auth_mode(super::map_ui_assist_auth_mode(prefs.assist_auth_mode));
         self.runtime
+            .host_orchestrator
+            .set_keep_virtual_displays_on_disconnect(prefs.keep_virtual_displays_on_disconnect);
+        self.runtime
             .set_allow_file_transfer(prefs.allow_assist_file_transfer);
         self.runtime.apply_preferred_drivers(
             prefs.preferred_virtual_display_driver.clone(),
@@ -350,6 +353,9 @@ impl DesktopUiBridge {
                 allow_file_transfer: Some(prefs.allow_assist_file_transfer),
                 allow_same_account: Some(prefs.allow_same_account_control),
                 hardware_codec_enabled: hw_changed.then_some(prefs.hardware_codec_enabled),
+                keep_virtual_displays_on_disconnect: Some(
+                    prefs.keep_virtual_displays_on_disconnect,
+                ),
                 ..nndesk_infrastructure::HostServiceConfigPatch::default()
             });
         }

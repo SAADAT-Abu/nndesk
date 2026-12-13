@@ -30,6 +30,10 @@ fn desktop_prefs_persists_normalizes_and_migrates_driver_preferences() {
         migrated.hardware_codec_enabled,
         "旧版 ui_preferences.json 缺失 hardware_codec_enabled 时应平滑默认开启"
     );
+    assert!(
+        !migrated.keep_virtual_displays_on_disconnect,
+        "旧版 ui_preferences.json 缺失 keep_virtual_displays_on_disconnect 时应平滑默认关闭"
+    );
 
     // 2. 保存显式首选虚拟屏与虚拟声卡偏好并重载校验
     let mgr = DesktopPrefsManager::load_with_isolation(dir.path(), true);
@@ -62,13 +66,15 @@ fn desktop_prefs_persists_normalizes_and_migrates_driver_preferences() {
     assert_eq!(reloaded_auto.preferred_virtual_display_driver, None);
     assert_eq!(reloaded_auto.preferred_virtual_audio_driver, None);
 
-    // 4. 保存 hardware_codec_enabled = false 并重载验证不回退
+    // 4. 保存 hardware_codec_enabled = false 与 keep_virtual_displays_on_disconnect = true 并重载验证不回退
     let sw_only_prefs = UiExtraPreferences {
         hardware_codec_enabled: false,
+        keep_virtual_displays_on_disconnect: true,
         ..reloaded_auto
     };
     mgr.save_ui_preferences(sw_only_prefs)
         .expect("save hardware_codec_enabled = false");
     let reloaded_sw = DesktopPrefsManager::load_with_isolation(dir.path(), true).ui_preferences();
     assert!(!reloaded_sw.hardware_codec_enabled);
+    assert!(reloaded_sw.keep_virtual_displays_on_disconnect);
 }

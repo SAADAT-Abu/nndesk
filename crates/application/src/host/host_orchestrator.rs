@@ -92,6 +92,8 @@ pub(crate) struct HostInternalState {
     pub config: HostSessionConfig,
     pub last_physical_displays: Vec<DisplayDescriptor>,
     pub slot_registry: VirtualDisplaySlotRegistry,
+    pub keep_virtual_displays_on_disconnect: bool,
+    pub retained_virtual_displays: Vec<VirtualDisplayHandle>,
     pub sessions: HashMap<SessionId, ActiveHostSession>,
 }
 
@@ -128,6 +130,8 @@ impl HostSessionOrchestrator {
                 config,
                 last_physical_displays,
                 slot_registry: VirtualDisplaySlotRegistry::new(),
+                keep_virtual_displays_on_disconnect: false,
+                retained_virtual_displays: Vec::new(),
                 sessions: HashMap::new(),
             }),
             verifier,
@@ -165,6 +169,34 @@ impl HostSessionOrchestrator {
             .lock()
             .expect("host state mutex poisoned")
             .platform_capabilities
+            .clone()
+    }
+
+    /// 热更新「断开远控后保留虚拟显示器」开关（默认关闭）。
+    ///
+    /// 设计意图：开启后远控会话断开（含同对端重连顶替）不再自动卸载该会话挂载的虚拟屏，
+    /// 而是将句柄暂存于 `retained_virtual_displays` 供后续重连自动重新纳管，满足服务器常驻高分桌面需求。
+    pub fn set_keep_virtual_displays_on_disconnect(&self, enabled: bool) {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .keep_virtual_displays_on_disconnect = enabled;
+    }
+
+    /// 查询当前「断开远控后保留虚拟显示器」开关状态。
+    pub fn keep_virtual_displays_on_disconnect(&self) -> bool {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .keep_virtual_displays_on_disconnect
+    }
+
+    /// 返回当前因断开保留而暂存、等待下次重连纳管的虚拟显示器句柄快照。
+    pub fn retained_virtual_displays(&self) -> Vec<VirtualDisplayHandle> {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .retained_virtual_displays
             .clone()
     }
 
@@ -465,6 +497,7 @@ impl HostSessionOrchestrator {
         let drained: Vec<ActiveHostSession> = {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
             guard.slot_registry.clear_all();
+            guard.retained_virtual_displays.clear();
             if !guard.last_physical_displays.is_empty() {
                 guard.config.displays = guard.last_physical_displays.clone();
             } else {

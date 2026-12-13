@@ -142,6 +142,45 @@ impl SessionVirtualDisplaySlots {
         remapped
     }
 
+    /// 在新会话重连时重新纳管此前因「断开远控后保留虚拟显示器」留存的虚拟屏句柄，
+    /// 并优先按设备名对齐当前实时显示器拓扑中的真实 `display_id`。
+    ///
+    /// 设计约束：仅纳管当前槽位空闲且未与既有独占超级屏冲突的句柄，返回实际纳管成功的句柄列表以登记跨会话归属。
+    pub(crate) fn adopt_retained_handles(
+        &mut self,
+        handles: Vec<VirtualDisplayHandle>,
+        live_displays: &[DisplayDescriptor],
+    ) -> Vec<VirtualDisplayHandle> {
+        let mut adopted = Vec::new();
+        for mut handle in handles {
+            if let Some(dev) = handle.device_name()
+                && let Some(live) = live_displays
+                    .iter()
+                    .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+            {
+                handle.display_id = live.id;
+            }
+            match handle.mode {
+                VirtualDisplayMode::SuperScreenExclusive => {
+                    if self.super_screen.is_none() && self.extend_slots.is_empty() {
+                        self.super_screen = Some(handle.clone());
+                        adopted.push(handle);
+                    }
+                }
+                VirtualDisplayMode::Extend => {
+                    if self.super_screen.is_none()
+                        && usize::from(handle.slot) < MAX_EXTEND_VIRTUAL_DISPLAYS
+                        && !self.extend_slots.contains_key(&handle.slot)
+                    {
+                        self.extend_slots.insert(handle.slot, handle.clone());
+                        adopted.push(handle);
+                    }
+                }
+            }
+        }
+        adopted
+    }
+
     /// 摘出本会话持有的超级屏与逆序扩展屏句柄并同步清理对应分窗订阅，供编排器按全局归属表执行安全还原。
     pub(crate) fn take_all_handles_for_teardown(
         &mut self,
