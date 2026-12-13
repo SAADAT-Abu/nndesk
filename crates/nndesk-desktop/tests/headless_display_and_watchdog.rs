@@ -180,6 +180,54 @@ async fn headless_coordinator_cancels_reclaim_when_peer_reconnects_within_grace(
     assert_eq!(port.headless_session_ref_count().expect("refs"), 1);
 }
 
+/// 回归锁死「开启常驻 -> 无头会话退出 -> 无新连接时关闭开关」闭环：
+/// 会话退出时必须始终释放会话引用（引用计数归零，不泄漏），暂缓回收空闲屏；
+/// 待用户在无新连接时关闭常驻开关，空闲无头屏可被正常回收。
+#[tokio::test]
+async fn headless_coordinator_releases_refs_when_kept_and_reclaims_when_switch_turned_off() {
+    let backend = Arc::new(FakeHeadlessBackend::default());
+    let port = Arc::new(SystemVirtualDisplayPort::with_backend(backend.clone()));
+    let coordinator = HeadlessDisplayCoordinator::with_reclaim_grace(Duration::from_millis(50));
+    coordinator.set_port(Arc::clone(&port));
+
+    let s1 = SessionId::new();
+    assert!(
+        coordinator
+            .ensure_display_after_auth(s1, 1920, 1080, 60, false)
+            .await
+            .expect("mount s1")
+    );
+    assert_eq!(coordinator.held_session_count(), 1);
+    assert_eq!(port.headless_session_ref_count().expect("refs"), 1);
+
+    // 1. 开启常驻时无头会话退出：必须归零会话引用，但暂缓回收无头虚拟屏
+    let cancel = CancellationToken::new();
+    coordinator.release_session_with_policy(s1, true, cancel.clone(), || 0);
+    assert_eq!(
+        coordinator.held_session_count(),
+        0,
+        "开启常驻断开后 held_sessions 必须立即清空"
+    );
+    assert_eq!(
+        port.headless_session_ref_count().expect("refs"),
+        0,
+        "开启常驻断开后底层 headless_session_ref_count 必须归零"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        backend.destroy_calls.load(Ordering::SeqCst),
+        0,
+        "常驻开启期间空闲无头屏应保持在线"
+    );
+    assert_eq!(port.active_handles().expect("handles").len(), 1);
+
+    // 2. 无新连接时关闭常驻开关：触发暂缓回收的空闲无头屏回收
+    assert!(coordinator.schedule_deferred_reclaim_if_idle(cancel, || 0));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 1);
+    assert!(port.active_handles().expect("handles").is_empty());
+}
+
 /// 验证桌面端 `main.rs` 接入的 `--state-watchdog` 命令行契约解析行为。
 #[test]
 fn state_watchdog_cli_contract_parses_valid_and_rejects_normal_launch() {

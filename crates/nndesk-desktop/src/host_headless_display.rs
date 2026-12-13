@@ -33,6 +33,7 @@ const HEADLESS_DISPLAY_POLL_ATTEMPTS: usize = 15;
 pub struct HeadlessDisplayCoordinator {
     port: StdMutex<Option<Arc<SystemVirtualDisplayPort>>>,
     held_sessions: StdMutex<HashSet<SessionId>>,
+    deferred_reclaim_epoch: StdMutex<Option<u64>>,
     reclaim_grace: Duration,
 }
 
@@ -49,6 +50,7 @@ impl HeadlessDisplayCoordinator {
         Self {
             port: StdMutex::new(None),
             held_sessions: StdMutex::new(HashSet::new()),
+            deferred_reclaim_epoch: StdMutex::new(None),
             reclaim_grace: HEADLESS_RECLAIM_GRACE,
         }
     }
@@ -58,8 +60,17 @@ impl HeadlessDisplayCoordinator {
         Self {
             port: StdMutex::new(None),
             held_sessions: StdMutex::new(HashSet::new()),
+            deferred_reclaim_epoch: StdMutex::new(None),
             reclaim_grace,
         }
+    }
+
+    /// 返回当前仍持有无头主虚拟屏引用的会话数量（供诊断与回归测试断言引用归零）。
+    pub fn held_session_count(&self) -> usize {
+        self.held_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     /// 绑定具象 `SystemVirtualDisplayPort` 实例以启用无头自动插屏与延迟回收。
@@ -94,6 +105,10 @@ impl HeadlessDisplayCoordinator {
             .await
             .map_err(|err| AppError::Internal(format!("申请无头虚拟主屏任务异常：{err}")))??;
         if acquired.is_some() {
+            *self
+                .deferred_reclaim_epoch
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
             self.held_sessions
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -108,6 +123,20 @@ impl HeadlessDisplayCoordinator {
     pub fn release_session_and_schedule_reclaim<F>(
         &self,
         session_id: SessionId,
+        cancel: CancellationToken,
+        active_sessions_count: F,
+    ) where
+        F: Fn() -> usize + Send + Sync + 'static,
+    {
+        self.release_session_with_policy(session_id, false, cancel, active_sessions_count);
+    }
+
+    /// 始终释放该会话对无头主虚拟屏的引用，再按 `keep_on_disconnect` 单独决定是否延迟回收：
+    /// 开启常驻时仅记录空闲代际 `epoch` 供后续关闭开关时回收，绝不泄漏会话引用。
+    pub fn release_session_with_policy<F>(
+        &self,
+        session_id: SessionId,
+        keep_on_disconnect: bool,
         cancel: CancellationToken,
         active_sessions_count: F,
     ) where
@@ -132,12 +161,72 @@ impl HeadlessDisplayCoordinator {
                 return;
             }
         };
+        if keep_on_disconnect {
+            *self
+                .deferred_reclaim_epoch
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(epoch);
+            info!(
+                %session_id,
+                epoch,
+                "已释放无头会话引用；因开启「断开远控后保留虚拟显示器」，暂缓回收空闲无头主虚拟屏"
+            );
+            return;
+        }
+        *self
+            .deferred_reclaim_epoch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        self.spawn_reclaim_task(port, epoch, cancel, active_sessions_count);
+    }
+
+    /// 用户关闭「断开远控后保留虚拟显示器」开关时调用：若存在已归零但此前暂缓回收的空闲无头主虚拟屏，则启动延迟核验回收。
+    pub fn schedule_deferred_reclaim_if_idle<F>(
+        &self,
+        cancel: CancellationToken,
+        active_sessions_count: F,
+    ) -> bool
+    where
+        F: Fn() -> usize + Send + Sync + 'static,
+    {
+        if !self
+            .held_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+        {
+            return false;
+        }
+        let Some(epoch) = self
+            .deferred_reclaim_epoch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        else {
+            return false;
+        };
+        let Some(port) = self.port() else {
+            return false;
+        };
+        self.spawn_reclaim_task(port, epoch, cancel, active_sessions_count);
+        true
+    }
+
+    /// 派生带宽限期的无头主虚拟屏空闲回收任务，到期后二次核验活跃视频会话数与代际。
+    fn spawn_reclaim_task<F>(
+        &self,
+        port: Arc<SystemVirtualDisplayPort>,
+        epoch: u64,
+        cancel: CancellationToken,
+        active_sessions_count: F,
+    ) where
+        F: Fn() -> usize + Send + Sync + 'static,
+    {
         let grace = self.reclaim_grace;
         debug!(
-            %session_id,
             epoch,
             grace_secs = grace.as_secs(),
-            "末个无头会话已断开，已调度无头虚拟主屏延迟回收"
+            "已调度无头虚拟主屏延迟回收"
         );
         tokio::spawn(async move {
             tokio::select! {
@@ -166,6 +255,10 @@ impl HeadlessDisplayCoordinator {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        *self
+            .deferred_reclaim_epoch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
     }
 }
 

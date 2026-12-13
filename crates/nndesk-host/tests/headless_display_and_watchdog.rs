@@ -137,6 +137,41 @@ async fn headless_guard_mounts_after_auth_and_reclaims_only_when_idle() {
     assert!(port.active_handles().expect("handles").is_empty());
 }
 
+/// 回归锁死无头服务「开启常驻 -> 无头会话退出 -> 无新连接时关闭开关」闭环：
+/// 始终释放会话引用并归零计数，关闭开关后空闲无头屏可正常回收。
+#[tokio::test]
+async fn headless_guard_releases_refs_when_kept_and_reclaims_when_switch_turned_off() {
+    let backend = Arc::new(FakeHeadlessHostBackend::default());
+    let port = Arc::new(SystemVirtualDisplayPort::with_backend(backend.clone()));
+    let guard = HeadlessDisplayGuard::with_reclaim_grace(
+        Some(Arc::clone(&port)),
+        Duration::from_millis(50),
+    );
+
+    let s1 = SessionId::new();
+    assert!(
+        guard
+            .ensure_display_after_auth(s1, 1920, 1080, 60, false)
+            .await
+            .expect("mount s1")
+    );
+    assert_eq!(guard.held_session_count(), 1);
+    assert_eq!(port.headless_session_ref_count().expect("refs"), 1);
+
+    let cancel = CancellationToken::new();
+    guard.release_session_with_policy(s1, true, cancel.clone(), || 0);
+    assert_eq!(guard.held_session_count(), 0);
+    assert_eq!(port.headless_session_ref_count().expect("refs"), 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(port.active_handles().expect("handles").len(), 1);
+
+    assert!(guard.schedule_deferred_reclaim_if_idle(cancel, || 0));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 1);
+    assert!(port.active_handles().expect("handles").is_empty());
+}
+
 /// 验证无头被控端 `main.rs` 接入的 `--state-watchdog` 参数解析契约。
 #[test]
 fn host_state_watchdog_cli_args_parse_correctly() {

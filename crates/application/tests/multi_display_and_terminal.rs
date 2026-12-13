@@ -661,14 +661,42 @@ async fn keep_virtual_displays_on_disconnect_retains_and_readopts_on_reconnect()
             .contains_key(&1)
     );
 
-    // 宿主主动撤销/踢出远控会话（disconnect_session）：即使开启常驻开关也必须强制卸载，防止被踢对端桌面被继承
+    // 模拟控制通道异常断开（断网，未收到 SessionClosing 直接调用 disconnect_session）：
+    // 开启常驻开关时，手动虚拟屏仍应保留并允许下次重连无缝接管。
     host.disconnect_session(
         session_2.session_id,
+        "control channel ended",
+        ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .expect("network drop disconnect");
+    assert_eq!(
+        spy_vdd.active.lock().expect("lock").len(),
+        1,
+        "断网通道结束时开启常驻的手动虚拟屏必须保留，不得销毁"
+    );
+    assert_eq!(host.retained_virtual_displays().len(), 1);
+
+    // 断网后重连：应自动重新接管保留的虚拟屏并同步分窗订阅
+    let session_2b =
+        connect_test_session(&host, "host_keep_2b", "viewer_keep_2b", pin.code()).await;
+    assert!(host.retained_virtual_displays().is_empty());
+    let adopted_after_drop = host.session_virtual_displays(session_2b.session_id);
+    assert_eq!(adopted_after_drop.len(), 1);
+    assert_eq!(adopted_after_drop[0].display_id, 1);
+    assert!(
+        session_2b.subscribed_displays.contains_key(&1),
+        "断网重连接管后必须同步写入分窗订阅"
+    );
+
+    // 宿主主动撤销/踢出远控会话（revoke_session）：即使开启常驻开关也必须强制卸载，防止被踢对端桌面被继承
+    host.revoke_session(
+        session_2b.session_id,
         "revoked by host",
         ShutdownDeadline::from_timeout(Duration::from_secs(2)),
     )
     .await
-    .expect("host revoke disconnect");
+    .expect("host revoke session");
     assert!(
         spy_vdd.active.lock().expect("lock").is_empty(),
         "宿主主动撤销会话必须强制卸载该会话虚拟屏"

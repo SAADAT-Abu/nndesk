@@ -484,12 +484,35 @@ impl HostSessionOrchestrator {
         mutex
     }
 
-    /// 断开并彻底回收单个入站会话：移出活跃表、优先按归属表还原该会话持有的全部虚拟屏槽位，再有界关闭底层传输。
+    /// 断开并回收单个入站会话（被动断网/通道结束路径）：移出活跃表、按常驻开关策略处理虚拟屏，再有界关闭底层传输。
     pub async fn disconnect_session(
         &self,
         session_id: SessionId,
         reason: &str,
         deadline: ShutdownDeadline,
+    ) -> Result<bool, AppError> {
+        self.disconnect_session_inner(session_id, reason, deadline, false)
+            .await
+    }
+
+    /// 宿主主动撤销/踢出单个入站会话：即使开启「断开远控后保留虚拟显示器」也强制卸载该会话虚拟屏，防止桌面被下一对端继承。
+    pub async fn revoke_session(
+        &self,
+        session_id: SessionId,
+        reason: &str,
+        deadline: ShutdownDeadline,
+    ) -> Result<bool, AppError> {
+        self.disconnect_session_inner(session_id, reason, deadline, true)
+            .await
+    }
+
+    /// 统一会话断开内核：按 `force_restore` 决定强制清理虚拟屏还是遵循常驻开关保留句柄。
+    async fn disconnect_session_inner(
+        &self,
+        session_id: SessionId,
+        reason: &str,
+        deadline: ShutdownDeadline,
+        force_restore: bool,
     ) -> Result<bool, AppError> {
         let removed = {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
@@ -498,9 +521,11 @@ impl HostSessionOrchestrator {
         let Some(mut session) = removed else {
             return Ok(false);
         };
-        // 宿主主动撤销/踢出远控会话时必须强制清理该会话虚拟屏，防止被撤销对端的桌面被下一对端继承。
-        let restore_res =
-            self.restore_session_owned_displays(session_id, &mut session.display_slots, true);
+        let restore_res = self.restore_session_owned_displays(
+            session_id,
+            &mut session.display_slots,
+            force_restore,
+        );
         let _ = session.transport.close(reason, deadline.as_instant()).await;
         restore_res?;
         Ok(true)

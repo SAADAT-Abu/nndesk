@@ -416,6 +416,9 @@ async fn apply_config_patch(
         if let Some(keep_vdd) = patch.keep_virtual_displays_on_disconnect {
             host.orchestrator
                 .set_keep_virtual_displays_on_disconnect(keep_vdd);
+            if !keep_vdd {
+                let _ = host.reclaim_deferred_headless_display_if_idle();
+            }
             if prefs.keep_virtual_displays_on_disconnect != keep_vdd {
                 prefs.keep_virtual_displays_on_disconnect = keep_vdd;
                 prefs_dirty = true;
@@ -561,7 +564,7 @@ async fn kick_incoming_session(
     let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(3));
     let _ = host
         .orchestrator
-        .disconnect_session(session_id, "被控端用户主动断开远控连接", deadline)
+        .revoke_session(session_id, "被控端用户主动断开远控连接", deadline)
         .await;
     host.reclaim_session(session_id).await;
     Ok(())

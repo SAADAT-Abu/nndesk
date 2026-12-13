@@ -347,6 +347,13 @@ impl DesktopUiBridge {
         self.runtime
             .host_orchestrator
             .set_keep_virtual_displays_on_disconnect(prefs.keep_virtual_displays_on_disconnect);
+        if keep_vdd_changed && !prefs.keep_virtual_displays_on_disconnect {
+            let _enter = self.runtime.runtime_handle.enter();
+            let _ = self
+                .runtime
+                .host_service
+                .reclaim_deferred_headless_display_if_idle();
+        }
         self.runtime
             .set_allow_file_transfer(prefs.allow_assist_file_transfer);
         self.runtime.apply_preferred_drivers(

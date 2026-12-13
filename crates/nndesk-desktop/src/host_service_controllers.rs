@@ -62,19 +62,13 @@ impl HostRuntimeService {
         .await;
     }
 
-    /// 会话断开或媒体启动失败时释放无头虚拟主屏引用，末个会话归零后调度 15 秒延迟核验回收。
-    /// 若用户开启「断开远控后保留虚拟显示器」，则显式跳过延迟回收而不伪造活跃会话计数。
+    /// 会话断开或媒体启动失败时始终释放无头虚拟主屏引用；末个会话归零后按常驻开关单独决定是否延迟回收。
     pub(super) fn release_headless_display_for_session(&self, session_id: SessionId) {
-        if self.deps.orchestrator.keep_virtual_displays_on_disconnect() {
-            tracing::info!(
-                %session_id,
-                "已开启「断开远控后保留虚拟显示器」，保持无头主虚拟屏在线并跳过延迟回收"
-            );
-            return;
-        }
+        let keep_on_disconnect = self.deps.orchestrator.keep_virtual_displays_on_disconnect();
         let orchestrator = Arc::clone(&self.deps.orchestrator);
-        self.headless_display.release_session_and_schedule_reclaim(
+        self.headless_display.release_session_with_policy(
             session_id,
+            keep_on_disconnect,
             self.cancel.clone(),
             move || {
                 orchestrator
@@ -84,6 +78,19 @@ impl HostRuntimeService {
                     .count()
             },
         );
+    }
+
+    /// 关闭「断开远控后保留虚拟显示器」后触发暂缓回收的空闲无头主虚拟屏回收检查。
+    pub fn reclaim_deferred_headless_display_if_idle(&self) -> bool {
+        let orchestrator = Arc::clone(&self.deps.orchestrator);
+        self.headless_display
+            .schedule_deferred_reclaim_if_idle(self.cancel.clone(), move || {
+                orchestrator
+                    .active_sessions()
+                    .into_iter()
+                    .filter(|r| !r.peer_capabilities.supported_codecs.is_empty())
+                    .count()
+            })
     }
 
     /// 清理已不在编排器活跃表或已触发取消令牌的历史会话句柄。
@@ -417,7 +424,7 @@ impl HostRuntimeService {
         let orch_res = self
             .deps
             .orchestrator
-            .disconnect_session(session_id, reason, deadline)
+            .revoke_session(session_id, reason, deadline)
             .await;
         let pump_removed = self.reclaim_session(session_id).await;
         self.disconnecting_ids
