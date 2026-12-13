@@ -2,7 +2,7 @@
 //! @author kongweiguang
 
 mod launch;
-pub use launch::{LAUNCH_TIMEOUT_MS, LaunchBook};
+pub use launch::{LAUNCH_TIMEOUT_MS, LaunchBook, LaunchPermit};
 
 use crate::{ControlMessage as Message, DiscoveredWindow as Window, DiscoveredWindowKind as Kind};
 use nndesk_protocol::{
@@ -79,9 +79,14 @@ pub struct WindowSession {
     clock: u64,
     generation: u64,
     slot: u16,
+    exhausted: bool,
 }
 
 impl WindowSession {
+    /// 槽位耗尽必须结束连接，不能让迟到视频进入新的窗口绑定。
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
+    }
     /// 实际纹理可能包含额外边框，不能以纹理大小覆盖输入用的物理外框。
     pub fn surface_changed(&mut self, id: u64, width: u32, height: u32) {
         self.surfaces.insert(id, (width, height));
@@ -108,6 +113,13 @@ impl WindowSession {
     /// 只有本次校准中仍存在且代次一致的窗口才能接受命令，包括暂停窗口。
     pub fn target(&self, id: u64, generation: u64) -> Option<&Window> {
         (self.catalog.get(&id)?.generation == generation).then(|| self.windows.get(&id))?
+    }
+
+    /// 摘除只依赖连接内不复用的窗口编号，不受正常尺寸变化造成的流换代影响。
+    pub fn current_target(&self, id: u64) -> Option<&Window> {
+        self.catalog
+            .contains_key(&id)
+            .then(|| self.windows.get(&id))?
     }
 
     /// 输入和异步媒体回调共用三元组，防止迟到事件影响新流。
@@ -141,6 +153,13 @@ impl WindowSession {
         self.clock += 1;
         self.priorities.insert(id, self.clock);
         self.blocked.remove(&id);
+        if self
+            .catalog
+            .get(&id)
+            .is_some_and(|item| item.stream_slot.is_some())
+        {
+            self.rebind.insert(id);
+        }
     }
 
     /// 失败窗口退出预算，兄弟流不参与重建。
@@ -238,12 +257,16 @@ impl WindowSession {
                         reason,
                     });
                 } else {
-                    loop {
-                        self.slot = self.slot % 65534 + 1;
-                        if !self.catalog().any(|old| old.stream_slot == Some(self.slot)) {
-                            break;
-                        }
+                    if self.slot == 65534 {
+                        self.exhausted = true;
+                        item.state = State::PausedBlocked;
+                        messages.push(Message::SessionClosing {
+                            reason: "应用视频槽位耗尽，请重新连接".into(),
+                        });
+                        catalog.insert(id, item);
+                        break;
                     }
+                    self.slot += 1;
                     item.stream_slot = Some(self.slot);
                     let (width, height) = self.surface(&item);
                     messages.push(Message::AppWindowStreamBound {

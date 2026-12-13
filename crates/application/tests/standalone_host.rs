@@ -3,7 +3,9 @@
 use nndesk_application::{
     ControlMessage as Message, DiscoveredWindow as Window, DiscoveredWindowKind as Kind,
     DiscoveredWindowRect as Rect, NativeWindowHandle, WindowInstanceToken,
-    host::standalone_app::{LAUNCH_TIMEOUT_MS, LaunchBook, MAX_LIVE_APP_STREAMS, WindowSession},
+    host::standalone_app::{
+        LAUNCH_TIMEOUT_MS, LaunchBook, LaunchPermit, MAX_LIVE_APP_STREAMS, WindowSession,
+    },
 };
 use nndesk_protocol::{
     AppLaunchStatus as Launch, AppWindowPauseReason as Pause, RemoteAppWindowState as State,
@@ -154,6 +156,113 @@ fn single_multiple_and_explicit_attach() {
     ));
 }
 
+/// 候选对话框仍依赖连接，选择、取消或超时后才能释放等待状态。
+#[test]
+fn candidate_selection_keeps_connection_until_resolved() {
+    let mut book = LaunchBook::default();
+    book.begin(1, "app", None, true, 0);
+    book.poll("app", &[window(1), window(2)], 1);
+    assert!(book.has_waiters());
+    book.begin(2, "app", Some(2), true, 2);
+    book.poll("app", &[window(1), window(2)], 2);
+    assert!(!book.has_waiters());
+    book.begin(3, "app", None, true, 3);
+    book.poll("app", &[window(1), window(2)], 4);
+    assert!(book.cancel(3).is_some());
+    assert!(!book.has_waiters());
+    book.begin(4, "app", None, true, 5);
+    book.poll("app", &[window(1), window(2)], 6);
+    book.poll("app", &[], LAUNCH_TIMEOUT_MS + 5);
+    assert!(!book.has_waiters());
+}
+
+/// 恢复已存在的视频流必须换槽，避免客户端丢弃旧票据后永远等待首帧。
+#[test]
+fn focus_rebinds_existing_stream() {
+    let mut session = WindowSession::default();
+    session.reconcile([window(1)]);
+    session.focus(1);
+    let messages = session.reconcile([window(1)]);
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        Message::AppWindowStreamBound {
+            window_id: 1,
+            stream_slot: 2,
+            generation: 2,
+            ..
+        }
+    )));
+    assert!(session.bound(1, 1, 1).is_none());
+}
+
+/// 明确启动失败后重新允许发起新请求，避免永久卡死同一应用。
+#[test]
+fn failed_launch_releases_launch_permit() {
+    let mut book = LaunchBook::default();
+    assert!(book.begin(10, "editor", None, false, 0));
+    assert!(matches!(
+        book.launch_failed(10),
+        Some(Message::AppLaunchResult {
+            request_id: 10,
+            status: Launch::Failed,
+            ..
+        })
+    ));
+    assert!(book.begin(11, "editor", None, false, 10));
+}
+
+/// 取消与启动以同一个原子状态竞争，成功取消的工作绝不能再调用系统启动器。
+#[test]
+fn cancellation_and_launch_claim_are_exclusive() {
+    let cancelled = LaunchPermit::default();
+    assert!(cancelled.cancel());
+    assert!(!cancelled.claim());
+    let launched = LaunchPermit::default();
+    assert!(launched.claim());
+    assert!(!launched.cancel());
+    assert!(!launched.claim());
+}
+
+/// 仅应用连接可以接收重连附着，桌面连接不能借新消息越过用途隔离。
+#[test]
+fn reattach_is_restricted_to_app_connection() {
+    use nndesk_application::ports::transport::ConnectionPurpose;
+    let request = Message::AppReattach {
+        request_id: 5,
+        app_id: "editor".into(),
+        executable_path: "editor.exe".into(),
+    };
+    assert!(ConnectionPurpose::StandaloneApp.allows_host_control(&request));
+    assert!(!ConnectionPurpose::Desktop.allows_host_control(&request));
+}
+
+/// 新连接不能证明旧编号对应的实例；即使只发现一窗也必须重新由用户选择。
+#[test]
+fn reconnect_does_not_implicitly_choose_an_instance() {
+    let mut book = LaunchBook::default();
+    book.begin_reattach(17, "app", 0);
+    assert!(matches!(book.poll("app", &[window(1)], 1).as_slice(),
+        [Message::AppLaunchResult { status: Launch::MultipleCandidates, windows, .. }] if windows.len() == 1));
+}
+
+/// 同一连接不回收槽位，直到耗尽关闭，旧视频帧不能命中新窗口。
+#[test]
+fn stream_slots_never_wrap_in_a_connection() {
+    let mut session = WindowSession::default();
+    for id in 1..=65534 {
+        session.reconcile([window(id)]);
+    }
+    assert!(!session.exhausted());
+    let messages = session.reconcile([window(65535)]);
+    assert!(session.exhausted());
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::SessionClosing { .. }))
+    );
+    assert!(session.catalog().all(|item| item.stream_slot != Some(1)));
+}
+
 /// 代次只因有效绑定变化更新，标题变化不干扰解码器。
 #[test]
 fn resize_invalidates_input_and_detach_excludes_rediscovery() {
@@ -180,8 +289,10 @@ fn resize_invalidates_input_and_detach_excludes_rediscovery() {
     session.reconcile(windows.clone());
     assert!(session.bound(1, 1, 1).is_none());
     assert!(session.bound(1, 3, 3).is_some());
+    assert!(session.current_target(1).is_some());
     session.detach(1);
     session.reconcile(windows.clone());
+    assert!(session.current_target(1).is_none());
     assert!(session.bound(2, 2, 2).is_some());
     assert!(session.reconcile(windows).is_empty());
     assert_eq!(session.catalog().count(), 1);

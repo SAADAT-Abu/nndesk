@@ -103,7 +103,15 @@ impl RunningHostSession {
         self.cancel.cancel();
         self.reclaim_notify.cancel();
         if let Some(app) = self.app {
-            app.shutdown().await;
+            if tokio::time::timeout(deadline.remaining(), app.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::error!("独立应用泵关闭超过截止时间");
+            }
+            self.vclip_mount.withdraw();
+            self.local_clip_shelf.clear_and_withdraw();
+            self.webrtc_slot.shutdown();
             for mut task in self.tasks {
                 if tokio::time::timeout(deadline.remaining(), &mut task)
                     .await

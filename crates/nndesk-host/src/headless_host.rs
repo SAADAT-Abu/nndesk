@@ -277,7 +277,8 @@ impl HeadlessHostRuntime {
                 // 系统服务控制面管道需在 ~1s 内就绪供桌面端接管，中继在后台持续异步重连，不在此长时间阻塞。
                 .with_online_timeout(Duration::from_secs(1))
         };
-        ep_config.accept_standalone_app = crate::host_net_diag::interactive_app_desktop();
+        ep_config.accept_standalone_app =
+            cfg!(windows) && crate::session_vclip_bridge::is_windows_interactive_desktop_session();
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 
         let lan_discovery = if !config.loopback_only {

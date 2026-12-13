@@ -34,9 +34,9 @@ use crate::{error::ProtocolError, input::ReliableInputEvent};
 
 /// Plane 0 单条控制帧长度上限（4 MiB），足以覆盖大图剪贴板与光标图像同时防止 OOM。
 pub const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
-/// 当前 `ControlMessage` 最后一个已知变体（`AppCancelLaunch`）的 0-based `postcard` 判别子序号。
+/// 当前 `ControlMessage` 最后一个已知变体（`AppReattach`）的 0-based `postcard` 判别子序号。
 /// 以后每次在末尾追加新变体时同步递增，供 `try_decode_control_frame_tolerant` 精确区分「新版未知变体」与「已知变体内部载荷损坏」。
-pub const MAX_CONTROL_MESSAGE_DISCRIMINANT: u32 = 66;
+pub const MAX_CONTROL_MESSAGE_DISCRIMINANT: u32 = 67;
 const LENGTH_PREFIX_BYTES: usize = 4;
 
 /// Plane 0 可靠控制消息枚举，使用 4 字节大端长度前缀 + `postcard` 编码。
@@ -313,6 +313,11 @@ pub enum ControlMessage {
     AppCancelLaunch {
         request_id: u64,
     },
+    AppReattach {
+        request_id: u64,
+        app_id: String,
+        executable_path: String,
+    },
 }
 
 impl ControlMessage {
@@ -338,7 +343,8 @@ impl ControlMessage {
             | Self::AppWindowCommand { .. }
             | Self::AppWindowInput { .. }
             | Self::AppWindowPauseNotice { .. }
-            | Self::AppCancelLaunch { .. } => FEAT_STANDALONE_APP,
+            | Self::AppCancelLaunch { .. }
+            | Self::AppReattach { .. } => FEAT_STANDALONE_APP,
             _ => 0,
         }
     }
@@ -366,6 +372,14 @@ impl ControlMessage {
                     check(icon.png_bytes.len(), MAX_APP_ICON_BYTES)?;
                 }
                 Ok(())
+            }
+            Self::AppReattach {
+                app_id,
+                executable_path,
+                ..
+            } => {
+                check(app_id.len(), MAX_APP_PATH_BYTES)?;
+                check(executable_path.len(), MAX_APP_PATH_BYTES)
             }
             Self::AppLaunchOrAttach {
                 app_id,

@@ -378,7 +378,8 @@ pub(super) fn build_startup_endpoint_config(
     if is_service_delegated {
         ep_config.accept_incoming = false;
     } else {
-        ep_config.accept_standalone_app = interactive_app_desktop();
+        ep_config.accept_standalone_app =
+            cfg!(windows) && crate::virtual_clip_bridge::is_interactive_desktop_session();
     }
     ep_config
 }

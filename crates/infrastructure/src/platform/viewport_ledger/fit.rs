@@ -53,6 +53,8 @@ impl ViewportLedger {
         };
 
         self.grace_deadline_ms = None;
+        self.app_restore = None;
+        self.app_restore_exhausted = false;
         self.pending_switch.remove(&id);
         self.active_target = Some(id);
 

@@ -41,6 +41,12 @@ pub(super) fn restore_record(
 ) -> RestoreOutcome {
     #[cfg(windows)]
     if let Some((created, class)) = &record.app_identity {
+        let snapshot = crate::platform::query_host_session_snapshot();
+        if snapshot.session_locked
+            || snapshot.desktop != crate::platform::DesktopKind::InteractiveDefault
+        {
+            return RestoreOutcome::Failed("交互桌面暂不可用".to_owned());
+        }
         use nndesk_application::{NativeWindowHandle, WindowDiscoveryPort, WindowInstanceToken};
         let discovery = crate::platform::win_window_discovery::WinWindowDiscoveryAdapter::default();
         if !discovery.validate(&WindowInstanceToken {

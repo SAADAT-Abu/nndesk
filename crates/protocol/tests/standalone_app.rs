@@ -82,8 +82,13 @@ fn standalone_messages_round_trip() {
             reason: AppWindowPauseReason::Locked,
         },
         ControlMessage::AppCancelLaunch { request_id: 2 },
+        ControlMessage::AppReattach {
+            request_id: 3,
+            app_id: "editor".into(),
+            executable_path: "app.exe".into(),
+        },
     ];
-    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 66);
+    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 67);
     assert_eq!((FEAT_STANDALONE_APP, FEAT_APP_ICONS), (128, 256));
     for (index, message) in messages.into_iter().enumerate() {
         let wire = encode_control_frame(&message).unwrap();
@@ -100,7 +105,7 @@ fn standalone_messages_round_trip() {
     }
     assert!(try_decode_control_frame_tolerant(&[0, 0, 0, 1, 56]).is_err());
     assert_eq!(
-        try_decode_control_frame_tolerant(&[0, 0, 0, 1, 67]).unwrap(),
+        try_decode_control_frame_tolerant(&[0, 0, 0, 1, 68]).unwrap(),
         Some((None, 5))
     );
 }
@@ -109,6 +114,11 @@ fn standalone_messages_round_trip() {
 #[test]
 fn icon_limits_apply_in_both_directions() {
     for message in [
+        ControlMessage::AppReattach {
+            request_id: 1,
+            app_id: "x".repeat(MAX_APP_PATH_BYTES + 1),
+            executable_path: "app.exe".into(),
+        },
         ControlMessage::GetAppIcons {
             paths: vec![String::new(); MAX_APP_ICONS + 1],
         },

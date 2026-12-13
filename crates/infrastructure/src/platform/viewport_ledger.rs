@@ -60,6 +60,8 @@ pub struct ViewportLedger {
     grace_deadline_ms: Option<u64>,
     app_owner: Option<(String, u64)>,
     pending_identity: Option<(u64, String)>,
+    app_restore: Option<(u64, u64)>,
+    app_restore_exhausted: bool,
 }
 
 impl ViewportLedger {
@@ -77,6 +79,8 @@ impl ViewportLedger {
             grace_deadline_ms: None,
             app_owner: None,
             pending_identity: None,
+            app_restore: None,
+            app_restore_exhausted: false,
         }
     }
 
@@ -131,6 +135,7 @@ impl ViewportLedger {
             .values()
             .copied()
             .chain(self.grace_deadline_ms)
+            .chain(self.app_restore.map(|(next, _)| next))
             .min()
     }
 

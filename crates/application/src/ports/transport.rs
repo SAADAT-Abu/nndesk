@@ -303,6 +303,7 @@ impl ConnectionPurpose {
             Self::StandaloneApp => matches!(
                 message,
                 ControlMessage::AppLaunchOrAttach { .. }
+                    | ControlMessage::AppReattach { .. }
                     | ControlMessage::AppCancelLaunch { .. }
                     | ControlMessage::AppWindowInput { .. }
                     | ControlMessage::AppWindowCommand { .. }

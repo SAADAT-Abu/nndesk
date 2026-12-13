@@ -113,7 +113,7 @@ impl WindowMediaRunner {
         self.control.idle.load(Ordering::Acquire)
     }
 
-    /// 先阻断输出再唤醒节拍器，超时保留句柄以供上层重试。
+    /// 先阻断输出再唤醒节拍器，超时分离线程避免析构时重复等待。
     pub fn shutdown(&mut self) -> Result<(), AppError> {
         let Some(worker) = self.worker.as_ref() else {
             return Ok(());
@@ -124,6 +124,7 @@ impl WindowMediaRunner {
             self.done.recv_timeout(Duration::from_secs(2)),
             Err(crossbeam_channel::RecvTimeoutError::Timeout)
         ) {
+            self.worker.take();
             return Err(AppError::Timeout("窗口编码器退出超时".into()));
         }
         if let Some(worker) = self.worker.take() {

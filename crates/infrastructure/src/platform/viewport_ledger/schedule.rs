@@ -94,6 +94,17 @@ impl ViewportLedger {
     /// 控制端在宽限期内重连：取消整体还原。
     pub fn on_reconnect(&mut self) {
         self.grace_deadline_ms = None;
+        self.app_restore = None;
+        self.app_restore_exhausted = false;
+    }
+
+    /// 会话退出后沿用账本轮询，限制恢复期限并保留未能安全还原的记录。
+    pub fn schedule_app_restore(&mut self, now_ms: u64) {
+        self.active_target = None;
+        self.pending_switch.clear();
+        self.grace_deadline_ms = None;
+        self.app_restore = Some((now_ms, now_ms.saturating_add(MAX_DISCONNECT_GRACE_MS)));
+        self.app_restore_exhausted = false;
     }
 
     /// 宽限期到期时刻（若有）。
@@ -110,6 +121,20 @@ impl ViewportLedger {
         now_ms: u64,
     ) -> Result<RestoreReport, InfraError> {
         if self.handoff.is_some() {
+            return Ok(RestoreReport::default());
+        }
+        if let Some((next, deadline)) = self.app_restore {
+            if now_ms >= deadline {
+                self.app_restore = None;
+                self.app_restore_exhausted = true;
+                return Ok(RestoreReport::default());
+            }
+            if now_ms >= next {
+                let report = self.restore_all(backend, now_ms)?;
+                self.app_restore = (!self.is_empty())
+                    .then_some((now_ms.saturating_add(300).min(deadline), deadline));
+                return Ok(report);
+            }
             return Ok(RestoreReport::default());
         }
         if self.grace_deadline_ms.is_some_and(|d| now_ms >= d) {

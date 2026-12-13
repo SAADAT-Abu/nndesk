@@ -105,16 +105,18 @@ impl HostViewportFitController {
         else {
             return Ok(());
         };
-        let grace = if clean {
-            0
-        } else {
-            DEFAULT_DISCONNECT_GRACE_MS
-        };
-        let result =
-            ledger.on_disconnect(self.shared.backend.as_ref(), current_unix_ms(), Some(grace))?;
         if clean {
+            ledger.schedule_app_restore(current_unix_ms());
             ledger.app_owner = None;
+            drop(guard);
+            self.poller.ensure_running(&self.shared);
+            return Ok(());
         }
+        let result = ledger.on_disconnect(
+            self.shared.backend.as_ref(),
+            current_unix_ms(),
+            Some(DEFAULT_DISCONNECT_GRACE_MS),
+        )?;
         drop(guard);
         if matches!(result, DisconnectOutcome::Scheduled { .. }) {
             self.poller.ensure_running(&self.shared);

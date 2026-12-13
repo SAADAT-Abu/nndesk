@@ -4,14 +4,36 @@
 use super::{Kind, Message, Window, descriptor};
 use nndesk_protocol::AppLaunchStatus as Status;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 pub const LAUNCH_TIMEOUT_MS: u64 = 15000;
+
+#[derive(Default)]
+pub struct LaunchPermit(AtomicU8);
+
+impl LaunchPermit {
+    /// 请求工作线程开始前必须抢占许可，防止取消成功后仍执行延迟启动。
+    pub fn claim(&self) -> bool {
+        self.0
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// 仅在启动线程尚未抢占时确认取消，已执行的程序不被强制终止。
+    pub fn cancel(&self) -> bool {
+        self.0
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
 
 #[derive(Default)]
 pub struct LaunchBook {
     waiting: BTreeMap<u64, (String, Option<u64>, u64)>,
     started: HashSet<String>,
     completed: BTreeMap<u64, Status>,
+    reattach: HashSet<u64>,
+    candidates: BTreeMap<u64, (String, u64)>,
 }
 
 impl LaunchBook {
@@ -27,6 +49,14 @@ impl LaunchBook {
         if self.completed.contains_key(&id) || self.waiting.contains_key(&id) {
             return false;
         }
+        if target.is_some()
+            && let Some(previous) = self
+                .candidates
+                .iter()
+                .find_map(|(request, (name, _))| (name == app).then_some(*request))
+        {
+            self.candidates.remove(&previous);
+        }
         self.waiting.insert(
             id,
             (
@@ -38,6 +68,14 @@ impl LaunchBook {
         target.is_none() && !running && self.started.insert(app.to_owned())
     }
 
+    /// 新连接没有可靠的旧实例标识，候选必须由用户重新确认且绝不启动程序。
+    pub fn begin_reattach(&mut self, id: u64, app: &str, now: u64) {
+        if !self.known(id) {
+            self.begin(id, app, None, true, now);
+            self.reattach.insert(id);
+        }
+    }
+
     /// 终态只保留轻量墓碑，不缓存标题和失效的绑定。
     pub fn known(&self, id: u64) -> bool {
         self.waiting.contains_key(&id) || self.completed.contains_key(&id)
@@ -45,8 +83,34 @@ impl LaunchBook {
 
     /// 不持有进程句柄，取消只能撤销等待者。
     pub fn cancel(&mut self, id: u64) -> Option<Message> {
-        self.waiting.remove(&id)?;
+        if self.waiting.remove(&id).is_none() && self.candidates.remove(&id).is_none() {
+            return None;
+        }
         Some(self.finish(id, Status::Cancelled, Vec::new()))
+    }
+
+    /// 只有确认启动调用失败时释放许可；超时可能仍在后台启动，不能盲目重试。
+    pub fn launch_failed(&mut self, id: u64) -> Option<Message> {
+        let (app, _, _) = self.waiting.remove(&id)?;
+        self.started.remove(&app);
+        Some(self.finish(id, Status::Failed, Vec::new()))
+    }
+
+    /// 即使调用者已取消等待，已开始的启动确认失败后仍可释放该应用许可。
+    pub fn forget_failed_app(&mut self, app: &str) {
+        self.started.remove(app);
+    }
+
+    /// 已确认尚未启动的取消可以释放本次启动许可，下一次用户请求可重试。
+    pub fn cancel_unstarted(&mut self, id: u64) -> Option<Message> {
+        let (app, _, _) = self.waiting.get(&id)?;
+        self.started.remove(app);
+        self.cancel(id)
+    }
+
+    /// 等待中的其他请求仍需连接，不能因最后一个可见窗口摘除而中止。
+    pub fn has_waiters(&self) -> bool {
+        !self.waiting.is_empty() || !self.candidates.is_empty()
     }
 
     /// 拒绝和平台失败也必须有明确终态，避免客户端无限等待。
@@ -57,6 +121,7 @@ impl LaunchBook {
 
     /// 单次扫描结算所有等待者；多个主窗口必须由调用方重新提交选窗请求。
     pub fn poll(&mut self, app: &str, windows: &[Window], now: u64) -> Vec<Message> {
+        self.candidates.retain(|_, (_, deadline)| now < *deadline);
         let mut ready = Vec::new();
         self.waiting.retain(|&id, (name, target, deadline)| {
             if name != app {
@@ -80,10 +145,14 @@ impl LaunchBook {
                 0 if target.is_some() => Status::Rejected,
                 0 if now < *deadline => return true,
                 0 => Status::Failed,
+                _ if self.reattach.contains(&id) => Status::MultipleCandidates,
                 1 if self.started.contains(app) => Status::StartedAndAttached,
                 1 => Status::Attached,
                 _ => Status::MultipleCandidates,
             };
+            if status == Status::MultipleCandidates {
+                self.candidates.insert(id, (name.clone(), *deadline));
+            }
             ready.push((id, status, choices));
             false
         });
@@ -100,6 +169,7 @@ impl LaunchBook {
         status: Status,
         windows: Vec<super::Descriptor>,
     ) -> Message {
+        self.reattach.remove(&request_id);
         if self.completed.len() >= 4096 {
             self.completed.pop_first();
         }

@@ -5,7 +5,7 @@ use super::*;
 use nndesk_application::{
     DiscoveredWindow as Window, DiscoveredWindowKind as Kind, WindowCaptureTarget,
     WindowDiscoveryPort,
-    host::standalone_app::{LaunchBook, WindowSession},
+    host::standalone_app::{LaunchBook, LaunchPermit, WindowSession},
 };
 use nndesk_infrastructure::platform::{
     DesktopKind, query_host_session_snapshot, win_window_discovery::WinWindowDiscoveryAdapter,
@@ -47,9 +47,10 @@ enum Event {
         String,
         Option<u64>,
         Vec<String>,
+        bool,
         Option<(String, String, String, bool)>,
     ),
-    Failed(u64),
+    Failed(u64, String),
     Media(u64, u16, u64, Status),
     Idr(u16),
 }
@@ -60,6 +61,7 @@ struct Session {
     discovery: Discovery,
     book: LaunchBook,
     resolving: BTreeMap<u64, u64>,
+    launches: BTreeMap<u64, Arc<LaunchPermit>>,
     session: WindowSession,
     input: WindowInputEngine,
     runners: BTreeMap<u16, WindowMediaRunner>,
@@ -67,6 +69,7 @@ struct Session {
     abr: AbrController,
     since: Instant,
     retry: BTreeMap<u64, Instant>,
+    deferred_restore: Vec<nndesk_application::WindowInstanceToken>,
     cpu: HashSet<u64>,
     attached: bool,
     clean: Arc<AtomicBool>,
@@ -97,6 +100,7 @@ pub(super) fn run(start: Start, receiver: mpsc::Receiver<Message>, clean: Arc<At
         discovery: Discovery::default(),
         book: LaunchBook::default(),
         resolving: BTreeMap::new(),
+        launches: BTreeMap::new(),
         session: WindowSession::default(),
         input: WindowInputEngine::default(),
         runners: BTreeMap::new(),
@@ -104,6 +108,7 @@ pub(super) fn run(start: Start, receiver: mpsc::Receiver<Message>, clean: Arc<At
         abr,
         since: Instant::now(),
         retry: BTreeMap::new(),
+        deferred_restore: Vec::new(),
         cpu: HashSet::new(),
         attached: false,
         clean,
@@ -154,7 +159,10 @@ pub(super) fn run(start: Start, receiver: mpsc::Receiver<Message>, clean: Arc<At
         }
         if state.flush {
             state.flush = false;
-            for message in receiver.try_iter() {
+            for message in receiver.try_iter().take(256) {
+                if state.start.cancel.is_cancelled() {
+                    break;
+                }
                 if !matches!(message, Message::AppWindowInput { .. }) {
                     state.command(message);
                 }
@@ -215,6 +223,9 @@ impl Session {
 
     /// 系统目录和启动在独立任务执行；取消只撤销等待，不操作远程进程。
     fn command(&mut self, message: Message) {
+        if self.start.cancel.is_cancelled() {
+            return;
+        }
         match message {
             Message::AppLaunchOrAttach {
                 request_id,
@@ -223,35 +234,31 @@ impl Session {
                 args,
                 target_window_id,
             } => {
-                if self.book.known(request_id) || self.resolving.contains_key(&request_id) {
-                    return;
-                }
-                if self.resolving.len() >= 8
-                    || self.discovery.apps.len() >= 32
-                    || desktop().is_err()
-                {
-                    let reply = self.book.fail(request_id, Launch::Rejected);
-                    self.emit(reply);
-                    return;
-                }
-                self.resolving
-                    .insert(request_id, self.since.elapsed().as_millis() as u64);
-                let system = self.start.system.clone();
-                let events = self.events.clone();
-                tokio::task::spawn_blocking(move || {
-                    let result = discovery::resolve(&app_id, &executable_path, system.as_ref());
-                    let _ = events.send(Event::Ready(
-                        request_id,
-                        app_id,
-                        target_window_id,
-                        args,
-                        result,
-                    ));
-                });
+                self.resolve(
+                    request_id,
+                    app_id,
+                    executable_path,
+                    args,
+                    target_window_id,
+                    false,
+                );
+            }
+            Message::AppReattach {
+                request_id,
+                app_id,
+                executable_path,
+            } => {
+                self.resolve(request_id, app_id, executable_path, Vec::new(), None, true);
             }
             Message::AppCancelLaunch { request_id } => {
+                let unstarted = self
+                    .launches
+                    .remove(&request_id)
+                    .is_some_and(|permit| permit.cancel());
                 let reply = if self.resolving.remove(&request_id).is_some() {
                     Some(self.book.fail(request_id, Launch::Cancelled))
+                } else if unstarted {
+                    self.book.cancel_unstarted(request_id)
                 } else {
                     self.book.cancel(request_id)
                 };
@@ -290,10 +297,45 @@ impl Session {
         }
     }
 
+    /// 两种请求共用目录校验，重连的仅附着标志贯穿异步回调，不能产生启动副作用。
+    fn resolve(
+        &mut self,
+        request_id: u64,
+        app_id: String,
+        executable_path: String,
+        args: Vec<String>,
+        target_window_id: Option<u64>,
+        reattach: bool,
+    ) {
+        if self.book.known(request_id) || self.resolving.contains_key(&request_id) {
+            return;
+        }
+        if self.resolving.len() >= 8 || self.discovery.apps.len() >= 32 || desktop().is_err() {
+            let reply = self.book.fail(request_id, Launch::Rejected);
+            self.emit(reply);
+            return;
+        }
+        self.resolving
+            .insert(request_id, self.since.elapsed().as_millis() as u64);
+        let system = self.start.system.clone();
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = discovery::resolve(&app_id, &executable_path, system.as_ref());
+            let _ = events.send(Event::Ready(
+                request_id,
+                app_id,
+                target_window_id,
+                args,
+                reattach,
+                result,
+            ));
+        });
+    }
+
     /// 异步回调必须复核原请求或绑定，旧代次的失败不能暂停已恢复的窗口。
     fn event(&mut self, event: Event) -> bool {
         match event {
-            Event::Ready(id, app, target, args, result) => {
+            Event::Ready(id, app, target, args, reattach, result) => {
                 let Some(started) = self.resolving.remove(&id) else {
                     return false;
                 };
@@ -311,6 +353,15 @@ impl Session {
                 };
                 self.discovery.apps.insert(app.clone(), image);
                 self.discovery.scan();
+                if reattach && !self.discovery.running(&app) {
+                    let reply = self.book.fail(id, Launch::Rejected);
+                    self.emit(reply);
+                    return false;
+                }
+                if reattach {
+                    self.book.begin_reattach(id, &app, started);
+                    return true;
+                }
                 if self.book.begin(
                     id,
                     &app,
@@ -321,20 +372,25 @@ impl Session {
                     let system = self.start.system.clone();
                     let events = self.events.clone();
                     let cancel = self.start.cancel.clone();
+                    let permit = Arc::new(LaunchPermit::default());
+                    self.launches.insert(id, permit.clone());
                     tokio::task::spawn_blocking(move || {
                         if !cancel.is_cancelled()
+                            && permit.claim()
                             && (desktop().is_err()
                                 || system.launch_remote_app(&name, &path, &args).is_err())
                         {
-                            let _ = events.send(Event::Failed(id));
+                            let _ = events.send(Event::Failed(id, app));
                         }
                     });
                 }
             }
-            Event::Failed(id) => {
-                if self.book.cancel(id).is_some() {
-                    let reply = self.book.fail(id, Launch::Failed);
+            Event::Failed(id, app) => {
+                self.launches.remove(&id);
+                if let Some(reply) = self.book.launch_failed(id) {
                     self.emit(reply);
+                } else {
+                    self.book.forget_failed_app(&app);
                 }
             }
             Event::Idr(slot) => {
@@ -370,6 +426,27 @@ impl Session {
 
     /// 摘除只恢复本窗；关闭提示不是终止远程进程的许可。
     fn window(&mut self, id: u64, generation: u64, command: Command) {
+        if command == Command::Detach {
+            let Some(token) = self
+                .session
+                .current_target(id)
+                .map(|window| window.token.clone())
+            else {
+                return;
+            };
+            self.session.detach(id);
+            self.publish();
+            self.deferred_restore.push(token);
+            self.restore_detached();
+            if self.session.catalog().next().is_none()
+                && self.resolving.is_empty()
+                && !self.book.has_waiters()
+            {
+                self.clean.store(true, Ordering::Release);
+                self.start.cancel.cancel();
+            }
+            return;
+        }
         let Some(window) = self.session.target(id, generation) else {
             return;
         };
@@ -398,6 +475,17 @@ impl Session {
             Command::Focus | Command::Restore => {
                 activate(&window.token, command == Command::Restore);
                 self.session.focus(id);
+                self.scan();
+                if self
+                    .session
+                    .catalog()
+                    .any(|item| item.window_id == id && item.focused && item.stream_slot.is_some())
+                {
+                    self.emit(Message::AppWindowCatalogUpdate {
+                        windows: self.session.catalog().cloned().collect(),
+                    });
+                }
+                return;
             }
             Command::Resize {
                 width,
@@ -411,17 +499,8 @@ impl Session {
                     tracing::warn!(%error,"窗口尺寸提交失败");
                 }
             }
-            Command::Detach | Command::RestoreOriginalBounds => {
+            Command::RestoreOriginalBounds => {
                 let token = window.token.clone();
-                if command == Command::Detach {
-                    self.session.detach(id);
-                    self.publish();
-                    if self.session.catalog().next().is_none() {
-                        self.clean.store(true, Ordering::Release);
-                        self.start.cancel.cancel();
-                        return;
-                    }
-                }
                 if let Some(viewport) = &self.start.viewport
                     && let Err(error) = viewport.restore_app_window(&self.owner, &token)
                 {
@@ -433,8 +512,30 @@ impl Session {
         self.scan();
     }
 
+    /// 锁屏时先撤销流与输入，恢复账本留待交互桌面重新可用。
+    fn restore_detached(&mut self) {
+        if desktop().is_err() {
+            return;
+        }
+        let Some(viewport) = &self.start.viewport else {
+            self.deferred_restore.clear();
+            return;
+        };
+        self.deferred_restore.retain(|token| {
+            match viewport.restore_app_window(&self.owner, token) {
+                Ok(Some(outcome)) => !outcome.is_settled(),
+                Ok(None) => false,
+                Err(error) => {
+                    tracing::warn!(%error, "摘除窗口尺寸还原失败");
+                    true
+                }
+            }
+        });
+    }
+
     /// 等待超时使用单调时间，隐藏或已关闭的目标绝不转附其他窗口。
     fn scan(&mut self) {
+        self.restore_detached();
         self.discovery.scan();
         let now = self.since.elapsed().as_millis() as u64;
         for (id, _) in self
@@ -456,6 +557,11 @@ impl Session {
                 .map(|(window, _)| window.clone())
                 .collect::<Vec<_>>();
             for reply in self.book.poll(&app, &windows, now) {
+                if let Message::AppLaunchResult { request_id, .. } = &reply
+                    && let Some(permit) = self.launches.remove(request_id)
+                {
+                    permit.cancel();
+                }
                 if let Message::AppLaunchResult {
                     status: Launch::Attached | Launch::StartedAndAttached,
                     windows,
@@ -481,7 +587,11 @@ impl Session {
             });
         }
         self.publish();
-        if self.attached && self.session.catalog().next().is_none() {
+        if self.attached
+            && self.session.catalog().next().is_none()
+            && self.resolving.is_empty()
+            && !self.book.has_waiters()
+        {
             self.clean.store(true, Ordering::Release);
             self.start.cancel.cancel();
         }
@@ -504,6 +614,9 @@ impl Session {
         }
         for message in changes {
             self.emit(message);
+        }
+        if self.session.exhausted() {
+            self.start.cancel.cancel();
         }
         self.sync();
     }
