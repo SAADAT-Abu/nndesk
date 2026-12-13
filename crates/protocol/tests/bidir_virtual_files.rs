@@ -255,7 +255,7 @@ fn peer_capability_downgrade_filters_folders_and_nested_paths_for_legacy_peers()
     );
 }
 
-/// 已知变体的非法载荷必须报错，容错跳过仅适用于未知的外层编号。
+/// 已知变体的非法载荷必须报错；按当前上限编码未知编号，避免协议扩展后误测合法消息。
 #[test]
 fn wire_validation_rejects_traversal_backslashes_drive_letters_and_corrupted_known_tag() {
     for bad_rel in [
@@ -321,9 +321,12 @@ fn wire_validation_rejects_traversal_backslashes_drive_letters_and_corrupted_kno
         try_decode_control_frame_tolerant(&truncated_54),
         Err(ProtocolError::Codec(_))
     ));
-    let future = [0_u8, 0, 0, 2, 68, 0x00];
+    let unknown = nndesk_protocol::MAX_CONTROL_MESSAGE_DISCRIMINANT + 1;
+    let payload = postcard::to_allocvec(&(unknown, 0_u8)).expect("future payload");
+    let mut future = (payload.len() as u32).to_be_bytes().to_vec();
+    future.extend_from_slice(&payload);
     assert_eq!(
         try_decode_control_frame_tolerant(&future).expect("future skipped"),
-        Some((None, 6))
+        Some((None, future.len()))
     );
 }
