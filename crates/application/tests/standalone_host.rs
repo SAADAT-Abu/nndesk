@@ -11,6 +11,9 @@ use nndesk_protocol::{
     AppLaunchStatus as Launch, AppWindowPauseReason as Pause, RemoteAppWindowState as State,
 };
 
+#[path = "suites/standalone_cycles.rs"]
+mod cycles;
+
 /// 编号故意不同于原生句柄，锁定会话映射语义。
 fn window(id: u64) -> Window {
     let rect = Rect {
