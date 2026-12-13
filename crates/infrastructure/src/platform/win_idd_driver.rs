@@ -539,6 +539,46 @@ impl IddDriverController {
             .unwrap_or_default()
     }
 
+    /// 针对尚未登记在 `active_slots` 中的孤儿/预存在 IddCx 虚拟屏，同步下调底层驱动槽位或屏数。
+    ///
+    /// 设计原因：当 MttVDD（`vdd_settings.xml` 遗留 `count>=1`）或 Amyuni 存在未纳管虚拟屏时，
+    /// 仅做内存态 CCD 分离会在重启后被驱动重新拉起；同步按当前仍受管槽位数下调驱动屏数（通常归 0）可彻底拔除。
+    pub fn unplug_untracked_protocol(&self, protocol: IddDriverProtocol) -> Result<(), InfraError> {
+        let (remaining_mtt, has_amyuni) = {
+            let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            })?;
+            let mtt = guard
+                .active_slots
+                .iter()
+                .filter(|s| s.protocol == IddDriverProtocol::MttVdd)
+                .count() as u8;
+            let amyuni = guard
+                .active_slots
+                .iter()
+                .any(|s| s.protocol == IddDriverProtocol::AmyuniUsbmmiddV2);
+            (mtt, amyuni)
+        };
+        match protocol {
+            IddDriverProtocol::MttVdd => {
+                let gpu = self.transport.probe_encode_gpu();
+                self.transport
+                    .mtt_set_display_count(remaining_mtt, gpu.as_ref(), None)
+                    .map_err(MttVddOpError::into_infra_error)
+            }
+            IddDriverProtocol::AmyuniUsbmmiddV2 => {
+                if has_amyuni {
+                    Ok(())
+                } else {
+                    self.transport
+                        .amyuni_set_slot(0, false)
+                        .map_err(VirtualDisplayDiagnostic::into_infra_error)
+                }
+            }
+            IddDriverProtocol::ParsecVdd | IddDriverProtocol::PreAttachedIdd => Ok(()),
+        }
+    }
+
     fn unplug_driver_entry(
         &self,
         entry: &PluggedIddSlot,

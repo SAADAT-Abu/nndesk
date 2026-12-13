@@ -265,6 +265,27 @@ impl WindowsDisplayBackend {
     pub fn with_idd_controller(idd_controller: Arc<IddDriverController>) -> Self {
         Self { idd_controller }
     }
+
+    /// 根据当前在线显示适配器元数据解析孤儿虚拟屏所属的 IddCx 控制协议，以便兜底卸载时同步降驱动屏数/拔槽位。
+    fn resolve_untracked_driver_protocol(&self, device_name: &str) -> Option<IddDriverProtocol> {
+        let adapters = self.enumerate_adapters().ok()?;
+        let adapter = adapters
+            .iter()
+            .find(|item| item.device_name.eq_ignore_ascii_case(device_name))?;
+        match adapter.detected_virtual_driver {
+            Some(VirtualDisplayDriverKind::IddSampleOrMttVdd) => Some(IddDriverProtocol::MttVdd),
+            Some(VirtualDisplayDriverKind::ThirdPartyVirtualDisplay) => {
+                let text = format!(
+                    "{} {}",
+                    adapter.device_string.to_ascii_lowercase(),
+                    adapter.device_id.to_ascii_lowercase()
+                );
+                (text.contains("amyuni") || text.contains("usbmmidd"))
+                    .then_some(IddDriverProtocol::AmyuniUsbmmiddV2)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
@@ -451,13 +472,25 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         })
     }
 
-    /// 分离 Windows 虚拟显示路径并通知 IddCx 控制器拔除对应槽位。
+    /// 分离 Windows 虚拟显示路径并通知 IddCx 控制器拔除对应槽位；
+    /// 若句柄不含 `slot=`（孤儿/预存在虚拟屏兜底卸载），则按适配器驱动家族同步通知底层 IddCx 下调屏数/拔槽位。
     fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
-        let detach_res = device_name_from_token(&handle.token)
-            .map(detach_windows_virtual_adapter)
-            .transpose();
+        let device_name = device_name_from_token(&handle.token);
+        let untracked_protocol = if slot_from_token(&handle.token).is_none() {
+            device_name.and_then(|dev| self.resolve_untracked_driver_protocol(dev))
+        } else {
+            None
+        };
+        let detach_res = device_name.map(detach_windows_virtual_adapter).transpose();
         if let Some(slot) = slot_from_token(&handle.token) {
             self.idd_controller.unplug_slot(slot)?;
+        } else if let Some(protocol) = untracked_protocol {
+            // 同步通知底层 IddCx（MttVDD / Amyuni）降屏数或拔槽位，避免重启后被旧配置重新拉起；
+            // 若 CCD 路径已成功分离但驱动管道离线，仅保留 CCD 分离结果以免阻断关闭流程。
+            let driver_res = self.idd_controller.unplug_untracked_protocol(protocol);
+            if detach_res.is_err() {
+                driver_res?;
+            }
         }
         detach_res.map(|_| ())
     }

@@ -976,23 +976,18 @@ mod win_ops {
         let hardware_id = parse_inf_root_hardware_id(&inf_text)
             .unwrap_or_else(|| MTT_VDD_DEFAULT_HARDWARE_ID.to_owned());
 
-        // 1. 先准备 C:\VirtualDisplayDriver、跨语言 Users 写权限与默认 vdd_settings.xml（若尚不存在），
-        // 确保 Root\MttVDD 首次加载时立即读到合法配置并启动控制管道，同时绝不覆盖用户既有配置。
+        // 1. 先准备 C:\VirtualDisplayDriver、跨语言 Users 写权限与默认 vdd_settings.xml（若尚不存在）：
+        // 首次初始化默认写入 `<count>0</count>`，确保 Root\MttVDD 加载后仅启动控制管道待命、按需插屏而不预挂孤儿虚拟屏；
+        // 若用户已有现存 `vdd_settings.xml`，则严格不覆盖。
         let config_dir = Path::new(MTT_VDD_CONFIG_DIR);
         fs::create_dir_all(config_dir)
             .map_err(|err| InfraError::storage_io("创建 MttVDD 配置目录", err))?;
 
         let xml_path = config_dir.join("vdd_settings.xml");
         if !xml_path.is_file() {
-            let bundled_xml = inf_path.parent().map(|dir| dir.join("vdd_settings.xml"));
-            if let Some(src_xml) = bundled_xml.filter(|p| p.is_file()) {
-                fs::copy(&src_xml, &xml_path)
-                    .map_err(|err| InfraError::storage_io("初始化 MttVDD 默认配置文件", err))?;
-            } else {
-                let encode_gpu = probe_primary_hardware_encode_gpu();
-                write_mtt_vdd_settings_xml(&xml_path, 1, encode_gpu.as_ref(), None)
-                    .map_err(|err| err.into_infra_error())?;
-            }
+            let encode_gpu = probe_primary_hardware_encode_gpu();
+            write_mtt_vdd_settings_xml(&xml_path, 0, encode_gpu.as_ref(), None)
+                .map_err(|err| err.into_infra_error())?;
         }
 
         let grant_spec = format!("{BUILTIN_USERS_SID}:(OI)(CI)M");

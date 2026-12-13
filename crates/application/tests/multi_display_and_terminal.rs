@@ -55,6 +55,7 @@ impl InputInjector for NoopInjector {
 struct MultiSlotVirtualDisplaySpy {
     next_id: AtomicU16,
     active: Mutex<Vec<VirtualDisplayHandle>>,
+    untracked_detached: Mutex<Vec<(u16, String)>>,
 }
 
 impl Default for MultiSlotVirtualDisplaySpy {
@@ -62,6 +63,7 @@ impl Default for MultiSlotVirtualDisplaySpy {
         Self {
             next_id: AtomicU16::new(100),
             active: Mutex::new(Vec::new()),
+            untracked_detached: Mutex::new(Vec::new()),
         }
     }
 }
@@ -80,6 +82,18 @@ impl VirtualDisplayPort for MultiSlotVirtualDisplaySpy {
         );
         self.active.lock().expect("lock").push(handle.clone());
         Ok(handle)
+    }
+
+    fn detach_untracked_virtual_display(
+        &self,
+        display_id: u16,
+        device_name: &str,
+    ) -> Result<(), AppError> {
+        self.untracked_detached
+            .lock()
+            .expect("lock")
+            .push((display_id, device_name.to_owned()));
+        Ok(())
     }
 
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
@@ -578,4 +592,103 @@ async fn rebind_and_reconcile_virtual_display_ids_allow_clean_detach() {
     .expect("detach shifted vdd #2 at id 1");
     assert!(host.session_virtual_displays(record.session_id).is_empty());
     assert!(spy_vdd.active.lock().expect("lock").is_empty());
+}
+
+/// 回归锁死预存在/孤儿虚拟屏兜底卸载与跨会话隔离：
+/// - 若宿主机拓扑中已有未登记在当前会话的虚拟屏且无其他活跃会话占用，关闭与 `RestoreDisplays` 均可按设备名兜底卸载；
+/// - 若该虚拟屏归属另一活跃会话，则必须返回 `AppError::Conflict` 拒绝越权关闭。
+#[tokio::test]
+async fn detach_and_restore_untracked_virtual_display_respects_session_isolation() {
+    let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
+    let mut host_caps = CodecCapabilities::baseline();
+    host_caps.supports_virtual_display = true;
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: "win-server-orphan".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: host_caps,
+                displays: vec![
+                    physical_display(0, true),
+                    virtual_display_desc(1, "\\\\.\\DISPLAY2"),
+                ],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(spy_vdd.clone()),
+        )
+        .expect("create host"),
+    );
+
+    let pin = host
+        .rotate_temporary_pin([2, 3, 4, 5, 6, 7, 8, 9], Utc::now(), 600, false)
+        .expect("pin");
+    let session_a = connect_test_session(&host, "host_orphan_a", "viewer_a", pin.code()).await;
+    let session_b = connect_test_session(&host, "host_orphan_b", "viewer_b", pin.code()).await;
+
+    let mut injector = NoopInjector;
+    // 会话 B 挂载了一块专属虚拟屏（驱动分配 ID=100）
+    host.handle_control_message(
+        session_b.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("session B attach");
+    let b_id = host.active_display_id(session_b.session_id).expect("b id");
+
+    // 会话 A 试图关闭会话 B 持有的虚拟屏 -> 必须被跨会话隔离拒绝
+    let conflict = host
+        .handle_control_message(
+            session_a.session_id,
+            &ControlMessage::DetachVirtualDisplay { display_id: b_id },
+            &mut injector,
+        )
+        .expect_err("must reject detaching another session's virtual display");
+    assert!(matches!(conflict, AppError::Conflict(_)));
+
+    // 会话 A 单独关闭无人认领的孤儿虚拟屏 #1（\\\\.\\DISPLAY2）-> 兜底卸载成功并从拓扑移除
+    host.handle_control_message(
+        session_a.session_id,
+        &ControlMessage::DetachVirtualDisplay { display_id: 1 },
+        &mut injector,
+    )
+    .expect("detach untracked preexisting virtual display");
+    assert_eq!(
+        spy_vdd.untracked_detached.lock().expect("lock").as_slice(),
+        &[(1, "\\\\.\\DISPLAY2".to_owned())]
+    );
+    assert!(!host.displays().iter().any(|d| d.id == 1 && d.is_virtual));
+
+    // 会话 B 释放自有虚拟屏后，若宿主机再次出现孤儿虚拟屏，`RestoreDisplays` 也应兜底卸载
+    host.handle_control_message(
+        session_b.session_id,
+        &ControlMessage::DetachVirtualDisplay { display_id: b_id },
+        &mut injector,
+    )
+    .expect("session B detach own");
+    host.update_displays(vec![
+        physical_display(0, true),
+        virtual_display_desc(1, "\\\\.\\DISPLAY3"),
+    ]);
+    host.handle_control_message(
+        session_a.session_id,
+        &ControlMessage::RestoreDisplays,
+        &mut injector,
+    )
+    .expect("restore displays detaches orphan");
+    assert_eq!(
+        spy_vdd.untracked_detached.lock().expect("lock").as_slice(),
+        &[
+            (1, "\\\\.\\DISPLAY2".to_owned()),
+            (1, "\\\\.\\DISPLAY3".to_owned()),
+        ]
+    );
+    assert!(!host.displays().iter().any(|d| d.is_virtual));
 }

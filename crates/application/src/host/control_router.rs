@@ -66,6 +66,15 @@ impl HostSessionOrchestrator {
         let host_caps = state.config.capabilities.clone();
         let displays_snapshot = state.config.displays.clone();
 
+        let detach_owned_by_other_session = match message {
+            ControlMessage::DetachVirtualDisplay { display_id } => {
+                state.sessions.iter().any(|(&sid, other)| {
+                    sid != session_id && other.display_slots.contains_display_id(*display_id)
+                })
+            }
+            _ => false,
+        };
+
         let entry = state
             .sessions
             .get_mut(&session_id)
@@ -172,12 +181,32 @@ impl HostSessionOrchestrator {
                 let port = self.virtual_display_port.as_deref().ok_or_else(|| {
                     AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned())
                 })?;
-                let removed = entry
-                    .display_slots
-                    .detach_by_display_id(port, *display_id)?;
-                state
-                    .slot_registry
-                    .release_detached_handle(session_id, &removed);
+                match entry.display_slots.detach_by_display_id(port, *display_id) {
+                    Ok(removed) => {
+                        state
+                            .slot_registry
+                            .release_detached_handle(session_id, &removed);
+                    }
+                    Err(AppError::NotFound(not_found_msg)) => {
+                        if detach_owned_by_other_session {
+                            return Err(AppError::Conflict(format!(
+                                "虚拟显示器 #{display_id} 正被另一活跃远控会话占用，无法单独关闭"
+                            )));
+                        }
+                        let Some(untracked_virtual) = displays_snapshot
+                            .iter()
+                            .find(|d| d.id == *display_id && d.is_virtual)
+                        else {
+                            return Err(AppError::NotFound(not_found_msg));
+                        };
+                        port.detach_untracked_virtual_display(
+                            *display_id,
+                            &untracked_virtual.name,
+                        )?;
+                        entry.display_slots.unsubscribe_display(*display_id);
+                    }
+                    Err(err) => return Err(err),
+                }
                 purge_detached_virtual_displays(
                     &mut state.config.displays,
                     &state.last_physical_displays,
@@ -251,7 +280,7 @@ impl HostSessionOrchestrator {
                     let owned_handles = state
                         .slot_registry
                         .claim_owned_handles_for_teardown(session_id, &mut entry.display_slots);
-                    let detached_ids: Vec<u16> =
+                    let mut detached_ids: Vec<u16> =
                         owned_handles.iter().map(|h| h.display_id).collect();
                     let mut first_error: Option<AppError> = None;
                     for handle in &owned_handles {
@@ -259,6 +288,35 @@ impl HostSessionOrchestrator {
                             Ok(()) | Err(AppError::NotFound(_)) => {}
                             Err(err) if first_error.is_none() => first_error = Some(err),
                             Err(_) => {}
+                        }
+                    }
+                    // 若当前会话未直接登记句柄，但宿主机拓扑中仍有孤儿/预存在虚拟屏且无其他活跃会话占用，
+                    // 则兜底执行整机虚拟屏还原并按设备名清理残留虚拟屏。
+                    if owned_handles.is_empty()
+                        && !state
+                            .slot_registry
+                            .has_other_session_virtual_displays(session_id)
+                    {
+                        let lingering_virtuals: Vec<(u16, String)> = displays_snapshot
+                            .iter()
+                            .filter(|d| d.is_virtual)
+                            .map(|d| (d.id, d.name.clone()))
+                            .collect();
+                        if !lingering_virtuals.is_empty() {
+                            if let Err(err) = port.restore_all()
+                                && first_error.is_none()
+                            {
+                                first_error = Some(err);
+                            }
+                            for (vid, vname) in lingering_virtuals {
+                                match port.detach_untracked_virtual_display(vid, &vname) {
+                                    Ok(()) | Err(AppError::NotFound(_)) => {}
+                                    Err(err) if first_error.is_none() => first_error = Some(err),
+                                    Err(_) => {}
+                                }
+                                entry.display_slots.unsubscribe_display(vid);
+                                detached_ids.push(vid);
+                            }
                         }
                     }
                     purge_detached_virtual_displays(

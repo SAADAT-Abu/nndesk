@@ -918,3 +918,24 @@ fn idd_controller_honors_preferred_driver_mixed_slot_count_and_full_driver_list(
     assert_eq!(strict_pick.device_name, r"\\.\DISPLAY5");
     Ok(())
 }
+
+/// 回归锁死孤儿虚拟屏兜底卸载时同步下调 IddCx 驱动层屏数/槽位，防止系统重启后被旧配置重新拉起。
+#[test]
+fn idd_controller_unplug_untracked_protocol_lowers_mtt_count_and_amyuni_slot() -> TestResult {
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    *transport.amyuni_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+
+    // 无活跃受管槽位时对 MttVDD / Amyuni 孤儿屏执行驱动层拔除 -> 下发 count=0 与关闭槽位 0
+    ctrl.unplug_untracked_protocol(IddDriverProtocol::MttVdd)?;
+    ctrl.unplug_untracked_protocol(IddDriverProtocol::AmyuniUsbmmiddV2)?;
+    assert_eq!(
+        transport.events(),
+        vec![
+            "mtt:count=0:gpu=none".to_owned(),
+            "amyuni:slot=0:plug=false".to_owned(),
+        ]
+    );
+    Ok(())
+}

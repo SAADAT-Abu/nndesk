@@ -142,6 +142,17 @@ impl SessionVirtualDisplaySlots {
         remapped
     }
 
+    /// 判断本会话是否持有指定 `display_id` 对应的活跃虚拟显示器（含扩展槽位与独占超级屏）。
+    pub(crate) fn contains_display_id(&self, display_id: u16) -> bool {
+        self.super_screen
+            .as_ref()
+            .is_some_and(|h| h.display_id == display_id)
+            || self
+                .extend_slots
+                .values()
+                .any(|h| h.display_id == display_id)
+    }
+
     /// 摘出本会话持有的超级屏与逆序扩展屏句柄并同步清理对应分窗订阅，供编排器按全局归属表执行安全还原。
     pub(crate) fn take_all_handles_for_teardown(
         &mut self,

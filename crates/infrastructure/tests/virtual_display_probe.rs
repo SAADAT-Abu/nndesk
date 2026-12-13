@@ -830,3 +830,19 @@ fn system_virtual_display_port_matches_rebound_handle_by_token() -> TestResult {
     assert_eq!(destroyed, vec![handle_b.display_id]);
     Ok(())
 }
+
+/// 回归锁死 `SystemVirtualDisplayPort::detach_untracked_virtual_display` 按设备名兜底卸载孤儿虚拟屏。
+#[test]
+fn system_virtual_display_port_detaches_untracked_virtual_display_by_device_name() -> TestResult {
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+
+    port.detach_untracked_virtual_display(1, "\\\\.\\DISPLAY2")?;
+    let destroyed = backend
+        .destroyed
+        .lock()
+        .map_err(|_| "mock lock poisoned")?
+        .clone();
+    assert_eq!(destroyed, vec![1]);
+    Ok(())
+}
