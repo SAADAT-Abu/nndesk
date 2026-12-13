@@ -16,8 +16,7 @@ use std::{
 use nndesk_application::{AppError, RemotePowerAction, ports::system::HostPowerControlPort};
 use nndesk_infrastructure::{
     InfraError, SystemControlAdapter, SystemControlBackend, build_windows_autostart_command,
-    create_auto_start, create_host_power_control, create_permission_checker,
-    create_sleep_inhibitor, evaluate_windows_permissions, windows_host_capabilities,
+    evaluate_windows_permissions, windows_host_capabilities,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -382,9 +381,9 @@ fn restore_safe_defaults_still_restores_host_audio_mute_on_partial_failure() -> 
     Ok(())
 }
 
-/// 验证 Windows 能力矩阵、权限评估、开机自启命令行转义、`HostPowerControlPort` 适配以及 4 个跨平台统一工厂。
+/// 只通过注入后端验证能力和端口契约，避免生产工厂注册的全局回调污染模拟场景。
 #[test]
-fn windows_ports_capabilities_and_cross_platform_factories() -> TestResult {
+fn windows_ports_capabilities_and_mock_dispatch() -> TestResult {
     let std_caps = windows_host_capabilities(false, false);
     assert!(std_caps.supports_privacy_screen);
     assert!(std_caps.supports_host_mute);
@@ -433,28 +432,6 @@ fn windows_ports_capabilities_and_cross_platform_factories() -> TestResult {
             "host_audio_muted:true",
         ]
     );
-
-    let power_ctrl = create_host_power_control();
-    let _caps = power_ctrl.capabilities();
-    let _auto_start = create_auto_start();
-    let sleep = create_sleep_inhibitor();
-    let checker = create_permission_checker();
-    let perms = checker.check_permissions();
-
-    #[cfg(windows)]
-    {
-        assert!(perms.is_ready_for_host());
-        assert!(!sleep.is_inhibited());
-        sleep.set_inhibited(true, "unit-test")?;
-        assert!(sleep.is_inhibited());
-        sleep.set_inhibited(true, "unit-test")?;
-        sleep.set_inhibited(false, "unit-test")?;
-        assert!(!sleep.is_inhibited());
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (sleep, perms);
-    }
 
     Ok(())
 }
