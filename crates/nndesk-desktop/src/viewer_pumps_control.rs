@@ -234,6 +234,15 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                 ControlMessage::AppsCatalogV2 { apps } => {
                     args.session.update_apps_catalog_v2(apps);
                 }
+                ControlMessage::StandaloneApps {
+                    request_id,
+                    apps,
+                    error,
+                } => {
+                    args.session
+                        .catalog
+                        .publish_standalone(request_id, apps, error);
+                }
                 ControlMessage::ClipboardUpdate(payload) => {
                     crate::viewer_virtual_files::clear_offered_remote_files(&args.session);
                     args.session.notify_all_session_windows();

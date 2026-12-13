@@ -112,7 +112,9 @@ pub fn build_host_peer_capabilities_ext(hw_encode: bool, capture_backend: &str) 
         feature_bits: if interactive_app_desktop() {
             HOST_EXT_FEATURE_BITS
         } else {
-            HOST_EXT_FEATURE_BITS & !nndesk_protocol::FEAT_STANDALONE_APP
+            HOST_EXT_FEATURE_BITS
+                & !(nndesk_protocol::FEAT_STANDALONE_APP
+                    | nndesk_protocol::FEAT_STANDALONE_APP_CATALOG)
         },
         hw_encode,
         capture_backend: capture_backend.to_owned(),

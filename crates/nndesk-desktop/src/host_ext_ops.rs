@@ -17,6 +17,10 @@ use crate::{host_control::HostPowerSessionGuard, host_ext_handlers::WebRtcSessio
 
 const EXT_OS_OP_TIMEOUT: Duration = Duration::from_secs(6);
 
+#[path = "host_standalone_catalog.rs"]
+mod standalone_catalog;
+pub(crate) use standalone_catalog::spawn_list_standalone_apps_op;
+
 /// 判定入站 WebRTC `nndesk-bulk` 帧是否为合法新子流首帧（含 `FileTransferFrame::StreamRangeRequest`），
 /// 拦截异常关闭子流的残余 `Chunk`/`Complete` 误拉起野流任务。
 pub(crate) fn is_valid_bulk_opening_frame(kind: BulkChannelKind, frame: &BulkFrame) -> bool {

@@ -3,6 +3,106 @@
 use super::{AppCatalog, AppError, ControlMessage, FEAT_APPS_CATALOG_V2};
 use nndesk_application::{AppCatalogEntryV2, InstalledAppDescriptor};
 
+/// 旧版缺少专用能力时不得退回包含不可附着入口的普通目录。
+#[tokio::test]
+async fn standalone_catalog_legacy_does_not_send() {
+    for bits in [
+        FEAT_APPS_CATALOG_V2,
+        super::FEAT_STANDALONE_APP_CATALOG,
+        super::FEAT_STANDALONE_APP,
+    ] {
+        let catalog = AppCatalog::new(Some(bits));
+        let result = catalog
+            .request_standalone(|_| {
+                std::future::ready(Err(AppError::InvalidState("不应发送".into())))
+            })
+            .await;
+        assert!(result.unwrap_err().contains("升级"));
+    }
+}
+
+/// 空目录是成功结果，明确错误必须原样传递且不能被旧响应污染。
+#[tokio::test]
+async fn standalone_catalog_correlates_and_propagates_errors() {
+    let catalog = AppCatalog::new(Some(
+        super::FEAT_STANDALONE_APP_CATALOG | super::FEAT_STANDALONE_APP,
+    ));
+    let first = catalog
+        .request_standalone(|message| {
+            let ControlMessage::ListStandaloneApps { request_id } = message else {
+                panic!("请求类型错误")
+            };
+            catalog.publish_standalone(request_id, Vec::new(), None);
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+    assert!(first.is_empty());
+    let second = catalog
+        .request_standalone(|message| {
+            let ControlMessage::ListStandaloneApps { request_id } = message else {
+                panic!("请求类型错误")
+            };
+            catalog.publish_standalone(request_id - 1, Vec::new(), None);
+            catalog.publish_standalone(request_id, Vec::new(), Some("远端失败".into()));
+            catalog.publish_standalone(request_id - 1, Vec::new(), None);
+            std::future::ready(Ok(()))
+        })
+        .await;
+    assert_eq!(second.unwrap_err(), "远端失败");
+}
+
+/// 同设备的查询借用必须阻止空闲回收，取消任务则自动归还最后一个借用。
+#[tokio::test]
+async fn app_resource_leases_survive_overlap_and_release_on_cancellation() {
+    use super::AppResources;
+    use nndesk_domain::DeviceId;
+    use std::sync::Arc;
+    let resources = Arc::new(AppResources::default());
+    let device = DeviceId::new();
+    let other = DeviceId::new();
+    let first = resources.lease(device, || {});
+    let second = resources.lease(device, || {});
+    assert!(!resources.with_idle_device(device, || true));
+    assert!(resources.with_idle_device(other, || true));
+    drop(first);
+    assert!(!resources.with_idle_device(device, || true));
+    let task = tokio::spawn(async move {
+        let _lease = second;
+        std::future::pending::<()>().await;
+    });
+    tokio::task::yield_now().await;
+    task.abort();
+    let _ = task.await;
+    assert!(resources.with_idle_device(device, || true));
+}
+
+/// 同一设备的建链互斥不应阻塞其他设备，取消等待者也不能占住下一次建链。
+#[tokio::test]
+async fn connection_attempts_are_serialized_per_device() {
+    use super::AppResources;
+    use nndesk_domain::DeviceId;
+    use std::sync::Arc;
+    let resources = Arc::new(AppResources::default());
+    let device = DeviceId::new();
+    let first = resources.connect_device(device).await;
+    let other = resources.connect_device(DeviceId::new()).await;
+    let waiting_resources = resources.clone();
+    let waiter = tokio::spawn(async move { waiting_resources.connect_device(device).await });
+    tokio::task::yield_now().await;
+    assert!(!waiter.is_finished());
+    waiter.abort();
+    let _ = waiter.await;
+    drop(first);
+    let _next = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        resources.connect_device(device),
+    )
+    .await
+    .expect("取消的等待者不能阻塞后续建链");
+    drop(other);
+}
+
 /// 图标不支持时连请求都不能发出，明确空结果供界面回退。
 #[tokio::test]
 async fn legacy_icons_do_not_send() {

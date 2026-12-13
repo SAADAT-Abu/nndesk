@@ -210,6 +210,11 @@ pub trait HostPowerControlPort: Send + Sync {
             .collect())
     }
 
+    /// 仅具备同一启动校验规则的平台可提供独立目录，默认拒绝以免误宣告兼容。
+    fn list_standalone_apps(&self) -> Result<Vec<AppCatalogEntryV2>, AppError> {
+        Err(AppError::InvalidState("当前平台不支持单应用目录".into()))
+    }
+
     /// 执行或还原移动端画布活动窗口就地自适应（默认返回未启用，由具备 Write-Ahead 窗口账本的桌面平台覆写）。
     fn apply_mobile_viewport_fit(
         &self,

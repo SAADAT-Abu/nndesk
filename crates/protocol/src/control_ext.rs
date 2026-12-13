@@ -25,6 +25,8 @@ pub const FEAT_BIDIR_VIRTUAL_FILE_TREE: u64 = 1 << 5;
 pub const FEAT_OOB_P2P_UPGRADE: u64 = 1 << 6;
 pub const FEAT_STANDALONE_APP: u64 = 1 << 7;
 pub const FEAT_APP_ICONS: u64 = 1 << 8;
+/// 特性位：支持按宿主单应用启动规则筛选的独立应用目录。
+pub const FEAT_STANDALONE_APP_CATALOG: u64 = 1 << 9;
 /// 当前版本已定义的全部特性位（未来新增位只许追加更高位）。
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER
@@ -34,7 +36,8 @@ pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_BIDIR_VIRTUAL_FILE_TREE
     | FEAT_OOB_P2P_UPGRADE
     | FEAT_STANDALONE_APP
-    | FEAT_APP_ICONS;
+    | FEAT_APP_ICONS
+    | FEAT_STANDALONE_APP_CATALOG;
 
 pub const MAX_APP_ICONS: usize = 32;
 pub const MAX_APP_ICON_BYTES: usize = 64 * 1024;

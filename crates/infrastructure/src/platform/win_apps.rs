@@ -44,6 +44,13 @@ use crate::error::InfraError;
 /// 被控端快速启动应用列表单次返回上限，兼顾常用软件覆盖与控制端弹窗浏览体验。
 pub const MAX_DISCOVERED_APPS: usize = 500;
 
+/// 目录筛选和实际附着共用目标解析，快捷方式仍保留原入口用于稳定身份核验。
+pub fn standalone_target_path(path: &str) -> Option<String> {
+    let image = lnk::read_lnk_target_path(Path::new(path)).unwrap_or_else(|| path.to_owned());
+    let image = normalize_win_path(&image);
+    (image.ends_with(".exe") && Path::new(&image).is_absolute()).then_some(image)
+}
+
 /// 开始菜单子目录递归扫描最大深度，避免符号链接环或深层目录拖慢枚举。
 const MAX_SCAN_DEPTH: usize = 4;
 

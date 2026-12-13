@@ -454,6 +454,18 @@ impl HostPowerControlPort for SystemControlAdapter {
         super::win_apps::icons::extract_app_icon_png(executable_path)
     }
 
+    /// 单应用目录和实际启动共享快捷方式解析，避免保存不能附着的入口。
+    #[cfg(windows)]
+    fn list_standalone_apps(&self) -> Result<Vec<AppCatalogEntryV2>, AppError> {
+        Ok(self
+            .list_apps_catalog_v2()?
+            .into_iter()
+            .filter(|entry| {
+                super::win_apps::standalone_target_path(&entry.executable_path).is_some()
+            })
+            .collect())
+    }
+
     fn list_apps_catalog_v2(&self) -> Result<Vec<AppCatalogEntryV2>, AppError> {
         let entries = list_windows_installed_apps_v2().map_err(AppError::from)?;
         Ok(entries

@@ -46,6 +46,13 @@ pub use types::{
 
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。
 pub trait UiAppBridge: Send + Sync {
+    /// 未实现专用目录时明确拒绝，避免把不可独立附着的应用展示为可选项。
+    fn list_remote_standalone_apps(
+        &self,
+        _device_id: DeviceId,
+    ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
+        Err("远端版本不支持单应用目录，请升级".to_owned())
+    }
     /// 旧桥也能提供稳定标识，不能凭空补全窗口或运行状态。
     fn list_remote_apps_v2(
         &self,

@@ -91,7 +91,10 @@ impl DesktopRuntime {
         {
             return;
         }
-        let _ = self.force_evict_file_transport_for_device(device_id);
+        self.app_resources.with_idle_device(device_id, || {
+            self.force_evict_file_transport_for_device(device_id);
+            true
+        });
     }
 
     /// 兼容入口：委托调用 `reclaim_idle_file_transport` 执行多消费者感知的空闲轻量连接回收。
@@ -179,6 +182,18 @@ impl DesktopRuntime {
         .await
     }
 
+    /// 复用设备连接与目录锁，使单应用目录请求不会与其他应用查询相互回收。
+    pub async fn query_standalone_apps(
+        self: &Arc<Self>,
+        device_id: DeviceId,
+    ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
+        let _guard = self.app_resources.for_device(device_id).await;
+        self.with_catalog(device_id, |catalog, transport| {
+            Box::pin(async move { catalog.query_standalone(transport.as_ref()).await })
+        })
+        .await
+    }
+
     /// 缓存命中不拨号；一次建链服务所有缺失图标批次。
     pub async fn query_app_icons(
         self: &Arc<Self>,
@@ -213,6 +228,7 @@ impl DesktopRuntime {
             Box<dyn Future<Output = Result<Output, String>> + Send + 'request>,
         >,
     ) -> Result<Output, String> {
+        let _lease = self.app_resource_lease(device_id);
         let (endpoint_id, transport, lightweight) = self
             .get_or_connect_file_transport(device_id)
             .await
@@ -237,7 +253,7 @@ impl DesktopRuntime {
             return query(&session.catalog, transport).await;
         }
 
-        let result = async {
+        async {
             let catalog = {
                 let guard = self
                     .file_transports
@@ -253,9 +269,20 @@ impl DesktopRuntime {
             };
             query(&catalog, transport).await
         }
-        .await;
-        self.reclaim_idle_file_transport(device_id);
-        result
+        .await
+    }
+
+    /// 查询取消时仍归还借用并尝试空闲回收，不让异常路径遗留轻量连接。
+    pub(crate) fn app_resource_lease(
+        self: &Arc<Self>,
+        device_id: DeviceId,
+    ) -> crate::app_catalog::AppResourceLease {
+        let runtime = Arc::downgrade(self);
+        self.app_resources.lease(device_id, move || {
+            if let Some(runtime) = runtime.upgrade() {
+                runtime.reclaim_idle_file_transport(device_id);
+            }
+        })
     }
 
     /// 获取目标设备（或一次性协助会话）的 Plane 3 传输句柄：
@@ -266,6 +293,7 @@ impl DesktopRuntime {
         self: &Arc<Self>,
         device_id: DeviceId,
     ) -> Result<(EndpointIdentity, Arc<dyn PeerTransport>, bool), String> {
+        let _connection_guard = self.app_resources.connect_device(device_id).await;
         if let Some(session) = self.find_viewer_session_for_effective_device(device_id)
             && let Some(transport) = session.active_transport()
         {
@@ -380,7 +408,8 @@ impl DesktopRuntime {
             transport
                 .send_control(&ControlMessage::PeerCapabilitiesExt {
                     feature_bits: nndesk_application::FEAT_APPS_CATALOG_V2
-                        | nndesk_protocol::FEAT_APP_ICONS,
+                        | nndesk_protocol::FEAT_APP_ICONS
+                        | nndesk_protocol::FEAT_STANDALONE_APP_CATALOG,
                     hw_encode: false,
                     capture_backend: String::new(),
                 })
@@ -463,6 +492,7 @@ impl DesktopRuntime {
                     res = drain_transport.recv_control() => match res {
                         Ok(Some(ControlMessage::InstalledAppsList { apps })) => catalog.publish(apps),
                         Ok(Some(ControlMessage::AppsCatalogV2 { apps })) => catalog.publish(apps),
+                        Ok(Some(ControlMessage::StandaloneApps { request_id, apps, error })) => catalog.publish_standalone(request_id, apps, error),
                         Ok(Some(ControlMessage::AppIconsResponse { icons })) => catalog.publish_icons(icons),
                         Ok(Some(ControlMessage::PeerCapabilitiesExt { feature_bits, .. })) => {
                             catalog.capabilities.send_replace(Some(feature_bits));

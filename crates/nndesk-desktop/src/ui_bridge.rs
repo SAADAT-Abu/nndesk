@@ -352,6 +352,14 @@ impl UiAppBridge for DesktopUiBridge {
         DesktopUiBridge::list_remote_apps_v2(self, device_id)
     }
 
+    /// 独立模式使用专用目录，保持与宿主可附着目标一致。
+    fn list_remote_standalone_apps(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<Vec<nndesk_application::ports::system::RemoteAppCatalogEntry>, String> {
+        DesktopUiBridge::list_remote_standalone_apps(self, device_id)
+    }
+
     /// 图标与目录独立，图标失败不阻塞勾选。
     fn fetch_remote_app_icons(
         &self,

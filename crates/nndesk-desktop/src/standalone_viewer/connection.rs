@@ -39,6 +39,7 @@ async fn check_capability(
     runtime: &Arc<DesktopRuntime>,
     device: DeviceId,
 ) -> Result<(), ConnectError> {
+    let _lease = runtime.app_resource_lease(device);
     let (endpoint, transport, lightweight) = runtime
         .get_or_connect_file_transport(device)
         .await
@@ -61,9 +62,6 @@ async fn check_capability(
         let _ = tokio::time::timeout(Duration::from_millis(750), receiver.changed()).await;
     }
     let supported = *receiver.borrow();
-    if lightweight {
-        runtime.reclaim_idle_file_transport(device);
-    }
     match super::policy::capability(supported) {
         super::policy::Capability::Supported => Ok(()),
         super::policy::Capability::UpgradeRequired => Err(ConnectError::UpgradeRequired),

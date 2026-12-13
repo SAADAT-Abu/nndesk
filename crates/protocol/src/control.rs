@@ -17,13 +17,14 @@ pub use crate::control_ext::{
     AppCatalogEntryV2, AppIconPayload, AppLaunchStatus, AppWindowInputEvent, AppWindowPauseReason,
     FEAT_APP_ICONS, FEAT_APPS_CATALOG_V2, FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_DIAG_PROBE,
     FEAT_MOBILE_VIEWPORT_FIT, FEAT_OOB_P2P_UPGRADE, FEAT_REMOTE_FILE_OFFER, FEAT_STANDALONE_APP,
-    FEAT_WEBRTC_SIGNAL, KNOWN_FEATURE_BITS, MAX_APP_ICON_BYTES, MAX_APP_ICONS, MAX_APP_PATH_BYTES,
-    MAX_DIAG_PROBE_PAYLOAD_BYTES, MAX_P2P_UPGRADE_CANDIDATES, MAX_P2P_UPGRADE_REASON_BYTES,
-    MAX_VIRTUAL_FILE_TREE_ENTRIES, MobileViewportFitParams, OfferedRemoteFile, P2pUpgradeMessage,
-    PeerCapabilitiesExtInfo, PunchMode, RemoteAppWindowCommand, RemoteAppWindowDescriptor,
-    RemoteAppWindowKind, RemoteAppWindowState, VirtualClipboardTopItem, VirtualClipboardTreeEntry,
-    WebRtcSignalKind, fill_xorshift64_payload, negotiate_virtual_files_offer_for_peer,
-    validate_wire_virtual_relative_path, xorshift64_payload,
+    FEAT_STANDALONE_APP_CATALOG, FEAT_WEBRTC_SIGNAL, KNOWN_FEATURE_BITS, MAX_APP_ICON_BYTES,
+    MAX_APP_ICONS, MAX_APP_PATH_BYTES, MAX_DIAG_PROBE_PAYLOAD_BYTES, MAX_P2P_UPGRADE_CANDIDATES,
+    MAX_P2P_UPGRADE_REASON_BYTES, MAX_VIRTUAL_FILE_TREE_ENTRIES, MobileViewportFitParams,
+    OfferedRemoteFile, P2pUpgradeMessage, PeerCapabilitiesExtInfo, PunchMode,
+    RemoteAppWindowCommand, RemoteAppWindowDescriptor, RemoteAppWindowKind, RemoteAppWindowState,
+    VirtualClipboardTopItem, VirtualClipboardTreeEntry, WebRtcSignalKind, fill_xorshift64_payload,
+    negotiate_virtual_files_offer_for_peer, validate_wire_virtual_relative_path,
+    xorshift64_payload,
 };
 pub use crate::control_types::{
     AuthMethod, AuthProof, ClipboardPayload, CodecCapabilities, CursorShapeUpdate,
@@ -34,9 +35,9 @@ use crate::{error::ProtocolError, input::ReliableInputEvent};
 
 /// Plane 0 单条控制帧长度上限（4 MiB），足以覆盖大图剪贴板与光标图像同时防止 OOM。
 pub const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
-/// 当前 `ControlMessage` 最后一个已知变体（`AppReattach`）的 0-based `postcard` 判别子序号。
+/// 当前 `ControlMessage` 最后一个已知变体的 0-based `postcard` 判别子序号。
 /// 以后每次在末尾追加新变体时同步递增，供 `try_decode_control_frame_tolerant` 精确区分「新版未知变体」与「已知变体内部载荷损坏」。
-pub const MAX_CONTROL_MESSAGE_DISCRIMINANT: u32 = 67;
+pub const MAX_CONTROL_MESSAGE_DISCRIMINANT: u32 = 69;
 const LENGTH_PREFIX_BYTES: usize = 4;
 
 /// Plane 0 可靠控制消息枚举，使用 4 字节大端长度前缀 + `postcard` 编码。
@@ -318,6 +319,14 @@ pub enum ControlMessage {
         app_id: String,
         executable_path: String,
     },
+    ListStandaloneApps {
+        request_id: u64,
+    },
+    StandaloneApps {
+        request_id: u64,
+        apps: Vec<AppCatalogEntryV2>,
+        error: Option<String>,
+    },
 }
 
 impl ControlMessage {
@@ -335,6 +344,9 @@ impl ControlMessage {
             Self::ClipboardVirtualFilesOffer { .. } => FEAT_BIDIR_VIRTUAL_FILE_TREE,
             Self::P2pUpgradeSignal(_) => FEAT_OOB_P2P_UPGRADE,
             Self::GetAppIcons { .. } | Self::AppIconsResponse { .. } => FEAT_APP_ICONS,
+            Self::ListStandaloneApps { .. } | Self::StandaloneApps { .. } => {
+                FEAT_STANDALONE_APP_CATALOG
+            }
             Self::SessionReconnectClaim { .. }
             | Self::AppLaunchOrAttach { .. }
             | Self::AppLaunchResult { .. }

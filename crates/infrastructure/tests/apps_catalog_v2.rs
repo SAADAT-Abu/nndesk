@@ -499,3 +499,17 @@ fn mac_running_snapshot_matching_v2_assembly_and_power_exports() -> TestResult {
     assert!(caps.supports_quick_launch && !caps.supports_privacy_screen);
     Ok(())
 }
+/// 专用目录与附着共用绝对可执行目标判定，Shell 入口和失效快捷方式不能误入。
+#[cfg(windows)]
+#[test]
+fn standalone_catalog_rejects_unresolvable_targets() {
+    use nndesk_infrastructure::platform::win_apps::standalone_target_path;
+    assert!(standalone_target_path(r"C:\Windows\notepad.exe").is_some());
+    for path in [
+        "relative.exe",
+        "shell:AppsFolder\\example",
+        r"C:\missing\shortcut.lnk",
+    ] {
+        assert!(standalone_target_path(path).is_none());
+    }
+}

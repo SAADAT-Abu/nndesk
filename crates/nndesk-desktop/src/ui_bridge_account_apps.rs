@@ -492,6 +492,22 @@ impl DesktopUiBridge {
         )
     }
 
+    /// 网络查询必须离开 GUI 线程，失败不能回退到普通应用目录。
+    pub fn list_remote_standalone_apps(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
+        if is_real_gui_thread() {
+            return Err("内部安全拦截：请通过后台异步执行器扫描远端单应用目录".to_owned());
+        }
+        let rt = Arc::clone(&self.runtime);
+        await_off_gui(
+            &self.runtime.runtime_handle,
+            Duration::from_secs(28),
+            async move { rt.query_standalone_apps(device_id).await },
+        )
+    }
+
     /// 设备级注册表串行复用连接，避免重复点击并发创建多个鉴权会话。
     pub fn launch_standalone_app(
         &self,

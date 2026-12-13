@@ -13,7 +13,9 @@
 mod ext_ops;
 
 use ext_ops::is_valid_bulk_opening_frame;
-pub(crate) use ext_ops::{spawn_list_apps_catalog_v2_op, spawn_mobile_viewport_fit_op};
+pub(crate) use ext_ops::{
+    spawn_list_apps_catalog_v2_op, spawn_list_standalone_apps_op, spawn_mobile_viewport_fit_op,
+};
 
 use std::{
     collections::{HashMap, VecDeque},

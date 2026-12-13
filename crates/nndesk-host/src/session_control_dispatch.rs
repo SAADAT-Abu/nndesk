@@ -274,6 +274,16 @@ pub(super) fn dispatch_authorized_control_side_effects(
                 ctx.cancel.clone(),
             );
         }
+        ControlMessage::ListStandaloneApps { request_id } => {
+            crate::host_ext_handlers::spawn_list_standalone_apps_op(
+                Arc::clone(&ctx.peer),
+                ctx.webrtc_slot.clone(),
+                Arc::clone(&ctx.system_control),
+                ctx.cancel.clone(),
+                request_id,
+                ctx.granted_mode == AccessMode::FullControl,
+            );
+        }
         ControlMessage::PeerCapabilitiesExt { .. }
             if ctx.video_free && !ctx.ext_replied.swap(true, Ordering::AcqRel) =>
         {

@@ -39,12 +39,19 @@ impl MainConsoleView {
         self.picker.load_error = None;
         self.app_icons.retry(id);
         let generation = self.app_generation;
+        let mode = self.picker.mode;
         let bridge = self.bridge.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { bridge.list_remote_apps_v2(id) })
+                .spawn(async move {
+                    if mode == QuickAppLaunchMode::StandaloneApp {
+                        bridge.list_remote_standalone_apps(id)
+                    } else {
+                        bridge.list_remote_apps_v2(id)
+                    }
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if generation == view.app_generation

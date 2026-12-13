@@ -88,7 +88,7 @@ fn standalone_messages_round_trip() {
             executable_path: "app.exe".into(),
         },
     ];
-    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 67);
+    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 69);
     assert_eq!((FEAT_STANDALONE_APP, FEAT_APP_ICONS), (128, 256));
     for (index, message) in messages.into_iter().enumerate() {
         let wire = encode_control_frame(&message).unwrap();
@@ -105,9 +105,31 @@ fn standalone_messages_round_trip() {
     }
     assert!(try_decode_control_frame_tolerant(&[0, 0, 0, 1, 56]).is_err());
     assert_eq!(
-        try_decode_control_frame_tolerant(&[0, 0, 0, 1, 68]).unwrap(),
+        try_decode_control_frame_tolerant(&[0, 0, 0, 1, 70]).unwrap(),
         Some((None, 5))
     );
+}
+
+/// 独立目录追加协议标签，确保请求和空结果不会改变既有线缆布局。
+#[test]
+fn standalone_catalog_messages_round_trip() {
+    assert_eq!(FEAT_STANDALONE_APP_CATALOG, 512);
+    for (tag, message) in [
+        (68, ControlMessage::ListStandaloneApps { request_id: 42 }),
+        (
+            69,
+            ControlMessage::StandaloneApps {
+                request_id: 42,
+                apps: Vec::new(),
+                error: Some("error".into()),
+            },
+        ),
+    ] {
+        let wire = encode_control_frame(&message).unwrap();
+        assert_eq!(wire[4], tag);
+        assert_eq!(message.required_feature_bit(), FEAT_STANDALONE_APP_CATALOG);
+        assert_eq!(decode_control_frame(&wire).unwrap(), message);
+    }
 }
 
 /// 直接构造越界 postcard 载荷，确保恶意对端不能绕过发送侧预算。
