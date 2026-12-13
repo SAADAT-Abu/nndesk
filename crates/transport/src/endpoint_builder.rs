@@ -59,13 +59,36 @@ pub fn should_probe_domestic_stun(mode: &ValidatedRelayMode, config: &EndpointCo
         && config.enable_domestic_stun_probe
 }
 
-/// 按校验后的中继策略、四服异源 STUN 探测、Cloudflare 无 QAD 中继嗅探与自定义证书提示构造底层 `iroh::Endpoint`。
+/// 绑定前固定进程 MTA；只保留成功结果，让暂时失败的初始化可以在下次绑定时重试。
+#[cfg(windows)]
+fn ensure_process_mta() -> Result<(), AppError> {
+    static MTA: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+    let mut initialized = MTA.lock().unwrap_or_else(|poison| poison.into_inner());
+    if initialized.is_some() {
+        return Ok(());
+    }
+    let mut cookie = std::ptr::null_mut();
+    // SAFETY: COM 接收有效的 cookie 输出指针；成功后的单个引用保留至进程退出。
+    let result = unsafe { windows_sys::Win32::System::Com::CoIncrementMTAUsage(&mut cookie) };
+    if result < 0 {
+        return Err(AppError::Transport(format!(
+            "初始化网络监测 COM MTA 失败：HRESULT 0x{:08X}",
+            result as u32
+        )));
+    }
+    *initialized = Some(cookie as usize);
+    Ok(())
+}
+
+/// 按校验后的中继策略构造底层端点；首次绑定和热切换共享同一进程 MTA 引用。
 pub(crate) async fn bind_raw_endpoint(
     secret_key: &SecretKey,
     config: &EndpointConfig,
     mode: &ValidatedRelayMode,
     hint: &CustomRelayHint,
 ) -> Result<(Endpoint, StunTopologyProbe), AppError> {
+    #[cfg(windows)]
+    ensure_process_mta()?;
     let probe_stun = should_probe_domestic_stun(mode, config);
     let qad_probe_urls: Option<&[RelayUrl]> = match mode {
         ValidatedRelayMode::Custom(urls)
