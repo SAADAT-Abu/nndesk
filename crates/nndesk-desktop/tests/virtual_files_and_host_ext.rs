@@ -25,7 +25,7 @@ use nndesk_desktop::{
     host_file_security::build_desktop_file_access_guard,
     host_net_diag::{
         HOST_EXT_FEATURE_BITS, build_host_peer_capabilities_ext,
-        default_platform_capture_backend_label, read_local_net_env_fast,
+        default_platform_capture_backend_label, interactive_app_desktop, read_local_net_env_fast,
     },
     viewer_virtual_files::{Plane3VirtualFileChunkSource, build_virtual_descriptors},
 };
@@ -38,8 +38,9 @@ use nndesk_infrastructure::{
 };
 use nndesk_protocol::{
     BulkFrame, DatagramPacket, FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT,
-    FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL, FileTransferFrame, MobileViewportFitParams,
-    OfferedRemoteFile, PeerCapabilitiesExtInfo, VideoFrameHeader,
+    FEAT_REMOTE_FILE_OFFER, FEAT_STANDALONE_APP, FEAT_STANDALONE_APP_CATALOG, FEAT_WEBRTC_SIGNAL,
+    FileTransferFrame, MobileViewportFitParams, OfferedRemoteFile, PeerCapabilitiesExtInfo,
+    VideoFrameHeader,
 };
 
 struct MockFileBulkStream {
@@ -268,6 +269,7 @@ fn plane3_virtual_file_source_streams_64kib_chunks_and_propagates_cancel_without
     let _ = TransferId::default();
 }
 
+/// 除虚拟文件名安全外，逐项校验仅限 Windows 交互桌面的独立应用与目录能力，防止环境差异掩盖其余位的增减。
 #[test]
 fn virtual_descriptors_filter_unsafe_names_and_host_ext_declares_all_features() {
     let (descs, valid) = build_virtual_descriptors(vec![
@@ -296,7 +298,13 @@ fn virtual_descriptors_filter_unsafe_names_and_host_ext_declares_all_features() 
 
     let msg = build_host_peer_capabilities_ext(false, default_platform_capture_backend_label());
     let ext = PeerCapabilitiesExtInfo::from_message(&msg).expect("PeerCapabilitiesExt");
-    assert_eq!(ext.feature_bits, HOST_EXT_FEATURE_BITS);
+    let interactive = cfg!(windows) && interactive_app_desktop();
+    assert_eq!(ext.supports(FEAT_STANDALONE_APP), interactive);
+    assert_eq!(ext.supports(FEAT_STANDALONE_APP_CATALOG), interactive);
+    assert_eq!(
+        ext.feature_bits | FEAT_STANDALONE_APP | FEAT_STANDALONE_APP_CATALOG,
+        HOST_EXT_FEATURE_BITS
+    );
     assert!(ext.supports(FEAT_DIAG_PROBE));
     assert!(ext.supports(FEAT_REMOTE_FILE_OFFER));
     assert!(ext.supports(FEAT_MOBILE_VIEWPORT_FIT));

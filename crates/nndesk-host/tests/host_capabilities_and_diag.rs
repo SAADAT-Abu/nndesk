@@ -8,16 +8,17 @@ use nndesk_host::{
     host_file_security::build_headless_file_access_guard,
     host_net_diag::{
         HOST_EXT_FEATURE_BITS, build_host_peer_capabilities_ext,
-        default_platform_capture_backend_label, read_local_net_env_fast,
+        default_platform_capture_backend_label, interactive_app_desktop, read_local_net_env_fast,
     },
 };
 use nndesk_infrastructure::FileAccessOperation;
 use nndesk_protocol::{
     FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER,
-    FEAT_WEBRTC_SIGNAL, FileBrowserFrame, PeerCapabilitiesExtInfo,
+    FEAT_STANDALONE_APP, FEAT_STANDALONE_APP_CATALOG, FEAT_WEBRTC_SIGNAL, FileBrowserFrame,
+    PeerCapabilitiesExtInfo,
 };
 
-/// 无头端能力必须与仅接受桌面用途的监听器保持一致。
+/// 仅 Windows 交互桌面可宣告独立应用与目录能力，其余位必须完整，切换编码器也不能改变协议能力。
 #[test]
 fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
     let backend = default_platform_capture_backend_label();
@@ -25,13 +26,12 @@ fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
 
     let hw_msg = build_host_peer_capabilities_ext(true, backend);
     let hw_info = PeerCapabilitiesExtInfo::from_message(&hw_msg).expect("PeerCapabilitiesExt");
+    let interactive = cfg!(windows) && interactive_app_desktop();
+    assert_eq!(hw_info.supports(FEAT_STANDALONE_APP), interactive);
+    assert_eq!(hw_info.supports(FEAT_STANDALONE_APP_CATALOG), interactive);
     assert_eq!(
-        hw_info.feature_bits | nndesk_protocol::FEAT_STANDALONE_APP,
+        hw_info.feature_bits | FEAT_STANDALONE_APP | FEAT_STANDALONE_APP_CATALOG,
         HOST_EXT_FEATURE_BITS
-    );
-    assert_eq!(
-        hw_info.supports(nndesk_protocol::FEAT_STANDALONE_APP),
-        nndesk_host::host_net_diag::interactive_app_desktop()
     );
     assert!(hw_info.supports(nndesk_protocol::FEAT_APP_ICONS));
     assert!(hw_info.hw_encode);
@@ -48,6 +48,7 @@ fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
 
     let sw_msg = build_host_peer_capabilities_ext(false, backend);
     let sw_info = PeerCapabilitiesExtInfo::from_message(&sw_msg).expect("PeerCapabilitiesExt");
+    assert_eq!(sw_info.feature_bits, hw_info.feature_bits);
     assert!(!sw_info.hw_encode);
 
     let env = read_local_net_env_fast();
