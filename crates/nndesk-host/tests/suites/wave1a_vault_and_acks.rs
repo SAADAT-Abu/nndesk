@@ -192,6 +192,43 @@ async fn headless_host_unattended_vault_auth_host_info_virtual_display_and_acks(
         );
     }
 
+    // 4.1 回归校验：`DetachVirtualDisplay` 失败与成功路径均回发独立的 `SystemControlKind::DetachVirtualDisplay`（绝不误归为 `VirtualDisplay`）。
+    transport
+        .send_control(&ControlMessage::DetachVirtualDisplay { display_id: 999 })
+        .await?;
+    let detach_fail_ack = wait_for_control(&transport, Duration::from_secs(3), |msg| match msg {
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::DetachVirtualDisplay,
+            accepted,
+            detail,
+        } => Some((accepted, detail)),
+        _ => None,
+    })
+    .await?;
+    assert!(!detach_fail_ack.0);
+    assert!(detach_fail_ack.1.is_some());
+
+    let active_virtual_id = topo
+        .iter()
+        .find(|d| d.is_virtual)
+        .map(|d| d.id)
+        .ok_or("拓扑中必须存在刚创建的虚拟屏")?;
+    transport
+        .send_control(&ControlMessage::DetachVirtualDisplay {
+            display_id: active_virtual_id,
+        })
+        .await?;
+    let detach_ok_ack = wait_for_control(&transport, Duration::from_secs(3), |msg| match msg {
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::DetachVirtualDisplay,
+            accepted,
+            detail,
+        } => Some((accepted, detail)),
+        _ => None,
+    })
+    .await?;
+    assert_eq!(detach_ok_ack, (true, None));
+
     // 5. 发送 `RestoreDisplays`：推送恢复后拓扑并回发 `SystemControlAck(RestoreDisplays, true)`。
     transport
         .send_control(&ControlMessage::RestoreDisplays)

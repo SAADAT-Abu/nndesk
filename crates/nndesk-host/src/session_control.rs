@@ -391,8 +391,10 @@ fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemControlKind> {
         ControlMessage::LockRemoteInput { .. } => Some(SystemControlKind::LockRemoteInput),
         ControlMessage::MuteHostAudio { .. } => Some(SystemControlKind::MuteHostAudio),
         ControlMessage::RequestVirtualDisplay { .. }
-        | ControlMessage::AttachVirtualDisplay { .. }
-        | ControlMessage::DetachVirtualDisplay { .. } => Some(SystemControlKind::VirtualDisplay),
+        | ControlMessage::AttachVirtualDisplay { .. } => Some(SystemControlKind::VirtualDisplay),
+        ControlMessage::DetachVirtualDisplay { .. } => {
+            Some(SystemControlKind::DetachVirtualDisplay)
+        }
         ControlMessage::RestoreDisplays => Some(SystemControlKind::RestoreDisplays),
         ControlMessage::PowerAction(action) => Some(SystemControlKind::PowerAction(*action)),
         ControlMessage::SetMicPassthrough { .. } => Some(SystemControlKind::MicPassthrough),

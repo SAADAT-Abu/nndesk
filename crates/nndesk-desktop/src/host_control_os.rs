@@ -252,7 +252,7 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, displa
             send_system_control_ack(
                 &ctx.peer_ctrl,
                 &ctx.webrtc_slot,
-                SystemControlKind::VirtualDisplay,
+                SystemControlKind::DetachVirtualDisplay,
                 false,
                 Some(reason),
             )
@@ -277,7 +277,7 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, displa
             &ctx,
             next_active,
             refreshed,
-            SystemControlKind::VirtualDisplay,
+            SystemControlKind::DetachVirtualDisplay,
         )
         .await;
     });
