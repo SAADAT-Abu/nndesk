@@ -379,6 +379,13 @@ impl HostRuntimeService {
         session_id: SessionId,
         reason: &str,
     ) -> Result<bool, AppError> {
+        let requested_session_id = session_id;
+        let session_id = self
+            .deps
+            .orchestrator
+            .revoke_standalone_session(session_id)
+            .await
+            .unwrap_or(session_id);
         self.disconnecting_ids
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -412,10 +419,17 @@ impl HostRuntimeService {
             .disconnect_session(session_id, reason, deadline)
             .await;
         let pump_removed = self.reclaim_session(session_id).await;
+        if requested_session_id != session_id {
+            self.reclaim_session(requested_session_id).await;
+        }
         self.disconnecting_ids
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&session_id);
+        self.disconnecting_ids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&requested_session_id);
         let orch_removed = orch_res?;
         if orch_removed && !pump_removed {
             self.notify_sessions_changed();
@@ -430,7 +444,7 @@ impl HostRuntimeService {
             .orchestrator
             .active_sessions()
             .into_iter()
-            .filter(|r| !r.peer_capabilities.supported_codecs.is_empty())
+            .filter(|r| r.owns_interactive_slot())
             .map(|r| r.session_id)
             .collect();
         {

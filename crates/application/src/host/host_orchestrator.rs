@@ -3,7 +3,7 @@
 //! @author kongweiguang
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -110,6 +110,28 @@ pub(crate) struct HostInternalState {
     pub last_physical_displays: Vec<DisplayDescriptor>,
     pub slot_registry: VirtualDisplaySlotRegistry,
     pub sessions: HashMap<SessionId, ActiveHostSession>,
+    pub revoked_app_claims: VecDeque<(EndpointIdentity, uuid::Uuid)>,
+    pub replaced_app_sessions: VecDeque<(SessionId, EndpointIdentity, uuid::Uuid)>,
+}
+
+impl HostInternalState {
+    /// 保留最近的单应用物理编号供主动踢出定位；普通断线本身不撤权。
+    pub(crate) fn remove_session(&mut self, session_id: SessionId) -> Option<ActiveHostSession> {
+        let session = self.sessions.remove(&session_id)?;
+        if session.record.connection_purpose
+            == crate::ports::transport::ConnectionPurpose::StandaloneApp
+        {
+            if self.replaced_app_sessions.len() == 4096 {
+                self.replaced_app_sessions.pop_front();
+            }
+            self.replaced_app_sessions.push_back((
+                session.record.session_id,
+                session.record.peer_endpoint.clone(),
+                session.record.logical_session_id,
+            ));
+        }
+        Some(session)
+    }
 }
 
 /// 被控端核心编排器：强制执行访问策略、防爆破锁定、能力协商、多槽位虚拟屏归属隔离与同对端重连顶替回收。
@@ -150,6 +172,8 @@ impl HostSessionOrchestrator {
                 last_physical_displays,
                 slot_registry: VirtualDisplaySlotRegistry::new(),
                 sessions: HashMap::new(),
+                revoked_app_claims: VecDeque::new(),
+                replaced_app_sessions: VecDeque::new(),
             }),
             verifier,
             virtual_display_port,
@@ -427,6 +451,45 @@ impl HostSessionOrchestrator {
         mutex
     }
 
+    /// 撤权与准入串行，旧编号只映射同一对端及逻辑会话；记录限最近 4096 项。
+    pub async fn revoke_standalone_session(&self, session_id: SessionId) -> Option<SessionId> {
+        let _admission = self.admission.lock().await;
+        let mut state = self.state.lock().expect("host state mutex poisoned");
+        let claim = state
+            .sessions
+            .get(&session_id)
+            .map(|session| &session.record)
+            .filter(|record| {
+                record.connection_purpose
+                    == crate::ports::transport::ConnectionPurpose::StandaloneApp
+            })
+            .map(|record| (record.peer_endpoint.clone(), record.logical_session_id))
+            .or_else(|| {
+                state
+                    .replaced_app_sessions
+                    .iter()
+                    .find(|(id, _, _)| *id == session_id)
+                    .map(|(_, peer, logical)| (peer.clone(), *logical))
+            })?;
+        let active = state
+            .sessions
+            .values()
+            .find(|session| {
+                session.record.connection_purpose
+                    == crate::ports::transport::ConnectionPurpose::StandaloneApp
+                    && session.record.peer_endpoint == claim.0
+                    && session.record.logical_session_id == claim.1
+            })
+            .map(|session| session.record.session_id);
+        if !state.revoked_app_claims.contains(&claim) {
+            if state.revoked_app_claims.len() == 4096 {
+                state.revoked_app_claims.pop_front();
+            }
+            state.revoked_app_claims.push_back(claim);
+        }
+        active
+    }
+
     /// 断开并彻底回收单个入站会话：移出活跃表、优先按归属表还原该会话持有的全部虚拟屏槽位，再有界关闭底层传输。
     pub async fn disconnect_session(
         &self,
@@ -436,7 +499,7 @@ impl HostSessionOrchestrator {
     ) -> Result<bool, AppError> {
         let removed = {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
-            guard.sessions.remove(&session_id)
+            guard.remove_session(session_id)
         };
         let Some(mut session) = removed else {
             return Ok(false);

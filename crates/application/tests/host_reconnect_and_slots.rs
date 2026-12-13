@@ -109,8 +109,12 @@ async fn handshake(
                         reason,
                         ..
                     } => {
-                        assert!(reason.unwrap().contains("SessionConflict"));
-                        break Err(AppError::Conflict("rejected".into()));
+                        let reason = reason.unwrap();
+                        if reason.contains("SessionConflict") {
+                            break Err(AppError::Conflict(reason));
+                        }
+                        assert!(reason.contains("撤权"));
+                        break Err(AppError::PermissionDenied(reason));
                     }
                     _ => {}
                 }
@@ -508,6 +512,238 @@ async fn interactive_ownership_is_exclusive_in_both_directions() {
         .unwrap();
         assert_eq!(next.session_generation, 2);
         assert_ne!(owner.session_id, next.session_id);
+    }
+}
+
+/// 主动撤权在窗口仍在和移除后均拒绝旧认领，普通断线及新会话不受影响。
+#[tokio::test]
+async fn revoked_app_claim_cannot_reconnect_but_new_session_can() {
+    let host = build_host(SpyVirtualDisplayPort::new());
+    let pin = host
+        .rotate_temporary_pin([7; 8], Utc::now(), 600, false)
+        .unwrap();
+    let peer = endpoint_id("revoked_app");
+    let (owner, _) = handshake(
+        &host,
+        peer.clone(),
+        pin.code(),
+        ConnectionPurpose::StandaloneApp,
+        AccessMode::FullControl,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        host.revoke_standalone_session(owner.session_id).await,
+        Some(owner.session_id)
+    );
+    let claim = Some((owner.logical_session_id, owner.session_generation + 1));
+    assert!(matches!(
+        handshake(
+            &host,
+            peer.clone(),
+            pin.code(),
+            ConnectionPurpose::StandaloneApp,
+            AccessMode::FullControl,
+            claim
+        )
+        .await,
+        Err(AppError::PermissionDenied(_))
+    ));
+    host.disconnect_session(
+        owner.session_id,
+        "revoked",
+        ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        handshake(
+            &host,
+            peer.clone(),
+            pin.code(),
+            ConnectionPurpose::StandaloneApp,
+            AccessMode::FullControl,
+            claim
+        )
+        .await,
+        Err(AppError::PermissionDenied(_))
+    ));
+    let (fresh, _) = handshake(
+        &host,
+        peer.clone(),
+        pin.code(),
+        ConnectionPurpose::StandaloneApp,
+        AccessMode::FullControl,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_ne!(fresh.logical_session_id, owner.logical_session_id);
+    host.disconnect_session(
+        fresh.session_id,
+        "EOF",
+        ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        handshake(
+            &host,
+            peer,
+            pin.code(),
+            ConnectionPurpose::StandaloneApp,
+            AccessMode::FullControl,
+            Some((fresh.logical_session_id, fresh.session_generation + 1))
+        )
+        .await
+        .is_ok()
+    );
+}
+
+/// 重连已替换物理连接后，旧编号踢出仍须撤销并关闭同一逻辑会话。
+#[tokio::test]
+async fn kicking_superseded_app_id_revokes_current_connection() {
+    let host = build_host(SpyVirtualDisplayPort::new());
+    let pin = host
+        .rotate_temporary_pin([8; 8], Utc::now(), 600, false)
+        .unwrap();
+    let peer = endpoint_id("replaced_app");
+    let (old, _) = handshake(
+        &host,
+        peer.clone(),
+        pin.code(),
+        ConnectionPurpose::StandaloneApp,
+        AccessMode::FullControl,
+        None,
+    )
+    .await
+    .unwrap();
+    let (current, _) = handshake(
+        &host,
+        peer.clone(),
+        pin.code(),
+        ConnectionPurpose::StandaloneApp,
+        AccessMode::FullControl,
+        Some((old.logical_session_id, old.session_generation + 1)),
+    )
+    .await
+    .unwrap();
+    assert_ne!(old.session_id, current.session_id);
+    assert_eq!(
+        host.revoke_standalone_session(old.session_id).await,
+        Some(current.session_id)
+    );
+    assert!(
+        host.disconnect_session(
+            current.session_id,
+            "revoked",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2))
+        )
+        .await
+        .unwrap()
+    );
+    assert!(matches!(
+        handshake(
+            &host,
+            peer.clone(),
+            pin.code(),
+            ConnectionPurpose::StandaloneApp,
+            AccessMode::FullControl,
+            Some((old.logical_session_id, current.session_generation + 1))
+        )
+        .await,
+        Err(AppError::PermissionDenied(_))
+    ));
+    let (fresh, _) = handshake(
+        &host,
+        peer,
+        pin.code(),
+        ConnectionPurpose::StandaloneApp,
+        AccessMode::FullControl,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_ne!(fresh.logical_session_id, old.logical_session_id);
+    assert_eq!(host.revoke_standalone_session(old.session_id).await, None);
+    assert!(
+        host.active_sessions()
+            .iter()
+            .any(|record| record.session_id == fresh.session_id)
+    );
+}
+
+/// 连接先结束仍保留旧编号，但只有用户踢出后才撤销逻辑会话。
+#[tokio::test]
+async fn kicking_app_id_after_eof_and_reconnect_revokes_current_connection() {
+    for closing_message in [false, true] {
+        let host = build_host(SpyVirtualDisplayPort::new());
+        let pin = host
+            .rotate_temporary_pin([9; 8], Utc::now(), 600, false)
+            .unwrap();
+        let peer = endpoint_id("eof_app");
+        let (old, _) = handshake(
+            &host,
+            peer.clone(),
+            pin.code(),
+            ConnectionPurpose::StandaloneApp,
+            AccessMode::FullControl,
+            None,
+        )
+        .await
+        .unwrap();
+        if closing_message {
+            host.handle_control_message(
+                old.session_id,
+                &ControlMessage::SessionClosing {
+                    reason: "client closing".into(),
+                },
+                &mut NoopInjector,
+            )
+            .unwrap();
+        } else {
+            host.disconnect_session(
+                old.session_id,
+                "EOF",
+                ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        }
+        let (current, _) = handshake(
+            &host,
+            peer.clone(),
+            pin.code(),
+            ConnectionPurpose::StandaloneApp,
+            AccessMode::FullControl,
+            Some((old.logical_session_id, old.session_generation + 1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            host.revoke_standalone_session(old.session_id).await,
+            Some(current.session_id)
+        );
+        host.disconnect_session(
+            current.session_id,
+            "revoked",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            handshake(
+                &host,
+                peer,
+                pin.code(),
+                ConnectionPurpose::StandaloneApp,
+                AccessMode::FullControl,
+                Some((old.logical_session_id, current.session_generation + 1))
+            )
+            .await,
+            Err(AppError::PermissionDenied(_))
+        ));
     }
 }
 

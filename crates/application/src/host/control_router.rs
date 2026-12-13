@@ -29,7 +29,7 @@ impl HostSessionOrchestrator {
         if matches!(message, ControlMessage::SessionClosing { .. }) {
             let removed = {
                 let mut guard = self.state.lock().expect("host state mutex poisoned");
-                guard.sessions.remove(&session_id)
+                guard.remove_session(session_id)
             };
             let Some(mut removed) = removed else {
                 return Ok(());

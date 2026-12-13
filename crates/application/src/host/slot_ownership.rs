@@ -273,6 +273,17 @@ impl HostSessionOrchestrator {
         claim: Option<(uuid::Uuid, u64)>,
     ) -> Result<Option<SessionId>, AppError> {
         let guard = self.state.lock().expect("host state mutex poisoned");
+        if purpose == crate::ports::transport::ConnectionPurpose::StandaloneApp
+            && let Some((id, _)) = claim
+            && guard
+                .revoked_app_claims
+                .iter()
+                .any(|(peer, revoked)| peer == peer_id && *revoked == id)
+        {
+            return Err(AppError::PermissionDenied(
+                "单应用会话已由被控端撤权".into(),
+            ));
+        }
         let Some(owner) = guard
             .sessions
             .values()
@@ -335,7 +346,7 @@ impl HostSessionOrchestrator {
             owner.record.subscribed_displays = owner.display_slots.subscribed_displays().clone();
             result?;
         }
-        let stale = replaced.and_then(|id| state.sessions.remove(&id));
+        let stale = replaced.and_then(|id| state.remove_session(id));
         state.sessions.insert(incoming.record.session_id, incoming);
         Ok(stale)
     }

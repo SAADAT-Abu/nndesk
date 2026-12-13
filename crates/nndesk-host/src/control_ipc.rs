@@ -537,6 +537,12 @@ async fn kick_incoming_session(
     host: &HeadlessHostRuntime,
     session_id: SessionId,
 ) -> Result<(), String> {
+    let requested_session_id = session_id;
+    let session_id = host
+        .orchestrator
+        .revoke_standalone_session(session_id)
+        .await
+        .unwrap_or(session_id);
     let peer_opt: Option<Arc<IrohPeerTransport>> = {
         let guard = host.active_sessions.lock().await;
         guard.get(&session_id).map(|s| Arc::clone(s.peer()))
@@ -556,6 +562,9 @@ async fn kick_incoming_session(
         .disconnect_session(session_id, "被控端用户主动断开远控连接", deadline)
         .await;
     host.reclaim_session(session_id).await;
+    if requested_session_id != session_id {
+        host.reclaim_session(requested_session_id).await;
+    }
     Ok(())
 }
 
@@ -564,7 +573,7 @@ async fn kick_all_incoming_sessions(host: &HeadlessHostRuntime) -> Result<(), St
         .orchestrator
         .active_sessions()
         .into_iter()
-        .filter(|rec| !rec.peer_capabilities.supported_codecs.is_empty())
+        .filter(|rec| rec.owns_interactive_slot())
         .map(|rec| rec.session_id)
         .collect();
     for sid in ids {
