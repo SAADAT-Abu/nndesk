@@ -61,6 +61,8 @@ struct PersistedUiPrefs {
     preferred_virtual_audio_driver: Option<String>,
     #[serde(default = "default_true")]
     hardware_codec_enabled: bool,
+    #[serde(default)]
+    keep_virtual_displays_on_disconnect: bool,
 }
 
 impl From<&UiExtraPreferences> for PersistedUiPrefs {
@@ -87,6 +89,7 @@ impl From<&UiExtraPreferences> for PersistedUiPrefs {
                 prefs.preferred_virtual_audio_driver.as_deref(),
             ),
             hardware_codec_enabled: prefs.hardware_codec_enabled,
+            keep_virtual_displays_on_disconnect: prefs.keep_virtual_displays_on_disconnect,
         }
     }
 }
@@ -116,6 +119,7 @@ impl From<PersistedUiPrefs> for UiExtraPreferences {
                 raw.preferred_virtual_audio_driver.as_deref(),
             ),
             hardware_codec_enabled: raw.hardware_codec_enabled,
+            keep_virtual_displays_on_disconnect: raw.keep_virtual_displays_on_disconnect,
         }
     }
 }

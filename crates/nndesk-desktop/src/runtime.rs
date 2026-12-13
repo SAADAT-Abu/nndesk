@@ -373,6 +373,8 @@ impl DesktopRuntime {
             AppAssistAuthMode::TempPinOnly
         };
         host_orchestrator.set_assist_auth_mode(effective_auth_mode);
+        host_orchestrator
+            .set_keep_virtual_displays_on_disconnect(ui_prefs.keep_virtual_displays_on_disconnect);
         let initial_pin = host_orchestrator
             .rotate_temporary_pin_with_policy(generate_pin_entropy()?, Utc::now())?;
 

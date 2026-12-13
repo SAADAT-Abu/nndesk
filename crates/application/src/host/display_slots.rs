@@ -7,7 +7,7 @@
 //!
 //! @author kongweiguang
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nndesk_domain::{
     MAX_EXTEND_VIRTUAL_DISPLAYS, MAX_TOTAL_DISPLAYS, StreamProfile, VirtualDisplayMode,
@@ -16,6 +16,7 @@ use nndesk_protocol::DisplayDescriptor;
 
 use crate::{
     error::AppError,
+    host::slot_ownership::is_opaque_display_token,
     ports::media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
 };
 
@@ -142,18 +143,112 @@ impl SessionVirtualDisplaySlots {
         remapped
     }
 
-    /// 判断本会话是否持有指定 `display_id` 对应的活跃虚拟显示器（含扩展槽位与独占超级屏）。
-    pub(crate) fn contains_display_id(&self, display_id: u16) -> bool {
-        self.super_screen
-            .as_ref()
-            .is_some_and(|h| h.display_id == display_id)
-            || self
-                .extend_slots
-                .values()
-                .any(|h| h.display_id == display_id)
+    /// 拓扑已刷新时按设备名排除占用旧编号的过期句柄，枚举尚未完成时仍保护新挂载的槽位。
+    pub(crate) fn contains_display_id(
+        &self,
+        display_id: u16,
+        live: Option<&DisplayDescriptor>,
+    ) -> bool {
+        self.find_display_handle(display_id, live).is_some()
     }
 
-    /// 摘出本会话持有的超级屏与逆序扩展屏句柄并同步清理对应分窗订阅，供编排器按全局归属表执行安全还原。
+    /// 归属判断与实际卸载必须选中同一个设备，避免旧槽位先于重编号后的在线设备命中。
+    /// 宿主合成拓扑时展示名并非设备名，仅允许已登记的不透明令牌匹配该编号的完整占位名称与型号。
+    fn find_display_handle(
+        &self,
+        display_id: u16,
+        live: Option<&DisplayDescriptor>,
+    ) -> Option<&VirtualDisplayHandle> {
+        self.super_screen
+            .iter()
+            .chain(self.extend_slots.values())
+            .find(|handle| {
+                handle.display_id == display_id
+                    && live.is_none_or(|display| {
+                        display.is_virtual
+                            && (handle
+                                .device_name()
+                                .is_none_or(|name| name.eq_ignore_ascii_case(&display.name))
+                                || (display.model_name.as_deref() == Some("nnDesk Virtual")
+                                    && is_opaque_display_token(&handle.token)
+                                    && display.name
+                                        == format!("NNDesk Virtual Display #{display_id}")))
+                    })
+            })
+    }
+
+    /// 在新会话重连时重新纳管此前因「断开远控后保留虚拟显示器」留存的虚拟屏句柄，
+    /// 返回 `(adopted, still_retained, discarded_offline)`。
+    ///
+    /// 严格安全约束：
+    /// 1. 仅接管能在 `live_displays` 中按稳定设备名精确确认在线身份的虚拟屏，并刷新为实时 `display_id`；
+    ///    若原设备已离线或已被外部移除（即便旧数字 ID 被另一块屏复用），绝不按旧 ID 误纳管，
+    ///    归入 `discarded_offline` 供调用方记录告警日志并清理；
+    /// 2. 若目标槽位或独占超级屏正被其他活跃会话占用（归属冲突），绝不抢占，也绝不丢失该句柄，
+    ///    而是原样放入 `still_retained` 交由上层放回 `retained_virtual_displays`。
+    pub(crate) fn adopt_retained_handles(
+        &mut self,
+        handles: Vec<VirtualDisplayHandle>,
+        live_displays: &[DisplayDescriptor],
+        occupied_extend_slots: &BTreeSet<u8>,
+        other_session_has_super_screen: bool,
+        other_session_has_any_virtual: bool,
+    ) -> (
+        Vec<VirtualDisplayHandle>,
+        Vec<VirtualDisplayHandle>,
+        Vec<VirtualDisplayHandle>,
+    ) {
+        let mut adopted = Vec::new();
+        let mut still_retained = Vec::new();
+        let mut discarded_offline = Vec::new();
+        for mut handle in handles {
+            let Some(dev) = handle.device_name() else {
+                discarded_offline.push(handle);
+                continue;
+            };
+            let Some(live) = live_displays
+                .iter()
+                .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+            else {
+                // 原虚拟屏已离线或被外部移除：显式上报至 discarded_offline，杜绝复用旧 ID 误操作其他屏幕。
+                discarded_offline.push(handle);
+                continue;
+            };
+            handle.display_id = live.id;
+            match handle.mode {
+                VirtualDisplayMode::SuperScreenExclusive => {
+                    if other_session_has_any_virtual
+                        || self.super_screen.is_some()
+                        || !self.extend_slots.is_empty()
+                    {
+                        still_retained.push(handle);
+                    } else {
+                        self.super_screen = Some(handle.clone());
+                        adopted.push(handle);
+                    }
+                }
+                VirtualDisplayMode::Extend => {
+                    if usize::from(handle.slot) >= MAX_EXTEND_VIRTUAL_DISPLAYS {
+                        discarded_offline.push(handle);
+                        continue;
+                    }
+                    if other_session_has_super_screen
+                        || occupied_extend_slots.contains(&handle.slot)
+                        || self.super_screen.is_some()
+                        || self.extend_slots.contains_key(&handle.slot)
+                    {
+                        still_retained.push(handle);
+                    } else {
+                        self.extend_slots.insert(handle.slot, handle.clone());
+                        adopted.push(handle);
+                    }
+                }
+            }
+        }
+        (adopted, still_retained, discarded_offline)
+    }
+
+    /// 仅摘出待还原的句柄，待驱动成功且拓扑核对后再退订，避免误删复用旧编号的新屏订阅。
     pub(crate) fn take_all_handles_for_teardown(
         &mut self,
     ) -> (
@@ -161,27 +256,15 @@ impl SessionVirtualDisplaySlots {
         Vec<(u8, VirtualDisplayHandle)>,
     ) {
         let super_handle = self.super_screen.take();
-        if let Some(ref handle) = super_handle {
-            self.subscribed_displays.remove(&handle.display_id);
-        }
-        let slots_desc: Vec<u8> = self.extend_slots.keys().copied().rev().collect();
-        let mut extend_handles = Vec::with_capacity(slots_desc.len());
-        for slot in slots_desc {
-            if let Some(handle) = self.extend_slots.remove(&slot) {
-                self.subscribed_displays.remove(&handle.display_id);
-                extend_handles.push((slot, handle));
-            }
-        }
+        let extend_handles = std::mem::take(&mut self.extend_slots)
+            .into_iter()
+            .rev()
+            .collect();
         (super_handle, extend_handles)
     }
 
-    /// 批量还原部分失败或目标身份无法核实时，将未成功卸载的句柄及原分窗订阅原样恢复到槽位表。
-    pub(crate) fn restore_handle_after_failed_teardown(
-        &mut self,
-        handle: VirtualDisplayHandle,
-        previous_subscription: Option<StreamProfile>,
-    ) {
-        let display_id = handle.display_id;
+    /// 失败项的订阅始终保留，只需恢复句柄即可按原槽位重试。
+    pub(crate) fn restore_handle_after_failed_teardown(&mut self, handle: VirtualDisplayHandle) {
         match handle.mode {
             VirtualDisplayMode::SuperScreenExclusive => {
                 self.super_screen = Some(handle);
@@ -189,9 +272,6 @@ impl SessionVirtualDisplaySlots {
             VirtualDisplayMode::Extend => {
                 self.extend_slots.insert(handle.slot, handle);
             }
-        }
-        if let Some(profile) = previous_subscription {
-            self.subscribed_displays.insert(display_id, profile);
         }
     }
 
@@ -310,39 +390,40 @@ impl SessionVirtualDisplaySlots {
         }
     }
 
-    /// 精确拔除指定 `display_id` 对应的单块虚拟显示器（保留其余虚拟屏与主屏完好无损）。
+    /// 保留未提供拓扑快照的调用入口，控制路由使用带设备身份校验的卸载路径。
     pub fn detach_by_display_id(
         &mut self,
         port: &dyn VirtualDisplayPort,
         display_id: u16,
     ) -> Result<VirtualDisplayHandle, AppError> {
-        if let Some(super_handle) = self.super_screen.as_ref()
-            && super_handle.display_id == display_id
-        {
-            match port.detach_virtual_display(super_handle) {
-                Ok(()) | Err(AppError::NotFound(_)) => {
-                    let removed = self.super_screen.take().expect("checked some");
-                    self.subscribed_displays.remove(&display_id);
-                    return Ok(removed);
-                }
-                Err(err) => return Err(err),
+        self.detach_in_topology(port, display_id, None)
+    }
+
+    /// 同号设备身份不符时拒绝兜底，只有驱动确认卸载或离线后才释放对应槽位与订阅。
+    pub(crate) fn detach_in_topology(
+        &mut self,
+        port: &dyn VirtualDisplayPort,
+        display_id: u16,
+        live: Option<&DisplayDescriptor>,
+    ) -> Result<VirtualDisplayHandle, AppError> {
+        let Some(handle) = self.find_display_handle(display_id, live).cloned() else {
+            if self.contains_display_id(display_id, None) {
+                return Err(AppError::Conflict(format!(
+                    "显示器 #{display_id} 的设备身份已变化，请刷新后重试"
+                )));
             }
-        }
-
-        let slot = self
-            .extend_slots
-            .iter()
-            .find_map(|(&slot_idx, handle)| (handle.display_id == display_id).then_some(slot_idx))
-            .ok_or_else(|| AppError::NotFound(format!("未找到已激活的虚拟显示器 #{display_id}")))?;
-
-        let handle = self
-            .extend_slots
-            .get(&slot)
-            .cloned()
-            .expect("slot just matched");
+            return Err(AppError::NotFound(format!(
+                "未找到已激活的虚拟显示器 #{display_id}"
+            )));
+        };
         match port.detach_virtual_display(&handle) {
             Ok(()) | Err(AppError::NotFound(_)) => {
-                self.extend_slots.remove(&slot);
+                match handle.mode {
+                    VirtualDisplayMode::SuperScreenExclusive => self.super_screen = None,
+                    VirtualDisplayMode::Extend => {
+                        self.extend_slots.remove(&handle.slot);
+                    }
+                }
                 self.subscribed_displays.remove(&display_id);
                 Ok(handle)
             }

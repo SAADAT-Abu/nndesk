@@ -37,6 +37,7 @@ const SUPERSEDED_TRANSPORT_CLOSE_BUDGET: Duration = Duration::from_millis(200);
 pub(crate) struct VirtualDisplaySlotRegistry {
     extend_slot_owners: BTreeMap<u8, SessionId>,
     super_screen_owner: Option<SessionId>,
+    pending_revocations: Vec<VirtualDisplayHandle>,
 }
 
 impl VirtualDisplaySlotRegistry {
@@ -51,6 +52,12 @@ impl VirtualDisplaySlotRegistry {
             .iter()
             .filter_map(|(&slot, &owner)| (owner != session_id).then_some(slot))
             .collect()
+    }
+
+    /// 判断是否存在其他活跃会话正持有独占超级屏。
+    pub(crate) fn has_other_session_super_screen(&self, session_id: SessionId) -> bool {
+        self.super_screen_owner
+            .is_some_and(|owner| owner != session_id)
     }
 
     /// 判断是否存在其他活跃会话正持有超级屏或任意扩展虚拟屏。
@@ -185,10 +192,11 @@ impl VirtualDisplaySlotRegistry {
         owned
     }
 
-    /// 清空全部归属登记（供宿主整机 `shutdown_all` 使用）。
+    /// 整机退出由端口统一清理，不能把此前的强制撤销重试带到下一轮运行。
     pub(crate) fn clear_all(&mut self) {
         self.extend_slot_owners.clear();
         self.super_screen_owner = None;
+        self.pending_revocations.clear();
     }
 }
 
@@ -223,43 +231,188 @@ pub(crate) fn purge_detached_virtual_displays(
     }
 }
 
+/// 按稳定设备名在最新拓扑中解析实际被卸载虚拟屏的真实 `display_id`，避免重编号后按旧数字 ID 误清复用该编号的其他虚拟屏。
+pub(super) fn resolve_detached_display_ids_in_topology(
+    current_displays: &[DisplayDescriptor],
+    detached_handles: &[VirtualDisplayHandle],
+) -> Vec<u16> {
+    let mut ids = Vec::with_capacity(detached_handles.len());
+    for handle in detached_handles {
+        let Some(dev) = handle.device_name() else {
+            continue;
+        };
+        if let Some(id) = current_displays
+            .iter()
+            .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+            .map(|d| d.id)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// 单屏关闭与断开清理共用判定，避免将 Windows 设备路径、macOS 显示标识或复合令牌当作不透明令牌。
+pub(super) fn is_opaque_display_token(token: &str) -> bool {
+    let token = token.trim();
+    !token.is_empty() && !token.contains(['=', '\\', '/', ':'])
+}
+
 impl HostSessionOrchestrator {
     /// 按 `virtual_display_op_lock -> state` 锁序原子认领并还原指定会话仍持有的全部虚拟显示器，同步净化缓存拓扑。
+    ///
+    /// 约束：`force_restore == true`（如宿主主动撤销/踢出远控会话）必须无条件卸载虚拟屏；
+    /// 先解除会话归属，再按驱动结果提交缓存变更，强制撤销失败的句柄不得参与重连接管。
+    /// 仅旧式不透明令牌允许通过独占快照回填物理屏，避免同号新设备被误清。
     pub(crate) fn restore_session_owned_displays(
         &self,
         session_id: SessionId,
         display_slots: &mut SessionVirtualDisplaySlots,
+        force_restore: bool,
     ) -> Result<(), AppError> {
-        let _vdd_guard = self
+        let vdd_guard = self
             .virtual_display_op_lock
             .lock()
             .expect("virtual display op mutex poisoned");
-        let owned_handles = {
+        let (owned_handles, exclusive_snapshot) = {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
             let handles = guard
                 .slot_registry
                 .claim_owned_handles_for_teardown(session_id, display_slots);
-            let detached_ids: Vec<u16> = handles.iter().map(|h| h.display_id).collect();
+            if !force_restore && guard.keep_virtual_displays_on_disconnect {
+                for handle in handles {
+                    let same_identity = guard.retained_virtual_displays.iter().any(|existing| {
+                        (!handle.token.is_empty() && existing.token == handle.token)
+                            || (handle.device_name().is_some()
+                                && existing.device_name().is_some_and(|dev| {
+                                    dev.eq_ignore_ascii_case(handle.device_name().unwrap_or(""))
+                                }))
+                    });
+                    if same_identity {
+                        continue;
+                    }
+                    // 即使同 `(mode, slot)` 已存在其他设备名句柄，也绝不静默丢弃，避免驱动层虚拟屏泄漏。
+                    guard.retained_virtual_displays.push(handle);
+                }
+                return Ok(());
+            }
+            let exclusive_snapshot = match (handles.as_slice(), guard.config.displays.as_slice()) {
+                ([handle], [display])
+                    if handle.mode == VirtualDisplayMode::SuperScreenExclusive
+                        && is_opaque_display_token(&handle.token)
+                        && display.is_virtual
+                        && display.is_primary
+                        && display.id == handle.display_id =>
+                {
+                    Some(display.clone())
+                }
+                _ => None,
+            };
+            (handles, exclusive_snapshot)
+        };
+        self.restore_claimed_displays(&vdd_guard, owned_handles, force_restore, exclusive_snapshot)
+    }
+
+    /// 握手采样拓扑前总是重试强制撤销，常驻开关只决定是否同时清理普通暂存屏。
+    pub(crate) fn cleanup_retained_virtual_displays_if_disabled(&self) -> Result<(), AppError> {
+        let vdd_guard = self
+            .virtual_display_op_lock
+            .lock()
+            .expect("virtual display op mutex poisoned");
+        let (revoked, retained) = {
+            let mut guard = self.state.lock().expect("host state mutex poisoned");
+            let revoked = std::mem::take(&mut guard.slot_registry.pending_revocations);
+            let retained = if guard.keep_virtual_displays_on_disconnect {
+                Vec::new()
+            } else {
+                std::mem::take(&mut guard.retained_virtual_displays)
+            };
+            (revoked, retained)
+        };
+        let revoke_result = self.restore_claimed_displays(&vdd_guard, revoked, true, None);
+        let retained_result = self.restore_claimed_displays(&vdd_guard, retained, false, None);
+        revoke_result.and(retained_result)
+    }
+
+    /// 持有硬件操作锁但不带状态锁调用驱动，返回后按最新设备名对账。失败项留在原策略对应的重试队列。
+    /// 旧端口仅有不透明令牌时，只有刚认领的唯一独占主屏明确卸载成功且完整快照未变，才能回填物理屏。
+    fn restore_claimed_displays(
+        &self,
+        _vdd_guard: &std::sync::MutexGuard<'_, ()>,
+        handles: Vec<VirtualDisplayHandle>,
+        force_restore: bool,
+        exclusive_snapshot: Option<DisplayDescriptor>,
+    ) -> Result<(), AppError> {
+        if handles.is_empty() {
+            return Ok(());
+        }
+        let mut detached_handles = Vec::with_capacity(handles.len());
+        let mut retry_handles = Vec::new();
+        let mut first_error: Option<AppError> = None;
+        let mut restored_exclusive = None;
+        for handle in handles {
+            let result = match self.virtual_display_port.as_deref() {
+                None => Err(AppError::InvalidState(
+                    "当前主机未启用虚拟显示器能力".to_owned(),
+                )),
+                Some(_) if handle.token.trim().is_empty() => Err(AppError::InvalidState(
+                    "无法确认待卸载虚拟显示器身份".to_owned(),
+                )),
+                Some(port) => port.restore_physical_topology(&handle),
+            };
+            match result {
+                Ok(()) => {
+                    restored_exclusive = exclusive_snapshot.as_ref();
+                    detached_handles.push(handle);
+                }
+                Err(AppError::NotFound(_)) => detached_handles.push(handle),
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    retry_handles.push(handle);
+                }
+            }
+        }
+
+        {
+            let mut guard = self.state.lock().expect("host state mutex poisoned");
+            let mut detached_ids =
+                resolve_detached_display_ids_in_topology(&guard.config.displays, &detached_handles);
+            if detached_ids.is_empty()
+                && let Some(snapshot) = restored_exclusive
+                && guard.config.displays == std::slice::from_ref(snapshot)
+            {
+                detached_ids.push(snapshot.id);
+            }
             let last_physical = guard.last_physical_displays.clone();
             purge_detached_virtual_displays(
                 &mut guard.config.displays,
                 &last_physical,
                 &detached_ids,
             );
-            handles
-        };
-
-        let Some(port) = self.virtual_display_port.as_deref() else {
-            return Ok(());
-        };
-        let mut first_error: Option<AppError> = None;
-        for handle in &owned_handles {
-            match port.restore_physical_topology(handle) {
-                Ok(()) | Err(AppError::NotFound(_)) => {}
-                Err(err) if first_error.is_none() => first_error = Some(err),
-                Err(_) => {}
+            let pending = if force_restore {
+                &mut guard.slot_registry.pending_revocations
+            } else {
+                &mut guard.retained_virtual_displays
+            };
+            for handle in retry_handles {
+                let handle_dev = handle.device_name().map(str::to_ascii_lowercase);
+                let already_retained = pending.iter().any(|existing| {
+                    (!handle.token.is_empty() && existing.token == handle.token)
+                        || handle_dev.as_deref().is_some_and(|dev| {
+                            existing
+                                .device_name()
+                                .is_some_and(|edev| edev.eq_ignore_ascii_case(dev))
+                        })
+                });
+                if !already_retained {
+                    pending.push(handle);
+                }
             }
         }
+
         if let Some(err) = first_error {
             Err(err)
         } else {
@@ -293,8 +446,11 @@ impl HostSessionOrchestrator {
         };
 
         for mut stale in superseded {
-            let _ = self
-                .restore_session_owned_displays(stale.record.session_id, &mut stale.display_slots);
+            let _ = self.restore_session_owned_displays(
+                stale.record.session_id,
+                &mut stale.display_slots,
+                false,
+            );
             let close_until = deadline
                 .as_instant()
                 .min(Instant::now() + SUPERSEDED_TRANSPORT_CLOSE_BUDGET);

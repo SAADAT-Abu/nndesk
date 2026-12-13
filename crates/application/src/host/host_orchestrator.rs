@@ -92,6 +92,9 @@ pub(crate) struct HostInternalState {
     pub config: HostSessionConfig,
     pub last_physical_displays: Vec<DisplayDescriptor>,
     pub slot_registry: VirtualDisplaySlotRegistry,
+    pub keep_virtual_displays_on_disconnect: bool,
+    pub retained_virtual_displays: Vec<VirtualDisplayHandle>,
+    pub discarded_retained_displays: Vec<VirtualDisplayHandle>,
     pub sessions: HashMap<SessionId, ActiveHostSession>,
 }
 
@@ -128,6 +131,9 @@ impl HostSessionOrchestrator {
                 config,
                 last_physical_displays,
                 slot_registry: VirtualDisplaySlotRegistry::new(),
+                keep_virtual_displays_on_disconnect: false,
+                retained_virtual_displays: Vec::new(),
+                discarded_retained_displays: Vec::new(),
                 sessions: HashMap::new(),
             }),
             verifier,
@@ -166,6 +172,48 @@ impl HostSessionOrchestrator {
             .expect("host state mutex poisoned")
             .platform_capabilities
             .clone()
+    }
+
+    /// 热更新「断开远控后保留虚拟显示器」开关（默认关闭）。
+    ///
+    /// 设计意图：开启后远控会话断开（含同对端重连顶替）不再自动卸载该会话挂载的虚拟屏，
+    /// 而是将句柄暂存于 `retained_virtual_displays` 供后续重连自动重新纳管，满足服务器常驻高分桌面需求。
+    pub fn set_keep_virtual_displays_on_disconnect(&self, enabled: bool) {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .keep_virtual_displays_on_disconnect = enabled;
+        if !enabled {
+            let _ = self.cleanup_retained_virtual_displays_if_disabled();
+        }
+    }
+
+    /// 查询当前「断开远控后保留虚拟显示器」开关状态。
+    pub fn keep_virtual_displays_on_disconnect(&self) -> bool {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .keep_virtual_displays_on_disconnect
+    }
+
+    /// 返回当前因断开保留而暂存、等待下次重连纳管的虚拟显示器句柄快照。
+    pub fn retained_virtual_displays(&self) -> Vec<VirtualDisplayHandle> {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .retained_virtual_displays
+            .clone()
+    }
+
+    /// 取出并清空重连纳管时因设备已离线或失效而被丢弃的保留虚拟显示器句柄列表，供宿主日志/诊断显式记录。
+    pub fn take_discarded_retained_displays(&self) -> Vec<VirtualDisplayHandle> {
+        std::mem::take(
+            &mut self
+                .state
+                .lock()
+                .expect("host state mutex poisoned")
+                .discarded_retained_displays,
+        )
     }
 
     /// 轮换本机 6 位临时协助 PIN 并返回新 PIN。
@@ -299,6 +347,16 @@ impl HostSessionOrchestrator {
                 {
                     entry.record.active_display_id = new_active;
                 }
+            }
+        }
+        // 同步按稳定设备名对齐暂存的常驻虚拟屏句柄编号，防止重编号后旧 ID 被其他虚拟屏复用导致误清。
+        for handle in &mut guard.retained_virtual_displays {
+            if let Some(dev) = handle.device_name()
+                && let Some(live) = displays
+                    .iter()
+                    .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+            {
+                handle.display_id = live.id;
             }
         }
         guard.config.displays = displays;
@@ -439,12 +497,35 @@ impl HostSessionOrchestrator {
         mutex
     }
 
-    /// 断开并彻底回收单个入站会话：移出活跃表、优先按归属表还原该会话持有的全部虚拟屏槽位，再有界关闭底层传输。
+    /// 断开并回收单个入站会话（被动断网/通道结束路径）：移出活跃表、按常驻开关策略处理虚拟屏，再有界关闭底层传输。
     pub async fn disconnect_session(
         &self,
         session_id: SessionId,
         reason: &str,
         deadline: ShutdownDeadline,
+    ) -> Result<bool, AppError> {
+        self.disconnect_session_inner(session_id, reason, deadline, false)
+            .await
+    }
+
+    /// 宿主主动撤销/踢出单个入站会话：即使开启「断开远控后保留虚拟显示器」也强制卸载该会话虚拟屏，防止桌面被下一对端继承。
+    pub async fn revoke_session(
+        &self,
+        session_id: SessionId,
+        reason: &str,
+        deadline: ShutdownDeadline,
+    ) -> Result<bool, AppError> {
+        self.disconnect_session_inner(session_id, reason, deadline, true)
+            .await
+    }
+
+    /// 统一会话断开内核：按 `force_restore` 决定强制清理虚拟屏还是遵循常驻开关保留句柄。
+    async fn disconnect_session_inner(
+        &self,
+        session_id: SessionId,
+        reason: &str,
+        deadline: ShutdownDeadline,
+        force_restore: bool,
     ) -> Result<bool, AppError> {
         let removed = {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
@@ -453,8 +534,11 @@ impl HostSessionOrchestrator {
         let Some(mut session) = removed else {
             return Ok(false);
         };
-        let restore_res =
-            self.restore_session_owned_displays(session_id, &mut session.display_slots);
+        let restore_res = self.restore_session_owned_displays(
+            session_id,
+            &mut session.display_slots,
+            force_restore,
+        );
         let _ = session.transport.close(reason, deadline.as_instant()).await;
         restore_res?;
         Ok(true)
@@ -465,6 +549,7 @@ impl HostSessionOrchestrator {
         let drained: Vec<ActiveHostSession> = {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
             guard.slot_registry.clear_all();
+            guard.retained_virtual_displays.clear();
             if !guard.last_physical_displays.is_empty() {
                 guard.config.displays = guard.last_physical_displays.clone();
             } else {

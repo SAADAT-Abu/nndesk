@@ -152,6 +152,8 @@ pub struct UiExtraPreferences {
     pub preferred_virtual_audio_driver: Option<String>,
     /// 是否启用 GPU 硬件编解码加速（默认 `true`；关闭后全局统一使用 OpenH264 软件编解码）。
     pub hardware_codec_enabled: bool,
+    /// 断开远控后是否保留已创建的虚拟显示器（默认 `false`；开启后重连自动重新纳管，适合服务器常驻高分桌面）。
+    pub keep_virtual_displays_on_disconnect: bool,
 }
 
 impl Default for UiExtraPreferences {
@@ -168,6 +170,7 @@ impl Default for UiExtraPreferences {
             preferred_virtual_display_driver: None,
             preferred_virtual_audio_driver: None,
             hardware_codec_enabled: true,
+            keep_virtual_displays_on_disconnect: false,
         }
     }
 }

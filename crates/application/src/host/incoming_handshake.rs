@@ -157,6 +157,9 @@ impl HostSessionOrchestrator {
             self.supersede_same_peer_video_sessions(&peer_id, deadline)
                 .await;
         }
+        // 若用户已关闭常驻开关但仍有滞留空闲虚拟屏（含上次关闭开关时卸载失败的重试句柄），
+        // 必须在采样拓扑与流协商之前完成清理并刷新缓存拓扑，避免客户端收到已被卸载的超级屏导致首次重连黑屏。
+        let _ = self.cleanup_retained_virtual_displays_if_disabled();
 
         let (displays, host_caps, default_profile, host_os, host_name, platform_capabilities) = {
             let guard = self.state.lock().expect("host state mutex poisoned");
@@ -241,12 +244,13 @@ impl HostSessionOrchestrator {
                 .await;
         }
 
-        let display_slots = SessionVirtualDisplaySlots::with_primary_subscription(
+        let mut display_slots = SessionVirtualDisplaySlots::with_primary_subscription(
             negotiated.display_id,
             requested_profile.clone(),
         );
         let client_name = clean_peer_display_name_for_os(&hello.client_name, hello.os);
-        let record = HostSessionRecord {
+
+        let mut record = HostSessionRecord {
             session_id: SessionId::new(),
             peer_endpoint: peer_id,
             client_name,
@@ -266,6 +270,43 @@ impl HostSessionOrchestrator {
         };
 
         let mut guard = self.state.lock().expect("host state mutex poisoned");
+        if is_video_session
+            && granted_mode == AccessMode::FullControl
+            && guard.keep_virtual_displays_on_disconnect
+            && !guard.retained_virtual_displays.is_empty()
+        {
+            let retained = std::mem::take(&mut guard.retained_virtual_displays);
+            let live_displays = guard.config.displays.clone();
+            let occupied_extend_slots = guard
+                .slot_registry
+                .occupied_slots_excluding(record.session_id);
+            let other_has_super = guard
+                .slot_registry
+                .has_other_session_super_screen(record.session_id);
+            let other_has_any = guard
+                .slot_registry
+                .has_other_session_virtual_displays(record.session_id);
+            let (adopted, still_retained, discarded_offline) = display_slots
+                .adopt_retained_handles(
+                    retained,
+                    &live_displays,
+                    &occupied_extend_slots,
+                    other_has_super,
+                    other_has_any,
+                );
+            if !discarded_offline.is_empty() {
+                guard.discarded_retained_displays.extend(discarded_offline);
+            }
+            guard.retained_virtual_displays = still_retained;
+            for handle in &adopted {
+                let _ = display_slots
+                    .subscribe_display(handle.display_id, record.current_profile.clone());
+                guard
+                    .slot_registry
+                    .record_attached(record.session_id, handle);
+            }
+            record.subscribed_displays = display_slots.subscribed_displays().clone();
+        }
         guard.sessions.insert(
             record.session_id,
             ActiveHostSession {
