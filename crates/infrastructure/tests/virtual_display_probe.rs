@@ -27,10 +27,15 @@ type TestResult = Result<(), Box<dyn Error>>;
 struct MockTopologyDriverBackend {
     next_id: Mutex<u16>,
     fail_on_create: bool,
+    fail_on_enumerate: bool,
     fail_on_restore_topology: bool,
     fail_destroy_ids: Vec<u16>,
+    headless: bool,
+    virtual_display2_active: bool,
+    virtual_device_name: Option<&'static str>,
     destroyed: Mutex<Vec<u16>>,
     restored_snapshots: Mutex<Vec<DisplayTopologySnapshot>>,
+    preserved_devices: Mutex<Vec<String>>,
 }
 
 impl MockTopologyDriverBackend {
@@ -72,8 +77,14 @@ impl MockTopologyDriverBackend {
 }
 
 impl VirtualDisplayDriverBackend for MockTopologyDriverBackend {
+    /// 让枚举与创建令牌独立变化，以覆盖系统别名和查询失败时不能推断设备离线的约束。
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
-        Ok(vec![
+        if self.fail_on_enumerate {
+            return Err(InfraError::VirtualDisplay {
+                reason: "模拟适配器枚举失败".to_owned(),
+            });
+        }
+        let mut list = vec![
             DisplayAdapterInfo {
                 device_name: "\\\\.\\DISPLAY1".to_owned(),
                 device_string: "NVIDIA GeForce RTX 5080".to_owned(),
@@ -84,19 +95,50 @@ impl VirtualDisplayDriverBackend for MockTopologyDriverBackend {
                 detected_virtual_driver: None,
             },
             DisplayAdapterInfo {
-                device_name: "\\\\.\\DISPLAY2".to_owned(),
+                device_name: self
+                    .virtual_device_name
+                    .unwrap_or(r"\\.\DISPLAY2")
+                    .to_owned(),
                 device_string: "SudoMaker Virtual Display Driver".to_owned(),
                 device_id: "ROOT\\MTTVDD\\0000".to_owned(),
-                active: false,
+                active: self.virtual_display2_active,
                 primary: false,
                 mirroring_driver: false,
                 detected_virtual_driver: Some(VirtualDisplayDriverKind::IddSampleOrMttVdd),
             },
-        ])
+        ];
+        if self.virtual_display2_active {
+            list.push(DisplayAdapterInfo {
+                device_name: "\\\\.\\DISPLAY3".to_owned(),
+                device_string: "SudoMaker Virtual Display Driver".to_owned(),
+                device_id: "ROOT\\MTTVDD\\0000".to_owned(),
+                active: true,
+                primary: false,
+                mirroring_driver: false,
+                detected_virtual_driver: Some(VirtualDisplayDriverKind::IddSampleOrMttVdd),
+            });
+        }
+        Ok(list)
     }
 
+    /// 允许从无物理输出的基线走真实会话申请流程，避免测试直接伪造槽位或引用数。
     fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, InfraError> {
-        Ok(Self::sample_physical_snapshot())
+        let mut snapshot = Self::sample_physical_snapshot();
+        if self.headless {
+            snapshot.entries.clear();
+        }
+        Ok(snapshot)
+    }
+
+    /// 同时核对点屏时交给 CCD 的保留清单，避免只检查驱动未拔屏而遗漏虚拟路径被分离。
+    fn restore_topology_preserving_virtuals(
+        &self,
+        snapshot: &DisplayTopologySnapshot,
+        _ccd: Option<&nndesk_infrastructure::CcdActiveTopologySnapshot>,
+        preserved: &[String],
+    ) -> Result<(), InfraError> {
+        *self.preserved_devices.lock().unwrap() = preserved.to_vec();
+        self.restore_topology_snapshot(snapshot)
     }
 
     fn restore_topology_snapshot(
@@ -314,7 +356,7 @@ fn virtual_display_rejects_out_of_range_spec() -> TestResult {
     Ok(())
 }
 
-/// 验证完整超级屏生命周期：激活前保存物理基线快照、精确单屏还原、全量 `restore_all` 恢复原物理主屏且多次调用幂等。
+/// 只有可核验的离线设备才允许清账，未知令牌不得影响后续精确还原与全量幂等清理。
 #[test]
 fn virtual_display_saves_baseline_and_restores_topology_idempotently() -> TestResult {
     let backend = Arc::new(MockTopologyDriverBackend::default());
@@ -340,7 +382,7 @@ fn virtual_display_saves_baseline_and_restores_topology_idempotently() -> TestRe
     let unknown = VirtualDisplayHandle::new(999, "unknown");
     assert!(matches!(
         port.restore_physical_topology(&unknown),
-        Err(AppError::NotFound(_))
+        Err(AppError::InvalidState(_))
     ));
 
     // 移除第一个虚拟屏时仍有第二个在活跃，暂不清空基线。
@@ -467,6 +509,100 @@ fn virtual_display_cross_process_crash_recovery_via_persisted_state() -> TestRes
             .len(),
         1
     );
+    Ok(())
+}
+
+/// 加载失败不能把空内存当作已清理的依据，恢复文件修复后同一端口应能准确重试一次。
+#[test]
+fn restore_all_preserves_unreadable_recovery_state_until_retry() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let worker =
+        SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.clone());
+    let handle = worker.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+    drop(worker);
+    let original = std::fs::read(&path)?;
+    let truncated = &original[..original.len() / 2];
+    std::fs::write(&path, truncated)?;
+
+    let recovery =
+        SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.clone());
+    for _ in 0..2 {
+        assert!(recovery.restore_all().is_err());
+        assert_eq!(std::fs::read(&path)?, truncated);
+    }
+    assert!(backend.destroyed.lock().unwrap().is_empty());
+    assert!(backend.restored_snapshots.lock().unwrap().is_empty());
+
+    std::fs::write(&path, original)?;
+    recovery.restore_all()?;
+    recovery.restore_all()?;
+    assert_eq!(*backend.destroyed.lock().unwrap(), vec![handle.display_id]);
+    assert_eq!(backend.restored_snapshots.lock().unwrap().len(), 1);
+    assert!(!path.exists());
+    Ok(())
+}
+
+/// 防窥接管后若恢复文件损坏，关机清理仍需尝试点亮物理屏，同时保留未核验的槽位及原文件。
+#[test]
+fn unreadable_state_does_not_block_live_physical_recovery() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port = SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.clone());
+    let handle = port.acquire_privacy_takeover(1920, 1080, 60)?;
+    let original = std::fs::read(&path)?;
+    let truncated = &original[..original.len() / 2];
+    std::fs::write(&path, truncated)?;
+
+    assert!(port.restore_all().is_err());
+    assert_eq!(
+        *backend.restored_snapshots.lock().unwrap(),
+        vec![MockTopologyDriverBackend::sample_physical_snapshot()]
+    );
+    assert!(backend.destroyed.lock().unwrap().is_empty());
+    assert_eq!(port.active_handles()?, vec![handle.clone()]);
+    assert_eq!(port.privacy_takeover_ref_count()?, 1);
+    assert_eq!(std::fs::read(&path)?, truncated);
+
+    std::fs::write(&path, original)?;
+    port.restore_all()?;
+    assert_eq!(*backend.destroyed.lock().unwrap(), vec![handle.display_id]);
+    assert_eq!(port.privacy_takeover_ref_count()?, 0);
+    assert!(!path.exists());
+    Ok(())
+}
+
+/// 读盘与物理屏恢复同时失败时要报告两项原因，保留手动屏与专用屏，避免丢失故障线索。
+#[test]
+fn live_recovery_preserves_manual_displays_and_reports_both_failures() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let backend = Arc::new(MockTopologyDriverBackend {
+        fail_on_restore_topology: true,
+        ..Default::default()
+    });
+    let port = SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.clone());
+    let manual = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+    let private = port.acquire_privacy_takeover(1920, 1080, 60)?;
+    std::fs::write(&path, b"{")?;
+    let error = port
+        .restore_all()
+        .expect_err("两项失败均须报告")
+        .to_string();
+    assert!(error.contains("解析状态文件失败"));
+    assert!(error.contains("模拟拓扑快照还原失败"));
+    assert_eq!(
+        *backend.preserved_devices.lock().unwrap(),
+        vec![
+            manual.device_name().unwrap(),
+            private.device_name().unwrap()
+        ]
+    );
+    assert_eq!(port.active_handles()?, vec![manual, private]);
+    assert!(backend.destroyed.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(&path)?, b"{");
     Ok(())
 }
 
@@ -787,5 +923,310 @@ fn virtual_display_capability_never_false_positives_on_stale_xml_without_online_
         &physical_only,
         |adapter| adapter.active
     ));
+    Ok(())
+}
+
+/// 孤儿清理不能替代会话释放，即使请求中的编号已变化，两个引用与延迟回收能力也必须保留。
+#[test]
+fn untracked_detach_preserves_active_headless_sessions() -> TestResult {
+    let backend = Arc::new(MockTopologyDriverBackend {
+        headless: true,
+        ..Default::default()
+    });
+    let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+    let handle = port
+        .acquire_headless_session(1920, 1080, 60)?
+        .ok_or("未创建无头屏")?;
+    assert_eq!(
+        port.acquire_headless_session(1920, 1080, 60)?,
+        Some(handle.clone())
+    );
+    let result = port.detach_untracked_virtual_display(99, r"\\.\display2");
+    assert_eq!(port.headless_session_ref_count()?, 2);
+    assert_eq!(port.active_handles()?, vec![handle]);
+    assert!(matches!(result, Err(AppError::InvalidState(_))));
+    assert!(backend.destroyed.lock().unwrap().is_empty());
+    assert!(backend.restored_snapshots.lock().unwrap().is_empty());
+    assert_eq!(port.release_headless_session()?, None);
+    let epoch = port.release_headless_session()?.ok_or("未生成回收令牌")?;
+    assert!(port.reclaim_headless_if_idle(epoch, 0)?);
+    assert!(port.active_handles()?.is_empty());
+    Ok(())
+}
+
+/// 显式挂载不得覆盖无头屏的所有权，否则后续按名卸载会误以为该槽属于用户。
+#[test]
+fn occupied_headless_slot_cannot_be_reassigned() -> TestResult {
+    use nndesk_infrastructure::VirtualDisplayMountMode;
+
+    let backend = Arc::new(MockTopologyDriverBackend {
+        headless: true,
+        ..Default::default()
+    });
+    let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+    let handle = port
+        .acquire_headless_session(1920, 1080, 60)?
+        .ok_or("无头主屏未创建")?;
+    let spec = VirtualDisplaySpec::extend(0, 1920, 1080, 60);
+    let result = port.attach_slot(0, spec, VirtualDisplayMountMode::Extended);
+    assert_eq!(*backend.next_id.lock().unwrap(), 1);
+    assert!(matches!(result, Err(AppError::Conflict(_))));
+    assert_eq!(port.active_handles()?, vec![handle]);
+    assert_eq!(port.headless_session_ref_count()?, 1);
+    assert!(
+        port.detach_untracked_virtual_display(1, r"\\.\DISPLAY2")
+            .is_err()
+    );
+    Ok(())
+}
+
+/// 克隆端口并发指定相同槽位时只允许一次驱动挂载，释放后该槽可再次申请。
+#[test]
+fn cloned_ports_share_slot_ownership_during_mount() -> TestResult {
+    use nndesk_infrastructure::VirtualDisplayMountMode;
+
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let spec = VirtualDisplaySpec::extend(0, 1920, 1080, 60);
+    let workers = [port.clone(), port.clone()].map(|worker| {
+        let start = barrier.clone();
+        std::thread::spawn(move || {
+            start.wait();
+            worker.attach_slot(0, spec, VirtualDisplayMountMode::Extended)
+        })
+    });
+    let results = workers.map(|worker| worker.join().expect("挂载线程异常退出"));
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert!(
+        results
+            .iter()
+            .any(|result| matches!(result, Err(AppError::Conflict(_))))
+    );
+    assert_eq!(*backend.next_id.lock().unwrap(), 1);
+    port.detach_slot(0)?;
+    port.attach_slot(0, spec, VirtualDisplayMountMode::Extended)?;
+    assert_eq!(*backend.next_id.lock().unwrap(), 2);
+    Ok(())
+}
+
+/// 防窥既可专用也可借用满槽时的手动屏，保护仅限接管目标，退出后手动屏仍可正常卸载。
+#[test]
+fn untracked_detach_preserves_dedicated_and_reused_privacy_displays() -> TestResult {
+    for manual_count in [0, 3] {
+        let backend = Arc::new(MockTopologyDriverBackend::default());
+        let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+        for slot in 0..manual_count {
+            port.create_or_activate(VirtualDisplaySpec::extend(slot, 1920, 1080, 60))?;
+        }
+        let handle = port.acquire_privacy_takeover(1920, 1080, 60)?;
+        let device = handle.device_name().ok_or("无防窥设备名")?;
+        assert!(matches!(
+            port.detach_untracked_virtual_display(99, device),
+            Err(AppError::InvalidState(_))
+        ));
+        assert_eq!(port.privacy_takeover_ref_count()?, 1);
+        assert!(port.active_handles()?.contains(&handle));
+        assert!(backend.destroyed.lock().unwrap().is_empty());
+        if manual_count > 0 {
+            port.detach_untracked_virtual_display(99, r"\\.\DISPLAY3")?;
+        }
+        port.release_privacy_takeover()?;
+        if manual_count > 0 {
+            port.detach_untracked_virtual_display(99, device)?;
+        }
+        assert!(!port.active_handles()?.contains(&handle));
+    }
+    Ok(())
+}
+
+/// 已持有原句柄的会话也必须尊重后续防窥借用，退出接管后同一请求应能重试成功。
+#[test]
+fn tracked_detach_respects_privacy_borrow_until_release() -> TestResult {
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+    for slot in 0..3 {
+        port.create_or_activate(VirtualDisplaySpec::extend(slot, 1920, 1080, 60))?;
+    }
+    let borrowed = port.acquire_privacy_takeover(1920, 1080, 60)?;
+    assert!(matches!(
+        port.restore_physical_topology(&borrowed),
+        Err(AppError::InvalidState(_))
+    ));
+    assert!(backend.destroyed.lock().unwrap().is_empty());
+    assert!(port.active_handles()?.contains(&borrowed));
+    port.release_privacy_takeover()?;
+    port.restore_physical_topology(&borrowed)?;
+    assert!(!port.active_handles()?.contains(&borrowed));
+    Ok(())
+}
+
+/// 两个卸载入口必须对同名物理屏、合成名和没有受管句柄的 CG 设备作出一致的保留决定。
+#[test]
+fn untracked_detach_rejects_ambiguous_device_identity() {
+    let backend = Arc::new(MockTopologyDriverBackend {
+        virtual_display2_active: true,
+        virtual_device_name: Some("cgdisplay:virtual:65537"),
+        ..Default::default()
+    });
+    let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+    for device in [r"\\.\DISPLAY1", "unknown", "cgdisplay:virtual:65537"] {
+        assert!(matches!(
+            port.detach_untracked_virtual_display(1, device),
+            Err(AppError::InvalidState(_))
+        ));
+    }
+    assert!(backend.destroyed.lock().unwrap().is_empty());
+}
+
+/// 令牌失配时，同名在线、设备身份不明和编号复用都不能触发清账，原句柄必须可重试。
+#[test]
+fn unmatched_token_requires_confirmed_offline_device() -> TestResult {
+    let backend = Arc::new(MockTopologyDriverBackend {
+        virtual_display2_active: true,
+        ..Default::default()
+    });
+    let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+    let active = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+    for token in [
+        r"slot=1;device=\\.\display2",
+        r"device=\\.\DISPLAY3",
+        r"device=\\.\DISPLAY1",
+        "device=NNDesk Virtual Display #1",
+        "slot=0",
+        "",
+    ] {
+        let stale = VirtualDisplayHandle::new(active.display_id, token);
+        assert!(
+            matches!(
+                port.restore_physical_topology(&stale),
+                Err(AppError::InvalidState(_))
+            ),
+            "{token:?}"
+        );
+    }
+    assert_eq!(port.active_handles()?, vec![active.clone()]);
+    assert!(backend.destroyed.lock().unwrap().is_empty());
+    assert!(backend.restored_snapshots.lock().unwrap().is_empty());
+    port.restore_physical_topology(&active)?;
+    assert!(port.active_handles()?.is_empty());
+    Ok(())
+}
+
+/// 同一 CG 设备号的长短名称必须互认，枚举失败也不能像明确停用的适配器一样清账。
+#[test]
+fn unmatched_token_distinguishes_platform_alias_and_probe_failure_from_offline() {
+    let mac = SystemVirtualDisplayPort::with_backend(Arc::new(MockTopologyDriverBackend {
+        virtual_display2_active: true,
+        virtual_device_name: Some("cgdisplay:virtual:65537"),
+        ..Default::default()
+    }));
+    let alias = VirtualDisplayHandle::new(1, "slot=0;device=cgdisplay:65537");
+    assert!(matches!(
+        mac.restore_physical_topology(&alias),
+        Err(AppError::InvalidState(_))
+    ));
+
+    let handle = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
+    let unavailable = SystemVirtualDisplayPort::with_backend(Arc::new(MockTopologyDriverBackend {
+        fail_on_enumerate: true,
+        ..Default::default()
+    }));
+    assert!(matches!(
+        unavailable.restore_physical_topology(&handle),
+        Err(AppError::InvalidState(_))
+    ));
+    let offline =
+        SystemVirtualDisplayPort::with_backend(Arc::new(MockTopologyDriverBackend::default()));
+    assert!(matches!(
+        offline.restore_physical_topology(&handle),
+        Err(AppError::NotFound(_))
+    ));
+}
+
+/// 回归锁死 `SystemVirtualDisplayPort` 严格按稳定 `token` 匹配卸载：
+/// 1. 当活跃列表里 A 的旧 ID 为 1、B 重编号后也变成 1 时，按 B 的 token 卸载只销毁 B，A 必须完好保留；
+/// 2. 携带有效但不存在的 token 即使 display_id 与 A 相同，也必须返回 `NotFound`，绝不误拆 A。
+#[test]
+fn system_virtual_display_port_matches_rebound_handle_by_token() -> TestResult {
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+
+    let handle_a = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+    let handle_b = port.create_or_activate(VirtualDisplaySpec::extend(1, 2560, 1440, 60))?;
+    assert_ne!(handle_a.token, handle_b.token);
+
+    // 模拟 B 重编号后与 A 的旧 display_id 冲突（均等于 handle_a.display_id）
+    let mut rebound_b = handle_b.clone();
+    rebound_b.display_id = handle_a.display_id;
+
+    // 携带不存在的有效 token 即使 display_id 撞上 A，也绝不能回退到数字 ID 误拆 A
+    let unknown_same_id = VirtualDisplayHandle::with_slot_mode(
+        handle_a.display_id,
+        0,
+        handle_a.mode,
+        "slot=0;device=\\\\.\\DISPLAY999",
+    );
+    assert!(matches!(
+        port.restore_physical_topology(&unknown_same_id),
+        Err(AppError::NotFound(_))
+    ));
+    assert_eq!(port.active_handles()?.len(), 2);
+
+    // 按 B 的稳定 token 卸载：必须只销毁 B，A 依然保留在 active_handles 中
+    port.restore_physical_topology(&rebound_b)?;
+    assert_eq!(port.active_handles()?, vec![handle_a.clone()]);
+    let destroyed = backend
+        .destroyed
+        .lock()
+        .map_err(|_| "mock lock poisoned")?
+        .clone();
+    assert_eq!(destroyed, vec![handle_b.display_id]);
+    Ok(())
+}
+
+/// 回归锁死 `SystemVirtualDisplayPort::detach_untracked_virtual_display` 的三项安全约束：
+/// 1. 在线孤儿虚拟屏（`\\.\DISPLAY2`）按设备名精确卸载成功；
+/// 2. 合成名或离线/不存在设备名必须返回 `NotFound`，绝不报「假成功」；
+/// 3. 设备名未命中活跃句柄时绝不回退到可能复用的数字 `display_id` 误拆其他活跃句柄。
+#[test]
+fn system_virtual_display_port_detaches_untracked_virtual_display_by_device_name() -> TestResult {
+    let backend = Arc::new(MockTopologyDriverBackend {
+        virtual_display2_active: true,
+        ..Default::default()
+    });
+    let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+
+    // 先创建一个已受管句柄（display_id = 1, token = mock-1），确保不同设备名但同 ID=1 绝不会误拆它
+    let active_handle = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+
+    // 合成名（含空白字符）无法核实底层设备身份，即使 display_id 撞上 active_handle 也必须返回 InvalidState，绝不假成功、绝不误拆
+    assert!(matches!(
+        port.detach_untracked_virtual_display(
+            active_handle.display_id,
+            "NNDesk Virtual Display #1"
+        ),
+        Err(AppError::InvalidState(_))
+    ));
+    // 合法设备名但已不在适配器列表中：已确认离线，返回 NotFound
+    assert!(matches!(
+        port.detach_untracked_virtual_display(active_handle.display_id, "\\\\.\\DISPLAY9"),
+        Err(AppError::NotFound(_))
+    ));
+    assert_eq!(port.active_handles()?.len(), 1);
+
+    // 真实在线孤儿虚拟屏 \\.\DISPLAY3（即使传入与 active_handle 相同的 display_id）仅走未登记设备分离，绝不误删 active_handle（\\.\DISPLAY2）
+    port.detach_untracked_virtual_display(active_handle.display_id, "\\\\.\\DISPLAY3")?;
+    assert_eq!(port.active_handles()?.len(), 1);
+    let destroyed = backend
+        .destroyed
+        .lock()
+        .map_err(|_| "mock lock poisoned")?
+        .clone();
+    assert_eq!(destroyed, vec![active_handle.display_id]);
+
+    // 按 \\.\DISPLAY2 卸载时精确命中并移除 active_handle
+    port.detach_untracked_virtual_display(99, "\\\\.\\DISPLAY2")?;
+    assert!(port.active_handles()?.is_empty());
     Ok(())
 }

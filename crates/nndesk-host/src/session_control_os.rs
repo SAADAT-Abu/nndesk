@@ -199,6 +199,12 @@ pub(super) async fn attach_virtual_display_locked(
 
     let sid = ctx.session_id;
     let handle_display_id = ctx.orchestrator.active_display_id(sid).unwrap_or(0);
+    let expected_device_name = ctx
+        .orchestrator
+        .session_virtual_displays(sid)
+        .into_iter()
+        .find(|h| h.display_id == handle_display_id)
+        .and_then(|h| h.device_name().map(str::to_owned));
     let (real_dxgi_id, refreshed) = match &ctx.deps.displays_override {
         Some(base_displays) => (
             handle_display_id,
@@ -211,10 +217,22 @@ pub(super) async fn attach_virtual_display_locked(
                 make_primary,
             ),
         ),
-        None => poll_dxgi_virtual_display(&prev_names, handle_display_id, width, height).await,
+        None => {
+            poll_dxgi_virtual_display(
+                &prev_names,
+                expected_device_name.as_deref(),
+                handle_display_id,
+                width,
+                height,
+            )
+            .await
+        }
     };
 
     if real_dxgi_id != handle_display_id {
+        let _ = ctx
+            .orchestrator
+            .rebind_virtual_display_id(sid, handle_display_id, real_dxgi_id);
         let mut inj_guard = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
         let _ = ctx.orchestrator.handle_control_message(
             sid,
@@ -261,7 +279,7 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlContext>, display_
         )
         .await
         {
-            let kind = SystemControlKind::VirtualDisplay;
+            let kind = SystemControlKind::DetachVirtualDisplay;
             send_system_control_ack(&ctx.peer, &ctx.webrtc_slot, kind, false, Some(reason)).await;
             return;
         }
@@ -275,7 +293,7 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlContext>, display_
             &ctx,
             next_active,
             refreshed,
-            SystemControlKind::VirtualDisplay,
+            SystemControlKind::DetachVirtualDisplay,
         )
         .await;
     });

@@ -12,6 +12,7 @@ use gpui_kit::{
         Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         select::Select,
+        switch::Switch,
     },
     div,
     prelude::*,
@@ -172,17 +173,35 @@ fn render_display_driver_card(
         ));
 
     if !is_unsupported {
+        let keep_switch = Switch::new("settings-keep-virtual-displays-on-disconnect")
+            .checked(view.ui_prefs.keep_virtual_displays_on_disconnect)
+            .on_click(cx.listener(|view, checked: &bool, _window, cx| {
+                let enabled = *checked;
+                view.commit_ui_prefs_change(
+                    |p| p.keep_virtual_displays_on_disconnect = enabled,
+                    cx,
+                );
+            }))
+            .into_any_element();
         let install_hint = if display.managed_vdd_installed {
             "内置 MttVDD 已托管 · 兼容标准 Windows IddCx 虚拟显示器驱动"
         } else {
             "支持内置 MttVDD 及标准 Windows IddCx 虚拟显示器驱动，用于独占虚拟屏与无头远控"
         };
-        card = card.child(render_install_action_row(
-            "安装与获取",
-            install_hint,
-            render_display_install_actions(display, display_action, cx),
-            theme,
-        ));
+        card = card
+            .child(setting_row(
+                "断开远控后保留虚拟显示器",
+                "开启后远控断开时不自动卸载虚拟屏，下次重连自动重新纳管（适合服务器常驻高分桌面）",
+                true,
+                theme,
+                keep_switch,
+            ))
+            .child(render_install_action_row(
+                "安装与获取",
+                install_hint,
+                render_display_install_actions(display, display_action, cx),
+                theme,
+            ));
     }
 
     card.into_any_element()

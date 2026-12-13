@@ -105,6 +105,7 @@ async fn self_loopback_connects_fast_against_non_loopback_0_0_0_0_server_ticket(
     .expect("encode share ticket");
     let parsed_ticket = ShareTicket::decode(&encoded_ticket).expect("decode share ticket");
 
+    let (pong_seen_tx, pong_seen_rx) = tokio::sync::oneshot::channel::<()>();
     let (accept_res, connect_res) = tokio::join!(
         async {
             let peer = server.accept_peer().await.expect("accept loopback peer");
@@ -124,6 +125,8 @@ async fn self_loopback_connects_fast_against_non_loopback_0_0_0_0_server_ticket(
             } else {
                 panic!("expected Ping, got {msg:?}");
             }
+            // 等待客户端确认读到 Pong 后再释放服务端 peer，避免提前 Drop 触发 QUIC 关闭竞态导致客户端读到 None。
+            let _ = pong_seen_rx.await;
         },
         async {
             let started = Instant::now();
@@ -153,6 +156,7 @@ async fn self_loopback_connects_fast_against_non_loopback_0_0_0_0_server_ticket(
                 .expect("client recv pong")
                 .expect("pong message");
             assert!(matches!(reply, ControlMessage::Pong { seq: 7, .. }));
+            let _ = pong_seen_tx.send(());
             client_transport
                 .close("test complete", Instant::now() + Duration::from_secs(2))
                 .await

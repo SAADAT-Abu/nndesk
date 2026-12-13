@@ -78,6 +78,12 @@ pub struct HostSessionRecord {
 }
 
 impl HostSessionRecord {
+    /// 同一设备重编号时只迁移目标，保留已协商的分辨率和编码参数，避免拓扑尚未刷新时重新选屏。
+    fn remap_active_display(&mut self, display_id: u16) {
+        self.active_display_id = display_id;
+        self.negotiated.display_id = display_id;
+    }
+
     /// 只有桌面视频可以唤屏、枚举设备和挂载虚拟显示器。
     pub fn is_desktop_video_session(&self) -> bool {
         self.connection_purpose == crate::ports::transport::ConnectionPurpose::Desktop
@@ -109,6 +115,9 @@ pub(crate) struct HostInternalState {
     pub config: HostSessionConfig,
     pub last_physical_displays: Vec<DisplayDescriptor>,
     pub slot_registry: VirtualDisplaySlotRegistry,
+    pub keep_virtual_displays_on_disconnect: bool,
+    pub retained_virtual_displays: Vec<VirtualDisplayHandle>,
+    pub discarded_retained_displays: Vec<VirtualDisplayHandle>,
     pub sessions: HashMap<SessionId, ActiveHostSession>,
     pub revoked_app_claims: VecDeque<(EndpointIdentity, uuid::Uuid)>,
     pub replaced_app_sessions: VecDeque<(SessionId, EndpointIdentity, uuid::Uuid)>,
@@ -171,6 +180,9 @@ impl HostSessionOrchestrator {
                 config,
                 last_physical_displays,
                 slot_registry: VirtualDisplaySlotRegistry::new(),
+                keep_virtual_displays_on_disconnect: false,
+                retained_virtual_displays: Vec::new(),
+                discarded_retained_displays: Vec::new(),
                 sessions: HashMap::new(),
                 revoked_app_claims: VecDeque::new(),
                 replaced_app_sessions: VecDeque::new(),
@@ -217,6 +229,48 @@ impl HostSessionOrchestrator {
             .expect("host state mutex poisoned")
             .platform_capabilities
             .clone()
+    }
+
+    /// 热更新「断开远控后保留虚拟显示器」开关（默认关闭）。
+    ///
+    /// 设计意图：开启后远控会话断开（含同对端重连顶替）不再自动卸载该会话挂载的虚拟屏，
+    /// 而是将句柄暂存于 `retained_virtual_displays` 供后续重连自动重新纳管，满足服务器常驻高分桌面需求。
+    pub fn set_keep_virtual_displays_on_disconnect(&self, enabled: bool) {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .keep_virtual_displays_on_disconnect = enabled;
+        if !enabled {
+            self.cleanup_retained_virtual_displays_if_disabled();
+        }
+    }
+
+    /// 查询当前「断开远控后保留虚拟显示器」开关状态。
+    pub fn keep_virtual_displays_on_disconnect(&self) -> bool {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .keep_virtual_displays_on_disconnect
+    }
+
+    /// 返回当前因断开保留而暂存、等待下次重连纳管的虚拟显示器句柄快照。
+    pub fn retained_virtual_displays(&self) -> Vec<VirtualDisplayHandle> {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .retained_virtual_displays
+            .clone()
+    }
+
+    /// 取出并清空重连纳管时因设备已离线或失效而被丢弃的保留虚拟显示器句柄列表，供宿主日志/诊断显式记录。
+    pub fn take_discarded_retained_displays(&self) -> Vec<VirtualDisplayHandle> {
+        std::mem::take(
+            &mut self
+                .state
+                .lock()
+                .expect("host state mutex poisoned")
+                .discarded_retained_displays,
+        )
     }
 
     /// 轮换本机 6 位临时协助 PIN 并返回新 PIN。
@@ -332,14 +386,63 @@ impl HostSessionOrchestrator {
             .clone()
     }
 
-    /// 在虚拟显示器增删或物理拓扑恢复后原子刷新被控端显示器清单，并同步更新最近已知物理屏兜底快照。
+    /// 按稳定设备名原子迁移槽位、订阅与主流编号，避免旧编号被其他屏幕复用后串流。
     pub fn update_displays(&self, displays: Vec<DisplayDescriptor>) {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let physical = extract_physical_displays(&displays);
         if !physical.is_empty() {
             guard.last_physical_displays = physical;
         }
+        for entry in guard.sessions.values_mut() {
+            let remapped = entry.display_slots.reconcile_display_ids(&displays);
+            if !remapped.is_empty() {
+                entry.record.subscribed_displays =
+                    entry.display_slots.subscribed_displays().clone();
+                if let Some(&(_, new_active)) = remapped
+                    .iter()
+                    .find(|&&(old_id, _)| old_id == entry.record.active_display_id)
+                {
+                    entry.record.remap_active_display(new_active);
+                }
+            }
+        }
+        // 同步按稳定设备名对齐暂存的常驻虚拟屏句柄编号，防止重编号后旧 ID 被其他虚拟屏复用导致误清。
+        for handle in &mut guard.retained_virtual_displays {
+            if let Some(dev) = handle.device_name()
+                && let Some(live) = displays
+                    .iter()
+                    .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+            {
+                handle.display_id = live.id;
+            }
+        }
         guard.config.displays = displays;
+    }
+
+    /// 驱动临时编号切换到真实编号时同步迁移主流和订阅，副屏重绑不改变当前主流。
+    pub fn rebind_virtual_display_id(
+        &self,
+        session_id: SessionId,
+        old_display_id: u16,
+        new_display_id: u16,
+    ) -> bool {
+        if old_display_id == new_display_id {
+            return false;
+        }
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let Some(entry) = guard.sessions.get_mut(&session_id) else {
+            return false;
+        };
+        let rebound = entry
+            .display_slots
+            .rebind_display_id(old_display_id, new_display_id);
+        if rebound {
+            entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
+            if entry.record.active_display_id == old_display_id {
+                entry.record.remap_active_display(new_display_id);
+            }
+        }
+        rebound
     }
 
     /// 返回当前被控端已缓存的显示器拓扑快照。
@@ -490,24 +593,47 @@ impl HostSessionOrchestrator {
         active
     }
 
-    /// 断开并彻底回收单个入站会话：移出活跃表、优先按归属表还原该会话持有的全部虚拟屏槽位，再有界关闭底层传输。
+    /// 断开并回收单个入站会话（被动断网/通道结束路径）：移出活跃表、按常驻开关策略处理虚拟屏，再有界关闭底层传输。
     pub async fn disconnect_session(
         &self,
         session_id: SessionId,
         reason: &str,
         deadline: ShutdownDeadline,
     ) -> Result<bool, AppError> {
-        let removed = {
-            let mut guard = self.state.lock().expect("host state mutex poisoned");
-            guard.remove_session(session_id)
-        };
-        let Some(mut session) = removed else {
+        self.disconnect_session_inner(session_id, reason, deadline, false)
+            .await
+    }
+
+    /// 主动踢出先封禁单应用逻辑身份并定位最新连接，桌面则只强制卸载指定会话的虚拟屏。
+    pub async fn revoke_session(
+        &self,
+        session_id: SessionId,
+        reason: &str,
+        deadline: ShutdownDeadline,
+    ) -> Result<bool, AppError> {
+        let revoke = self.revoke_standalone_session(session_id);
+        let target = tokio::time::timeout(deadline.remaining(), revoke)
+            .await
+            .map_err(|_| AppError::Timeout("等待交互会话撤权超时".into()))?
+            .unwrap_or(session_id);
+        self.disconnect_session_inner(target, reason, deadline, true)
+            .await
+    }
+
+    /// 先在硬件锁内摘除会话并交接槽位，再无锁关闭传输；驱动失败也要关闭连接并优先反馈清理错误。
+    async fn disconnect_session_inner(
+        &self,
+        session_id: SessionId,
+        reason: &str,
+        deadline: ShutdownDeadline,
+        force_restore: bool,
+    ) -> Result<bool, AppError> {
+        let Some((session, restore)) = self.remove_session_and_restore(session_id, force_restore)
+        else {
             return Ok(false);
         };
-        let restore_res =
-            self.restore_session_owned_displays(session_id, &mut session.display_slots);
-        let _ = session.transport.close(reason, deadline.as_instant()).await;
-        restore_res?;
+        let close = session.transport.close(reason, deadline.as_instant()).await;
+        restore.and(close)?;
         Ok(true)
     }
 
@@ -516,6 +642,7 @@ impl HostSessionOrchestrator {
         let drained: Vec<ActiveHostSession> = {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
             guard.slot_registry.clear_all();
+            guard.retained_virtual_displays.clear();
             if !guard.last_physical_displays.is_empty() {
                 guard.config.displays = guard.last_physical_displays.clone();
             } else {

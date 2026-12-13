@@ -235,6 +235,21 @@ fn make_slot_handle(
     VirtualDisplayHandle::with_slot_mode(id, slot, mode, format!("slot={slot};device={dev}"))
 }
 
+/// 首次插屏和冷启动重试共用设备令牌，编号仅供展示，避免因系统重排而拔错槽位。
+pub(super) fn idd_slot_handle(entry: &PluggedIddSlot) -> VirtualDisplayHandle {
+    let mode = if entry.mode == VirtualDisplayMountMode::SuperScreenExclusive {
+        VirtualDisplayMode::SuperScreenExclusive
+    } else {
+        VirtualDisplayMode::Extend
+    };
+    make_slot_handle(
+        u16::from(entry.slot) + 1,
+        entry.slot,
+        mode,
+        &entry.device_name,
+    )
+}
+
 /// 基于真实 Windows IddCx 管道/IOCTL 握手 + 内存态 CCD/GDI (`dwFlags = 0`) 的生产后端。
 #[derive(Clone)]
 pub struct WindowsDisplayBackend {
@@ -264,6 +279,38 @@ impl WindowsDisplayBackend {
     /// 注入自定义 `IddDriverController`。
     pub fn with_idd_controller(idd_controller: Arc<IddDriverController>) -> Self {
         Self { idd_controller }
+    }
+
+    /// 根据当前显示适配器元数据解析孤儿虚拟屏所属的 IddCx 控制协议，并统计同协议下其余所有适配器数（含非活跃）。
+    ///
+    /// 设计约束：
+    /// - 统计包含同协议下的**非活跃与未登记**适配器，确保存在任何其他同协议屏时都不触发 MttVDD 全局 `count=0` 误删；
+    /// - Amyuni 未登记孤儿屏无法确定真实槽位号（不一定在 slot 0），因此仅做 CCD 路径分离而不盲关 slot 0。
+    fn resolve_untracked_driver_protocol(
+        &self,
+        device_name: &str,
+    ) -> Option<(IddDriverProtocol, usize)> {
+        let adapters = self.enumerate_adapters().ok()?;
+        let protocol_of = |adapter: &DisplayAdapterInfo| -> Option<IddDriverProtocol> {
+            match adapter.detected_virtual_driver {
+                Some(VirtualDisplayDriverKind::IddSampleOrMttVdd) => {
+                    Some(IddDriverProtocol::MttVdd)
+                }
+                _ => None,
+            }
+        };
+        let target = adapters
+            .iter()
+            .find(|item| item.device_name.eq_ignore_ascii_case(device_name))?;
+        let protocol = protocol_of(target)?;
+        let other_same_protocol_adapters = adapters
+            .iter()
+            .filter(|item| {
+                !item.device_name.eq_ignore_ascii_case(device_name)
+                    && protocol_of(item) == Some(protocol)
+            })
+            .count();
+        Some((protocol, other_same_protocol_adapters))
     }
 }
 
@@ -323,7 +370,7 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         self.create_virtual_display_in_slot(spec.slot, spec, mode, &[])
             .map(|(h, _)| h)
     }
-    /// 在指定槽位握手插屏或复用已挂载虚拟适配器，并在内存态编排 CCD 主屏/扩展拓扑。
+    /// 主动插屏从驱动记录派生句柄，使跨进程清理可恢复同一身份，预挂载适配器仍遵循枚举编号。
     fn create_virtual_display_in_slot(
         &self,
         slot: u8,
@@ -402,11 +449,7 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
                     device_name: adapter.device_name.clone(),
                     mode,
                 };
-                let id = u16::from(slot).saturating_add(1);
-                return Ok((
-                    make_slot_handle(id, slot, domain_mode, &adapter.device_name),
-                    Some(record),
-                ));
+                return Ok((idd_slot_handle(&record), Some(record)));
             }
             Err(diag) => Some(diag),
         };
@@ -451,15 +494,22 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         })
     }
 
-    /// 分离 Windows 虚拟显示路径并通知 IddCx 控制器拔除对应槽位。
+    /// 分离 Windows 虚拟显示路径并通知 IddCx 控制器拔除对应槽位；
+    /// 若句柄不含 `slot=`（孤儿/预存在虚拟屏兜底卸载），则按适配器驱动家族同步通知底层 IddCx 下调屏数/拔槽位。
+    /// CCD 查询或分离失败时禁止继续写驱动，避免绕过系统的拓扑保护。
     fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
-        let detach_res = device_name_from_token(&handle.token)
-            .map(detach_windows_virtual_adapter)
-            .transpose();
-        if let Some(slot) = slot_from_token(&handle.token) {
-            self.idd_controller.unplug_slot(slot)?;
-        }
-        detach_res.map(|_| ())
+        let device_name = device_name_from_token(&handle.token);
+        let untracked_protocol = if slot_from_token(&handle.token).is_none() {
+            device_name.and_then(|dev| self.resolve_untracked_driver_protocol(dev))
+        } else {
+            None
+        };
+        execute_windows_virtual_display_destroy(
+            handle,
+            untracked_protocol,
+            &self.idd_controller,
+            detach_windows_virtual_adapter,
+        )
     }
     /// 批量拔除跨进程持久化的遗留 IddCx 虚拟屏槽位。
     fn unplug_persisted_idd_slots(&self, slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
@@ -469,6 +519,46 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
     fn set_preferred_driver(&self, preferred: Option<String>) {
         self.idd_controller.set_preferred_driver(preferred);
     }
+}
+
+/// 分离前核对驱动绑定，分离后按原快照复核，防止 CCD 等待期间复用的槽位被旧请求拔除。
+/// 只有明确设备名且 CCD 分离成功后才能写驱动，两个分支都向调用者说明路径已分离的部分失败。
+pub fn execute_windows_virtual_display_destroy<F>(
+    handle: &VirtualDisplayHandle,
+    untracked_protocol: Option<(IddDriverProtocol, usize)>,
+    idd_controller: &IddDriverController,
+    detach_adapter: F,
+) -> Result<(), InfraError>
+where
+    F: FnOnce(&str) -> Result<(), InfraError>,
+{
+    let device_name =
+        device_name_from_token(&handle.token).ok_or_else(|| InfraError::VirtualDisplay {
+            reason: "缺少显示设备名，无法核验显示路径，已停止卸载".to_owned(),
+        })?;
+    let slot = slot_from_token(&handle.token);
+    let (bindings, _) = idd_controller.active_slots_and_heartbeat();
+    if bindings.iter().any(|entry| {
+        !entry.device_name.is_empty()
+            && (Some(entry.slot) == slot) != entry.device_name.eq_ignore_ascii_case(device_name)
+    }) {
+        return Err(InfraError::VirtualDisplay {
+            reason: "虚拟屏槽位绑定已变化，请刷新显示器列表后重试".to_owned(),
+        });
+    }
+    detach_adapter(device_name)?;
+    let result = if let Some(slot) = slot {
+        idd_controller.unplug_slot_if(slot, |entry| bindings.contains(entry))
+    } else if let Some((protocol, other_same_protocol_adapters)) = untracked_protocol {
+        idd_controller.unplug_untracked_protocol(protocol, other_same_protocol_adapters)
+    } else {
+        Ok(())
+    };
+    result.map_err(|driver_err| InfraError::VirtualDisplay {
+        reason: format!(
+            "已分离显示路径，但同步更新底层虚拟屏驱动失败（重启后可能复现）：{driver_err}"
+        ),
+    })
 }
 
 /// 判断给定用户首选虚拟屏驱动选择器是否属于非主动插屏协议的已挂载第三方适配器。

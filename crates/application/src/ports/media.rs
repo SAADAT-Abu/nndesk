@@ -305,6 +305,24 @@ impl VirtualDisplayHandle {
             token: token.into(),
         }
     }
+
+    /// 从句柄复合令牌（如 `slot=0;device=\\.\DISPLAY2`）中提取底层显示设备名。
+    ///
+    /// 设计意图：跨 Windows DXGI/GDI 与 macOS 拓扑刷新时，`display_id` 会随系统活跃输出列表动态重排，
+    /// 通过稳定的设备名令牌可在编排层自动对齐真实 `display_id`，防止拔除虚拟屏时出现误报「未找到」。
+    pub fn device_name(&self) -> Option<&str> {
+        let trimmed = self.token.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(dev) = trimmed
+            .split(';')
+            .find_map(|segment| segment.trim().strip_prefix("device=").map(str::trim))
+        {
+            return (!dev.is_empty()).then_some(dev);
+        }
+        (!trimmed.starts_with("slot=")).then_some(trimmed)
+    }
 }
 
 /// 屏幕采集端口（DXGI Desktop Duplication / ScreenCaptureKit / PipeWire / X11 等实现）。
@@ -471,6 +489,20 @@ pub trait VirtualDisplayPort: Send + Sync {
     /// 单独拔除并还原单个虚拟显示器槽位句柄（默认委托 `restore_physical_topology`）。
     fn detach_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
         self.restore_physical_topology(handle)
+    }
+
+    /// 兜底拔除尚未登记在当前会话槽位表中的孤儿/预存在虚拟显示器（如驱动默认屏或外部工具遗留屏）。
+    ///
+    /// 约束：仅在确认目标 `display_id` 不归属其他活跃会话且当前拓扑确实存在对应虚拟屏时调用；
+    /// 默认返回 `AppError::NotFound` 以保持轻量测试替身的向后兼容。
+    fn detach_untracked_virtual_display(
+        &self,
+        display_id: u16,
+        _device_name: &str,
+    ) -> Result<(), AppError> {
+        Err(AppError::NotFound(format!(
+            "未找到已激活的虚拟显示器 #{display_id}"
+        )))
     }
 
     /// 还原指定虚拟显示器句柄并恢复原物理主屏拓扑。

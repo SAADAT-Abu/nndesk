@@ -6,13 +6,20 @@
 
 use std::time::{Duration, Instant};
 
+use nndesk_application::DisplayDescriptor;
 use nndesk_domain::PrivacyScreenMode;
 
 #[path = "ack_tracker_apply.rs"]
 mod apply;
 
+#[cfg(test)]
+#[path = "../../tests/session/virtual_attach.rs"]
+mod tests;
+
 /// 系统控制回执最长等待超时（8 秒）：若被控端未在期限内返回 Ack，则清理挂起态并提示重试。
 pub const SYSTEM_CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(8);
+
+const WAITING_FOR_VIRTUAL_TOPOLOGY: &str = "请求已确认，等待新增虚拟屏…";
 
 /// 轻状态反馈条语义色级别：区分普通等待、成功确认与失败告警。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -51,6 +58,14 @@ pub struct PendingControlOp<T: Copy = bool> {
     pub sent_at: Instant,
 }
 
+/// 挂载复用虚拟屏操作的发送时间，回执和拓扑只共同完成一次请求，不能各自续期。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PendingVirtualAttach {
+    pub(super) slot: u8,
+    pub(super) existing: Vec<(u16, String)>,
+    pub(super) accepted: bool,
+}
+
 /// 远端安全、音频、显示与编解码开关的 Ack 驱动状态机：
 /// 发送后仅登记带时间戳的 `pending_*`，只有收到被控端 `accepted == true` 的真实回执才提交新状态；
 /// 若超过 8 秒未收到回执，自动清理挂起态并返回告警，彻底消除永久卡在「等待确认」。
@@ -71,6 +86,7 @@ pub struct SystemControlAckTracker {
     pub hardware_codec_enabled: bool,
     pub pending_hardware_codec: Option<PendingControlOp<bool>>,
     pub pending_virtual_display: Option<Instant>,
+    pub(super) pending_attach: Option<PendingVirtualAttach>,
     pub pending_restore_displays: Option<Instant>,
     pub pending_display_mode: Option<Instant>,
     pub pending_display_scale: Option<Instant>,
@@ -95,6 +111,7 @@ impl Default for SystemControlAckTracker {
             hardware_codec_enabled: true,
             pending_hardware_codec: None,
             pending_virtual_display: None,
+            pending_attach: None,
             pending_restore_displays: None,
             pending_display_mode: None,
             pending_display_scale: None,
@@ -241,13 +258,54 @@ impl SystemControlAckTracker {
         self.pending_virtual_display = Some(now);
     }
 
-    /// 登记恢复物理显示器拓扑请求进入等待回执状态。
-    pub fn begin_restore_displays(&mut self) {
-        self.pending_restore_displays = Some(Instant::now());
+    /// DXGI 会重排编号，保留发出前的设备名和编号，兼顾无头主屏及缺少唯一名称的宿主。
+    pub(super) fn begin_virtual_attach_at(
+        &mut self,
+        slot: u8,
+        displays: &[DisplayDescriptor],
+        now: Instant,
+    ) {
+        self.begin_virtual_display_at(now);
+        self.pending_attach = Some(PendingVirtualAttach {
+            slot,
+            existing: displays
+                .iter()
+                .filter(|display| display.is_virtual)
+                .map(|display| (display.id, display.name.trim().to_owned()))
+                .collect(),
+            accepted: false,
+        });
     }
 
-    /// 在指定时间戳登记恢复物理显示器请求。
+    /// 重复点击与回执到达时共享同一等待阶段，避免已确认后仍提示用户等待回执。
+    pub(super) fn virtual_display_wait_message(&self) -> Option<&'static str> {
+        if self.pending_restore_displays.is_some() {
+            Some("正在恢复显示器，请稍候…")
+        } else if self.pending_attach.as_ref().is_some_and(|op| op.accepted) {
+            Some(WAITING_FOR_VIRTUAL_TOPOLOGY)
+        } else {
+            self.pending_virtual_display
+                .map(|_| "正在等待虚拟屏操作确认…")
+        }
+    }
+
+    /// 操作结束或会话失效时一并释放计时和槽位，防止下一次操作继承旧拓扑基线。
+    pub(super) fn clear_virtual_display(&mut self) {
+        self.pending_virtual_display = None;
+        self.pending_attach = None;
+    }
+
+    /// 两个恢复入口共用取消逻辑，防止在途挂载在恢复期间误认新拓扑。
+    pub fn begin_restore_displays(&mut self) {
+        self.begin_restore_displays_at(Instant::now());
+    }
+
+    /// 恢复请求取代挂载，重复登记不能覆盖首次发送时间，否则连点会无限延长期限。
     pub fn begin_restore_displays_at(&mut self, now: Instant) {
+        if self.pending_restore_displays.is_some() {
+            return;
+        }
+        self.clear_virtual_display();
         self.pending_restore_displays = Some(now);
     }
 
@@ -271,7 +329,7 @@ impl SystemControlAckTracker {
         self.pending_display_scale = Some(now);
     }
 
-    /// 返回当前是否存在任意尚未收到回执的挂起系统控制操作。
+    /// 挂载收到回执后仍用原计时等待拓扑，静态画面也必须继续巡检。
     pub const fn has_any_pending(&self) -> bool {
         self.pending_privacy_screen.is_some()
             || self.pending_remote_input_lock.is_some()
@@ -285,7 +343,7 @@ impl SystemControlAckTracker {
             || self.pending_display_scale.is_some()
     }
 
-    /// 清理所有超过 8 秒仍未收到被控端 Ack 的挂起请求，返回可读中文超时告警列表。
+    /// 只按各自的发送时间回收请求，旧定时器和无关操作超时都不能提前释放新槽位。
     pub fn expire_stale_pending(&mut self, now: Instant) -> Vec<AckOutcome> {
         let mut outcomes = Vec::new();
         let is_expired =
@@ -348,11 +406,13 @@ impl SystemControlAckTracker {
         if let Some(sent_at) = self.pending_virtual_display
             && is_expired(sent_at)
         {
-            self.pending_virtual_display = None;
-            outcomes.push(AckOutcome::simple(
-                BannerTone::Error,
-                "启用独占虚拟屏超时（超过 8 秒未响应），请重试",
-            ));
+            let message = match &self.pending_attach {
+                Some(attach) if attach.accepted => "等待新增虚拟屏超时，请重试",
+                Some(_) => "新建虚拟屏确认超时，请重试",
+                None => "虚拟屏操作确认超时，请重试",
+            };
+            self.clear_virtual_display();
+            outcomes.push(AckOutcome::simple(BannerTone::Error, message));
         }
         if let Some(sent_at) = self.pending_restore_displays
             && is_expired(sent_at)
@@ -385,7 +445,7 @@ impl SystemControlAckTracker {
         outcomes
     }
 
-    /// 在断线或会话代次切换时清空所有未确认挂起状态，避免旧会话状态串扰。
+    /// 断线或换代时连同已收到回执、仍在等拓扑的槽位一起释放，避免跨会话误绑。
     pub fn reset_pending(&mut self) {
         self.pending_privacy_screen = None;
         self.pending_remote_input_lock = None;
@@ -393,7 +453,7 @@ impl SystemControlAckTracker {
         self.pending_mic_passthrough = None;
         self.pending_voice_intercom = None;
         self.pending_hardware_codec = None;
-        self.pending_virtual_display = None;
+        self.clear_virtual_display();
         self.pending_restore_displays = None;
         self.pending_display_mode = None;
         self.pending_display_scale = None;

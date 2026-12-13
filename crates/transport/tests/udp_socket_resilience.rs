@@ -86,8 +86,15 @@ async fn unicast_hop_limits_can_be_restored() -> io::Result<()> {
             assert!(!try_set_low_ttl(&socket, invalid));
             assert_eq!(hops()?, 255);
         }
-        assert!(try_set_low_ttl(&socket, original));
-        assert_eq!(hops()?, original);
+        // macOS/BSD 上新建 IPv6 套接字的 `IPV6_UNICAST_HOPS` 默认返回内核哨兵值（-1/0），
+        // 并非 `1..=255` 显式跳数；与生产 `oob_punch_engine` 一致回退恢复到 64。
+        let restore_ttl = if (1..=255).contains(&original) {
+            original
+        } else {
+            64
+        };
+        assert!(try_set_low_ttl(&socket, restore_ttl));
+        assert_eq!(hops()?, restore_ttl);
     }
     Ok(())
 }

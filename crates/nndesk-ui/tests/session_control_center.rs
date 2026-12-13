@@ -19,6 +19,25 @@ use nndesk_ui::{
     },
 };
 
+/// 独占屏也使用 VirtualDisplay 回执，但没有挂载槽位，不能进入等待新增屏的阶段。
+#[test]
+fn exclusive_virtual_display_ack_does_not_wait_for_topology() {
+    let mut tracker = SystemControlAckTracker::default();
+    let start = Instant::now();
+    tracker.begin_virtual_display_at(start);
+    tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::VirtualDisplay,
+        accepted: true,
+        detail: None,
+    });
+    assert!(!tracker.has_any_pending());
+    assert!(
+        tracker
+            .expire_stale_pending(start + SYSTEM_CONTROL_ACK_TIMEOUT)
+            .is_empty()
+    );
+}
+
 #[test]
 fn ack_tracker_expires_stale_pending_after_eight_seconds_without_inverting_state() {
     assert_eq!(SYSTEM_CONTROL_ACK_TIMEOUT, Duration::from_secs(8));
@@ -453,4 +472,43 @@ fn other_resolutions_flyout_marks_active_resolution_while_keeping_level2_modes_e
         (1920, 1080),
         (1920, 1080),
     ));
+}
+
+/// 回归锁死 `DetachVirtualDisplay` 与 `VirtualDisplay` 回执文案隔离：
+/// 关闭虚拟屏失败时必须提示「销毁虚拟显示器失败」而非「启用虚拟屏失败」，且挂载回执保持不变。
+#[test]
+fn detach_virtual_display_ack_formats_destroy_message_without_affecting_attach_ack() {
+    let mut tracker = SystemControlAckTracker::default();
+    let t0 = Instant::now();
+
+    tracker.begin_virtual_display_at(t0);
+    let detach_err = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::DetachVirtualDisplay,
+        accepted: false,
+        detail: Some("未找到已激活的虚拟显示器 #1".to_owned()),
+    });
+    assert_eq!(detach_err.tone, BannerTone::Error);
+    assert!(detach_err.message.contains("销毁虚拟显示器失败"));
+    assert!(!detach_err.message.contains("启用虚拟屏失败"));
+    assert!(!tracker.has_any_pending());
+
+    tracker.begin_virtual_display_at(t0);
+    let detach_ok = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::DetachVirtualDisplay,
+        accepted: true,
+        detail: None,
+    });
+    assert_eq!(detach_ok.tone, BannerTone::Success);
+    assert_eq!(detach_ok.message, "已单独销毁选中的虚拟显示器");
+    assert!(!detach_ok.virtual_display_accepted);
+
+    tracker.begin_virtual_display_at(t0);
+    let attach_ok = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::VirtualDisplay,
+        accepted: true,
+        detail: None,
+    });
+    assert_eq!(attach_ok.tone, BannerTone::Success);
+    assert_eq!(attach_ok.message, "虚拟显示器已启用");
+    assert!(attach_ok.virtual_display_accepted);
 }

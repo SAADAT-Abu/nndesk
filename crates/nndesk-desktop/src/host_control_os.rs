@@ -176,10 +176,25 @@ async fn attach_virtual_display_locked(
     }
 
     let handle_display_id = ctx.orchestrator.active_display_id(sid).unwrap_or(0);
-    let (real_dxgi_id, refreshed) =
-        poll_dxgi_virtual_display(&prev_names, handle_display_id, width, height).await;
+    let expected_device_name = ctx
+        .orchestrator
+        .session_virtual_displays(sid)
+        .into_iter()
+        .find(|h| h.display_id == handle_display_id)
+        .and_then(|h| h.device_name().map(str::to_owned));
+    let (real_dxgi_id, refreshed) = poll_dxgi_virtual_display(
+        &prev_names,
+        expected_device_name.as_deref(),
+        handle_display_id,
+        width,
+        height,
+    )
+    .await;
 
     if real_dxgi_id != handle_display_id {
+        let _ = ctx
+            .orchestrator
+            .rebind_virtual_display_id(sid, handle_display_id, real_dxgi_id);
         let mut inj_guard = ctx
             .injector_for_ctrl
             .lock()
@@ -252,7 +267,7 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, displa
             send_system_control_ack(
                 &ctx.peer_ctrl,
                 &ctx.webrtc_slot,
-                SystemControlKind::VirtualDisplay,
+                SystemControlKind::DetachVirtualDisplay,
                 false,
                 Some(reason),
             )
@@ -277,7 +292,7 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, displa
             &ctx,
             next_active,
             refreshed,
-            SystemControlKind::VirtualDisplay,
+            SystemControlKind::DetachVirtualDisplay,
         )
         .await;
     });

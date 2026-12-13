@@ -27,7 +27,7 @@ use crate::{
 };
 
 impl HostSessionOrchestrator {
-    /// 接入一条新的入站 P2P 连接并完成全量握手、防爆破校验、v3 版本门禁、鉴权、拓扑同步与流协商。
+    /// 在准入锁内校验重连代次，协商写完才交接槽位；单应用和免视频工具都不能触发屏幕清理或订阅。
     pub async fn handle_incoming_peer(
         &self,
         transport: Box<dyn PeerTransport>,
@@ -153,7 +153,8 @@ impl HostSessionOrchestrator {
         let granted_mode = bootstrap.granted_mode;
         let purpose = transport.connection_purpose();
         let standalone = purpose == ConnectionPurpose::StandaloneApp;
-        let interactive = standalone || !hello.capabilities.supported_codecs.is_empty();
+        let desktop_video = !standalone && !hello.capabilities.supported_codecs.is_empty();
+        let interactive = standalone || desktop_video;
         if standalone && (granted_mode != AccessMode::FullControl || !(self.interactive_desktop)())
         {
             let reason = "独立应用需要完全控制权限和已解锁的交互桌面".to_owned();
@@ -213,7 +214,7 @@ impl HostSessionOrchestrator {
             }
         };
 
-        let _admission = if interactive {
+        let admission = if interactive {
             Some(
                 tokio::time::timeout(deadline.remaining(), self.admission.lock())
                     .await
@@ -239,14 +240,15 @@ impl HostSessionOrchestrator {
         } else {
             None
         };
+        if desktop_video {
+            self.cleanup_retained_virtual_displays_if_disabled();
+        }
         let (displays, host_caps, host_os, host_name, platform_capabilities) = {
             let guard = self.state.lock().expect("host state mutex poisoned");
             let displays = if standalone {
                 Vec::new()
-            } else if replaced.is_some() {
-                guard.last_physical_displays.clone()
             } else {
-                guard.config.displays.clone()
+                guard.displays_for_admission(replaced)
             };
             (
                 displays,
@@ -289,13 +291,13 @@ impl HostSessionOrchestrator {
         )
         .await?;
 
-        let display_slots = if standalone {
-            SessionVirtualDisplaySlots::default()
-        } else {
+        let display_slots = if desktop_video {
             SessionVirtualDisplaySlots::with_primary_subscription(
                 negotiated.display_id,
                 requested_profile.clone(),
             )
+        } else {
+            SessionVirtualDisplaySlots::default()
         };
         let session_id = SessionId::new();
         let (logical_session_id, session_generation) = claim.unwrap_or((session_id.0, 1));
@@ -323,21 +325,24 @@ impl HostSessionOrchestrator {
         };
 
         let incoming = ActiveHostSession {
-            record: record.clone(),
+            record,
             transport: Arc::clone(&transport),
             display_slots,
             prefer_hardware_codec: true,
             peer_capabilities_ext: initial_peer_capabilities_ext,
         };
-        match self.commit_admission(replaced, incoming) {
-            Ok(Some(stale)) => Self::retire_superseded(stale, deadline).await,
-            Ok(None) => {}
+        let (record, stale) = match self.commit_admission(replaced, incoming) {
+            Ok(committed) => committed,
             Err(err) => {
                 let _ = transport
                     .close("display recovery failed", deadline.as_instant())
                     .await;
                 return Err(err);
             }
+        };
+        drop(admission);
+        if let Some(stale) = stale {
+            Self::retire_superseded(stale, deadline).await;
         }
         Ok(record)
     }

@@ -43,7 +43,7 @@ impl RemoteSessionView {
         .detach();
     }
 
-    /// 扫描并清理所有超过 8 秒未收到被控端 Ack 的挂起请求，弹出清晰中文超时告警；
+    /// 由回执状态机按各自期限清理挂起请求，其他控制超时不能取消正在等待拓扑的挂载。
     /// 若虚拟麦克风或语音对讲超时，同步通知底层重置 `mic_requested` / `voice_intercom_requested`。
     pub(crate) fn expire_stale_pending_acks(&mut self, cx: &mut Context<Self>) {
         if !self.control_ack.has_any_pending() {
@@ -51,6 +51,7 @@ impl RemoteSessionView {
         }
         let had_pending_mic = self.control_ack.pending_mic_passthrough.is_some();
         let had_pending_intercom = self.control_ack.pending_voice_intercom.is_some();
+        let had_pending_virtual = self.control_ack.pending_virtual_display.is_some();
         let expired = self.control_ack.expire_stale_pending(Instant::now());
         if expired.is_empty() {
             return;
@@ -61,9 +62,8 @@ impl RemoteSessionView {
         if voice_timed_out {
             self.bridge.clear_pending_voice_requests();
         }
-        if self.control_ack.pending_virtual_display.is_none() {
+        if had_pending_virtual && self.control_ack.pending_virtual_display.is_none() {
             self.pending_virtual_display_preset = None;
-            self.pending_attach_virtual_slot = None;
         }
         for outcome in expired {
             self.show_banner_with_tone(outcome.tone, outcome.message, cx);

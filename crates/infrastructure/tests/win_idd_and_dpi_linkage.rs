@@ -8,6 +8,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc::{Receiver, Sender, channel},
     },
     thread,
     time::Duration,
@@ -42,6 +43,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 #[derive(Default)]
 struct MockIddTransport {
     gpu: Option<HardwareEncodeGpuBinding>,
+    probe_pause: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     mtt_mode: Mutex<MockDriverBehavior>,
     parsec_mode: Mutex<MockDriverBehavior>,
     amyuni_mode: Mutex<MockDriverBehavior>,
@@ -70,7 +72,13 @@ impl MockIddTransport {
 }
 
 impl IddDriverTransport for MockIddTransport {
+    /// 仅暂停第一次探测，让并发挂载在确定的时点完成，避免通过延时猜测线程顺序。
     fn probe_encode_gpu(&self) -> Option<HardwareEncodeGpuBinding> {
+        let pause = self.probe_pause.lock().unwrap().take();
+        if let Some((entered, resume)) = pause {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
         self.gpu.clone()
     }
 
@@ -116,7 +124,18 @@ impl IddDriverTransport for MockIddTransport {
         }
     }
 
+    /// 拔屏时独立模拟权限变化，验证失败不会提前停止仍在使用的心跳。
     fn parsec_remove_display(&self, driver_index: u16) -> Result<(), VirtualDisplayDiagnostic> {
+        if matches!(
+            *self.parsec_mode.lock().unwrap(),
+            MockDriverBehavior::ElevationDenied
+        ) {
+            return Err(VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::ElevationRequired,
+                message: "parsec remove denied".to_owned(),
+                user_action_hint: String::new(),
+            });
+        }
         self.push_event(format!("parsec:remove:{driver_index}"));
         Ok(())
     }
@@ -256,8 +275,10 @@ fn idd_controller_handles_mtt_parsec_100ms_heartbeat_amyuni_and_elevation_diag()
 }
 
 /// 模拟支持可配置物理屏数量与槽位创建的后端，用于验证 3 扩展屏/5 总屏上限、无头自动主屏与冷启动自愈。
+#[derive(Default)]
 struct QuotaMockBackend {
     physical_count: usize,
+    detach_failure: Mutex<Option<(u8, &'static str)>>,
     unplugged_persisted: Mutex<Vec<u8>>,
 }
 
@@ -317,7 +338,15 @@ impl VirtualDisplayDriverBackend for QuotaMockBackend {
         Ok((handle, Some(plugged)))
     }
 
-    fn destroy_virtual_display(&self, _handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
+    /// 精确拒绝一个槽位，便于同时观察其他屏正常分离及失败槽位的跨进程恢复记录。
+    fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
+        if let Some((slot, reason)) = *self.detach_failure.lock().unwrap()
+            && handle.slot == slot
+        {
+            return Err(InfraError::VirtualDisplay {
+                reason: reason.to_owned(),
+            });
+        }
         Ok(())
     }
 
@@ -329,7 +358,105 @@ impl VirtualDisplayDriverBackend for QuotaMockBackend {
     }
 }
 
-/// 验证最多 3 块扩展虚拟屏、物理+虚拟合计 5 块上限、无头主机自动建主屏以及崩溃后冷启动自愈拔屏。
+/// 单屏失败时必须阻止整批 MttVDD 归零，保留失败身份，恢复后只清理尚未完成的驱动记录。
+#[test]
+fn bulk_cleanup_must_not_bypass_failed_detach() -> TestResult {
+    for (cold_start, reason) in [
+        (false, "拒绝分离唯一活跃显示器"),
+        (true, "QueryDisplayConfig failed"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let path = virtual_display_state_path(dir.path());
+        let backend = Arc::new(QuotaMockBackend::default());
+        let mut port =
+            SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.clone());
+        let failed = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+        port.create_or_activate(VirtualDisplaySpec::extend(1, 1920, 1080, 60))?;
+        if cold_start {
+            port = SystemVirtualDisplayPort::with_backend_and_state_file(
+                backend.clone(),
+                path.clone(),
+            );
+        }
+        *backend.detach_failure.lock().unwrap() = Some((0, reason));
+        let err = port.restore_all().expect_err("必须报告单屏失败");
+        assert!(err.to_string().contains(reason));
+        assert!(backend.unplugged_persisted.lock().unwrap().is_empty());
+        assert_eq!(port.active_handles()?, vec![failed.clone()]);
+        assert!(port.slot_owner(0)?.is_some());
+        assert!(port.saved_baseline_snapshot()?.is_some());
+        let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let pending: Vec<PluggedIddSlot> =
+            serde_json::from_value(disk["active_idd_slots"].clone())?;
+        assert_eq!(pending.len(), if cold_start { 2 } else { 1 });
+        assert_eq!(pending[0].slot, 0);
+        assert_eq!(Some(pending[0].device_name.as_str()), failed.device_name());
+        *backend.detach_failure.lock().unwrap() = None;
+        port.restore_all()?;
+        port.restore_all()?;
+        assert!(port.active_handles()?.is_empty());
+        assert!(!path.exists());
+        let expected = if cold_start { vec![0, 1] } else { vec![] };
+        assert_eq!(*backend.unplugged_persisted.lock().unwrap(), expected);
+    }
+    Ok(())
+}
+
+/// 两次冷启动之间先前分离成功的屏可能重新上线，只有本轮所有待拔槽位均通过 CCD 才能归零。
+#[test]
+fn cold_retry_rechecks_pending_slots_without_live_handles() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let backend = Arc::new(QuotaMockBackend::default());
+    let restart =
+        || SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.clone());
+    let worker = restart();
+    for slot in 0..2 {
+        worker.create_or_activate(VirtualDisplaySpec::extend(slot, 1920, 1080, 60))?;
+    }
+    drop(worker);
+
+    for slot in [0, 1, 0] {
+        *backend.detach_failure.lock().unwrap() = Some((slot, "模拟显示路径重新上线后拒绝分离"));
+        let result = restart().restore_all();
+        assert!(backend.unplugged_persisted.lock().unwrap().is_empty());
+        assert!(result.is_err());
+        assert!(path.exists());
+    }
+    *backend.detach_failure.lock().unwrap() = None;
+    restart().restore_all()?;
+    assert_eq!(*backend.unplugged_persisted.lock().unwrap(), vec![0, 1]);
+    assert!(!path.exists());
+    Ok(())
+}
+
+/// 恢复文件中的同槽位设备名一旦冲突，不能生成第二个拔屏目标，也不能清空待核实的原记录。
+#[test]
+fn cold_retry_preserves_conflicting_slot_identity() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let backend = Arc::new(QuotaMockBackend::default());
+    let restart =
+        || SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.clone());
+    restart().create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+    let original = std::fs::read(&path)?;
+    let mut disk: serde_json::Value = serde_json::from_slice(&original)?;
+    disk["active_idd_slots"][0]["device_name"] = serde_json::json!(r"\\.\DISPLAY99");
+    let conflicting = serde_json::to_vec(&disk)?;
+    std::fs::write(&path, &conflicting)?;
+    assert!(matches!(
+        restart().restore_all(),
+        Err(AppError::InvalidState(_))
+    ));
+    assert!(backend.unplugged_persisted.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(&path)?, conflicting);
+    std::fs::write(&path, original)?;
+    restart().restore_all()?;
+    assert_eq!(*backend.unplugged_persisted.lock().unwrap(), vec![0]);
+    Ok(())
+}
+
+/// 保留正常挂载与冷启动自愈基线，默认关闭单屏故障注入以检验成功路径不受影响。
 #[test]
 fn quota_3_virtual_5_total_headless_auto_primary_and_cold_start_self_heal() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -339,7 +466,7 @@ fn quota_3_virtual_5_total_headless_auto_primary_and_cold_start_self_heal() -> T
     let port = SystemVirtualDisplayPort::with_backend_and_state_file(
         Arc::new(QuotaMockBackend {
             physical_count: 1,
-            unplugged_persisted: Mutex::new(Vec::new()),
+            ..Default::default()
         }),
         state_file.clone(),
     );
@@ -356,7 +483,7 @@ fn quota_3_virtual_5_total_headless_auto_primary_and_cold_start_self_heal() -> T
     // 模拟此刻进程崩溃，冷启动新实例调用 `startup_self_heal` 必须自动回收残留 IddCx 槽位
     let heal_backend = Arc::new(QuotaMockBackend {
         physical_count: 1,
-        unplugged_persisted: Mutex::new(Vec::new()),
+        ..Default::default()
     });
     let heal_port =
         SystemVirtualDisplayPort::with_backend_and_state_file(heal_backend.clone(), state_file);
@@ -369,7 +496,7 @@ fn quota_3_virtual_5_total_headless_auto_primary_and_cold_start_self_heal() -> T
     // 场景 B：4 块物理屏时只允许再挂 1 块扩展屏（总计 5 块上限）
     let four_phys = SystemVirtualDisplayPort::with_backend(Arc::new(QuotaMockBackend {
         physical_count: 4,
-        unplugged_persisted: Mutex::new(Vec::new()),
+        ..Default::default()
     }));
     let _ok_fifth = four_phys.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
     assert!(
@@ -381,7 +508,7 @@ fn quota_3_virtual_5_total_headless_auto_primary_and_cold_start_self_heal() -> T
     // 场景 C：无头主机（0 物理屏）自动创建 1 块虚拟主屏
     let headless = SystemVirtualDisplayPort::with_backend(Arc::new(QuotaMockBackend {
         physical_count: 0,
-        unplugged_persisted: Mutex::new(Vec::new()),
+        ..Default::default()
     }));
     let created = headless.ensure_headless_primary_display(1920, 1080, 60)?;
     assert!(created.is_some());
@@ -916,5 +1043,305 @@ fn idd_controller_honors_preferred_driver_mixed_slot_count_and_full_driver_list(
         pick_plugged_virtual_adapter(&after_arrival, |_| true, &[], Some("parsec_vdd"), false)
             .expect("Parsec 到达后应精准锁定 Parsec 适配器");
     assert_eq!(strict_pick.device_name, r"\\.\DISPLAY5");
+    Ok(())
+}
+
+/// 回归锁死孤儿虚拟屏兜底卸载的驱动保护与部分失败反馈：
+/// 1. 同协议下存在其他适配器（无论活跃或非活跃，`other_same_protocol_adapters = 1`）时，绝不全局改写 MttVDD `count=0`；
+/// 2. Amyuni 未知槽位时绝不盲关 slot 0；
+/// 3. 确认无其他同协议适配器（`other_same_protocol_adapters = 0`）时同步下发 MttVDD `count=0`；
+/// 4. 底层驱动写入失败时必须明确向上报错，绝不静默吞错。
+#[test]
+fn idd_controller_unplug_untracked_protocol_lowers_mtt_count_and_amyuni_slot() -> TestResult {
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    *transport.amyuni_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+
+    // 1. 两块未登记屏只关闭其中一块（或存在非活跃同协议适配器）：必须跳过全局驱动改写
+    ctrl.unplug_untracked_protocol(IddDriverProtocol::MttVdd, 1)?;
+    // 2. Amyuni 孤儿屏未知真实槽位：绝不盲关 slot 0
+    ctrl.unplug_untracked_protocol(IddDriverProtocol::AmyuniUsbmmiddV2, 0)?;
+    assert!(
+        transport.events().is_empty(),
+        "存在其他同协议适配器或 Amyuni 未知槽位时绝不能全局改写驱动"
+    );
+
+    // 3. 确认已无其他同协议适配器且无受管槽位 -> 同步下发 MttVDD count=0
+    ctrl.unplug_untracked_protocol(IddDriverProtocol::MttVdd, 0)?;
+    assert_eq!(transport.events(), vec!["mtt:count=0:gpu=none".to_owned()]);
+
+    // 4. 底层驱动写入被拒绝访问时必须明确向上返回错误，绝不静默吞错
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
+    let write_err = ctrl
+        .unplug_untracked_protocol(IddDriverProtocol::MttVdd, 0)
+        .expect_err("驱动写入失败必须显式向上反馈");
+    assert!(write_err.to_string().contains("access denied"));
+    Ok(())
+}
+
+/// 孤儿屏清理准备写入全局屏数时，新挂载的受管屏必须受到保护，之后仍可按槽位正常释放。
+#[test]
+fn untracked_cleanup_preserves_mtt_slot_added_during_gpu_probe() -> TestResult {
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = Arc::new(IddDriverController::with_transport(transport.clone()));
+    let (entered, probing) = channel();
+    let (resume, resumed) = channel();
+    *transport.probe_pause.lock().unwrap() = Some((entered, resumed));
+    let cleanup = ctrl.clone();
+    let worker =
+        thread::spawn(move || cleanup.unplug_untracked_protocol(IddDriverProtocol::MttVdd, 0));
+    probing.recv_timeout(Duration::from_secs(5))?;
+    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY9"));
+    let live = ctrl.active_slots_and_heartbeat();
+    resume.send(())?;
+    worker.join().expect("孤儿屏清理线程异常退出")?;
+    assert_eq!(transport.events(), vec!["mtt:count=1:gpu=none"]);
+    assert_eq!(ctrl.active_slots_and_heartbeat(), live);
+    ctrl.unplug_slot(0)?;
+    assert_eq!(transport.events().last().unwrap(), "mtt:count=0:gpu=none");
+    Ok(())
+}
+
+/// 写入失败必须保留绑定、协议索引和心跳，恢复权限后重试须真实写驱动且成功后幂等。
+#[test]
+fn tracked_retry_must_write_to_driver() -> TestResult {
+    for parsec in [false, true] {
+        let transport = Arc::new(MockIddTransport::default());
+        let mode = if parsec {
+            &transport.parsec_mode
+        } else {
+            &transport.mtt_mode
+        };
+        *mode.lock().unwrap() = MockDriverBehavior::Available;
+        let ctrl = IddDriverController::with_transport(transport.clone());
+        ctrl.plug_in_slot(1, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+            .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+        assert!(ctrl.bind_slot_device_name(1, r"\\.\DISPLAY9"));
+        let before = ctrl.active_slots_and_heartbeat();
+        assert_eq!(before.1, parsec);
+        *mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
+        assert!(ctrl.unplug_slot(1).is_err());
+        assert_eq!(ctrl.active_slots_and_heartbeat(), before);
+        *mode.lock().unwrap() = MockDriverBehavior::Available;
+        ctrl.unplug_slot(1)?;
+        ctrl.unplug_slot(1)?;
+        let events = transport.events();
+        assert_eq!(events.len(), 2);
+        let expected = if parsec {
+            "parsec:remove:2"
+        } else {
+            "mtt:count=0:gpu=none"
+        };
+        assert_eq!(events[1], expected);
+        assert_eq!(ctrl.active_slots_and_heartbeat(), (Vec::new(), false));
+    }
+    Ok(())
+}
+
+/// 冷启动快照可能早于当前进程插屏，批量清理不能抹掉仍需重试的绑定或全局归零。
+#[test]
+fn persisted_cleanup_preserves_live_retry_until_slot_is_released() -> TestResult {
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+    ctrl.plug_in_slot(1, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    assert!(ctrl.bind_slot_device_name(1, r"\\.\DISPLAY9"));
+    let live = ctrl.active_slots_and_heartbeat();
+    let persisted = [PluggedIddSlot {
+        slot: 0,
+        protocol: IddDriverProtocol::MttVdd,
+        driver_index: 0,
+        device_name: r"\\.\DISPLAY8".to_owned(),
+        mode: VirtualDisplayMountMode::Extended,
+    }];
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
+    assert!(ctrl.unplug_slot(1).is_err());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let before = transport.events();
+    let result = ctrl.unplug_persisted_slots(&persisted);
+    assert_eq!(ctrl.active_slots_and_heartbeat(), live);
+    assert_eq!(transport.events(), before);
+    assert!(result.is_err());
+    ctrl.unplug_slot(1)?;
+    ctrl.unplug_persisted_slots(&persisted)?;
+    assert_eq!(transport.events().len(), before.len() + 2);
+    Ok(())
+}
+
+/// 用 CCD 回调精确模拟重试窗口中的槽位复用，旧请求不可删除刚替换的设备。
+#[test]
+fn retry_rechecks_slot_binding_after_ccd() -> TestResult {
+    use nndesk_infrastructure::platform::virtual_display::execute_windows_virtual_display_destroy;
+
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY2"));
+    let handle = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
+    assert!(execute_windows_virtual_display_destroy(&handle, None, &ctrl, |_| Ok(())).is_err());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let before = transport.events();
+    let result = execute_windows_virtual_display_destroy(&handle, None, &ctrl, |_| {
+        assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY3"));
+        Ok(())
+    });
+    assert_eq!(transport.events(), before);
+    assert!(result.is_err());
+    assert_eq!(
+        ctrl.active_slots_and_heartbeat().0[0].device_name,
+        r"\\.\DISPLAY3"
+    );
+    Ok(())
+}
+
+/// 旧令牌中的设备已经离线时，不能以相同槽位为由误拔后续绑定的新设备。
+#[test]
+fn stale_device_cannot_unplug_rebound_driver_slot() -> TestResult {
+    use nndesk_infrastructure::platform::virtual_display::execute_windows_virtual_display_destroy;
+
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY3"));
+    let before = transport.events();
+    let stale = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
+    let mut ccd_called = false;
+    let result = execute_windows_virtual_display_destroy(&stale, None, &ctrl, |_| {
+        ccd_called = true;
+        Ok(())
+    });
+    assert!(!ccd_called);
+    assert_eq!(transport.events(), before);
+    assert!(result.is_err());
+    assert_eq!(ctrl.active_slots_and_heartbeat().0.len(), 1);
+    let current = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\display3");
+    execute_windows_virtual_display_destroy(&current, None, &ctrl, |_| Ok(()))?;
+    assert!(ctrl.active_slots_and_heartbeat().0.is_empty());
+    Ok(())
+}
+
+/// 缺少设备名时无法通过 CCD 验证，不能仅凭可复用的槽位号写驱动，完整令牌仍可重试。
+#[test]
+fn missing_device_cannot_bypass_ccd_before_driver_write() -> TestResult {
+    use nndesk_infrastructure::platform::virtual_display::execute_windows_virtual_display_destroy;
+
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    let before = transport.events();
+    let incomplete = VirtualDisplayHandle::new(1, "slot=0;device=");
+    assert!(execute_windows_virtual_display_destroy(&incomplete, None, &ctrl, |_| Ok(())).is_err());
+    assert_eq!(transport.events(), before);
+    assert_eq!(ctrl.active_slots_and_heartbeat().0.len(), 1);
+    let complete = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
+    execute_windows_virtual_display_destroy(&complete, None, &ctrl, |_| Ok(()))?;
+    assert!(ctrl.active_slots_and_heartbeat().0.is_empty());
+    Ok(())
+}
+
+/// CCD 查询失败时不能凭报错文案决定是否拔屏，只有分离成功后才能尝试写驱动并报告部分失败。
+#[test]
+fn ccd_query_failure_blocks_driver_updates_until_detach_succeeds() -> TestResult {
+    use nndesk_infrastructure::platform::virtual_display::execute_windows_virtual_display_destroy;
+
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+    let untracked = VirtualDisplayHandle::new(1, r"device=\\.\DISPLAY2");
+    let protocol = Some((IddDriverProtocol::MttVdd, 0));
+    let query_failure = |_: &str| {
+        Err(InfraError::VirtualDisplay {
+            reason: "QueryDisplayConfig failed".to_owned(),
+        })
+    };
+    let err = execute_windows_virtual_display_destroy(&untracked, protocol, &ctrl, query_failure)
+        .expect_err("查询失败必须原样上报");
+    assert!(err.to_string().contains("QueryDisplayConfig failed"));
+    assert!(transport.events().is_empty());
+
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
+    let partial = execute_windows_virtual_display_destroy(&untracked, protocol, &ctrl, |_| Ok(()))
+        .expect_err("分离成功但驱动拒绝必须明确提示");
+    assert!(partial.to_string().contains("已分离显示路径"));
+    assert!(partial.to_string().contains("access denied"));
+
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    let before = transport.events();
+    let tracked = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
+    execute_windows_virtual_display_destroy(&tracked, None, &ctrl, query_failure)
+        .expect_err("受管槽位查询失败必须保留原状");
+    assert_eq!(transport.events(), before);
+    assert_eq!(ctrl.active_slots_and_heartbeat().0.len(), 1);
+    Ok(())
+}
+
+/// 回归锁死唯一活跃屏保护性拒绝防黑屏：
+/// 无论目标虚拟屏是未登记孤儿 MttVDD（无 `slot=`）还是已登记受管槽位（有 `slot=`），
+/// 一旦 CCD 明确返回「拒绝分离唯一活跃显示器」，必须立即中止并保证底层驱动写入次数为 0，原槽位状态完整保留。
+#[test]
+fn protective_sole_display_ccd_rejection_blocks_driver_writes_for_tracked_and_untracked()
+-> TestResult {
+    use nndesk_infrastructure::platform::virtual_display::execute_windows_virtual_display_destroy;
+
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+
+    let ccd_reject = |dev: &str| {
+        Err(InfraError::VirtualDisplay {
+            reason: format!("拒绝分离唯一活跃显示器 {dev}"),
+        })
+    };
+
+    // 1. 未登记孤儿 MttVDD 为唯一活跃屏（other_same_protocol_adapters = 0）：
+    //    CCD 保护性拒绝后必须阻止写入 MttVDD count=0，驱动写入次数严格为 0。
+    let untracked_handle = VirtualDisplayHandle::new(1, r"device=\\.\DISPLAY2");
+    let err_untracked = execute_windows_virtual_display_destroy(
+        &untracked_handle,
+        Some((IddDriverProtocol::MttVdd, 0)),
+        &ctrl,
+        ccd_reject,
+    )
+    .expect_err("CCD 拒绝分离唯一活跃孤儿屏必须返回错误");
+    assert!(err_untracked.to_string().contains("拒绝分离唯一活跃显示器"));
+    assert!(
+        transport.events().is_empty(),
+        "拒绝分离唯一活跃孤儿屏时驱动写入次数必须为 0，不得写 count=0 导致黑屏"
+    );
+
+    // 2. 已登记受管 MttVDD（slot=0）为唯一活跃屏：
+    //    CCD 保护性拒绝后同样不得调用 unplug_slot 写入 count=0，且已登记槽位必须保留。
+    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    let events_after_plug = transport.events().len();
+    let tracked_handle = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
+    let err_tracked =
+        execute_windows_virtual_display_destroy(&tracked_handle, None, &ctrl, ccd_reject)
+            .expect_err("CCD 拒绝分离唯一活跃受管屏必须返回错误");
+    assert!(err_tracked.to_string().contains("拒绝分离唯一活跃显示器"));
+    assert_eq!(
+        transport.events().len(),
+        events_after_plug,
+        "拒绝分离唯一活跃受管屏时驱动写入次数必须为 0"
+    );
+    assert_eq!(
+        ctrl.active_slots_and_heartbeat().0.len(),
+        1,
+        "拒绝分离后原受管槽位状态必须完整保留"
+    );
     Ok(())
 }

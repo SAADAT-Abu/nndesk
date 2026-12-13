@@ -13,13 +13,17 @@ use crate::{
         auth::{apply_software_codec_clamp, negotiate_stream_for_display},
         display_slots::AUTO_VIRTUAL_DISPLAY_SLOT,
         host_orchestrator::{ActiveHostSession, HostSessionOrchestrator},
-        slot_ownership::purge_detached_virtual_displays,
+        slot_ownership::{
+            purge_detached_virtual_displays, resolve_detached_display_ids_in_topology,
+        },
     },
     ports::media::{InputInjector, VirtualDisplaySpec},
 };
 
 impl HostSessionOrchestrator {
     /// 处理已建链会话的可靠控制消息：严格拦截 `ViewOnly` 修改指令，支持受归属表保护的多槽位虚拟屏挂载/单独拔除与多屏订阅。
+    /// 批量还原按句柄来源分别回滚，仅本会话已卸载的屏幕可清理尚未出现在拓扑里的临时订阅。
+    /// 单应用按用途白名单分流，免视频工具不占交互槽位，不能借完全控制权限注入输入或改变桌面拓扑。
     pub fn handle_control_message(
         &self,
         session_id: SessionId,
@@ -27,31 +31,28 @@ impl HostSessionOrchestrator {
         input_injector: &mut dyn InputInjector,
     ) -> Result<(), AppError> {
         if matches!(message, ControlMessage::SessionClosing { .. }) {
-            let removed = {
-                let mut guard = self.state.lock().expect("host state mutex poisoned");
-                guard.remove_session(session_id)
-            };
-            let Some(mut removed) = removed else {
+            let Some((removed, restore)) = self.remove_session_and_restore(session_id, false)
+            else {
                 return Ok(());
             };
             if removed.record.is_desktop_video_session()
                 && removed.record.granted_mode == AccessMode::FullControl
             {
-                let _ = input_injector.release_all_modifiers();
+                let release = input_injector.release_all_modifiers();
+                return restore.and(release);
             }
-            self.restore_session_owned_displays(session_id, &mut removed.display_slots)?;
-            return Ok(());
+            return restore;
         }
 
         // 涉及虚拟显示器硬件槽位的消息统一先获取 `virtual_display_op_lock`，严格遵守 `virtual_display_op_lock -> state` 单向锁序。
-        let _vdd_guard = matches!(
+        let changes_virtual_displays = matches!(
             message,
             ControlMessage::AttachVirtualDisplay { .. }
                 | ControlMessage::DetachVirtualDisplay { .. }
                 | ControlMessage::RequestVirtualDisplay { .. }
                 | ControlMessage::RestoreDisplays
-        )
-        .then(|| {
+        );
+        let _vdd_guard = changes_virtual_displays.then(|| {
             self.virtual_display_op_lock
                 .lock()
                 .expect("virtual display op mutex poisoned")
@@ -59,6 +60,21 @@ impl HostSessionOrchestrator {
 
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let state = &mut *guard;
+        let (detach_target, detach_owned_by_other_session) = match message {
+            ControlMessage::DetachVirtualDisplay { display_id } => {
+                let target = state
+                    .config
+                    .displays
+                    .iter()
+                    .find(|display| display.id == *display_id);
+                let owned_by_other = state.sessions.iter().any(|(&sid, other)| {
+                    sid != session_id
+                        && other.display_slots.contains_display_id(*display_id, target)
+                });
+                (target, owned_by_other)
+            }
+            _ => (None, false),
+        };
         let entry = state
             .sessions
             .get_mut(&session_id)
@@ -75,6 +91,27 @@ impl HostSessionOrchestrator {
                 entry.record.current_profile = profile.clone();
             }
             return Ok(());
+        }
+        if !entry.record.is_desktop_video_session()
+            && (changes_virtual_displays
+                || matches!(
+                    message,
+                    ControlMessage::InputReliable(_)
+                        | ControlMessage::LockRemoteInput { .. }
+                        | ControlMessage::RequestInputElevation
+                        | ControlMessage::PrivacyScreen { .. }
+                        | ControlMessage::SetPrivacyMode { .. }
+                        | ControlMessage::SwitchDisplay { .. }
+                        | ControlMessage::SubscribeDisplay { .. }
+                        | ControlMessage::UnsubscribeDisplay { .. }
+                        | ControlMessage::UpdateProfile(_)
+                        | ControlMessage::SetDisplayMode { .. }
+                        | ControlMessage::SetDisplayScale { .. }
+                        | ControlMessage::SetDisplayDpiScale { .. }
+                        | ControlMessage::MobileViewportFitRequest { .. }
+                ))
+        {
+            return Err(AppError::PermissionDenied("此操作需要桌面视频会话".into()));
         }
         let physical_display_count = state
             .config
@@ -186,29 +223,56 @@ impl HostSessionOrchestrator {
                 let port = self.virtual_display_port.as_deref().ok_or_else(|| {
                     AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned())
                 })?;
-                let removed = entry
+                if detach_owned_by_other_session {
+                    return Err(AppError::Conflict(format!(
+                        "虚拟显示器 #{display_id} 正被另一活跃远控会话占用，无法单独关闭"
+                    )));
+                }
+                match entry
                     .display_slots
-                    .detach_by_display_id(port, *display_id)?;
-                state
-                    .slot_registry
-                    .release_detached_handle(session_id, &removed);
+                    .detach_in_topology(port, *display_id, detach_target)
+                {
+                    Ok(removed) => {
+                        state
+                            .slot_registry
+                            .release_detached_handle(session_id, &removed);
+                    }
+                    Err(AppError::NotFound(not_found_msg)) => {
+                        let Some(target) = detach_target.filter(|display| display.is_virtual)
+                        else {
+                            return Err(AppError::NotFound(not_found_msg));
+                        };
+                        let retained = &mut state.retained_virtual_displays;
+                        if let Some(index) = retained.iter().position(|handle| {
+                            handle
+                                .device_name()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(&target.name))
+                        }) {
+                            match port.detach_virtual_display(&retained[index]) {
+                                Ok(()) | Err(AppError::NotFound(_)) => {
+                                    retained.remove(index);
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        } else {
+                            port.detach_untracked_virtual_display(*display_id, &target.name)?;
+                        }
+                        entry.display_slots.unsubscribe_display(*display_id);
+                    }
+                    Err(err) => return Err(err),
+                }
                 purge_detached_virtual_displays(
                     &mut state.config.displays,
                     &state.last_physical_displays,
                     &[*display_id],
                 );
-                let updated_displays = state.config.displays.clone();
-                let fallback_primary_id = resolve_fallback_primary_id(&updated_displays);
+                let updated_displays = &state.config.displays;
+                if entry.record.active_display_id == *display_id {
+                    select_fallback_display(entry, updated_displays)?;
+                    recompute_session_negotiation(entry, None, &host_caps, updated_displays, None);
+                }
                 entry.record.subscribed_displays =
                     entry.display_slots.subscribed_displays().clone();
-                if entry.record.active_display_id == *display_id {
-                    entry.record.active_display_id = entry
-                        .display_slots
-                        .active_handles()
-                        .last()
-                        .map_or(fallback_primary_id, |h| h.display_id);
-                    recompute_session_negotiation(entry, None, &host_caps, &updated_displays, None);
-                }
                 Ok(())
             }
             ControlMessage::RequestVirtualDisplay {
@@ -265,27 +329,77 @@ impl HostSessionOrchestrator {
                     let owned_handles = state
                         .slot_registry
                         .claim_owned_handles_for_teardown(session_id, &mut entry.display_slots);
-                    let detached_ids: Vec<u16> =
-                        owned_handles.iter().map(|h| h.display_id).collect();
+                    let retained_handles = if state
+                        .slot_registry
+                        .has_other_session_virtual_displays(session_id)
+                    {
+                        Vec::new()
+                    } else {
+                        std::mem::take(&mut state.retained_virtual_displays)
+                    };
+                    let mut detached_handles = Vec::new();
                     let mut first_error: Option<AppError> = None;
-                    for handle in &owned_handles {
-                        match port.restore_physical_topology(handle) {
-                            Ok(()) | Err(AppError::NotFound(_)) => {}
-                            Err(err) if first_error.is_none() => first_error = Some(err),
-                            Err(_) => {}
+                    let owned = owned_handles.into_iter().map(|handle| (handle, false));
+                    let retained = retained_handles.into_iter().map(|handle| (handle, true));
+                    for (mut handle, is_retained) in owned.chain(retained) {
+                        if is_retained {
+                            if handle.token.trim().is_empty() {
+                                first_error.get_or_insert_with(|| {
+                                    AppError::InvalidState("无法确认暂存虚拟显示器身份".to_owned())
+                                });
+                                state.retained_virtual_displays.push(handle);
+                                continue;
+                            }
+                            if let Some(dev) = handle.device_name()
+                                && let Some(live) = displays_snapshot
+                                    .iter()
+                                    .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+                            {
+                                handle.display_id = live.id;
+                            }
+                        }
+                        match port.restore_physical_topology(&handle) {
+                            // 仅在真正卸载成功或底层已确认设备离线（NotFound）时移除订阅与缓存拓扑；
+                            // 身份无法确认（InvalidState）或其他错误必须保留原状态并明确反馈。
+                            Ok(()) | Err(AppError::NotFound(_)) => {
+                                if !is_retained {
+                                    entry.unsubscribe_if_absent(
+                                        handle.display_id,
+                                        &displays_snapshot,
+                                    );
+                                }
+                                if handle.device_name().is_some() {
+                                    detached_handles.push(handle);
+                                }
+                            }
+                            Err(err) => {
+                                first_error.get_or_insert(err);
+                                if is_retained {
+                                    state.retained_virtual_displays.push(handle);
+                                } else {
+                                    state.slot_registry.record_attached(session_id, &handle);
+                                    entry
+                                        .display_slots
+                                        .restore_handle_after_failed_teardown(handle);
+                                }
+                            }
                         }
                     }
+                    let detached_ids = resolve_detached_display_ids_in_topology(
+                        &displays_snapshot,
+                        &detached_handles,
+                    );
                     purge_detached_virtual_displays(
                         &mut state.config.displays,
                         &state.last_physical_displays,
                         &detached_ids,
                     );
-                    let updated_displays = state.config.displays.clone();
-                    let fallback_primary_id = resolve_fallback_primary_id(&updated_displays);
-                    entry.record.subscribed_displays =
-                        entry.display_slots.subscribed_displays().clone();
-                    entry.record.active_display_id = fallback_primary_id;
-                    recompute_session_negotiation(entry, None, &host_caps, &updated_displays, None);
+                    reconcile_restored_displays(
+                        entry,
+                        &detached_ids,
+                        &host_caps,
+                        &state.config.displays,
+                    )?;
                     if let Some(err) = first_error {
                         return Err(err);
                     }
@@ -368,14 +482,69 @@ impl HostSessionOrchestrator {
     }
 }
 
-/// 从最新拓扑快照中挑选物理主屏（或首块物理屏）作为卸载虚拟屏后的安全回落目标。
-fn resolve_fallback_primary_id(displays: &[DisplayDescriptor]) -> u16 {
-    displays
+impl ActiveHostSession {
+    /// 驱动可能先于拓扑刷新就卸载本会话的临时屏。仅当编号未被在线屏占用时，才能直接退订旧编号。
+    pub(super) fn unsubscribe_if_absent(
+        &mut self,
+        display_id: u16,
+        displays: &[DisplayDescriptor],
+    ) {
+        if !displays.iter().any(|display| display.id == display_id) {
+            self.display_slots.unsubscribe_display(display_id);
+        }
+    }
+}
+
+/// 批量还原与重连回滚共用同一收尾逻辑，部分卸载成功时旧连接也必须切回在线屏并同步主流参数。
+pub(super) fn reconcile_restored_displays(
+    entry: &mut ActiveHostSession,
+    detached_ids: &[u16],
+    host_caps: &CodecCapabilities,
+    displays: &[DisplayDescriptor],
+) -> Result<(), AppError> {
+    for &display_id in detached_ids {
+        entry.display_slots.unsubscribe_display(display_id);
+    }
+    let active = entry.record.active_display_id;
+    if detached_ids.contains(&active) || !displays.iter().any(|display| display.id == active) {
+        select_fallback_display(entry, displays)?;
+    }
+    entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
+    recompute_session_negotiation(entry, None, host_caps, displays, None);
+    Ok(())
+}
+
+/// 重连时独占超级屏可能是唯一订阅，回退只为在线目标补齐缺失的主流订阅，保留已有分窗的画质设置。
+fn select_fallback_display(
+    entry: &mut ActiveHostSession,
+    displays: &[DisplayDescriptor],
+) -> Result<(), AppError> {
+    let target = entry
+        .display_slots
+        .active_handles()
         .iter()
-        .find(|d| d.is_primary && !d.is_virtual)
+        .rev()
+        .find_map(|handle| {
+            let name = handle.device_name()?;
+            displays
+                .iter()
+                .find(|display| display.is_virtual && display.name.eq_ignore_ascii_case(name))
+        })
+        .or_else(|| displays.iter().find(|d| d.is_primary && !d.is_virtual))
         .or_else(|| displays.iter().find(|d| !d.is_virtual))
-        .or_else(|| displays.first())
-        .map_or(0, |d| d.id)
+        .or_else(|| displays.first());
+    if let Some(display) = target
+        && !entry
+            .display_slots
+            .subscribed_displays()
+            .contains_key(&display.id)
+    {
+        entry
+            .display_slots
+            .subscribe_display(display.id, entry.record.current_profile.clone())?;
+    }
+    entry.record.active_display_id = target.map_or(0, |display| display.id);
+    Ok(())
 }
 
 /// 统一重算并写回会话权威 `StreamNegotiation`：保证切屏/挂载虚拟屏后 `negotiated.display_id`

@@ -34,6 +34,8 @@ pub struct HostRuntimePrefs {
     pub preferred_virtual_audio: Option<String>,
     #[serde(default = "default_true")]
     pub hardware_codec_enabled: bool,
+    #[serde(default)]
+    pub keep_virtual_displays_on_disconnect: bool,
 }
 
 impl Default for HostRuntimePrefs {
@@ -45,6 +47,7 @@ impl Default for HostRuntimePrefs {
             preferred_virtual_display: None,
             preferred_virtual_audio: None,
             hardware_codec_enabled: true,
+            keep_virtual_displays_on_disconnect: false,
         }
     }
 }

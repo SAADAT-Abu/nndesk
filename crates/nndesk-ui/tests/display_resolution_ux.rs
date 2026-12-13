@@ -601,44 +601,55 @@ fn virtual_slot_anti_collision_unified_physical_ordinals_and_restore_fallback_wo
     assert!(!can_restore_physical_displays(false, false));
 }
 
-/// 回归测试：虚拟屏槽位对账防止连点撞槽、拒绝/超时泄漏与拔除失败时乐观删除丢失。
+/// 旧接口仍按物理屏数判断，避免只有一块物理屏的调用方误将扩展屏显示为独占屏。
 #[test]
-fn virtual_display_slot_reconciliation_prevents_optimistic_loss_and_handles_inflight_pending() {
+fn exclusive_virtual_display_helper_still_accepts_physical_count() {
+    use nndesk_ui::session::topbar::is_exclusive_virtual_display;
+
+    let display = make_display(8, r"\\.\DISPLAY8", 1920, 1080, false, true);
+    assert!(is_exclusive_virtual_display(&display, 0));
+    assert!(!is_exclusive_virtual_display(&display, 1));
+}
+
+/// 无头主机出现第二块虚拟屏后，页签关闭必须走单屏拔除，不能把两块都当作独占屏整体恢复。
+#[test]
+fn headless_virtual_tabs_are_distinct_and_allow_single_display_detach() {
+    let displays = [
+        make_display(7, r"\\.\DISPLAY1", 1920, 1080, true, true),
+        make_display(8, r"\\.\DISPLAY2", 1920, 1080, false, true),
+    ];
+    let labels = nndesk_ui::session::resolve_display_labels(&displays);
+    assert_eq!(labels[0].title, "虚拟屏 1");
+    assert_eq!(labels[1].title, "虚拟屏 2");
+    assert!(!labels[1].is_exclusive_virtual);
+    let footer = resolve_virtual_display_footer_actions(&displays);
+    assert!(!footer.in_super_screen);
+    assert!(footer.show_close_extend_virtual);
+}
+
+/// 拔除被拒时仍须保留映射，直到拓扑确认屏幕消失才允许重新分配槽位。
+#[test]
+fn virtual_display_slot_reconciliation_prevents_optimistic_loss() {
     use nndesk_ui::session::{find_next_available_virtual_slot, reconcile_virtual_display_slots};
 
     let phys = make_display(0, r"\\.\DISPLAY1", 2560, 1440, true, false);
-    let mut slots: HashMap<u16, u8> = HashMap::new();
-    let mut pending_slot: Option<u8> = Some(0);
-
-    // 1. 首块扩展虚拟屏挂载确认：拓扑出现虚拟屏 id=100 后自动绑定至槽位 0 并清空 pending
     let v0 = make_display(100, r"\\.\DISPLAY4", 1920, 1080, false, true);
-    reconcile_virtual_display_slots(&[phys.clone(), v0.clone()], &mut slots, &mut pending_slot);
+    let mut slots = HashMap::new();
+    let mut pending = Some(0);
+    reconcile_virtual_display_slots(&[phys.clone(), v0.clone()], &mut slots, &mut pending);
+    assert_eq!(pending, None);
     assert_eq!(slots.get(&100), Some(&0));
-    assert_eq!(pending_slot, None);
-
-    // 2. 第二块虚拟屏在途（pending=Some(1)）：将 pending 纳入占用集合后，不会重复分配槽位 1
-    pending_slot = Some(1);
-    let occupied_with_pending: Vec<u8> = slots.values().copied().chain(pending_slot).collect();
-    assert_eq!(
-        find_next_available_virtual_slot(&[phys.clone(), v0.clone()], &occupied_with_pending, 3),
-        Some(2),
-        "在途 pending 槽位 1 必须计入占用集合，避免连点或竞态撞槽"
-    );
-
-    // 3. 第二块挂载被拒绝或 8 秒超时：清空 pending 后槽位 1 立刻恢复可分配，绝不永久泄漏
-    pending_slot = None;
-    let occupied_after_reject: Vec<u8> = slots.values().copied().chain(pending_slot).collect();
-    assert_eq!(
-        find_next_available_virtual_slot(&[phys.clone(), v0.clone()], &occupied_after_reject, 3),
-        Some(1)
-    );
-
-    // 4. 拔除 id=100 若远端拒绝/超时，拓扑仍含 id=100 时本地槽位表原样保留，绝不因乐观删除丢失映射
-    reconcile_virtual_display_slots(&[phys.clone(), v0], &mut slots, &mut pending_slot);
+    let mut tracker = SystemControlAckTracker::default();
+    tracker.begin_virtual_display_at(Instant::now());
+    tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::DetachVirtualDisplay,
+        accepted: false,
+        detail: None,
+    });
+    reconcile_virtual_display_slots(&[phys.clone(), v0], &mut slots, &mut pending);
     assert_eq!(slots.get(&100), Some(&0));
 
-    // 5. 远端真实拓扑确认移除 id=100 后，槽位 0 自动回收供下次复用
-    reconcile_virtual_display_slots(std::slice::from_ref(&phys), &mut slots, &mut pending_slot);
+    reconcile_virtual_display_slots(std::slice::from_ref(&phys), &mut slots, &mut pending);
     assert!(slots.is_empty());
     assert_eq!(find_next_available_virtual_slot(&[phys], &[], 3), Some(0));
 }

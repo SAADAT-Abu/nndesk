@@ -5,7 +5,7 @@
 //!
 //! @author kongweiguang
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, Window};
 use nndesk_application::ports::media::VirtualDisplaySpec;
@@ -104,7 +104,16 @@ impl RemoteSessionView {
         }
     }
 
-    /// 响应顶栏 `[+]` 按钮：按配额上限（最多 3 块手动虚拟屏、总屏数最多 5 块）一键新建下一块扩展虚拟屏。
+    /// 恢复会重置整份槽位映射，须等它结束才允许新建。重复操作时提示当前实际等待阶段。
+    fn virtual_display_busy(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(message) = self.control_ack.virtual_display_wait_message() else {
+            return false;
+        };
+        self.show_banner_with_tone(BannerTone::Info, message, cx);
+        true
+    }
+
+    /// 仅在发送成功后登记槽位，使用本次同步调用开始时的快照排除未登记的已有屏幕。
     pub(crate) fn create_next_virtual_display(
         &mut self,
         window: &mut Window,
@@ -120,17 +129,11 @@ impl RemoteSessionView {
         ) {
             return;
         }
-        if self.pending_attach_virtual_slot.is_some()
-            || self.control_ack.pending_virtual_display.is_some()
-        {
-            self.show_banner_with_tone(
-                BannerTone::Info,
-                "正在等待上一块虚拟显示器操作确认，请稍候…",
-                cx,
-            );
+        if self.virtual_display_busy(cx) {
             return;
         }
-        let total_count = self.snapshot.displays.len();
+        let displays = &self.snapshot.displays;
+        let total_count = displays.len();
         if total_count >= MAX_TOTAL_DISPLAYS {
             self.show_error_banner(
                 format!("远端屏幕总数已达上限（最多 {MAX_TOTAL_DISPLAYS} 块屏幕）"),
@@ -138,17 +141,10 @@ impl RemoteSessionView {
             );
             return;
         }
-        let tracked_slots: Vec<u8> = self
-            .virtual_display_slots
-            .values()
-            .copied()
-            .chain(self.pending_attach_virtual_slot)
-            .collect();
-        let Some(slot) = find_next_available_virtual_slot(
-            &self.snapshot.displays,
-            &tracked_slots,
-            MAX_EXTEND_VIRTUAL_DISPLAYS,
-        ) else {
+        let tracked_slots: Vec<u8> = self.virtual_display_slots.values().copied().collect();
+        let Some(slot) =
+            find_next_available_virtual_slot(displays, &tracked_slots, MAX_EXTEND_VIRTUAL_DISPLAYS)
+        else {
             self.show_error_banner(
                 format!("扩展虚拟屏已达上限（最多 {MAX_EXTEND_VIRTUAL_DISPLAYS} 块），可先点击页签 × 销毁空闲虚拟屏"),
                 cx,
@@ -163,8 +159,8 @@ impl RemoteSessionView {
             u32::from(spec.refresh_hz),
         ) {
             Ok(()) => {
-                self.pending_attach_virtual_slot = Some(slot);
-                self.control_ack.begin_virtual_display();
+                self.control_ack
+                    .begin_virtual_attach_at(slot, displays, Instant::now());
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
@@ -182,7 +178,7 @@ impl RemoteSessionView {
         }
     }
 
-    /// 响应虚拟屏页签上的 `×` 按钮：单独拔除该虚拟屏而不断开其他屏幕。
+    /// 拔除与挂载共用回执计时，必须等前一次操作结束再发出。
     ///
     /// 设计约束：不在此处乐观移除 `virtual_display_slots` 记录，统一由 `apply_snapshot` 中的
     /// `reconcile_virtual_display_slots` 随远端真实拓扑回收槽位，防止拔除失败或超时后槽位映射丢失引发撞槽。
@@ -193,6 +189,9 @@ impl RemoteSessionView {
         cx: &mut Context<Self>,
     ) {
         self.restore_canvas_capture_state(window, cx);
+        if self.virtual_display_busy(cx) {
+            return;
+        }
         match self.bridge.detach_virtual_display(display_id) {
             Ok(()) => {
                 self.control_ack.begin_virtual_display();
@@ -321,14 +320,23 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换为「跟随被控端」：请求恢复被控端原始物理显示配置，保留本地状态直至 `RestoreDisplays` 回执确认，
-    /// 防止远端拒绝或 8 秒超时后本地勾选态与真实分辨率分裂。
+    /// 跟随被控端也会恢复整份拓扑，取消被替代的虚拟屏预设，保留已确认的映射直到回执到达。
     pub(crate) fn follow_remote_native_resolution(&mut self, cx: &mut Context<Self>) {
+        self.send_display_restore("正在恢复被控端原始分辨率配置…", cx);
+    }
+
+    /// 两个还原入口都在发送前拦截重复请求，允许还原打断挂载，但不能让重复回执跨越下次创建。
+    fn send_display_restore(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        if self.control_ack.pending_restore_displays.is_some() {
+            self.virtual_display_busy(cx);
+            return;
+        }
         match self.bridge.restore_physical_displays() {
             Ok(()) => {
+                self.pending_virtual_display_preset = None;
                 self.control_ack.begin_restore_displays();
                 self.schedule_pending_ack_timeout_check(cx);
-                self.show_banner_with_tone(BannerTone::Info, "正在恢复被控端原始分辨率配置…", cx);
+                self.show_banner_with_tone(BannerTone::Info, message, cx);
             }
             Err(err) => self.show_error_banner(err, cx),
         }
@@ -412,7 +420,7 @@ impl RemoteSessionView {
         }
     }
 
-    /// 请求远端创建或激活独占虚拟屏。
+    /// 独占屏与扩展屏可能收到同类回执，不能并发覆盖在途槽位。
     pub(crate) fn request_virtual_display(
         &mut self,
         spec: VirtualDisplaySpec,
@@ -426,6 +434,7 @@ impl RemoteSessionView {
             self.close_control_center(cx);
         }
         if !self.require_display_feature(SessionFeature::VirtualDisplay, "远端不支持独占虚拟屏", cx)
+            || self.virtual_display_busy(cx)
         {
             return false;
         }
@@ -463,7 +472,7 @@ impl RemoteSessionView {
         }
     }
 
-    /// 请求还原远端物理显示器拓扑（退出独占虚拟屏 / 关闭扩展虚拟屏）。
+    /// 恢复物理拓扑允许打断挂载，发送成功后取消旧等待，已确认映射留待恢复回执清理。
     ///
     /// 设计约束：即便虚拟屏驱动能力探测异常返回不可用，只要当前拓扑中存在虚拟屏（`has_virtual == true`）
     /// 就必须放行恢复物理屏兜底分支，防止用户被困在虚拟屏状态。
@@ -484,19 +493,6 @@ impl RemoteSessionView {
             );
             return;
         }
-        match self.bridge.restore_physical_displays() {
-            Ok(()) => {
-                self.virtual_display_slots.clear();
-                self.pending_attach_virtual_slot = None;
-                self.control_ack.begin_restore_displays();
-                self.schedule_pending_ack_timeout_check(cx);
-                self.show_banner_with_tone(
-                    BannerTone::Info,
-                    "正在退出独占虚拟屏并恢复物理显示器拓扑，等待被控端确认…",
-                    cx,
-                );
-            }
-            Err(err) => self.show_error_banner(err, cx),
-        }
+        self.send_display_restore("正在恢复物理显示器，等待被控端确认…", cx);
     }
 }
