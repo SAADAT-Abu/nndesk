@@ -198,6 +198,31 @@ fn select_encode_gpu_prefers_discrete_luid_and_renders_valid_mtt_xml() {
     assert!(xml.contains("<luid>00000000:000089d7</luid>"));
     assert!(xml.contains("<width>3440</width>"));
     assert!(xml.contains("<refresh_rate>144</refresh_rate>"));
+    // 请求分辨率必须置顶到 `<resolutions>` 首项（位于默认 1920x1080 之前），并紧随提供同分辨率 60Hz 兜底
+    let pos_req = xml.find("<width>3440</width>").expect("3440 entry");
+    let pos_1080 = xml.find("<width>1920</width>").expect("1920 entry");
+    assert!(
+        pos_req < pos_1080,
+        "requested_mode 应置顶到 MttVDD <resolutions> 首项以便热重载默认命中"
+    );
+    assert!(
+        xml.contains(
+            "<width>3440</width>\n      <height>1440</height>\n      <refresh_rate>60</refresh_rate>"
+        ),
+        "非 60Hz 请求应附带同分辨率 60Hz 兜底条目"
+    );
+    // 已在预设表中的分辨率置顶时不产生重复条目
+    let xml_preset = render_mtt_vdd_settings_xml(1, None, Some((2560, 1440, 120)));
+    assert_eq!(
+        xml_preset
+            .matches("<width>2560</width>\n      <height>1440</height>\n      <refresh_rate>120</refresh_rate>")
+            .count(),
+        1
+    );
+    assert!(
+        xml_preset.find("<width>2560</width>").expect("2560")
+            < xml_preset.find("<width>1920</width>").expect("1920")
+    );
 
     // 验证 Amyuni 与 Parsec 二进制报文编码精度
     assert_eq!(encode_amyuni_plug_packet(2, true), [0x12]);

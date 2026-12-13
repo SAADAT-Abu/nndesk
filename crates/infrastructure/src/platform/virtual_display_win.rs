@@ -346,7 +346,8 @@ fn has_connectable_idd_interface() -> bool {
 /// 并回读 `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)` 返回 Windows 实际生效的 `(width, height)`。
 ///
 /// 设计铁律：严禁传入注册表持久化标志，保证临时远控分辨率仅驻留内存，绝不污染 Windows 注册表；
-/// 同步回读真实生效尺寸可避免在驱动回退至默认分辨率（如 1920x1080）时把请求尺寸（如 3456x2234）误当作实际桌面宽度。
+/// 切模式前有界等待 MttVDD 热重载将目标 `(width, height)` 刷新进 `EnumDisplaySettingsExW`（最多 500ms），
+/// 切完后若被异步重载冲回默认分辨率则短等待重试一次，并始终回读真实生效尺寸防止拓扑与输入注入器失步。
 #[cfg(windows)]
 pub(crate) fn apply_in_memory_display_mode(
     device_name: &str,
@@ -354,7 +355,30 @@ pub(crate) fn apply_in_memory_display_mode(
     height: u32,
     refresh_hz: u16,
 ) -> Result<(u32, u32), InfraError> {
-    let supported = enumerate_supported_modes(device_name)?;
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::Threading::{CreateEventW, WaitForSingleObject},
+    };
+
+    let wait_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok() };
+    let wait_ms = |ms: u32| {
+        if let Some(ev) = wait_event {
+            // SAFETY: 内核事件永不触发，最多等待 `ms` 毫秒供驱动模式表完成异步刷新。
+            let _ = unsafe { WaitForSingleObject(ev, ms) };
+        }
+    };
+
+    let mode_deadline = Instant::now() + Duration::from_millis(500);
+    let mut supported = enumerate_supported_modes(device_name)?;
+    while !supported
+        .iter()
+        .any(|m| m.width == width && m.height == height)
+        && Instant::now() < mode_deadline
+    {
+        wait_ms(50);
+        supported = enumerate_supported_modes(device_name)?;
+    }
+
     let chosen = select_best_display_mode(&supported, width, height, refresh_hz).unwrap_or(
         DisplayModeCandidate {
             width,
@@ -381,32 +405,57 @@ pub(crate) fn apply_in_memory_display_mode(
         ..Default::default()
     };
 
-    // SAFETY: 强制 `CDS_TYPE(0)`（`dwFlags = 0`），仅修改当前会话内存态分辨率与刷新率，零注册表写入。
-    let rc = unsafe {
-        ChangeDisplaySettingsExW(
-            PCWSTR(wide_name.as_ptr()),
-            Some(&dm),
-            None,
-            CDS_TYPE(0),
-            None,
-        )
+    let apply_once = || -> Result<(), InfraError> {
+        // SAFETY: 强制 `CDS_TYPE(0)`（`dwFlags = 0`），仅修改当前会话内存态分辨率与刷新率，零注册表写入。
+        let rc = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR(wide_name.as_ptr()),
+                Some(&dm),
+                None,
+                CDS_TYPE(0),
+                None,
+            )
+        };
+        if rc != DISP_CHANGE_SUCCESSFUL {
+            return Err(InfraError::VirtualDisplay {
+                reason: format!(
+                    "内存态切换虚拟显示器 {device_name} 至 {}x{}@{}Hz 失败：{}",
+                    chosen.width,
+                    chosen.height,
+                    chosen.refresh_hz,
+                    format_disp_change_error(rc.0)
+                ),
+            });
+        }
+        Ok(())
     };
-    if rc != DISP_CHANGE_SUCCESSFUL {
-        return Err(InfraError::VirtualDisplay {
-            reason: format!(
-                "内存态切换虚拟显示器 {device_name} 至 {}x{}@{}Hz 失败：{}",
-                chosen.width,
-                chosen.height,
-                chosen.refresh_hz,
-                format_disp_change_error(rc.0)
-            ),
-        });
+
+    let res = (|| -> Result<(u32, u32), InfraError> {
+        apply_once()?;
+        let mut applied = read_current_display_mode(device_name)
+            .filter(|&(_, _, w, h, _, _)| w > 0 && h > 0)
+            .map(|(_, _, w, h, _, _)| (w, h))
+            .unwrap_or((chosen.width, chosen.height));
+        // 若刚切完被 MttVDD 异步 RELOAD_DRIVER 冲回默认模式（如 1920x1080），短等待后重试一次切模式并回读真实尺寸。
+        if applied != (chosen.width, chosen.height) {
+            wait_ms(80);
+            if apply_once().is_ok() {
+                applied = read_current_display_mode(device_name)
+                    .filter(|&(_, _, w, h, _, _)| w > 0 && h > 0)
+                    .map(|(_, _, w, h, _, _)| (w, h))
+                    .unwrap_or(applied);
+            }
+        }
+        Ok(applied)
+    })();
+
+    if let Some(ev) = wait_event
+        && !ev.is_invalid()
+    {
+        // SAFETY: 配对关闭临时内核等待事件句柄。
+        let _ = unsafe { CloseHandle(HANDLE(ev.0)) };
     }
-    let applied = read_current_display_mode(device_name)
-        .filter(|&(_, _, w, h, _, _)| w > 0 && h > 0)
-        .map(|(_, _, w, h, _, _)| (w, h))
-        .unwrap_or((chosen.width, chosen.height));
-    Ok(applied)
+    res
 }
 
 /// 在 IddCx 驱动完成管道/IOCTL 插屏握手后，有界等待 Windows PnP 将新虚拟屏挂载到桌面并返回该适配器。

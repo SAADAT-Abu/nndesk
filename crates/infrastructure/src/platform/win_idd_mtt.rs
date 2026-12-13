@@ -197,8 +197,12 @@ pub fn render_mtt_vdd_settings_xml(
         && h >= 480
     {
         let hz = hz.clamp(30, 240);
-        if !base_modes.contains(&(w, h, hz)) {
-            base_modes.push((w, h, hz));
+        // 将客户端请求分辨率置顶到 `<resolutions>` 首项，让 MttVDD 热重载挂起新屏时默认即命中目标分辨率；
+        // 若请求刷新率非 60Hz，同时紧随其后提供同分辨率 60Hz 兜底，避免无独显主机拒绝高刷时整档回落到 1920x1080。
+        base_modes.retain(|&m| m != (w, h, hz));
+        base_modes.insert(0, (w, h, hz));
+        if hz != 60 && !base_modes.contains(&(w, h, 60)) {
+            base_modes.insert(1, (w, h, 60));
         }
     }
 
