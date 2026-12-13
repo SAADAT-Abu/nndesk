@@ -124,6 +124,18 @@ pub struct WindowInteraction {
 }
 
 impl WindowInteraction {
+    /// 桥接绑定随窗口代次变化，必须先向旧绑定释放按键。
+    pub fn replace_bridge(&mut self, bridge: Arc<dyn StandaloneAppWindowBridge>) -> bool {
+        if !Arc::ptr_eq(&self.bridge, &bridge) {
+            self.release();
+            self.bridge = bridge;
+            self.presentation = Presentation::default();
+            self.menu_open = false;
+            return true;
+        }
+        false
+    }
+
     /// 即使初始快照已经推流，仍需等待当前窗口的首次实际呈现。
     pub fn new(
         snapshot: StandaloneAppWindowSnapshot,

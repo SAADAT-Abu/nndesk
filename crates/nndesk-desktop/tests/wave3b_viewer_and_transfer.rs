@@ -209,7 +209,7 @@ fn transfer_manager_pause_resume_cancel_and_clear_transitions() {
     assert!(mgr.list_progress_items().is_empty());
 }
 
-/// 校验 `DesktopUiBridge` 快速启动应用增删持久化与打开独立文件传输窗口命令派发。
+/// 先核对文件传输命令，再发起异步建链，避免后续状态通知干扰不同窗口的断言。
 #[test]
 fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -294,12 +294,6 @@ fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
         sorted.quick_apps_for_mode(standalone).next().unwrap().id,
         second.id
     );
-    assert!(
-        bridge
-            .launch_standalone_app(device.id, first.clone())
-            .unwrap_err()
-            .contains("未接入")
-    );
     bridge.remove_quick_app(device.id, first.id).unwrap();
     let remaining = bridge.remove_quick_app(device.id, second.id).unwrap();
     assert_eq!(remaining.quick_apps, vec![quick_app.clone()]);
@@ -348,6 +342,42 @@ fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
         cmd,
         WindowCommand::OpenFileTransferWindow { device_id } if device_id == device.id
     ));
+
+    let mut missing_id = first.clone();
+    missing_id.app_id = None;
+    assert!(
+        bridge
+            .launch_standalone_app(device.id, missing_id)
+            .unwrap_err()
+            .contains("稳定标识")
+    );
+    assert!(cmd_rx.is_empty());
+    bridge
+        .launch_standalone_app(device.id, first.clone())
+        .expect("受理独立应用请求");
+    let WindowCommand::Standalone(command) = cmd_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("派发单应用窗口命令")
+    else {
+        panic!("单独打开不能派发桌面窗口命令");
+    };
+    let nndesk_desktop::windowing::StandaloneCommand::Upsert {
+        snapshot,
+        bridge,
+        frames,
+        ..
+    } = *command
+    else {
+        panic!("首次启动应创建独立应用窗口");
+    };
+    assert_eq!(snapshot.app_name, first.name);
+    assert!(matches!(
+        snapshot.status,
+        nndesk_ui::StandaloneAppWindowStatus::Connecting { .. }
+    ));
+    assert!(snapshot.stream_slot.is_none());
+    assert!(frames.is_none());
+    bridge.detach_and_close();
 
     rt.block_on(
         desktop.shutdown(nndesk_application::ShutdownDeadline::from_timeout(

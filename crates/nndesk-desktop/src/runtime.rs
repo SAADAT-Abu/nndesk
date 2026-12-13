@@ -149,6 +149,8 @@ pub struct DesktopRuntime {
     pub(crate) active_terminal_devices: Mutex<HashSet<DeviceId>>,
     pub(crate) active_transfer_devices: Mutex<HashSet<DeviceId>>,
     pub(crate) viewer_sessions: Mutex<Vec<Arc<LiveViewerSession>>>,
+    pub(crate) standalone_sessions:
+        Mutex<HashMap<DeviceId, Arc<crate::standalone_viewer::Session>>>,
     pub(crate) file_transports: Mutex<HashMap<EndpointIdentity, CachedFileTransport>>,
     pub(crate) file_transport_generation: AtomicU64,
     pub(crate) window_cmd_tx: Sender<WindowCommand>,
@@ -512,6 +514,7 @@ impl DesktopRuntime {
             active_terminal_devices: Mutex::new(HashSet::new()),
             active_transfer_devices: Mutex::new(HashSet::new()),
             viewer_sessions: Mutex::new(Vec::new()),
+            standalone_sessions: Mutex::new(HashMap::new()),
             file_transports: Mutex::new(HashMap::new()),
             file_transport_generation: AtomicU64::new(1),
             window_cmd_tx,

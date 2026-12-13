@@ -1,0 +1,393 @@
+//! 单应用视频绑定与解码。
+//! @author kongweiguang
+
+use crate::viewer_pumps::ViewerFrameRecoveryGate;
+use nndesk_application::{
+    AppError, ControlMessage, StreamNegotiation,
+    ports::{
+        media::{DecodedFrame, EncodedFrame},
+        transport::PeerTransport,
+    },
+};
+use nndesk_media::{
+    AtomicLatestFrameSlot, DEFAULT_FRAME_POOL_MAX_BYTES, DecoderFactory, FrameBufferPool,
+    ViewerMediaRunner,
+};
+use nndesk_protocol::{FrameFlags, RemoteAppWindowCommand};
+use nndesk_transport::{IrohPeerTransport, VideoRecvEvent};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::mpsc,
+    task::{JoinHandle, JoinSet},
+};
+use tokio_util::sync::CancellationToken;
+
+type Slot = Arc<AtomicLatestFrameSlot<DecodedFrame>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Binding {
+    window_id: u64,
+    stream_slot: u16,
+    generation: u64,
+}
+struct Decoder {
+    binding: Binding,
+    runner: ViewerMediaRunner,
+    gate: ViewerFrameRecoveryGate,
+}
+#[derive(Default)]
+struct State {
+    decoders: HashMap<u16, Decoder>,
+    used_slots: HashSet<u16>,
+}
+
+impl State {
+    /// 视频与测试共用同一门禁：未绑定帧直接丢弃，单槽断链只刷新对应解码器。
+    fn dispatch(
+        &mut self,
+        event: VideoRecvEvent,
+        rtt: u64,
+        idr: &mpsc::Sender<Binding>,
+        cancel: &CancellationToken,
+    ) {
+        match event {
+            VideoRecvEvent::Frame(frame) => {
+                if let Some(decoder) = self.decoders.get_mut(&frame.header.display_id) {
+                    let now = Instant::now();
+                    let key = frame.header.flags & FrameFlags::KEY_FRAME != 0;
+                    let decoder_request = decoder.runner.take_decoder_idr_request()
+                        && decoder.gate.on_submit_dropped(rtt, now);
+                    let decision =
+                        decoder
+                            .gate
+                            .on_incoming_frame(frame.header.frame_seq, key, rtt, now);
+                    let mut request = decoder_request || decision.request_idr;
+                    if decision.submit_to_decoder
+                        && !decoder.runner.try_submit_encoded(EncodedFrame {
+                            header: frame.header,
+                            payload: frame.payload,
+                        })
+                    {
+                        request |= decoder.gate.on_submit_dropped(rtt, now);
+                    }
+                    if request {
+                        request_idr(idr, decoder.binding, cancel);
+                    }
+                }
+            }
+            VideoRecvEvent::StreamReset { display_id } => {
+                for decoder in self.decoders.values_mut().filter(|decoder| {
+                    display_id.is_none_or(|slot| slot == decoder.binding.stream_slot)
+                }) {
+                    decoder.runner.request_flush();
+                    decoder.gate.reset_awaiting_idr();
+                    request_idr(idr, decoder.binding, cancel);
+                }
+            }
+        }
+    }
+}
+
+/// 拥塞或后台发送器消失时主动终止会话，不能静默丢掉恢复关键帧的请求。
+fn request_idr(sender: &mpsc::Sender<Binding>, binding: Binding, cancel: &CancellationToken) {
+    if let Err(error) = sender.try_send(binding) {
+        tracing::error!(%error, "应用窗口关键帧请求队列不可用");
+        cancel.cancel();
+    }
+}
+
+/// 视频流终止必须撤销共享会话令牌，确保控制管理器及时启动重连。
+fn received_event(
+    result: Result<Option<VideoRecvEvent>, AppError>,
+    cancel: &CancellationToken,
+) -> Option<VideoRecvEvent> {
+    match result {
+        Ok(Some(event)) => Some(event),
+        Ok(None) => {
+            cancel.cancel();
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "应用窗口视频接收失败");
+            cancel.cancel();
+            None
+        }
+    }
+}
+
+/// 单连接的解码资源由同一个控制器持有；断线后必须创建新实例。
+pub(crate) struct Video {
+    transport: Arc<dyn PeerTransport>,
+    negotiated: StreamNegotiation,
+    prefer_hardware: bool,
+    cancel: CancellationToken,
+    state: Arc<Mutex<State>>,
+    idr: mpsc::Sender<Binding>,
+    worker: Option<JoinHandle<()>>,
+    control: JoinHandle<()>,
+    retired: JoinSet<()>,
+}
+
+impl Video {
+    /// Iroh 强类型事件区分重置与关闭，禁止把重置误判为整条连接终止。
+    pub(crate) fn start(&mut self, peer: Arc<IrohPeerTransport>) {
+        if self.worker.is_some() {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let cancel = self.cancel.clone();
+        let idr = self.idr.clone();
+        let transport = Arc::clone(&self.transport);
+        self.worker = Some(tokio::spawn(async move {
+            loop {
+                let event = tokio::select! { _ = cancel.cancelled() => break, event = peer.recv_video_event() => event };
+                match received_event(event, &cancel) {
+                    Some(event) => state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .dispatch(event, u64::from(transport.stats().rtt_ms), &idr, &cancel),
+                    None => break,
+                }
+            }
+        }));
+    }
+}
+
+impl Video {
+    /// 控制发送采用独立有界队列，不能让网络背压阻塞视频接收。
+    pub(crate) fn new(
+        transport: Arc<dyn PeerTransport>,
+        negotiated: StreamNegotiation,
+        prefer_hardware: bool,
+        cancel: CancellationToken,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(State::default()));
+        let (idr, mut requests) = mpsc::channel::<Binding>(64);
+        let control_state = Arc::clone(&state);
+        let control_transport = Arc::clone(&transport);
+        let control_cancel = cancel.clone();
+        let control = tokio::spawn(async move {
+            while let Some(binding) = tokio::select! { _ = control_cancel.cancelled() => None, item = requests.recv() => item }
+            {
+                let current = control_state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .decoders
+                    .get(&binding.stream_slot)
+                    .is_some_and(|decoder| decoder.binding == binding);
+                if current {
+                    let message = ControlMessage::AppWindowCommand {
+                        window_id: binding.window_id,
+                        generation: binding.generation,
+                        command: RemoteAppWindowCommand::RequestIdr,
+                    };
+                    let result = tokio::select! {
+                        _ = control_cancel.cancelled() => break,
+                        result = super::send_control(&control_transport, &message) => result,
+                    };
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "应用窗口关键帧请求失败");
+                        control_cancel.cancel();
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            transport,
+            negotiated,
+            prefer_hardware,
+            cancel,
+            state,
+            idr,
+            worker: None,
+            control,
+            retired: JoinSet::new(),
+        }
+    }
+
+    /// 帧头没有代次，连接内禁止重复使用槽位，才能拒绝迟到的旧窗口帧。
+    pub(crate) async fn bind(
+        &mut self,
+        window_id: u64,
+        stream_slot: u16,
+        generation: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<Slot, AppError> {
+        if window_id == 0 || stream_slot == 0 || generation == 0 || width == 0 || height == 0 {
+            return Err(AppError::InvalidState("无效的应用视频绑定".into()));
+        }
+        let binding = Binding {
+            window_id,
+            stream_slot,
+            generation,
+        };
+        {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(decoder) = state
+                .decoders
+                .get(&stream_slot)
+                .filter(|decoder| decoder.binding == binding)
+            {
+                return Ok(decoder.runner.latest_frame_slot());
+            }
+            if state.used_slots.contains(&stream_slot) {
+                return Err(AppError::InvalidState(
+                    "应用视频槽位在同一连接内重复使用".into(),
+                ));
+            }
+        }
+        let codec = self.negotiated.selected_codec;
+        let prefer_hardware = self.prefer_hardware;
+        let runner = tokio::task::spawn_blocking(move || {
+            let (_, decoder) = DecoderFactory::create(codec, prefer_hardware)?;
+            ViewerMediaRunner::spawn(
+                decoder,
+                8,
+                Some(FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES)),
+            )
+        })
+        .await
+        .map_err(|error| AppError::Media(format!("初始化应用解码器失败：{error}")))??;
+        let sender = self.idr.clone();
+        let callback_cancel = self.cancel.clone();
+        runner.set_on_idr_needed(Arc::new(move || {
+            request_idr(&sender, binding, &callback_cancel);
+        }));
+        let slot = runner.latest_frame_slot();
+        let mut gate = ViewerFrameRecoveryGate::new();
+        gate.reset_awaiting_idr();
+        let removed = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if self.cancel.is_cancelled() || !state.used_slots.insert(stream_slot) {
+                drop(state);
+                retire(
+                    &mut self.retired,
+                    Decoder {
+                        binding,
+                        runner,
+                        gate,
+                    },
+                );
+                return Err(AppError::Cancelled("应用视频绑定已经失效".into()));
+            }
+            let old = state.decoders.iter().find_map(|(&slot, decoder)| {
+                (decoder.binding.window_id == window_id).then_some(slot)
+            });
+            let removed = old.and_then(|slot| state.decoders.remove(&slot));
+            state.decoders.insert(
+                stream_slot,
+                Decoder {
+                    binding,
+                    runner,
+                    gate,
+                },
+            );
+            removed
+        };
+        if let Some(old) = removed {
+            retire(&mut self.retired, old);
+        }
+        request_idr(&self.idr, binding, &self.cancel);
+        Ok(slot)
+    }
+
+    /// 先关闭旧帧槽再异步回收解码线程，避免窗口继续消费迟到帧。
+    pub(crate) fn unbind(&mut self, window_id: u64) {
+        let removed = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let slot = state.decoders.iter().find_map(|(&slot, decoder)| {
+                (decoder.binding.window_id == window_id).then_some(slot)
+            });
+            slot.and_then(|slot| state.decoders.remove(&slot))
+        };
+        if let Some(old) = removed {
+            retire(&mut self.retired, old);
+        }
+    }
+
+    /// 取消所有接收并立即封存帧槽，线程汇合在阻塞池执行且受统一时限约束。
+    pub(crate) async fn shutdown(&mut self) {
+        self.cancel.cancel();
+        let decoders = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut state.decoders)
+        };
+        for (_, decoder) in decoders {
+            retire(&mut self.retired, decoder);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        if let Some(mut worker) = self.worker.take() {
+            match tokio::time::timeout_at(deadline, &mut worker).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::error!(%error, "应用视频接收线程异常退出"),
+                Err(_) => {
+                    worker.abort();
+                    tracing::error!("应用视频接收线程未在截止时间内结束");
+                }
+            }
+        }
+        match tokio::time::timeout_at(deadline, &mut self.control).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(%error, "应用视频控制线程异常退出"),
+            Err(_) => {
+                self.control.abort();
+                tracing::error!("应用视频控制线程未在截止时间内结束");
+            }
+        }
+        while !self.retired.is_empty() {
+            match tokio::time::timeout_at(deadline, self.retired.join_next()).await {
+                Ok(Some(Err(error))) => tracing::error!(%error, "应用解码线程回收失败"),
+                Ok(_) => {}
+                Err(_) => {
+                    tracing::error!("应用解码线程未在截止时间内回收");
+                    self.retired.abort_all();
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Video {
+    /// 异常退出也撤销所有帧槽，防止遗留视频任务和窗口继续接收旧会话数据。
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+        self.control.abort();
+        let decoders = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut state.decoders)
+        };
+        for (_, decoder) in decoders {
+            retire(&mut self.retired, decoder);
+        }
+        if !self.retired.is_empty() {
+            tracing::warn!("应用视频未等待已撤销解码器结束");
+        }
+    }
+}
+
+/// 关闭旧槽后才释放解码器，确保其在途输出不会写入已失效窗口。
+fn retire(retired: &mut JoinSet<()>, decoder: Decoder) {
+    while let Some(result) = retired.try_join_next() {
+        if let Err(error) = result {
+            tracing::error!(%error, "应用解码线程回收失败");
+        }
+    }
+    let slot = decoder.runner.latest_frame_slot();
+    slot.close();
+    slot.clear();
+    retired.spawn_blocking(move || drop(decoder));
+}
+
+#[cfg(test)]
+#[path = "../../tests/suites/standalone_video.rs"]
+mod tests;

@@ -401,6 +401,19 @@ impl DesktopRuntime {
         self.prefs.reset_sleep_state();
         let _ = self.terminal_port.kill_all_sessions();
         let _ = self.audio_endpoint.restore_original_default_mic();
+        let standalone: Vec<_> = self
+            .standalone_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for session in &standalone {
+            session.cancel();
+        }
+        for session in standalone {
+            session.shutdown(deadline.as_instant()).await;
+        }
         let cached_files: Vec<CachedFileTransport> = self
             .file_transports
             .lock()

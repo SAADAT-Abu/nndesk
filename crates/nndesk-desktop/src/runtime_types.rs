@@ -29,6 +29,7 @@ use crate::{
 
 /// 桌面端组合根发往 GPUI 前台窗口线程的原生窗口动作指令。
 pub enum WindowCommand {
+    Standalone(Box<crate::windowing::StandaloneCommand>),
     OpenSessionWindow {
         session: Arc<LiveViewerSession>,
     },

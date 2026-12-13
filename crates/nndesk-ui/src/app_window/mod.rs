@@ -37,6 +37,7 @@ pub struct StandaloneAppWindowView {
     resize: ResizeSync,
     preview: Option<Task<()>>,
     commit: Option<Task<()>>,
+    on_close: Option<Box<dyn FnOnce()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -73,6 +74,9 @@ impl StandaloneAppWindowView {
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             cx.on_release(move |view, app| {
                 view.interaction.close();
+                if let Some(cleanup) = view.on_close.take() {
+                    cleanup();
+                }
                 let mut images = view.frames.drain_all();
                 images.extend(view.icon.take());
                 if !images.is_empty() {
@@ -103,8 +107,14 @@ impl StandaloneAppWindowView {
             resize: ResizeSync::default(),
             preview: None,
             commit: None,
+            on_close: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// 组合根持有原生资源，所有本地关窗路径都应在 HWND 销毁前通知它。
+    pub fn set_close_hook(&mut self, cleanup: impl FnOnce() + 'static) {
+        self.on_close = Some(Box::new(cleanup));
     }
 
     /// 快照跨流或离开推流时立即清空视频，安全桌面和锁屏不得残留上一张画面。
@@ -126,6 +136,19 @@ impl StandaloneAppWindowView {
             drop_images(window, self.frames.drain_all());
         }
         cx.notify();
+    }
+
+    /// 更换桥接前释放旧绑定的按键，避免重连后释放事件误发给新窗口。
+    pub fn replace_bridge(
+        &mut self,
+        bridge: Arc<dyn StandaloneAppWindowBridge>,
+        window: &mut Window,
+    ) {
+        if self.interaction.replace_bridge(bridge) {
+            self.reset_input();
+            self.cancel_resize();
+            drop_images(window, self.frames.drain_all());
+        }
     }
 
     /// 消费解码帧所有权；旧槽位、旧代次及非推流帧均在上传 GPU 前丢弃。
@@ -161,11 +184,14 @@ impl StandaloneAppWindowView {
     }
 
     /// 原生窗口仍然可用时先释放纹理，再通知组合根执行本地解绑。
-    fn close(&mut self, window: &mut Window) {
+    pub fn close(&mut self, window: &mut Window) {
         self.cancel_resize();
         drop_images(window, self.frames.drain_all());
         drop_images(window, self.icon.take());
         self.interaction.close();
+        if let Some(cleanup) = self.on_close.take() {
+            cleanup();
+        }
     }
 }
 

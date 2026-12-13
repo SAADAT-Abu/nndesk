@@ -103,6 +103,25 @@ fn setup() -> (WindowInteraction, Arc<Recorder>) {
     (interaction, recorder)
 }
 
+/// 重连即使复用相同窗口和槽位，也必须释放旧桥并等待新首帧。
+#[test]
+fn replacing_bridge_revokes_the_old_presentation() {
+    let (mut view, old) = setup();
+    view.apply_snapshot(snapshot(Status::Streaming));
+    let old_presentation = view.presentation().unwrap();
+    old_presentation.mark_painted();
+    assert!(view.accepts_input());
+    let next = Arc::new(Recorder::default());
+    assert!(view.replace_bridge(next.clone()));
+    assert_eq!(old.take(), [Input::ReleaseAllModifiers]);
+    old_presentation.mark_painted();
+    view.send_input(input());
+    assert!(next.take().is_empty());
+    view.presentation().unwrap().mark_painted();
+    view.send_input(input());
+    assert_eq!(next.take(), [input()]);
+}
+
 /// 首帧前禁止输入，遥测刷新不打断已呈现的流，旧代次迟到绘制无效。
 #[test]
 fn presentation_is_scoped_to_the_binding() {

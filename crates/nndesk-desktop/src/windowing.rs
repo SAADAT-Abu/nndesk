@@ -11,6 +11,8 @@ mod controlled;
 mod macos_menu;
 #[path = "windowing_sessions.rs"]
 mod sessions;
+#[path = "windowing_standalone.rs"]
+mod standalone;
 #[path = "windowing_terminals.rs"]
 mod terminals;
 
@@ -40,6 +42,7 @@ use controlled::sync_incoming_host_banner;
 use sessions::{
     open_or_focus_file_transfer_window, open_remote_session_window, refresh_all_transfer_windows,
 };
+pub use standalone::StandaloneCommand;
 use terminals::{open_or_focus_terminal_window, refresh_all_window_themes};
 
 use crate::{
@@ -78,6 +81,7 @@ pub(crate) struct WindowRegistry {
         HashMap<DeviceId, (AnyWindowHandle, WeakEntity<FileTransferView>)>,
     pub(crate) terminal_windows: HashMap<DeviceId, (AnyWindowHandle, WeakEntity<TerminalView>)>,
     pub(crate) opening_terminals: HashSet<DeviceId>,
+    pub(crate) standalone_windows: HashMap<SessionId, standalone::StandaloneWindow>,
 }
 
 /// 启动原生 GPUI 事件循环，打开主控制台窗口并持续响应多窗口命令与托盘事件。
@@ -337,6 +341,9 @@ fn handle_window_command(
     cx: &mut App,
 ) {
     match cmd {
+        WindowCommand::Standalone(command) => {
+            standalone::handle(*command, registry, cx);
+        }
         WindowCommand::OpenSessionWindow { session } => {
             open_remote_session_window(desktop_runtime, session, None, registry, cx);
         }
@@ -472,6 +479,7 @@ fn handle_window_command(
             reduce_motion,
         } => {
             refresh_all_window_themes(registry, preference, reduce_motion, cx);
+            standalone::refresh_themes(registry, preference, reduce_motion, cx);
         }
         WindowCommand::SyncSystemCursorVisibility => {
             sync_system_cursor_visibility();

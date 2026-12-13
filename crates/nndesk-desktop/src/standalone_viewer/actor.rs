@@ -1,0 +1,270 @@
+//! 连接生命周期、控制消息与资源回收。
+//! @author kongweiguang
+
+use super::*;
+
+impl Actor {
+    /// 控制消息和用户事件只有一个消费者；正常断开与撤权不进入自动重连。
+    pub(super) async fn run(mut self) {
+        let mut attempt = 0;
+        let mut reattach = false;
+        'connections: loop {
+            self.generation = self.generation.saturating_add(1);
+            self.router.begin_connection(self.generation);
+            let connect_runtime = self.runtime.clone();
+            let connect_device = self.device;
+            let connect_logical = self.logical_id;
+            let connect_generation = self.generation;
+            let connect_profile = self.profile.clone();
+            let connecting = connection::connect(
+                &connect_runtime,
+                connect_device,
+                connect_logical,
+                connect_generation,
+                connect_profile,
+            );
+            tokio::pin!(connecting);
+            let connected = loop {
+                tokio::select! {
+                    _ = self.cancel.cancelled() => break 'connections,
+                    result = &mut connecting => break result,
+                    intent = self.receiver.recv() => match intent {
+                        Some(Intent::Launch(app)) => { self.add(app); },
+                        Some(Intent::Detach(shell) | Intent::Cancel(shell)) => { self.router.remove(shell); self.windows.remove(&shell); let _ = self.runtime.window_command_sender().send(WindowCommand::Standalone(Box::new(StandaloneCommand::Close { shell_id: shell }))); if self.windows.is_empty() { break 'connections; } },
+                        None => break 'connections,
+                        _ => {},
+                    }
+                }
+            };
+            let connected = match connected {
+                Ok(value) => value,
+                Err(error) => {
+                    let (status, retry) = match error {
+                        connection::ConnectError::UpgradeRequired => (
+                            Status::UpgradeRequired {
+                                message: "远端未声明单应用远控能力，请升级远端".into(),
+                            },
+                            false,
+                        ),
+                        connection::ConnectError::Failure(
+                            nndesk_application::AppError::Conflict(reason),
+                        ) => (policy::conflict_status(reason), false),
+                        connection::ConnectError::Failure(
+                            error @ (nndesk_application::AppError::AuthFailed(_)
+                            | nndesk_application::AppError::PermissionDenied(_)),
+                        ) => (
+                            Status::Failed {
+                                message: error.to_string(),
+                            },
+                            false,
+                        ),
+                        connection::ConnectError::Failure(error) => (
+                            Status::Failed {
+                                message: error.to_string(),
+                            },
+                            reattach && attempt < 3,
+                        ),
+                    };
+                    if retry {
+                        attempt += 1;
+                        self.disconnected(attempt);
+                        continue;
+                    }
+                    for state in self.windows.values_mut() {
+                        state.snapshot.status = status.clone();
+                    }
+                    for shell in self.windows.keys().copied().collect::<Vec<_>>() {
+                        self.publish(shell);
+                    }
+                    if self.wait_retry().await {
+                        attempt = 0;
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            let token = CancellationToken::new();
+            let transport = connected.transport.clone();
+            let mut video = video::Video::new(
+                transport.clone(),
+                connected.negotiated,
+                nndesk_media::is_hardware_codec_allowed()
+                    && self.runtime.codec_report().has_hardware_decoder(),
+                token.clone(),
+            );
+            video.start(connected.peer);
+            let enabled = self.profile.clipboard_sync;
+            let mut clipboard = clipboard::StandaloneClipboard::start(
+                self.runtime.clone(),
+                transport.clone(),
+                enabled,
+                token.clone(),
+            );
+            self.supports_icons = connected
+                .remote_capabilities
+                .as_ref()
+                .is_some_and(|info| info.feature_bits & nndesk_protocol::FEAT_APP_ICONS != 0);
+            if let Some(info) = connected.remote_capabilities {
+                clipboard.handle_control(&ControlMessage::PeerCapabilitiesExt {
+                    feature_bits: info.feature_bits,
+                    hw_encode: info.hw_encode,
+                    capture_backend: info.capture_backend,
+                });
+            }
+            let mut selected_apps = std::collections::HashSet::new();
+            let mut roots = Vec::new();
+            for (id, state) in &self.windows {
+                if selected_apps.insert(state.app.app_id.clone()) {
+                    roots.push(*id);
+                }
+            }
+            let mut failure = false;
+            for shell in roots {
+                if self
+                    .request(shell, None, reattach, &transport)
+                    .await
+                    .is_err()
+                {
+                    failure = true;
+                    break;
+                }
+            }
+            if let Err(error) = self.request_icons(&transport).await {
+                tracing::warn!(%error, "请求单应用图标失败");
+                failure = true;
+            }
+            let mut retry = failure;
+            loop {
+                if failure {
+                    break;
+                }
+                tokio::select! {
+                    _ = self.cancel.cancelled() => break,
+                    _ = token.cancelled() => {
+                        self.disconnected(attempt.saturating_add(1));
+                        let reason = tokio::select! {
+                            _ = self.cancel.cancelled() => None,
+                            reason = policy::video_disconnect_reason(|| transport.recv_control(), std::time::Duration::from_millis(300)) => reason,
+                        };
+                        if let Some(message) = reason {
+                            for state in self.windows.values_mut() { state.snapshot.status = Status::Failed { message: message.clone() }; }
+                            for shell in self.windows.keys().copied().collect::<Vec<_>>() { self.publish(shell); }
+                        } else {
+                            retry = !self.windows.is_empty() && !self.cancel.is_cancelled();
+                        }
+                        break;
+                    },
+                    event = self.receiver.recv() => match event {
+                        Some(intent) => if !self.intent(intent, &transport, &mut clipboard, &mut video).await { retry = !self.windows.is_empty(); break; },
+                        None => break,
+                    },
+                    incoming = transport.recv_control() => match incoming {
+                        Ok(Some(message)) => {
+                            clipboard.handle_control(&message);
+                            match message {
+                                ControlMessage::AppLaunchResult { request_id, status, windows, message } => {
+                                    if self.cancelled_requests.remove(&request_id) {
+                                        for item in windows.into_iter().filter(|_| matches!(status, AppLaunchStatus::Attached | AppLaunchStatus::StartedAndAttached)) {
+                                            self.detached_windows.insert(item.window_id);
+                                            if let Err(error) = send_control(&transport, &ControlMessage::AppWindowCommand { window_id: item.window_id, generation: item.generation, command: nndesk_protocol::RemoteAppWindowCommand::Detach }).await {
+                                                tracing::warn!(%error, "撤销迟到的单应用绑定失败");
+                                                retry = true;
+                                                break;
+                                            }
+                                        }
+                                        if retry { break; }
+                                    } else {
+                                        self.launch_result(request_id, status, windows, message);
+                                    }
+                                },
+                                ControlMessage::AppWindowCatalogUpdate { windows } => { self.catalog(windows, &mut video); if self.windows.is_empty() { break; } },
+                                ControlMessage::AppWindowStreamBound { window_id, stream_slot, generation, width, height, dpi_scale_percent } => { let binding = Binding { connection_generation: self.generation, window_id, stream_slot, generation }; self.bound(binding, (width, height, dpi_scale_percent), &mut video).await; },
+                                ControlMessage::AppWindowPauseNotice { window_id, generation, reason } => {
+                                    if let Some(shell) = self.router.shell_for_window(window_id) && let Some(state) = self.windows.get_mut(&shell) && state.snapshot.generation == generation {
+                                        state.paused_slot = state.ticket.and_then(|ticket| ticket.stream_slot).or(state.paused_slot).or(state.snapshot.stream_slot);
+                                        video.unbind(window_id); self.router.unbind(window_id); state.frames = None;
+                                        state.ticket = Some(Ticket { connection_generation: self.generation, window_id, generation, stream_slot: None });
+                                        let reason = match reason { AppWindowPauseReason::Minimized => nndesk_ui::AppWindowPauseReason::Minimized, AppWindowPauseReason::Occluded => nndesk_ui::AppWindowPauseReason::Occluded, AppWindowPauseReason::FocusLost => nndesk_ui::AppWindowPauseReason::FocusLost, AppWindowPauseReason::UacOrSecureDesktop => nndesk_ui::AppWindowPauseReason::UacOrSecureDesktop, AppWindowPauseReason::Locked => nndesk_ui::AppWindowPauseReason::Locked, AppWindowPauseReason::BudgetSuspended => nndesk_ui::AppWindowPauseReason::BudgetSuspended, AppWindowPauseReason::CaptureError => nndesk_ui::AppWindowPauseReason::CaptureError };
+                                        state.snapshot.status = Status::Paused { reason, can_restore: true }; self.publish(shell);
+                                    }
+                                }
+                                ControlMessage::PeerCapabilitiesExt { feature_bits, .. } => { self.supports_icons = feature_bits & nndesk_protocol::FEAT_APP_ICONS != 0; if self.request_icons(&transport).await.is_err() { retry = true; break; } },
+                                ControlMessage::AppIconsResponse { icons } => {
+                                    for icon in icons { for state in self.windows.values_mut().filter(|state| state.app.executable_path == icon.path) { state.snapshot.icon_png = Some(icon.png_bytes.clone().into()); } }
+                                    for shell in self.windows.keys().copied().collect::<Vec<_>>() { self.publish(shell); }
+                                }
+                                ControlMessage::AuthResult { accepted: false, reason, .. } => {
+                                    let message = reason.unwrap_or_else(|| "远端拒绝授权".into());
+                                    for state in self.windows.values_mut() { state.snapshot.status = Status::Failed { message: message.clone() }; state.frames = None; state.ticket = None; }
+                                    for shell in self.windows.keys().copied().collect::<Vec<_>>() { self.publish(shell); }
+                                    break;
+                                }
+                                ControlMessage::SessionClosing { reason } => {
+                                    for state in self.windows.values_mut() { state.snapshot.status = Status::Failed { message: reason.clone() }; state.frames = None; state.ticket = None; }
+                                    for shell in self.windows.keys().copied().collect::<Vec<_>>() { self.publish(shell); }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Err(error @ (nndesk_application::AppError::AuthFailed(_) | nndesk_application::AppError::PermissionDenied(_))) => { for state in self.windows.values_mut() { state.snapshot.status = Status::Failed { message: error.to_string() }; state.frames = None; state.ticket = None; } for shell in self.windows.keys().copied().collect::<Vec<_>>() { self.publish(shell); } break; },
+                        Ok(None) | Err(_) => { retry = !self.windows.is_empty(); break; }
+                    }
+                }
+            }
+            self.revoke_bindings();
+            token.cancel();
+            clipboard.shutdown().await;
+            video.shutdown().await;
+            let _ = transport
+                .close(
+                    "standalone session ended",
+                    std::time::Instant::now() + std::time::Duration::from_secs(2),
+                )
+                .await;
+            if self.windows.is_empty() || self.cancel.is_cancelled() {
+                break;
+            }
+            if !retry {
+                if self.wait_retry().await {
+                    attempt = 0;
+                    reattach = true;
+                    continue;
+                }
+                break;
+            }
+            if attempt >= 3 {
+                for state in self.windows.values_mut() {
+                    state.snapshot.status = Status::Failed {
+                        message: "重连次数已用尽，请重试".into(),
+                    };
+                }
+                for shell in self.windows.keys().copied().collect::<Vec<_>>() {
+                    self.publish(shell);
+                }
+                if self.wait_retry().await {
+                    attempt = 0;
+                    reattach = true;
+                    continue;
+                }
+                break;
+            }
+            reattach = true;
+            attempt += 1;
+            self.disconnected(attempt);
+        }
+        let _ = self.done.send(true);
+        let mut sessions = self
+            .runtime
+            .standalone_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if sessions
+            .get(&self.device)
+            .is_some_and(|session| session.sender.same_channel(&self.sender))
+        {
+            sessions.remove(&self.device);
+        }
+    }
+}
