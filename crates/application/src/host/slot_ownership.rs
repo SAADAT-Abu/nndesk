@@ -294,6 +294,88 @@ impl HostSessionOrchestrator {
         }
     }
 
+    /// 当「断开远控后保留虚拟显示器」已关闭且存在滞留的空闲手动虚拟屏句柄时，
+    /// 按 `virtual_display_op_lock -> state` 锁序原子卸载并同步刷新缓存拓扑（如独占超级屏卸载后回填物理主屏）。
+    /// 若某个句柄底层卸载失败，将其原样放回 `retained_virtual_displays` 保留可重试记录，绝不丢失。
+    pub(crate) fn cleanup_retained_virtual_displays_if_disabled(&self) -> Result<(), AppError> {
+        let _vdd_guard = self
+            .virtual_display_op_lock
+            .lock()
+            .expect("virtual display op mutex poisoned");
+        let stale_retained = {
+            let mut guard = self.state.lock().expect("host state mutex poisoned");
+            if guard.keep_virtual_displays_on_disconnect
+                || guard.retained_virtual_displays.is_empty()
+            {
+                return Ok(());
+            }
+            std::mem::take(&mut guard.retained_virtual_displays)
+        };
+
+        let Some(port) = self.virtual_display_port.as_deref() else {
+            let mut guard = self.state.lock().expect("host state mutex poisoned");
+            let detached_ids: Vec<u16> = stale_retained.iter().map(|h| h.display_id).collect();
+            let last_physical = guard.last_physical_displays.clone();
+            purge_detached_virtual_displays(
+                &mut guard.config.displays,
+                &last_physical,
+                &detached_ids,
+            );
+            return Ok(());
+        };
+
+        let mut detached_ids = Vec::with_capacity(stale_retained.len());
+        let mut retry_handles = Vec::new();
+        let mut first_error: Option<AppError> = None;
+        for handle in stale_retained {
+            if handle.token.trim().is_empty() {
+                detached_ids.push(handle.display_id);
+                continue;
+            }
+            match port.restore_physical_topology(&handle) {
+                Ok(()) | Err(AppError::NotFound(_)) => {
+                    detached_ids.push(handle.display_id);
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    retry_handles.push(handle);
+                }
+            }
+        }
+
+        {
+            let mut guard = self.state.lock().expect("host state mutex poisoned");
+            let last_physical = guard.last_physical_displays.clone();
+            purge_detached_virtual_displays(
+                &mut guard.config.displays,
+                &last_physical,
+                &detached_ids,
+            );
+            for handle in retry_handles {
+                let handle_dev = handle.device_name().map(str::to_ascii_lowercase);
+                let already_retained = guard.retained_virtual_displays.iter().any(|existing| {
+                    (!handle.token.is_empty() && existing.token == handle.token)
+                        || handle_dev.as_deref().is_some_and(|dev| {
+                            existing
+                                .device_name()
+                                .is_some_and(|edev| edev.eq_ignore_ascii_case(dev))
+                        })
+                });
+                if !already_retained {
+                    guard.retained_virtual_displays.push(handle);
+                }
+            }
+        }
+
+        if let Some(err) = first_error {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
     /// 当同一 `peer_endpoint` 的新视频远控会话（`!supported_codecs.is_empty()`）完成鉴权后，
     /// 立即顶替并回收该对端残留的旧视频会话（同步还原其独占虚拟屏、净化拓扑并有界 200ms 关闭黑洞旧连接），
     /// 同时保留同对端并发打开的免视频 Plane 0+3 轻量工具连接不受影响。

@@ -157,6 +157,9 @@ impl HostSessionOrchestrator {
             self.supersede_same_peer_video_sessions(&peer_id, deadline)
                 .await;
         }
+        // 若用户已关闭常驻开关但仍有滞留空闲虚拟屏（含上次关闭开关时卸载失败的重试句柄），
+        // 必须在采样拓扑与流协商之前完成清理并刷新缓存拓扑，避免客户端收到已被卸载的超级屏导致首次重连黑屏。
+        let _ = self.cleanup_retained_virtual_displays_if_disabled();
 
         let (displays, host_caps, default_profile, host_os, host_name, platform_capabilities) = {
             let guard = self.state.lock().expect("host state mutex poisoned");
@@ -246,34 +249,6 @@ impl HostSessionOrchestrator {
             requested_profile.clone(),
         );
         let client_name = clean_peer_display_name_for_os(&hello.client_name, hello.os);
-        // 若用户已关闭「断开远控后保留虚拟显示器」开关但此前仍有滞留句柄，先按 `virtual_display_op_lock -> state` 锁序清理。
-        let stale_retained_to_teardown = {
-            let _vdd_guard = self
-                .virtual_display_op_lock
-                .lock()
-                .expect("virtual display op mutex poisoned");
-            let mut guard = self.state.lock().expect("host state mutex poisoned");
-            if !guard.keep_virtual_displays_on_disconnect
-                && !guard.retained_virtual_displays.is_empty()
-            {
-                std::mem::take(&mut guard.retained_virtual_displays)
-            } else {
-                Vec::new()
-            }
-        };
-        if !stale_retained_to_teardown.is_empty()
-            && let Some(port) = self.virtual_display_port.as_deref()
-        {
-            let _vdd_guard = self
-                .virtual_display_op_lock
-                .lock()
-                .expect("virtual display op mutex poisoned");
-            for handle in &stale_retained_to_teardown {
-                if !handle.token.trim().is_empty() {
-                    let _ = port.restore_physical_topology(handle);
-                }
-            }
-        }
 
         let mut record = HostSessionRecord {
             session_id: SessionId::new(),

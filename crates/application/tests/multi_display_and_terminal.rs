@@ -55,6 +55,7 @@ impl InputInjector for NoopInjector {
 struct MultiSlotVirtualDisplaySpy {
     next_id: AtomicU16,
     active: Mutex<Vec<VirtualDisplayHandle>>,
+    fail_restore_once: Mutex<bool>,
 }
 
 impl Default for MultiSlotVirtualDisplaySpy {
@@ -62,6 +63,7 @@ impl Default for MultiSlotVirtualDisplaySpy {
         Self {
             next_id: AtomicU16::new(100),
             active: Mutex::new(Vec::new()),
+            fail_restore_once: Mutex::new(false),
         }
     }
 }
@@ -83,6 +85,15 @@ impl VirtualDisplayPort for MultiSlotVirtualDisplaySpy {
     }
 
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+        {
+            let mut fail = self.fail_restore_once.lock().expect("lock");
+            if *fail {
+                *fail = false;
+                return Err(AppError::Internal(
+                    "simulated transient restore error".to_owned(),
+                ));
+            }
+        }
         self.active
             .lock()
             .expect("lock")
@@ -869,4 +880,162 @@ async fn keep_virtual_displays_readopt_rejects_offline_id_reuse_and_preserves_sl
     let still_retained = host.retained_virtual_displays();
     assert_eq!(still_retained.len(), 1);
     assert_eq!(still_retained[0].device_name(), Some(retained_dev.as_str()));
+}
+
+/// 回归锁死「独占超级屏保留 -> 关闭常驻开关（含临时卸载失败重试）-> 首次重连」闭环：
+/// 1. 关闭常驻开关时若底层卸载临时失败，必须保留可重试句柄而非 `mem::take` 后静默丢失；
+/// 2. 首次重连必须在取拓扑/流协商快照之前完成滞留超级屏清理并回填物理主屏；
+/// 3. 客户端收到的 `DisplayTopology`、`NegotiateStream.display_id` 与服务端实际 `subscribed_displays` 必须完全一致，绝不选中已卸载超级屏导致黑屏。
+#[tokio::test]
+async fn disabling_keep_virtual_displays_cleans_retained_super_screen_before_first_reconnect_negotiation()
+ {
+    let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
+    let mut host_caps = CodecCapabilities::baseline();
+    host_caps.supports_virtual_display = true;
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: "win-super-keep".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: host_caps,
+                displays: vec![physical_display(0, true)],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(spy_vdd.clone()),
+        )
+        .expect("create host"),
+    );
+    host.set_keep_virtual_displays_on_disconnect(true);
+
+    let now = Utc::now();
+    let pin = host
+        .rotate_temporary_pin([9, 8, 7, 6, 5, 4, 3, 2], now, 600, false)
+        .expect("pin");
+    let s1 = connect_test_session(&host, "host_sup_1", "viewer_sup_1", pin.code()).await;
+    let mut injector = NoopInjector;
+
+    // 1. 挂载独占超级屏，并模拟系统拓扑仅剩独占超级屏（物理屏已关断）
+    host.handle_control_message(
+        s1.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 2560,
+            height: 1440,
+            refresh_hz: 120,
+            mode: VirtualDisplayMode::SuperScreenExclusive,
+        },
+        &mut injector,
+    )
+    .expect("attach super screen");
+    let super_handle = host
+        .session_virtual_displays(s1.session_id)
+        .pop()
+        .expect("super handle");
+    let super_dev = super_handle
+        .device_name()
+        .expect("super device name")
+        .to_owned();
+    let mut super_desc = virtual_display_desc(super_handle.display_id, &super_dev);
+    super_desc.is_primary = true;
+    host.update_displays(vec![super_desc]);
+
+    // 2. 开启常驻时断开，超级屏被保留在 retained_virtual_displays 中
+    host.handle_control_message(
+        s1.session_id,
+        &ControlMessage::SessionClosing {
+            reason: "viewer closed".to_owned(),
+        },
+        &mut injector,
+    )
+    .expect("s1 closing");
+    assert_eq!(host.retained_virtual_displays().len(), 1);
+    assert_eq!(spy_vdd.active.lock().expect("lock").len(), 1);
+
+    // 3. 关闭常驻开关时模拟一次底层卸载失败：失败句柄必须保留以便后续重试，绝不丢失
+    *spy_vdd.fail_restore_once.lock().expect("lock") = true;
+    host.set_keep_virtual_displays_on_disconnect(false);
+    assert_eq!(
+        host.retained_virtual_displays().len(),
+        1,
+        "关闭常驻清理失败时必须保留可重试句柄"
+    );
+    assert_eq!(spy_vdd.active.lock().expect("lock").len(), 1);
+
+    // 4. 首次重连：握手必须在采样拓扑与流协商前完成重试清理并回填物理主屏（id=0），
+    //    客户端收到的 DisplayTopology、NegotiateStream 与服务端订阅全部一致。
+    let viewer_id = endpoint("viewer_sup_reconnect");
+    let host_id = endpoint("host_sup_reconnect");
+    let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
+
+    let host_clone = Arc::clone(&host);
+    let host_ep_clone = Arc::clone(&host_ep);
+    let accept_task = tokio::spawn(async move {
+        let incoming = host_ep_clone.accept().await.expect("accept");
+        host_clone
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+            .expect("host handshake")
+    });
+
+    let viewer = ViewerSessionOrchestrator::new(
+        viewer_ep,
+        host_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer");
+    viewer
+        .connect(
+            ViewerConnectRequest {
+                target: PeerAddress::from_endpoint(host_id),
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin.code().as_bytes().to_vec(),
+                capabilities: CodecCapabilities::baseline(),
+                client_name: "ReconnectViewer".to_owned(),
+                client_os: DeviceOs::MacOs,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+        )
+        .await
+        .expect("viewer connected");
+
+    let s2 = accept_task.await.expect("host record");
+    let viewer_snap = viewer.snapshot();
+
+    assert!(
+        host.retained_virtual_displays().is_empty(),
+        "首次重连重试清理成功后滞留句柄必须清空"
+    );
+    assert!(
+        spy_vdd.active.lock().expect("lock").is_empty(),
+        "独占超级屏必须在握手发送拓扑前完成卸载"
+    );
+    assert_eq!(
+        viewer_snap.displays.len(),
+        1,
+        "客户端收到的 DisplayTopology 应仅包含回填后的物理主屏"
+    );
+    assert_eq!(viewer_snap.displays[0].id, 0);
+    assert!(!viewer_snap.displays[0].is_virtual);
+    assert_eq!(
+        viewer_snap.negotiated.as_ref().map(|n| n.display_id),
+        Some(0),
+        "客户端收到的 NegotiateStream 必须选中物理主屏 id=0"
+    );
+    assert_eq!(s2.active_display_id, 0);
+    assert!(s2.subscribed_displays.contains_key(&0));
+    assert!(
+        !s2.subscribed_displays
+            .contains_key(&super_handle.display_id)
+    );
 }

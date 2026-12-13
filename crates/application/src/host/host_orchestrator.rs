@@ -183,6 +183,9 @@ impl HostSessionOrchestrator {
             .lock()
             .expect("host state mutex poisoned")
             .keep_virtual_displays_on_disconnect = enabled;
+        if !enabled {
+            let _ = self.cleanup_retained_virtual_displays_if_disabled();
+        }
     }
 
     /// 查询当前「断开远控后保留虚拟显示器」开关状态。
