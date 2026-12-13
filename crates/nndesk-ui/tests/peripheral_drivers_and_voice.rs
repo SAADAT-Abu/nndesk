@@ -654,3 +654,26 @@ fn drivers_tab_select_items_handle_auto_multi_restricted_and_stale_prefs() {
     assert!(missing_items[3].disabled);
     assert_eq!(missing_items[3].label, "原选虚拟声卡（已离线 · 已回退）");
 }
+
+/// 回归锁死 UI 层「断开远控后保留虚拟显示器」默认关闭并通过桥接往返保存。
+#[test]
+fn ui_preferences_keep_virtual_displays_on_disconnect_defaults_false_and_roundtrips() {
+    use nndesk_ui::UiExtraPreferences;
+
+    let endpoint = nndesk_domain::EndpointIdentity::parse("b".repeat(64)).expect("endpoint");
+    let bridge = InMemoryUiBridge::new(endpoint, Vec::new(), Vec::new(), AppSettings::default());
+    let initial = bridge.ui_preferences();
+    assert!(
+        !initial.keep_virtual_displays_on_disconnect,
+        "常驻虚拟屏开关必须默认关闭"
+    );
+
+    let updated = UiExtraPreferences {
+        keep_virtual_displays_on_disconnect: true,
+        ..initial
+    };
+    bridge
+        .save_ui_preferences(updated)
+        .expect("save keep_virtual_displays_on_disconnect = true");
+    assert!(bridge.ui_preferences().keep_virtual_displays_on_disconnect);
+}

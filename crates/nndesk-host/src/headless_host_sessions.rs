@@ -283,15 +283,20 @@ impl HeadlessHostRuntime {
     }
 
     /// 会话断开或媒体启动失败时释放无头虚拟主屏引用，末个会话归零后按 15 秒宽限延迟核验回收。
+    /// 若用户开启「断开远控后保留虚拟显示器」，则显式跳过延迟回收而不伪造活跃会话计数。
     fn release_headless_display_for_session(&self, session_id: SessionId) {
+        if self.orchestrator.keep_virtual_displays_on_disconnect() {
+            tracing::info!(
+                %session_id,
+                "已开启「断开远控后保留虚拟显示器」，保持无头主虚拟屏在线并跳过延迟回收"
+            );
+            return;
+        }
         let orchestrator = Arc::clone(&self.orchestrator);
         self.headless_display.release_session_and_schedule_reclaim(
             session_id,
             self.cancel.clone(),
             move || {
-                if orchestrator.keep_virtual_displays_on_disconnect() {
-                    return 1;
-                }
                 orchestrator
                     .active_sessions()
                     .into_iter()

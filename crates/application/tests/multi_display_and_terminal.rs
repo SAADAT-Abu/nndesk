@@ -646,25 +646,67 @@ async fn keep_virtual_displays_on_disconnect_retains_and_readopts_on_reconnect()
     assert_eq!(spy_vdd.active.lock().expect("lock").len(), 1);
     assert_eq!(host.retained_virtual_displays().len(), 1);
 
-    // 会话 2 重连：自动重新纳管保留的虚拟屏，并按设备名将其 display_id 对齐为实时 ID=1
+    // 会话 2 重连：自动重新纳管保留的虚拟屏，按设备名对齐实时 ID=1，并同步写入分窗订阅快照
     let session_2 = connect_test_session(&host, "host_keep_2", "viewer_keep_2", pin.code()).await;
     assert!(host.retained_virtual_displays().is_empty());
     let adopted = host.session_virtual_displays(session_2.session_id);
     assert_eq!(adopted.len(), 1);
     assert_eq!(adopted[0].display_id, 1);
+    assert!(
+        session_2.subscribed_displays.contains_key(&1),
+        "重连纳管保留虚拟屏后必须同步写入 HostSessionRecord.subscribed_displays"
+    );
+    assert!(
+        host.subscribed_displays(session_2.session_id)
+            .contains_key(&1)
+    );
 
-    // 重连后用户可手动关闭该虚拟屏
-    host.handle_control_message(
+    // 宿主主动撤销/踢出远控会话（disconnect_session）：即使开启常驻开关也必须强制卸载，防止被踢对端桌面被继承
+    host.disconnect_session(
         session_2.session_id,
-        &ControlMessage::DetachVirtualDisplay { display_id: 1 },
+        "revoked by host",
+        ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .expect("host revoke disconnect");
+    assert!(
+        spy_vdd.active.lock().expect("lock").is_empty(),
+        "宿主主动撤销会话必须强制卸载该会话虚拟屏"
+    );
+    assert!(host.retained_virtual_displays().is_empty());
+
+    // 关闭开关后重连：先前滞留的虚拟屏句柄不再被纳管而是自动清理
+    let session_3 = connect_test_session(&host, "host_keep_3", "viewer_keep_3", pin.code()).await;
+    host.handle_control_message(
+        session_3.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
         &mut injector,
     )
-    .expect("manual detach after readopt");
-    assert!(spy_vdd.active.lock().expect("lock").is_empty());
+    .expect("s3 attach");
+    host.handle_control_message(
+        session_3.session_id,
+        &ControlMessage::SessionClosing {
+            reason: "viewer closed".to_owned(),
+        },
+        &mut injector,
+    )
+    .expect("s3 closing");
+    assert_eq!(host.retained_virtual_displays().len(), 1);
+
+    host.set_keep_virtual_displays_on_disconnect(false);
+    let session_4 = connect_test_session(&host, "host_keep_4", "viewer_keep_4", pin.code()).await;
     assert!(
-        host.session_virtual_displays(session_2.session_id)
+        host.session_virtual_displays(session_4.session_id)
             .is_empty()
     );
+    assert!(host.retained_virtual_displays().is_empty());
+    assert!(spy_vdd.active.lock().expect("lock").is_empty());
 }
 
 /// 回归锁死常驻虚拟屏重连纳管的三类安全边界：

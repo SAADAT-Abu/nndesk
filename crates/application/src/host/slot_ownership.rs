@@ -231,10 +231,14 @@ pub(crate) fn purge_detached_virtual_displays(
 
 impl HostSessionOrchestrator {
     /// 按 `virtual_display_op_lock -> state` 锁序原子认领并还原指定会话仍持有的全部虚拟显示器，同步净化缓存拓扑。
+    ///
+    /// 约束：`force_restore == true`（如宿主主动撤销/踢出远控会话）必须无条件卸载虚拟屏；
+    /// 仅在 `force_restore == false` 且开启 `keep_virtual_displays_on_disconnect` 时才暂存至 `retained_virtual_displays`。
     pub(crate) fn restore_session_owned_displays(
         &self,
         session_id: SessionId,
         display_slots: &mut SessionVirtualDisplaySlots,
+        force_restore: bool,
     ) -> Result<(), AppError> {
         let _vdd_guard = self
             .virtual_display_op_lock
@@ -245,14 +249,20 @@ impl HostSessionOrchestrator {
             let handles = guard
                 .slot_registry
                 .claim_owned_handles_for_teardown(session_id, display_slots);
-            if guard.keep_virtual_displays_on_disconnect {
+            if !force_restore && guard.keep_virtual_displays_on_disconnect {
                 for handle in handles {
-                    if !guard.retained_virtual_displays.iter().any(|existing| {
+                    let same_identity = guard.retained_virtual_displays.iter().any(|existing| {
                         (!handle.token.is_empty() && existing.token == handle.token)
-                            || (existing.mode == handle.mode && existing.slot == handle.slot)
-                    }) {
-                        guard.retained_virtual_displays.push(handle);
+                            || (handle.device_name().is_some()
+                                && existing.device_name().is_some_and(|dev| {
+                                    dev.eq_ignore_ascii_case(handle.device_name().unwrap_or(""))
+                                }))
+                    });
+                    if same_identity {
+                        continue;
                     }
+                    // 即使同 `(mode, slot)` 已存在其他设备名句柄，也绝不静默丢弃，避免驱动层虚拟屏泄漏。
+                    guard.retained_virtual_displays.push(handle);
                 }
                 return Ok(());
             }
@@ -310,8 +320,11 @@ impl HostSessionOrchestrator {
         };
 
         for mut stale in superseded {
-            let _ = self
-                .restore_session_owned_displays(stale.record.session_id, &mut stale.display_slots);
+            let _ = self.restore_session_owned_displays(
+                stale.record.session_id,
+                &mut stale.display_slots,
+                false,
+            );
             let close_until = deadline
                 .as_instant()
                 .min(Instant::now() + SUPERSEDED_TRANSPORT_CLOSE_BUDGET);

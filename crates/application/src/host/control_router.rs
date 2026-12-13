@@ -37,7 +37,7 @@ impl HostSessionOrchestrator {
             if removed.record.granted_mode == AccessMode::FullControl {
                 let _ = input_injector.release_all_modifiers();
             }
-            self.restore_session_owned_displays(session_id, &mut removed.display_slots)?;
+            self.restore_session_owned_displays(session_id, &mut removed.display_slots, false)?;
             return Ok(());
         }
 
@@ -256,7 +256,21 @@ impl HostSessionOrchestrator {
                         .has_other_session_virtual_displays(session_id)
                         && !state.retained_virtual_displays.is_empty()
                     {
-                        owned_handles.extend(std::mem::take(&mut state.retained_virtual_displays));
+                        let retained = std::mem::take(&mut state.retained_virtual_displays);
+                        for mut handle in retained {
+                            // 仅还原持有稳定 token（基础设施层按 token 精确匹配）或在当前活跃拓扑中按设备名核验通过的句柄，
+                            // 杜绝过期数字 display_id 误拆无头自动虚拟屏或其他 VDD。
+                            if let Some(dev) = handle.device_name()
+                                && let Some(live) = displays_snapshot
+                                    .iter()
+                                    .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+                            {
+                                handle.display_id = live.id;
+                                owned_handles.push(handle);
+                            } else if !handle.token.trim().is_empty() {
+                                owned_handles.push(handle);
+                            }
+                        }
                     }
                     let detached_ids: Vec<u16> =
                         owned_handles.iter().map(|h| h.display_id).collect();

@@ -94,6 +94,7 @@ pub(crate) struct HostInternalState {
     pub slot_registry: VirtualDisplaySlotRegistry,
     pub keep_virtual_displays_on_disconnect: bool,
     pub retained_virtual_displays: Vec<VirtualDisplayHandle>,
+    pub discarded_retained_displays: Vec<VirtualDisplayHandle>,
     pub sessions: HashMap<SessionId, ActiveHostSession>,
 }
 
@@ -132,6 +133,7 @@ impl HostSessionOrchestrator {
                 slot_registry: VirtualDisplaySlotRegistry::new(),
                 keep_virtual_displays_on_disconnect: false,
                 retained_virtual_displays: Vec::new(),
+                discarded_retained_displays: Vec::new(),
                 sessions: HashMap::new(),
             }),
             verifier,
@@ -198,6 +200,17 @@ impl HostSessionOrchestrator {
             .expect("host state mutex poisoned")
             .retained_virtual_displays
             .clone()
+    }
+
+    /// 取出并清空重连纳管时因设备已离线或失效而被丢弃的保留虚拟显示器句柄列表，供宿主日志/诊断显式记录。
+    pub fn take_discarded_retained_displays(&self) -> Vec<VirtualDisplayHandle> {
+        std::mem::take(
+            &mut self
+                .state
+                .lock()
+                .expect("host state mutex poisoned")
+                .discarded_retained_displays,
+        )
     }
 
     /// 轮换本机 6 位临时协助 PIN 并返回新 PIN。
@@ -485,8 +498,9 @@ impl HostSessionOrchestrator {
         let Some(mut session) = removed else {
             return Ok(false);
         };
+        // 宿主主动撤销/踢出远控会话时必须强制清理该会话虚拟屏，防止被撤销对端的桌面被下一对端继承。
         let restore_res =
-            self.restore_session_owned_displays(session_id, &mut session.display_slots);
+            self.restore_session_owned_displays(session_id, &mut session.display_slots, true);
         let _ = session.transport.close(reason, deadline.as_instant()).await;
         restore_res?;
         Ok(true)

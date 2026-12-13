@@ -246,7 +246,36 @@ impl HostSessionOrchestrator {
             requested_profile.clone(),
         );
         let client_name = clean_peer_display_name_for_os(&hello.client_name, hello.os);
-        let record = HostSessionRecord {
+        // 若用户已关闭「断开远控后保留虚拟显示器」开关但此前仍有滞留句柄，先按 `virtual_display_op_lock -> state` 锁序清理。
+        let stale_retained_to_teardown = {
+            let _vdd_guard = self
+                .virtual_display_op_lock
+                .lock()
+                .expect("virtual display op mutex poisoned");
+            let mut guard = self.state.lock().expect("host state mutex poisoned");
+            if !guard.keep_virtual_displays_on_disconnect
+                && !guard.retained_virtual_displays.is_empty()
+            {
+                std::mem::take(&mut guard.retained_virtual_displays)
+            } else {
+                Vec::new()
+            }
+        };
+        if !stale_retained_to_teardown.is_empty()
+            && let Some(port) = self.virtual_display_port.as_deref()
+        {
+            let _vdd_guard = self
+                .virtual_display_op_lock
+                .lock()
+                .expect("virtual display op mutex poisoned");
+            for handle in &stale_retained_to_teardown {
+                if !handle.token.trim().is_empty() {
+                    let _ = port.restore_physical_topology(handle);
+                }
+            }
+        }
+
+        let mut record = HostSessionRecord {
             session_id: SessionId::new(),
             peer_endpoint: peer_id,
             client_name,
@@ -268,6 +297,7 @@ impl HostSessionOrchestrator {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         if is_video_session
             && granted_mode == AccessMode::FullControl
+            && guard.keep_virtual_displays_on_disconnect
             && !guard.retained_virtual_displays.is_empty()
         {
             let retained = std::mem::take(&mut guard.retained_virtual_displays);
@@ -281,19 +311,26 @@ impl HostSessionOrchestrator {
             let other_has_any = guard
                 .slot_registry
                 .has_other_session_virtual_displays(record.session_id);
-            let (adopted, still_retained) = display_slots.adopt_retained_handles(
-                retained,
-                &live_displays,
-                &occupied_extend_slots,
-                other_has_super,
-                other_has_any,
-            );
+            let (adopted, still_retained, discarded_offline) = display_slots
+                .adopt_retained_handles(
+                    retained,
+                    &live_displays,
+                    &occupied_extend_slots,
+                    other_has_super,
+                    other_has_any,
+                );
+            if !discarded_offline.is_empty() {
+                guard.discarded_retained_displays.extend(discarded_offline);
+            }
             guard.retained_virtual_displays = still_retained;
             for handle in &adopted {
+                let _ = display_slots
+                    .subscribe_display(handle.display_id, record.current_profile.clone());
                 guard
                     .slot_registry
                     .record_attached(record.session_id, handle);
             }
+            record.subscribed_displays = display_slots.subscribed_displays().clone();
         }
         guard.sessions.insert(
             record.session_id,

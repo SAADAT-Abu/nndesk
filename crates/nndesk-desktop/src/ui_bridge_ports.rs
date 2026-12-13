@@ -323,8 +323,23 @@ impl DesktopUiBridge {
         &self,
         prefs: nndesk_ui::UiExtraPreferences,
     ) -> Result<(), String> {
-        let prev_hw_enabled = self.runtime.prefs.ui_preferences().hardware_codec_enabled;
-        let hw_changed = prev_hw_enabled != prefs.hardware_codec_enabled;
+        let prev_prefs = self.runtime.prefs.ui_preferences();
+        let hw_changed = prev_prefs.hardware_codec_enabled != prefs.hardware_codec_enabled;
+        let keep_vdd_changed = prev_prefs.keep_virtual_displays_on_disconnect
+            != prefs.keep_virtual_displays_on_disconnect;
+        // 服务托管模式下切换「断开远控后保留虚拟显示器」需同步等待服务确认，失败直接报错回滚 UI 开关。
+        if keep_vdd_changed && let Some(ref svc) = self.runtime.service_host {
+            let patch = nndesk_infrastructure::HostServiceConfigPatch {
+                keep_virtual_displays_on_disconnect: Some(
+                    prefs.keep_virtual_displays_on_disconnect,
+                ),
+                ..nndesk_infrastructure::HostServiceConfigPatch::default()
+            };
+            self.runtime
+                .runtime_handle
+                .block_on(svc.update_config(patch))
+                .map_err(|err| format!("同步「断开远控后保留虚拟显示器」至系统服务失败：{err}"))?;
+        }
         self.runtime.prefs.save_ui_preferences(prefs.clone())?;
         self.runtime
             .host_orchestrator
@@ -353,9 +368,8 @@ impl DesktopUiBridge {
                 allow_file_transfer: Some(prefs.allow_assist_file_transfer),
                 allow_same_account: Some(prefs.allow_same_account_control),
                 hardware_codec_enabled: hw_changed.then_some(prefs.hardware_codec_enabled),
-                keep_virtual_displays_on_disconnect: Some(
-                    prefs.keep_virtual_displays_on_disconnect,
-                ),
+                keep_virtual_displays_on_disconnect: (!keep_vdd_changed)
+                    .then_some(prefs.keep_virtual_displays_on_disconnect),
                 ..nndesk_infrastructure::HostServiceConfigPatch::default()
             });
         }
