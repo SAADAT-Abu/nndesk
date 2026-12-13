@@ -13,6 +13,8 @@ mod viewer_recovery;
 pub mod viewer_runner;
 #[cfg(windows)]
 pub mod win_vram_host;
+#[cfg(windows)]
+pub mod win_window_host;
 
 use std::{
     fmt,

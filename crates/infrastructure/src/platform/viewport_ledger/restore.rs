@@ -39,6 +39,19 @@ pub(super) fn restore_record(
     record: &mut PlacedWindowRecord,
     drift_threshold: i32,
 ) -> RestoreOutcome {
+    #[cfg(windows)]
+    if let Some((created, class)) = &record.app_identity {
+        use nndesk_application::{NativeWindowHandle, WindowDiscoveryPort, WindowInstanceToken};
+        let discovery = crate::platform::win_window_discovery::WinWindowDiscoveryAdapter::default();
+        if !discovery.validate(&WindowInstanceToken {
+            handle: NativeWindowHandle(record.window_id),
+            pid: record.pid,
+            process_create_time_100ns: *created,
+            class_name: class.clone(),
+        }) {
+            return RestoreOutcome::WindowGone;
+        }
+    }
     let state = match backend.window_state(record.window_id) {
         Ok(Some(state)) if record.pid == 0 || state.pid == record.pid => state,
         Ok(_) => return RestoreOutcome::WindowGone,

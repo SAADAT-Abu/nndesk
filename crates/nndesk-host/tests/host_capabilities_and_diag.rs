@@ -25,9 +25,15 @@ fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
 
     let hw_msg = build_host_peer_capabilities_ext(true, backend);
     let hw_info = PeerCapabilitiesExtInfo::from_message(&hw_msg).expect("PeerCapabilitiesExt");
-    assert_eq!(hw_info.feature_bits, HOST_EXT_FEATURE_BITS);
-    assert!(!hw_info.supports(nndesk_protocol::FEAT_STANDALONE_APP));
-    assert!(!hw_info.supports(nndesk_protocol::FEAT_APP_ICONS));
+    assert_eq!(
+        hw_info.feature_bits | nndesk_protocol::FEAT_STANDALONE_APP,
+        HOST_EXT_FEATURE_BITS
+    );
+    assert_eq!(
+        hw_info.supports(nndesk_protocol::FEAT_STANDALONE_APP),
+        nndesk_host::host_net_diag::interactive_app_desktop()
+    );
+    assert!(hw_info.supports(nndesk_protocol::FEAT_APP_ICONS));
     assert!(hw_info.hw_encode);
     assert_eq!(hw_info.capture_backend, backend);
     for bit in [

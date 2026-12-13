@@ -324,6 +324,11 @@ pub struct WorkerThreadProbe {
 }
 
 enum WorkerCommand {
+    Guarded {
+        inputs: Vec<INPUT>,
+        guard: Box<dyn FnOnce() -> bool + Send>,
+        reply_tx: SyncSender<Result<(), AppError>>,
+    },
     Dispatch {
         inputs: Vec<INPUT>,
         reply_tx: SyncSender<Result<(), AppError>>,
@@ -346,6 +351,24 @@ pub struct WinSendInputWorker {
 }
 
 impl WinSendInputWorker {
+    /// 窗口会话必须在最终注入线程复核权限，禁止跟随到安全桌面重试。
+    pub(super) fn guarded(
+        &self,
+        inputs: Vec<INPUT>,
+        guard: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<(), AppError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.ensure_worker_sender()?
+            .send(WorkerCommand::Guarded {
+                inputs,
+                guard: Box::new(guard),
+                reply_tx,
+            })
+            .map_err(|_| AppError::Media("窗口输入线程已关闭".into()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| AppError::Media("窗口输入回执丢失".into()))?
+    }
     /// 创建尚未派生后台 OS 线程的轻量管理器（纯拓扑查询场景零线程开销）。
     pub fn new() -> Self {
         Self::default()
@@ -419,12 +442,29 @@ impl Drop for WinSendInputWorker {
     }
 }
 
-/// 纯净零窗口输入线程主循环：绝不创建任何 `HWND`、消息泵或 COM 上下文，仅执行桌面同步与 `SendInput`。
+/// 仅桌面控制允许跟随桌面，窗口批次拒绝跨桌面或部分重放。
 fn win_input_worker_loop(rx: Receiver<WorkerCommand>) {
     let mut throttle = DesktopSyncThrottle::default();
     let mut desktop_attachment = ThreadDesktopAttachment::capture_current();
     while let Ok(cmd) = rx.recv() {
         match cmd {
+            WorkerCommand::Guarded {
+                inputs,
+                guard,
+                reply_tx,
+            } => {
+                let result = if !guard() {
+                    Err(AppError::PermissionDenied("窗口授权已失效".into()))
+                } else if inputs.is_empty()
+                    || unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize
+                        == inputs.len()
+                {
+                    Ok(())
+                } else {
+                    Err(AppError::Media("窗口输入未完整投递".into()))
+                };
+                let _ = reply_tx.send(result);
+            }
             WorkerCommand::Dispatch { inputs, reply_tx } => {
                 let now = Instant::now();
                 let res = run_input_slice_with_desktop_follow(

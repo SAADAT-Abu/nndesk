@@ -266,7 +266,7 @@ impl HeadlessHostRuntime {
             )
         };
 
-        let ep_config = if config.loopback_only {
+        let mut ep_config = if config.loopback_only {
             EndpointConfig::loopback().with_secret_key(*seed)
         } else {
             EndpointConfig::default()
@@ -277,6 +277,7 @@ impl HeadlessHostRuntime {
                 // 系统服务控制面管道需在 ~1s 内就绪供桌面端接管，中继在后台持续异步重连，不在此长时间阻塞。
                 .with_online_timeout(Duration::from_secs(1))
         };
+        ep_config.accept_standalone_app = crate::host_net_diag::interactive_app_desktop();
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 
         let lan_discovery = if !config.loopback_only {
@@ -307,12 +308,15 @@ impl HeadlessHostRuntime {
             displays: display_descriptors,
             default_profile: settings.default_profile.clone(),
         };
-        let orchestrator = Arc::new(HostSessionOrchestrator::new(
-            settings.access_policy.clone(),
-            host_config,
-            Arc::new(DefaultHostAuthVerifier),
-            Some(Arc::clone(&virtual_display)),
-        )?);
+        let orchestrator = Arc::new(
+            HostSessionOrchestrator::new(
+                settings.access_policy.clone(),
+                host_config,
+                Arc::new(DefaultHostAuthVerifier),
+                Some(Arc::clone(&virtual_display)),
+            )?
+            .with_interactive_desktop(crate::host_net_diag::interactive_app_desktop),
+        );
 
         let unattended_secret_loaded = match vault
             .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)

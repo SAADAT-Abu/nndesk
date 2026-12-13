@@ -2,6 +2,8 @@
 //!
 //! @author kongweiguang
 
+#[path = "session_standalone_app.rs"]
+pub(crate) mod app;
 #[path = "session_pumps_media.rs"]
 mod media;
 #[path = "session_pumps_running.rs"]
@@ -108,7 +110,7 @@ pub async fn spawn_session_pumps(
         == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp;
     let interactive = record.owns_interactive_slot();
     let video_free = !record.is_desktop_video_session();
-    if !video_free && !deps.prefer_hardware_encoder {
+    if interactive && !deps.prefer_hardware_encoder {
         let _ = deps
             .orchestrator
             .set_session_hardware_codec(record.session_id, false);
@@ -225,7 +227,7 @@ pub async fn spawn_session_pumps(
     }
 
     let runner_bridge_cancel = Arc::new(Mutex::new(initial_bridge_cancel));
-    let abr = Arc::new(Mutex::new(AbrController::new(abr_cfg)));
+    let abr = Arc::new(Mutex::new(AbrController::new(abr_cfg.clone())));
     let clipboard_sync_enabled = Arc::new(AtomicBool::new(
         interactive && record.initial_profile.clipboard_sync,
     ));
@@ -278,7 +280,27 @@ pub async fn spawn_session_pumps(
     let virtual_clip_shelf = Arc::new(VirtualClipboardShelf::new());
     let vclip_mount = Arc::new(HostVirtualClipboardMount::new(deps.clipboard.clone()));
     let reclaim_notify = CancellationToken::new();
+    let app = standalone.then(|| {
+        let shelf = virtual_clip_shelf.clone();
+        let mount = vclip_mount.clone();
+        app::AppPump::start(app::Start {
+            peer: peer.clone(),
+            record: record.clone(),
+            system: deps.system_control.clone(),
+            viewport: deps.viewport_fit.clone(),
+            hardware: deps.prefer_hardware_encoder,
+            vram: deps.prefer_vram_zero_copy,
+            config: enc_cfg,
+            abr: abr_cfg,
+            cancel: session_cancel.clone(),
+            withdraw: Box::new(move || {
+                mount.withdraw();
+                shelf.clear_and_withdraw();
+            }),
+        })
+    });
     tasks.push(spawn_control_rx_task(ControlRxArgs {
+        app: app.clone(),
         deps: deps.clone(),
         peer: Arc::clone(&peer),
         webrtc_slot: webrtc_slot.clone(),
@@ -389,6 +411,7 @@ pub async fn spawn_session_pumps(
     }
 
     Ok(RunningHostSession {
+        app,
         interactive,
         session_id: record.session_id,
         peer,

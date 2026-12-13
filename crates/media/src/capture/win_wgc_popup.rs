@@ -75,7 +75,7 @@ pub fn composite(parent: Rect, output: &mut [u8], popup: Rect, pixels: &[u8]) ->
 }
 
 #[cfg(windows)]
-pub(super) mod native {
+pub(crate) mod native {
     use super::*;
     use nndesk_application::{
         WindowCaptureError as Error, WindowCaptureTarget, WindowDiscoveryPort,
@@ -88,12 +88,12 @@ pub(super) mod native {
     };
 
     /// 原生句柄仅在通过宿主令牌核验的路径内使用。
-    pub(in crate::capture) fn hwnd(token: &WindowInstanceToken) -> HWND {
+    pub(crate) fn hwnd(token: &WindowInstanceToken) -> HWND {
         HWND(token.handle.0 as usize as *mut _)
     }
 
     /// 打印使用完整外框，WGC 使用去除不可见缩放边框的 DWM 原点。
-    pub(in crate::capture) fn bounds(token: &WindowInstanceToken, extended: bool) -> Option<Rect> {
+    pub(crate) fn bounds(token: &WindowInstanceToken, extended: bool) -> Option<Rect> {
         let mut area = RECT::default();
         unsafe {
             if !extended

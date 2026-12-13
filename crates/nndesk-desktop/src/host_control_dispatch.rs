@@ -101,6 +101,16 @@ pub(super) fn dispatch_authorized_side_effects(
     clip_writer: Option<&LatestClipboardWriter>,
     msg: ControlMessage,
 ) {
+    if let ControlMessage::GetAppIcons { paths } = msg {
+        crate::host_ext_handlers::spawn_icons(
+            ctx.peer_ctrl.clone(),
+            ctx.system_control.clone(),
+            paths,
+            ctx.cancel_ctrl.clone(),
+            ctx.webrtc_slot.clone(),
+        );
+        return;
+    }
     if ctx.peer_ctrl.connection_purpose()
         == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp
         && !matches!(
@@ -108,6 +118,9 @@ pub(super) fn dispatch_authorized_side_effects(
             ControlMessage::ClipboardUpdate(_) | ControlMessage::ClipboardVirtualFilesOffer { .. }
         )
     {
+        if let Some(app) = &ctx.app {
+            app.submit(msg);
+        }
         return;
     }
     if ctx.peer_ctrl.route_p2p_control(&msg) {

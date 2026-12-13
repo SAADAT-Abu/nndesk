@@ -3,6 +3,8 @@
 //!
 //! @author kongweiguang
 
+#[path = "host_standalone_app.rs"]
+pub(crate) mod app;
 #[path = "host_pumps_running.rs"]
 mod running;
 #[path = "host_pumps_subordinate.rs"]
@@ -91,7 +93,7 @@ pub async fn spawn_session_pumps(
         == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp;
     let interactive = record.owns_interactive_slot();
     let video_free = !record.is_desktop_video_session();
-    if !video_free && !deps.prefer_hardware_encoder {
+    if interactive && !deps.prefer_hardware_encoder {
         let _ = deps
             .orchestrator
             .set_session_hardware_codec(record.session_id, false);
@@ -218,7 +220,7 @@ pub async fn spawn_session_pumps(
         }));
     }
 
-    let abr = Arc::new(Mutex::new(AbrController::new(abr_cfg)));
+    let abr = Arc::new(Mutex::new(AbrController::new(abr_cfg.clone())));
     let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
     let audio_enabled = Arc::new(AtomicBool::new(
         !video_free && record.negotiated.audio_enabled && deps.enable_audio_capture,
@@ -238,7 +240,7 @@ pub async fn spawn_session_pumps(
         inherit_viewport_fit = vf.active_record_count() > 0;
     }
     let power_guard = HostPowerSessionGuard::new(Arc::clone(&deps.system_control))
-        .with_viewport_fit(viewport_fit);
+        .with_viewport_fit(viewport_fit.clone());
     if inherit_viewport_fit {
         power_guard.mark_viewport_fit_touched();
     }
@@ -275,7 +277,27 @@ pub async fn spawn_session_pumps(
     let local_clip_shelf = Arc::new(VirtualClipboardShelf::new());
     let vclip_mount = Arc::new(crate::virtual_clip_bridge::DesktopVirtualClipboardMount::new());
     let reclaim_notify = CancellationToken::new();
+    let app = standalone.then(|| {
+        let shelf = local_clip_shelf.clone();
+        let mount = vclip_mount.clone();
+        app::AppPump::start(app::Start {
+            peer: peer.clone(),
+            record: record.clone(),
+            system: deps.system_control.clone(),
+            viewport: viewport_fit,
+            hardware: deps.prefer_hardware_encoder,
+            vram: deps.prefer_vram_zero_copy,
+            config: enc_cfg,
+            abr: abr_cfg,
+            cancel: session_cancel.clone(),
+            withdraw: Box::new(move || {
+                mount.withdraw();
+                shelf.clear_and_withdraw();
+            }),
+        })
+    });
     tasks.push(spawn_control_rx_task(ControlRxArgs {
+        app: app.clone(),
         deps: deps.clone(),
         peer_ctrl: Arc::clone(&peer),
         webrtc_slot: webrtc_slot.clone(),
@@ -396,6 +418,7 @@ pub async fn spawn_session_pumps(
     }
 
     Ok(RunningHostSession {
+        app,
         session_id: record.session_id,
         granted_mode: record.granted_mode,
         video_free: !interactive,

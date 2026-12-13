@@ -52,6 +52,8 @@ pub(crate) fn is_valid_bulk_opening_frame(kind: BulkChannelKind, frame: &BulkFra
     )
 }
 
+pub(crate) use crate::host_pumps::app::icons as spawn_icons;
+
 /// 枚举失败时不伪造空目录，允许主控按超时策略回退；图标不随目录打包。
 pub(crate) fn spawn_list_apps_catalog_v2_op(
     peer: Arc<IrohPeerTransport>,

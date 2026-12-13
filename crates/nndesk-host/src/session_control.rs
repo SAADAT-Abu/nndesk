@@ -55,6 +55,7 @@ use crate::{
 
 /// Plane 0 控制消息接收任务所需聚合参数。
 pub(crate) struct ControlRxArgs {
+    pub(crate) app: Option<crate::session_pumps::app::AppPump>,
     pub(crate) deps: SessionPumpDeps,
     pub(crate) peer: Arc<IrohPeerTransport>,
     pub(crate) webrtc_slot: WebRtcSessionSlot,
@@ -97,6 +98,7 @@ pub(crate) struct ControlRxArgs {
 
 /// 供非阻塞 Plane 0 循环与独立有界后台任务共享的控制上下文。
 pub(crate) struct ControlContext {
+    pub(crate) app: Option<crate::session_pumps::app::AppPump>,
     pub(crate) deps: SessionPumpDeps,
     pub(crate) peer: Arc<IrohPeerTransport>,
     pub(crate) webrtc_slot: WebRtcSessionSlot,
@@ -183,6 +185,7 @@ impl From<ControlRxArgs> for ControlContext {
             session_id: args.session_id,
             granted_mode: args.granted_mode,
             video_free: args.video_free,
+            app: args.app,
             cancel: args.cancel,
             reclaim_notify: args.reclaim_notify,
             display_op_lock: new_async_op_lock(),
@@ -346,6 +349,22 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
         quic_reader_task.abort();
         if let Some((_, handle)) = clip_writer {
             handle.abort();
+        }
+        if let Some(app) = &ctx.app {
+            app.shutdown().await;
+            if let Err(error) = ctx
+                .orchestrator
+                .disconnect_session(
+                    ctx.session_id,
+                    "app control ended",
+                    ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+                )
+                .await
+            {
+                tracing::warn!(%error,"关闭应用连接失败");
+            }
+            ctx.reclaim_notify.cancel();
+            return;
         }
         ctx.vclip_mount.withdraw();
         let _ = ctx.virtual_clip_shelf.clear_and_withdraw();

@@ -103,6 +103,7 @@ impl ViewportLedger {
         now_ms: u64,
     ) -> Result<(), InfraError> {
         let record = PlacedWindowRecord {
+            app_identity: self.pending_identity.clone(),
             window_id: id,
             pid: state.pid,
             original_rect: state.rect,

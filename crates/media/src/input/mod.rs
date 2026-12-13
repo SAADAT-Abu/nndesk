@@ -16,6 +16,8 @@ pub(crate) mod win_desktop_attach;
 pub mod win_sendinput;
 #[cfg(windows)]
 pub mod win_sendinput_worker;
+#[cfg(windows)]
+pub mod win_window_input;
 
 /// NNDesk 自注入键鼠事件的 `dwExtraInfo` 魔数标识（`"NNDS"` = `0x4E4E_4453`），
 /// 供本地低级键鼠钩子（如 Windows `WH_KEYBOARD_LL`）识别并放行本进程注入事件，防止钩子自环回。

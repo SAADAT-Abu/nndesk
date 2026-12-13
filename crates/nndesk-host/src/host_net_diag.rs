@@ -28,8 +28,13 @@ use nndesk_transport::{
 use crate::host_ext_handlers::WebRtcSessionSlot;
 
 /// 无头端点不监听独立应用协议，不能让客户端把已知协议误认为可用能力。
-pub const HOST_EXT_FEATURE_BITS: u64 = nndesk_protocol::KNOWN_FEATURE_BITS
-    & !(nndesk_protocol::FEAT_STANDALONE_APP | nndesk_protocol::FEAT_APP_ICONS);
+pub const HOST_EXT_FEATURE_BITS: u64 = nndesk_protocol::KNOWN_FEATURE_BITS;
+
+/// Session 0 与锁屏状态不能承诺交互权限，图标查询独立于该权限。
+pub fn interactive_app_desktop() -> bool {
+    crate::session_vclip_bridge::is_windows_interactive_desktop_session()
+        && crate::session_pumps::app::interactive()
+}
 
 const STATIC_NIC_REFRESH_TTL: Duration = Duration::from_secs(15);
 const STUN_ENV_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -89,7 +94,11 @@ pub fn default_platform_capture_backend_label() -> &'static str {
 /// 构造无头被控端向主控端发送的权威 `ControlMessage::PeerCapabilitiesExt`。
 pub fn build_host_peer_capabilities_ext(hw_encode: bool, capture_backend: &str) -> ControlMessage {
     ControlMessage::PeerCapabilitiesExt {
-        feature_bits: HOST_EXT_FEATURE_BITS,
+        feature_bits: if interactive_app_desktop() {
+            HOST_EXT_FEATURE_BITS
+        } else {
+            HOST_EXT_FEATURE_BITS & !nndesk_protocol::FEAT_STANDALONE_APP
+        },
         hw_encode,
         capture_backend: capture_backend.to_owned(),
     }

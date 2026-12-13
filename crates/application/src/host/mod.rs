@@ -8,6 +8,7 @@ pub mod display_slots;
 pub mod host_orchestrator;
 mod incoming_handshake;
 mod slot_ownership;
+pub mod standalone_app;
 
 pub use auth::{
     ColorFormatArbitration, DefaultHostAuthVerifier, HostAuthVerifier, apply_software_codec_clamp,

@@ -94,6 +94,8 @@ pub struct HandoffMark {
 /// 单个被原地改动窗口的 Write-Ahead 记录，字段语义对齐参考实现的 `PlacedWin32WindowRecord`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacedWindowRecord {
+    #[serde(default)]
+    pub app_identity: Option<(u64, String)>,
     pub window_id: u64,
     pub pid: u32,
     /// 改动前的窗口矩形（若改动前是最大化/最小化，会在还原为普通态后刷新为普通态矩形）。

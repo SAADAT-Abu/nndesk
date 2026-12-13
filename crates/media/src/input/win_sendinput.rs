@@ -385,7 +385,7 @@ impl WinSendInputInjector {
 }
 
 #[path = "win_held_inputs.rs"]
-mod held;
+pub(super) mod held;
 
 impl InputInjector for WinSendInputInjector {
     /// 仅记账已送达且通过目标完整性校验的按键，避免失败按下或释放污染重试集合。

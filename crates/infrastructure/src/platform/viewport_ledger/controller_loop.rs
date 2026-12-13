@@ -204,7 +204,9 @@ fn run_poller_loop(shared: &ControllerShared) {
                 Some(ledger) if !ledger.is_handing_off() => {
                     let active = !ledger.is_empty() || ledger.next_deadline_ms().is_some();
                     (
-                        !ledger.is_in_disconnect_grace() && !ledger.is_empty(),
+                        ledger.app_owner.is_none()
+                            && !ledger.is_in_disconnect_grace()
+                            && !ledger.is_empty(),
                         active,
                     )
                 }
@@ -233,7 +235,7 @@ fn run_poller_loop(shared: &ControllerShared) {
         if ledger.is_handing_off() {
             return;
         }
-        if should_sample_fg && !ledger.is_in_disconnect_grace() {
+        if should_sample_fg && ledger.app_owner.is_none() && !ledger.is_in_disconnect_grace() {
             ledger.set_active_target(foreground, false, now_ms);
         }
         if let Err(err) = ledger.poll(shared.backend.as_ref(), now_ms) {

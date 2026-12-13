@@ -301,6 +301,7 @@ fn drift_thresholds_and_user_override_yield_control() {
     assert_eq!(h.be.state(1).rect.width, 467);
 
     let mut rec = PlacedWindowRecord {
+        app_identity: None,
         window_id: 1,
         pid: 1,
         original_rect: ORIG_1,
@@ -396,6 +397,35 @@ fn disconnect_grace_15s_reconnect_cap_and_immediate_zero() {
     };
     assert_eq!(now, DisconnectOutcome::RestoredNow(expect));
     assert!(l.is_empty() && !h.path.exists());
+}
+
+/// 摘除只恢复单窗，另一窗保留直到宽限期到期，手动移动的第三窗不能被覆盖。
+#[test]
+fn app_windows_detach_yield_and_grace_are_independent() {
+    let harness = Harness::new();
+    harness.be.add(2, 11, ORIG_2, false, false);
+    harness.be.add(3, 12, ORIG_1, false, false);
+    let mut ledger = harness.start(OwnerKind::UserWorker, "app", 0);
+    for id in 1..=3 {
+        ledger
+            .fit_window(&harness.be, &req(id, 740, None), 10)
+            .unwrap();
+    }
+    harness.be.user_resize(3, ORIG_2);
+    assert_eq!(
+        ledger
+            .fit_window(&harness.be, &req(3, 900, None), 20)
+            .unwrap(),
+        FitOutcome::YieldedToUser
+    );
+    ledger.restore_window(&harness.be, 1, 30).unwrap();
+    assert_eq!(harness.be.state(1).rect, ORIG_1);
+    ledger.on_disconnect(&harness.be, 40, None).unwrap();
+    ledger.poll(&harness.be, 15039).unwrap();
+    assert_eq!(harness.be.state(2).rect.width, 740);
+    ledger.poll(&harness.be, 15040).unwrap();
+    assert_eq!(harness.be.state(2).rect, ORIG_2);
+    assert_eq!(harness.be.state(3).rect, ORIG_2);
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use super::*;
 
 /// 键鼠使用相同的提交边界，失败时不制造虚假按下或遗失待释放项。
-pub(super) fn commit<Item: Eq + std::hash::Hash>(
+pub(in crate::input) fn commit<Item: Eq + std::hash::Hash>(
     held: &mut HashSet<Item>,
     item: Item,
     pressed: bool,
@@ -19,7 +19,7 @@ pub(super) fn commit<Item: Eq + std::hash::Hash>(
 }
 
 /// 从不可变快照构建完整批次，允许部分投递后幂等重试所有抬起事件。
-pub(super) fn release(
+pub(in crate::input) fn release(
     keys: &mut HashSet<ResolvedWinKey>,
     buttons: &mut HashSet<MouseButton>,
     send_checked: impl FnOnce(Vec<INPUT>) -> Result<(), AppError>,

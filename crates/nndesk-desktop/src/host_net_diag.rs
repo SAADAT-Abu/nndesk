@@ -35,6 +35,12 @@ use crate::host_ext_handlers::WebRtcSessionSlot;
 /// 桌面内嵌被控端对外声明支持的扩展特性位全集。
 pub const HOST_EXT_FEATURE_BITS: u64 = nndesk_protocol::KNOWN_FEATURE_BITS;
 
+/// 宣告前重新探测锁屏和会话隔离，不缓存启动时的桌面状态。
+pub fn interactive_app_desktop() -> bool {
+    crate::virtual_clip_bridge::is_interactive_desktop_session()
+        && crate::host_pumps::app::interactive()
+}
+
 const STATIC_NIC_REFRESH_TTL: Duration = Duration::from_secs(15);
 const STUN_ENV_CACHE_TTL: Duration = Duration::from_secs(30);
 
@@ -104,7 +110,11 @@ pub fn default_platform_capture_backend_label() -> &'static str {
 /// 构造被控端握手完成后或软硬编热切后向主控端发送的权威 `ControlMessage::PeerCapabilitiesExt`。
 pub fn build_host_peer_capabilities_ext(hw_encode: bool, capture_backend: &str) -> ControlMessage {
     ControlMessage::PeerCapabilitiesExt {
-        feature_bits: HOST_EXT_FEATURE_BITS,
+        feature_bits: if interactive_app_desktop() {
+            HOST_EXT_FEATURE_BITS
+        } else {
+            HOST_EXT_FEATURE_BITS & !nndesk_protocol::FEAT_STANDALONE_APP
+        },
         hw_encode,
         capture_backend: capture_backend.to_owned(),
     }

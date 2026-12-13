@@ -37,6 +37,7 @@ use crate::{
 
 /// 单个入站会话运行句柄。
 pub struct RunningHostSession {
+    pub(super) app: Option<super::app::AppPump>,
     pub(super) session_id: SessionId,
     pub(crate) interactive: bool,
     pub(super) peer: Arc<IrohPeerTransport>,
@@ -102,6 +103,18 @@ impl RunningHostSession {
     async fn shutdown_inner(self, deadline: ShutdownDeadline, active_client_exit: bool) {
         self.cancel.cancel();
         self.reclaim_notify.cancel();
+        if let Some(app) = self.app {
+            app.shutdown().await;
+            for mut task in self.tasks {
+                if tokio::time::timeout(deadline.remaining(), &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                }
+            }
+            return;
+        }
         self.vclip_mount.withdraw();
         let _ = self.virtual_clip_shelf.clear_and_withdraw();
         self.webrtc_slot.shutdown();

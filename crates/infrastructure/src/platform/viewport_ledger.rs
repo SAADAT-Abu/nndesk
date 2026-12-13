@@ -58,6 +58,8 @@ pub struct ViewportLedger {
     active_target: Option<u64>,
     pending_switch: BTreeMap<u64, u64>,
     grace_deadline_ms: Option<u64>,
+    app_owner: Option<(String, u64)>,
+    pending_identity: Option<(u64, String)>,
 }
 
 impl ViewportLedger {
@@ -73,6 +75,8 @@ impl ViewportLedger {
             active_target: None,
             pending_switch: BTreeMap::new(),
             grace_deadline_ms: None,
+            app_owner: None,
+            pending_identity: None,
         }
     }
 

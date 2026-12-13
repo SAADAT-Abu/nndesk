@@ -37,6 +37,9 @@ use super::{
 };
 use crate::{error::InfraError, storage::atomic::atomic_write_file};
 
+#[path = "app_windows.rs"]
+mod app_windows;
+
 /// 面向 `HostPowerControlPort` 与双被控组合根的线程安全活动窗口自适应控制器。
 pub struct HostViewportFitController {
     owner_kind: OwnerKind,
@@ -299,6 +302,9 @@ impl HostViewportFitController {
         if let Some(ledger) = guard.as_mut()
             && !ledger.is_handing_off()
         {
+            if ledger.app_owner.take().is_some() {
+                ledger.restore_all(self.shared.backend.as_ref(), current_unix_ms())?;
+            }
             ledger.on_reconnect();
         }
         Ok(())
