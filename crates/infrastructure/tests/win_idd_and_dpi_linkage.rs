@@ -919,7 +919,10 @@ fn idd_controller_honors_preferred_driver_mixed_slot_count_and_full_driver_list(
     Ok(())
 }
 
-/// 回归锁死孤儿虚拟屏兜底卸载时同步下调 IddCx 驱动层屏数/槽位，防止系统重启后被旧配置重新拉起。
+/// 回归锁死孤儿虚拟屏兜底卸载的驱动保护与部分失败反馈：
+/// 1. 两块未登记屏只关一块（`other_active_same_protocol = 1`）时，绝不全局改写 MttVDD `count=0` 或关闭 Amyuni 槽位；
+/// 2. 确认无其他活跃同协议屏（`other_active_same_protocol = 0`）时，同步下发 `count=0` / 槽位关闭；
+/// 3. 底层驱动写入失败时必须明确向上报错，绝不静默吞错。
 #[test]
 fn idd_controller_unplug_untracked_protocol_lowers_mtt_count_and_amyuni_slot() -> TestResult {
     let transport = Arc::new(MockIddTransport::default());
@@ -927,9 +930,17 @@ fn idd_controller_unplug_untracked_protocol_lowers_mtt_count_and_amyuni_slot() -
     *transport.amyuni_mode.lock().unwrap() = MockDriverBehavior::Available;
     let ctrl = IddDriverController::with_transport(transport.clone());
 
-    // 无活跃受管槽位时对 MttVDD / Amyuni 孤儿屏执行驱动层拔除 -> 下发 count=0 与关闭槽位 0
-    ctrl.unplug_untracked_protocol(IddDriverProtocol::MttVdd)?;
-    ctrl.unplug_untracked_protocol(IddDriverProtocol::AmyuniUsbmmiddV2)?;
+    // 1. 两块未登记屏只关闭其中一块：必须跳过全局驱动改写，保护另一块仍在使用的未登记屏
+    ctrl.unplug_untracked_protocol(IddDriverProtocol::MttVdd, 1)?;
+    ctrl.unplug_untracked_protocol(IddDriverProtocol::AmyuniUsbmmiddV2, 1)?;
+    assert!(
+        transport.events().is_empty(),
+        "存在其他同协议活跃屏时绝不能重写 MttVDD count 或关闭 Amyuni 槽位"
+    );
+
+    // 2. 确认已无其他同协议活跃屏且无受管槽位 -> 同步下发 count=0 与关闭槽位 0
+    ctrl.unplug_untracked_protocol(IddDriverProtocol::MttVdd, 0)?;
+    ctrl.unplug_untracked_protocol(IddDriverProtocol::AmyuniUsbmmiddV2, 0)?;
     assert_eq!(
         transport.events(),
         vec![
@@ -937,5 +948,12 @@ fn idd_controller_unplug_untracked_protocol_lowers_mtt_count_and_amyuni_slot() -
             "amyuni:slot=0:plug=false".to_owned(),
         ]
     );
+
+    // 3. 底层驱动写入被拒绝访问时必须明确向上返回错误，绝不静默吞错
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
+    let write_err = ctrl
+        .unplug_untracked_protocol(IddDriverProtocol::MttVdd, 0)
+        .expect_err("驱动写入失败必须显式向上反馈");
+    assert!(write_err.to_string().contains("access denied"));
     Ok(())
 }

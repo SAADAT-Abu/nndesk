@@ -266,25 +266,42 @@ impl WindowsDisplayBackend {
         Self { idd_controller }
     }
 
-    /// 根据当前在线显示适配器元数据解析孤儿虚拟屏所属的 IddCx 控制协议，以便兜底卸载时同步降驱动屏数/拔槽位。
-    fn resolve_untracked_driver_protocol(&self, device_name: &str) -> Option<IddDriverProtocol> {
+    /// 根据当前在线显示适配器元数据解析孤儿虚拟屏所属的 IddCx 控制协议，并统计同协议下其余仍处于活跃状态的屏幕数。
+    fn resolve_untracked_driver_protocol(
+        &self,
+        device_name: &str,
+    ) -> Option<(IddDriverProtocol, usize)> {
         let adapters = self.enumerate_adapters().ok()?;
-        let adapter = adapters
+        let protocol_of = |adapter: &DisplayAdapterInfo| -> Option<IddDriverProtocol> {
+            match adapter.detected_virtual_driver {
+                Some(VirtualDisplayDriverKind::IddSampleOrMttVdd) => {
+                    Some(IddDriverProtocol::MttVdd)
+                }
+                Some(VirtualDisplayDriverKind::ThirdPartyVirtualDisplay) => {
+                    let text = format!(
+                        "{} {}",
+                        adapter.device_string.to_ascii_lowercase(),
+                        adapter.device_id.to_ascii_lowercase()
+                    );
+                    (text.contains("amyuni") || text.contains("usbmmidd"))
+                        .then_some(IddDriverProtocol::AmyuniUsbmmiddV2)
+                }
+                _ => None,
+            }
+        };
+        let target = adapters
             .iter()
             .find(|item| item.device_name.eq_ignore_ascii_case(device_name))?;
-        match adapter.detected_virtual_driver {
-            Some(VirtualDisplayDriverKind::IddSampleOrMttVdd) => Some(IddDriverProtocol::MttVdd),
-            Some(VirtualDisplayDriverKind::ThirdPartyVirtualDisplay) => {
-                let text = format!(
-                    "{} {}",
-                    adapter.device_string.to_ascii_lowercase(),
-                    adapter.device_id.to_ascii_lowercase()
-                );
-                (text.contains("amyuni") || text.contains("usbmmidd"))
-                    .then_some(IddDriverProtocol::AmyuniUsbmmiddV2)
-            }
-            _ => None,
-        }
+        let protocol = protocol_of(target)?;
+        let other_active_same_protocol = adapters
+            .iter()
+            .filter(|item| {
+                item.active
+                    && !item.device_name.eq_ignore_ascii_case(device_name)
+                    && protocol_of(item) == Some(protocol)
+            })
+            .count();
+        Some((protocol, other_active_same_protocol))
     }
 }
 
@@ -484,12 +501,23 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         let detach_res = device_name.map(detach_windows_virtual_adapter).transpose();
         if let Some(slot) = slot_from_token(&handle.token) {
             self.idd_controller.unplug_slot(slot)?;
-        } else if let Some(protocol) = untracked_protocol {
-            // 同步通知底层 IddCx（MttVDD / Amyuni）降屏数或拔槽位，避免重启后被旧配置重新拉起；
-            // 若 CCD 路径已成功分离但驱动管道离线，仅保留 CCD 分离结果以免阻断关闭流程。
-            let driver_res = self.idd_controller.unplug_untracked_protocol(protocol);
-            if detach_res.is_err() {
-                driver_res?;
+        } else if let Some((protocol, other_active_same_protocol)) = untracked_protocol {
+            // 仅当同协议已无其他活跃屏时才同步通知底层 IddCx 归零，且绝不静默吞掉驱动写入失败，
+            // 避免 CCD 分离成功但重启后复现时用户无感知。
+            if let Err(driver_err) = self
+                .idd_controller
+                .unplug_untracked_protocol(protocol, other_active_same_protocol)
+            {
+                return match detach_res {
+                    Ok(_) => Err(InfraError::VirtualDisplay {
+                        reason: format!(
+                            "已分离显示路径，但同步更新底层虚拟屏驱动失败（重启后可能复现）：{driver_err}"
+                        ),
+                    }),
+                    Err(ccd_err) => Err(InfraError::VirtualDisplay {
+                        reason: format!("{ccd_err}；且同步更新底层虚拟屏驱动失败：{driver_err}"),
+                    }),
+                };
             }
         }
         detach_res.map(|_| ())
