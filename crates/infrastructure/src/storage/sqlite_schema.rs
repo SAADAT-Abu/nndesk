@@ -132,18 +132,21 @@ fn migration_error(error: rusqlite::Error) -> InfraError {
     InfraError::database("设备库版本校验与升级", error.to_string())
 }
 
-/// 写锁由迁移连接持有，另开只读连接备份已提交的 WAL，避免同连接备份遇到 SQLITE_BUSY。
+/// 写锁下对每次迁移生成独立快照；重试不覆盖既有副本，且不得沿用过期内容。
 fn snapshot(path: &Path) -> Result<(), InfraError> {
     let mut name = path.as_os_str().to_owned();
     name.push(".v2.bak");
-    let target = PathBuf::from(name);
+    let mut target = PathBuf::from(name);
     if target.is_file() {
         let backup = Connection::open_with_flags(&target, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(migration_error)?;
         if read_schema_version(&backup)? != 2 {
             return Err(InfraError::database("校验既有快照", "备份不是 v2 数据库"));
         }
-        return validate_schema_tables(&backup);
+        validate_schema_tables(&backup)?;
+        let mut unique = path.as_os_str().to_owned();
+        unique.push(format!(".v2.{}.bak", uuid::Uuid::new_v4()));
+        target = PathBuf::from(unique);
     }
     let temp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
         .map_err(|err| InfraError::storage_io("创建设备库临时快照", err))?;

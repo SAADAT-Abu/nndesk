@@ -143,6 +143,64 @@ async fn rolls_back_failed_ddl_and_rejects_future_schema() -> TestResult {
     Ok(())
 }
 
+/// 上次失败留下的恢复副本不能冒充重试时的新快照，也不能被覆盖。
+#[tokio::test]
+async fn failed_migration_retry_preserves_old_and_snapshots_current_v2() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("apps.db");
+    let (_, conn) = legacy(&path).await?;
+    conn.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON schema_migrations BEGIN SELECT RAISE(ABORT,'forced'); END;")?;
+    assert!(SqliteDeviceRepository::open(&path).is_err());
+    let first = dir.path().join("apps.db.v2.bak");
+    assert!(first.exists());
+    conn.execute_batch("DROP TRIGGER fail; UPDATE devices SET notes='after-failure';")?;
+    drop(SqliteDeviceRepository::open(&path)?);
+    let mut snapshots = Vec::new();
+    for entry in std::fs::read_dir(dir.path())? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("apps.db.v2")
+            && path.extension().is_some_and(|ext| ext == "bak")
+        {
+            let backup = Connection::open(&path)?;
+            snapshots.push((
+                path,
+                backup.query_row("SELECT notes FROM devices", [], |row| {
+                    row.get::<_, String>(0)
+                })?,
+            ));
+        }
+    }
+    assert_eq!(snapshots.len(), 2);
+    assert!(
+        snapshots
+            .iter()
+            .any(|(path, note)| path == &first && note == "wal")
+    );
+    assert!(
+        snapshots
+            .iter()
+            .any(|(path, note)| path != &first && note == "after-failure")
+    );
+    Ok(())
+}
+
+/// 不能把用户同名文件当成恢复快照覆盖或移除。
+#[tokio::test]
+async fn migration_does_not_overwrite_unrelated_backup_file() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("apps.db");
+    let (_, _conn) = legacy(&path).await?;
+    let backup = dir.path().join("apps.db.v2.bak");
+    std::fs::write(&backup, b"unrelated")?;
+    assert!(SqliteDeviceRepository::open(&path).is_err());
+    assert_eq!(std::fs::read(&backup)?, b"unrelated");
+    Ok(())
+}
+
 /// 两条真实连接交错写满两页，随后过期资料保存、同页去重和另一页排序均不得丢行。
 #[tokio::test]
 async fn independent_caps_and_atomic_sibling_edits() -> TestResult {
