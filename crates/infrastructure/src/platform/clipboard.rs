@@ -159,6 +159,7 @@ impl SystemClipboardPort {
     ///
     /// 设计原因：文件通道与文本/图像通道各自维护序列号游标与去重槽，同一轮询周期内交替调用
     /// `poll_changed_files()` / `poll_changed()` / `read()` 不会互相抹掉观测状态；序列号未变时不触碰系统剪贴板锁。
+    /// 锁内重取序列并在读取后确认同代，防止并发倒退游标或读取中换代；无序列号时继续按内容去重。
     /// 读取失败（如其他进程暂时占用剪贴板）时不推进游标，保证下一拍自动重试。
     pub fn poll_changed_files(&self) -> Result<Option<Vec<PathBuf>>, InfraError> {
         let cur_seq = self.backend.change_sequence();
@@ -172,26 +173,49 @@ impl SystemClipboardPort {
             return Ok(None);
         }
         let mut state = self.lock_guard()?;
+        let cur_seq = self.backend.change_sequence();
+        let previous_seq = self
+            .last_polled_files_seq
+            .lock()
+            .ok()
+            .and_then(|last| *last);
+        if cur_seq.is_some() && cur_seq == previous_seq {
+            return Ok(None);
+        }
         if self.backend.is_virtual_clipboard_origin()
             || cur_seq.is_some_and(is_own_virtual_clipboard_sequence)
             || state.is_virtual_offer_sequence(cur_seq)
         {
+            if self.backend.change_sequence() != cur_seq {
+                return Ok(None);
+            }
             state.on_non_payload_format();
             self.mark_files_polled(cur_seq);
             return Ok(None);
         }
         if self.backend.is_privacy_marked() {
-            self.mark_files_polled(cur_seq);
+            if self.backend.change_sequence() == cur_seq {
+                self.mark_files_polled(cur_seq);
+            }
             return Ok(None);
         }
         let now = Instant::now();
         let files = self.backend.read_files_raw()?;
+        if self.backend.is_privacy_marked()
+            || self.backend.is_virtual_clipboard_origin()
+            || self.backend.change_sequence() != cur_seq
+        {
+            return Ok(None);
+        }
         self.mark_files_polled(cur_seq);
         if files.is_empty() {
             state.on_file_list_absent();
             return Ok(None);
         }
         let digest = canonical_file_list_digest(&files)?;
+        if cur_seq.is_some() && previous_seq.is_some() && cur_seq != previous_seq {
+            state.on_file_list_absent();
+        }
         match state.evaluate_file_list_read(digest, now) {
             ClipboardReadDecision::SuppressRemoteEcho
             | ClipboardReadDecision::SuppressUnchangedLocal => Ok(None),
