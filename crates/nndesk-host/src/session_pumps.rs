@@ -13,8 +13,8 @@ mod running;
 #[path = "session_pumps_subordinate.rs"]
 pub(crate) mod subordinate;
 
+use media::{TopologyDriftSync, spawn_abr_task, spawn_audio_tx_task, spawn_cursor_shape_tx_task};
 pub use media::{build_negotiated_abr_controller, build_negotiated_stream_profile};
-use media::{spawn_abr_task, spawn_audio_tx_task, spawn_cursor_shape_tx_task};
 pub(crate) use media::{
     spawn_runner_bridges, start_host_media_runner, start_host_media_runner_with_meta,
 };
@@ -412,6 +412,11 @@ pub async fn spawn_session_pumps(
             Arc::clone(&media_runner),
             Arc::clone(&abr),
             Arc::clone(&active_enc_cfg),
+            TopologyDriftSync {
+                orchestrator: Arc::clone(&deps.orchestrator),
+                injector: Arc::clone(&injector),
+                allow_live_enumerate: deps.displays_override.is_none(),
+            },
             session_cancel.clone(),
         ));
 

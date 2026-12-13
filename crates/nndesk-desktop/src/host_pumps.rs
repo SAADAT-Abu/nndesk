@@ -398,6 +398,7 @@ pub async fn spawn_session_pumps(
             Arc::clone(&media_runner),
             abr,
             Arc::clone(&active_enc_cfg),
+            (Arc::clone(&deps.orchestrator), Arc::clone(&injector)),
             session_cancel.clone(),
         ));
     }

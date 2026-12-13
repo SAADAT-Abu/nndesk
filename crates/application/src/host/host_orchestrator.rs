@@ -386,13 +386,14 @@ impl HostSessionOrchestrator {
             .clone()
     }
 
-    /// 按稳定设备名原子迁移槽位、订阅与主流编号，避免旧编号被其他屏幕复用后串流。
+    /// 按稳定设备名原子迁移槽位、订阅与主流编号，避免旧编号被其他屏幕复用后串流，并同步重算活跃屏的 `StreamNegotiation` 分辨率。
     pub fn update_displays(&self, displays: Vec<DisplayDescriptor>) {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let physical = extract_physical_displays(&displays);
         if !physical.is_empty() {
             guard.last_physical_displays = physical;
         }
+        let host_caps = guard.config.capabilities.clone();
         for entry in guard.sessions.values_mut() {
             let remapped = entry.display_slots.reconcile_display_ids(&displays);
             if !remapped.is_empty() {
@@ -404,6 +405,12 @@ impl HostSessionOrchestrator {
                 {
                     entry.record.remap_active_display(new_active);
                 }
+            }
+            if displays
+                .iter()
+                .any(|d| d.id == entry.record.active_display_id)
+            {
+                recompute_session_negotiation(entry, None, &host_caps, &displays, None);
             }
         }
         // 同步按稳定设备名对齐暂存的常驻虚拟屏句柄编号，防止重编号后旧 ID 被其他虚拟屏复用导致误清。

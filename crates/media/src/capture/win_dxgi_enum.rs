@@ -41,7 +41,7 @@ use windows::{
 pub use crate::capture::{
     compute_display_scale_percent, is_microsoft_basic_render_adapter,
     is_virtual_display_device_string, normalize_display_scale_percent,
-    normalize_monitor_model_name, should_include_dxgi_adapter_output,
+    normalize_monitor_model_name, resolve_dxgi_output_geometry, should_include_dxgi_adapter_output,
 };
 
 /// 内部输出绑定条目，将对外稳定 `display_id` 映射到 DXGI 适配器与输出索引。
@@ -74,9 +74,12 @@ struct GdiAdapterMeta {
     device_id: String,
 }
 
-/// 当前活跃显示模式摘要（物理像素宽度与刷新率）。
+/// 当前活跃显示模式摘要（GDI 桌面坐标、物理像素宽高与刷新率）。
 struct CurrentDisplayMode {
+    pos_x: i32,
+    pos_y: i32,
     physical_width: u32,
+    physical_height: u32,
     refresh_hz: u16,
 }
 
@@ -151,10 +154,17 @@ pub(crate) fn collect_output_bindings() -> Result<Vec<OutputBinding>, AppError> 
                         ) {
                             claimed_devices.insert(key.clone());
                             let rect = odesc.DesktopCoordinates;
-                            let width = rect.right.saturating_sub(rect.left).max(0) as u32;
-                            let height = rect.bottom.saturating_sub(rect.top).max(0) as u32;
-                            let is_primary = rect.left == 0 && rect.top == 0;
+                            let dxgi_w = rect.right.saturating_sub(rect.left).max(0) as u32;
+                            let dxgi_h = rect.bottom.saturating_sub(rect.top).max(0) as u32;
                             let current_mode = query_current_display_mode(&odesc.DeviceName);
+                            let devmode_rect = current_mode
+                                .as_ref()
+                                .map(|m| (m.pos_x, m.pos_y, m.physical_width, m.physical_height));
+                            let (x, y, width, height) = resolve_dxgi_output_geometry(
+                                (rect.left, rect.top, dxgi_w, dxgi_h),
+                                devmode_rect,
+                            );
+                            let is_primary = x == 0 && y == 0;
                             let refresh_hz = current_mode.as_ref().map_or(60, |m| m.refresh_hz);
                             let physical_width =
                                 current_mode.as_ref().map_or(0, |m| m.physical_width);
@@ -171,8 +181,8 @@ pub(crate) fn collect_output_bindings() -> Result<Vec<OutputBinding>, AppError> 
                                     width,
                                     height,
                                     refresh_hz,
-                                    x: rect.left,
-                                    y: rect.top,
+                                    x,
+                                    y,
                                     is_primary,
                                     is_virtual,
                                     scale_percent,
@@ -369,8 +379,18 @@ fn query_current_display_mode(device_name: &[u16]) -> Option<CurrentDisplayMode>
         } else {
             60
         };
+    // SAFETY: `dmPosition` 属于 `DEVMODEW` 显示分支成员，调用 `EnumDisplaySettingsExW` 成功后该分支有效。
+    let (pos_x, pos_y) = unsafe {
+        (
+            mode.Anonymous1.Anonymous2.dmPosition.x,
+            mode.Anonymous1.Anonymous2.dmPosition.y,
+        )
+    };
     Some(CurrentDisplayMode {
+        pos_x,
+        pos_y,
         physical_width: mode.dmPelsWidth,
+        physical_height: mode.dmPelsHeight,
         refresh_hz,
     })
 }

@@ -17,7 +17,7 @@ use std::{
 
 use crossbeam_channel::Receiver;
 use nndesk_application::{
-    AppError, ControlMessage, SystemControlKind,
+    AppError, ControlMessage, HostSessionOrchestrator, SystemControlKind,
     ports::{
         media::{AudioFrame, AudioPlayer, CursorInfo, EncodedFrame, EncoderConfig, InputInjector},
         system::ClipboardPort,
@@ -25,14 +25,20 @@ use nndesk_application::{
     },
 };
 use nndesk_domain::AccessMode;
-use nndesk_media::{HostMediaRunner, STREAM_AUDIO_SAMPLE_RATE};
+use nndesk_media::{
+    CaptureFactory, HostMediaRunner, STREAM_AUDIO_SAMPLE_RATE,
+    capture::is_display_resolution_drifted,
+};
 use nndesk_protocol::DatagramPacket;
 use nndesk_transport::{AbrController, IrohPeerTransport};
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::{host_ext_handlers::WebRtcSessionSlot, shared_peer::now_unix_us};
+use crate::{
+    host_ext_handlers::WebRtcSessionSlot,
+    shared_peer::{display_infos_to_descriptors, now_unix_us},
+};
 
 /// Plane 1（及 WebRTC `nndesk-media`）Datagram 接收泵装配参数包。
 pub(crate) struct DatagramRxArgs {
@@ -417,6 +423,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
 ///
 /// 设计约束：启动瞬间及每次码率决策落地后，同步调用 `IrohPeerTransport::set_video_target_bitrate_kbps`，
 /// 使传输层发送槽位按真实目标码率动态放宽大体积 4K IDR 传输预算，避免低码率链路下 IDR 被过早判定超时而重置。
+/// 250ms 静止感知 ABR 调节循环与运行期采集分辨率漂移自愈同步：检测真实采集尺寸偏离已广播拓扑时自动刷新。
 pub(crate) fn spawn_abr_loop_task(
     peer_abr: Arc<IrohPeerTransport>,
     webrtc_slot: WebRtcSessionSlot,
@@ -424,6 +431,10 @@ pub(crate) fn spawn_abr_loop_task(
     runner_abr: Arc<Mutex<Option<HostMediaRunner>>>,
     abr: Arc<Mutex<AbrController>>,
     cfg_abr: Arc<Mutex<EncoderConfig>>,
+    drift_sync: (
+        Arc<HostSessionOrchestrator>,
+        Arc<Mutex<Box<dyn InputInjector>>>,
+    ),
     cancel_abr: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -434,11 +445,45 @@ pub(crate) fn spawn_abr_loop_task(
         peer_abr.set_video_target_bitrate_kbps(initial_kbps);
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut last_abr_idr_at: Option<Instant> = None;
+        let mut last_drift_probe_at: Option<Instant> = None;
         loop {
             tokio::select! {
                 _ = cancel_abr.cancelled() => break,
                 _ = interval.tick() => {
                     let is_keepalive = streams.all_idle();
+                    let captured_dims = runner_abr
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(HostMediaRunner::captured_display_dimensions);
+                    if let Some((cap_id, cap_w, cap_h)) = captured_dims
+                        && last_drift_probe_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                        && drift_sync
+                            .0
+                            .displays()
+                            .iter()
+                            .find(|d| d.id == cap_id)
+                            .is_some_and(|d| is_display_resolution_drifted(d.width, d.height, cap_w, cap_h))
+                    {
+                        last_drift_probe_at = Some(Instant::now());
+                        let refreshed = tokio::task::spawn_blocking(|| {
+                            CaptureFactory::enumerate_displays().unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if refreshed
+                            .iter()
+                            .find(|d| d.id == cap_id)
+                            .is_some_and(|d| !is_display_resolution_drifted(d.width, d.height, cap_w, cap_h))
+                        {
+                            drift_sync.1.lock().unwrap_or_else(|p| p.into_inner()).update_displays(refreshed.clone());
+                            let descriptors = display_infos_to_descriptors(&refreshed);
+                            drift_sync.0.update_displays(descriptors.clone());
+                            let _ = webrtc_slot
+                                .send_control_prefer_p2p(&peer_abr, &ControlMessage::DisplayTopology(descriptors))
+                                .await;
+                        }
+                    }
                     let (sample, activity) = webrtc_slot.sample_abr_inputs(&peer_abr, is_keepalive);
                     let decision = {
                         let mut guard = abr.lock().unwrap_or_else(|p| p.into_inner());

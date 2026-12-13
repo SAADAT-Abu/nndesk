@@ -839,3 +839,86 @@ async fn app_requires_full_control_and_never_routes_desktop_actions() {
     assert!(host.subscribed_displays(record.session_id).is_empty());
     assert!(vdd.active_specs().is_empty());
 }
+
+/// 回归验证（Bug #1）：`AttachVirtualDisplay(3456x2234)` 后若真实 OS 拓扑回落为 `1920x1080`，
+/// `HostSessionOrchestrator::update_displays` 必须同步重算活跃会话的 `negotiated` 宽高为 `1920x1080`。
+#[tokio::test]
+async fn update_displays_recomputes_session_negotiation_after_virtual_display_mode_fallback() {
+    let vdd = SpyVirtualDisplayPort::new();
+    let host = build_host(Arc::clone(&vdd));
+    let mut hi_res_caps = CodecCapabilities::baseline();
+    hi_res_caps.max_width = 4096;
+    hi_res_caps.max_height = 2560;
+    host.update_host_capabilities(hi_res_caps.clone());
+
+    let pin = host
+        .rotate_temporary_pin([9, 8, 7, 6, 5, 4, 3, 2], Utc::now(), 600, false)
+        .expect("pin");
+    let viewer_id = endpoint_id("viewer_retina_mac");
+    let host_id = endpoint_id("win_server_2025");
+    let (v_t, h_t) = MemoryPeerTransport::pair(viewer_id.clone(), host_id.clone());
+    let (_v, res) = connect_pair_with_host_transport(
+        &host,
+        viewer_id,
+        host_id,
+        Box::new(v_t),
+        Box::new(h_t),
+        pin.code(),
+        hi_res_caps,
+    )
+    .await;
+    let rec = res.expect("session connected");
+
+    let mut injector = NoopInjector;
+    host.handle_control_message(
+        rec.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 3456,
+            height: 2234,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("attach virtual display");
+
+    let before = host
+        .active_sessions()
+        .into_iter()
+        .find(|s| s.session_id == rec.session_id)
+        .expect("session exists");
+    let active_vdisp_id = before.active_display_id;
+    assert_eq!(
+        (before.negotiated.width, before.negotiated.height),
+        (3456, 2234)
+    );
+
+    let mut settled_displays = host.displays();
+    settled_displays.push(DisplayDescriptor {
+        id: active_vdisp_id,
+        name: format!(r"\\.\DISPLAY{}", active_vdisp_id + 1),
+        model_name: Some("Virtual Display Driver".to_owned()),
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        x: 1920,
+        y: 0,
+        is_primary: false,
+        is_virtual: true,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    });
+    host.update_displays(settled_displays);
+
+    let after = host
+        .active_sessions()
+        .into_iter()
+        .find(|s| s.session_id == rec.session_id)
+        .expect("session exists");
+    assert_eq!(after.active_display_id, active_vdisp_id);
+    assert_eq!(
+        (after.negotiated.width, after.negotiated.height),
+        (1920, 1080)
+    );
+}

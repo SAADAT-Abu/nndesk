@@ -272,6 +272,8 @@ pub(crate) struct SharedHostCounters {
     pub(crate) last_encode_time_us: AtomicU32,
     pub(crate) next_frame_seq: AtomicU64,
     pub(crate) in_keepalive: AtomicBool,
+    /// 原子打包最近真实采集帧的 `(display_id: u16 << 48 | width: u24 << 24 | height: u24)`，`0` 表示尚未采集。
+    pub(crate) captured_dims_packed: AtomicU64,
 }
 
 impl SharedHostCounters {
@@ -287,7 +289,36 @@ impl SharedHostCounters {
             last_encode_time_us: AtomicU32::new(0),
             next_frame_seq: AtomicU64::new(initial_frame_seq.max(1)),
             in_keepalive: AtomicBool::new(false),
+            captured_dims_packed: AtomicU64::new(0),
         }
+    }
+
+    /// 原子写入最近一帧真实采集的 `(display_id, width, height)`，供宿主机控制面检测静默分辨率回退。
+    pub(crate) fn set_captured_dimensions(&self, display_id: u16, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let packed = (u64::from(display_id) << 48)
+            | (u64::from(width & 0x00FF_FFFF) << 24)
+            | u64::from(height & 0x00FF_FFFF);
+        self.captured_dims_packed.store(packed, Ordering::Release);
+    }
+
+    /// 在切屏或 `AccessLost` 时清除最近采集尺寸记录，避免旧屏尺寸干扰新屏拓扑核验。
+    pub(crate) fn clear_captured_dimensions(&self) {
+        self.captured_dims_packed.store(0, Ordering::Release);
+    }
+
+    /// 无锁读取最近一帧真实采集的 `(display_id, width, height)`；尚未采集时返回 `None`。
+    pub(crate) fn captured_dimensions(&self) -> Option<(u16, u32, u32)> {
+        let packed = self.captured_dims_packed.load(Ordering::Acquire);
+        if packed == 0 {
+            return None;
+        }
+        let display_id = (packed >> 48) as u16;
+        let width = ((packed >> 24) & 0x00FF_FFFF) as u32;
+        let height = (packed & 0x00FF_FFFF) as u32;
+        (width > 0 && height > 0).then_some((display_id, width, height))
     }
 
     /// 导出当前只读统计快照。

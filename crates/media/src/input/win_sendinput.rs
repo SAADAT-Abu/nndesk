@@ -5,7 +5,10 @@
 //!
 //! @author kongweiguang
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
 use nndesk_application::{
     AppError,
@@ -25,7 +28,8 @@ use windows::Win32::UI::{
 };
 
 use crate::input::{
-    DesktopRect, VirtualDesktopBounds, map_normalized_to_virtual_desktop,
+    DesktopRect, VirtualDesktopBounds, cached_topology_matches_virtual_desktop,
+    map_normalized_to_virtual_desktop, resolve_display_rect_aligned,
     win_sendinput_worker::{
         build_unicode_input_batch, encode_mouse_button_flags, map_normalized_to_screen_pixel,
         query_virtual_desktop_bounds,
@@ -263,10 +267,14 @@ pub fn win_key_action_to_input(action: WinKeyAction) -> INPUT {
     }
 }
 
+/// 检测到缓存拓扑与实时虚拟桌面边界失配时，触发 DXGI 实时自愈重枚举的最小冷却间隔（250ms）。
+const TOPOLOGY_SELF_HEAL_COOLDOWN: Duration = Duration::from_millis(250);
+
 /// Windows `SendInput` 键鼠注入器（底层绑定 `WinSendInputWorker` 纯净零窗口桌面跟随线程）。
 pub struct WinSendInputInjector {
     displays: HashMap<u16, DesktopRect>,
     primary_display_id: Option<u16>,
+    last_topology_refresh_at: Option<Instant>,
     pressed_keys: HashSet<ResolvedWinKey>,
     pressed_mouse_buttons: HashSet<MouseButton>,
     uipi_probe: UipiTargetProbe,
@@ -291,6 +299,7 @@ impl WinSendInputInjector {
         let mut injector = Self {
             displays: HashMap::new(),
             primary_display_id: None,
+            last_topology_refresh_at: None,
             pressed_keys: HashSet::new(),
             pressed_mouse_buttons: HashSet::new(),
             uipi_probe: UipiTargetProbe::new(),
@@ -336,26 +345,32 @@ impl WinSendInputInjector {
         }
     }
 
-    /// 解析目标显示器桌面矩形，未命中时优雅回退到主显示器或当前虚拟桌面全屏矩形。
+    /// 解析目标显示器桌面矩形，未命中或与实时虚拟桌面失配时自动对齐/钳制以杜绝比例漂移。
     pub fn resolve_display_rect(
         &self,
         display_id: u16,
         vdesk: VirtualDesktopBounds,
     ) -> DesktopRect {
-        if let Some(rect) = self.displays.get(&display_id) {
-            return *rect;
+        resolve_display_rect_aligned(&self.displays, self.primary_display_id, display_id, vdesk)
+    }
+
+    /// 当缓存显示器拓扑联合边界与实时 `GetSystemMetrics` 虚拟桌面不一致时，按冷却窗口重新枚举 DXGI 拓扑自愈。
+    fn refresh_displays_if_stale(&mut self, vdesk: VirtualDesktopBounds) {
+        if cached_topology_matches_virtual_desktop(&self.displays, vdesk) {
+            return;
         }
-        if let Some(primary) = self
-            .primary_display_id
-            .and_then(|id| self.displays.get(&id))
+        let now = Instant::now();
+        if self
+            .last_topology_refresh_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < TOPOLOGY_SELF_HEAL_COOLDOWN)
         {
-            return *primary;
+            return;
         }
-        DesktopRect {
-            left: vdesk.left,
-            top: vdesk.top,
-            width: vdesk.width,
-            height: vdesk.height,
+        self.last_topology_refresh_at = Some(now);
+        if let Ok(live_displays) = crate::capture::win_dxgi_enum::enumerate_dxgi_displays()
+            && !live_displays.is_empty()
+        {
+            self.apply_display_topology(live_displays);
         }
     }
 
@@ -367,12 +382,13 @@ impl WinSendInputInjector {
 
     /// 执行绝对鼠标移动 `SendInput` 并返回目标虚拟桌面整数像素坐标，供按键与移动路径复用。
     fn dispatch_mouse_move_raw(
-        &self,
+        &mut self,
         display_id: u16,
         x_norm: u16,
         y_norm: u16,
     ) -> Result<(i32, i32), AppError> {
         let vdesk = query_virtual_desktop_bounds();
+        self.refresh_displays_if_stale(vdesk);
         let display_rect = self.resolve_display_rect(display_id, vdesk);
         let (dx, dy) = map_normalized_to_virtual_desktop(display_rect, vdesk, x_norm, y_norm);
         let input = build_mouse_input(

@@ -58,6 +58,97 @@ pub struct VirtualDesktopBounds {
     pub height: u32,
 }
 
+/// 校验输入注入器缓存的多屏拓扑联合外接矩形是否与操作系统实时虚拟桌面边界完全一致。
+///
+/// 根因修复：当虚拟显示器（如 MttVDD）发生静默分辨率回退（如 3456×2234 回落至 1920×1080）或用户在
+/// 系统设置中修改分辨率时，实时 `GetSystemMetrics(SM_CXVIRTUALSCREEN/SM_CYVIRTUALSCREEN)` 会立即变化，
+/// 而注入器缓存的 `DisplayInfo` 若未同步则必然触发本函数返回 `false`，驱动按需无感自愈刷新。
+pub fn cached_topology_matches_virtual_desktop(
+    displays: &std::collections::HashMap<u16, DesktopRect>,
+    vdesk: VirtualDesktopBounds,
+) -> bool {
+    if displays.is_empty() || vdesk.width == 0 || vdesk.height == 0 {
+        return false;
+    }
+    let mut min_left = i64::MAX;
+    let mut min_top = i64::MAX;
+    let mut max_right = i64::MIN;
+    let mut max_bottom = i64::MIN;
+    for rect in displays.values() {
+        if rect.width == 0 || rect.height == 0 {
+            return false;
+        }
+        let left = i64::from(rect.left);
+        let top = i64::from(rect.top);
+        let right = left + i64::from(rect.width);
+        let bottom = top + i64::from(rect.height);
+        min_left = min_left.min(left);
+        min_top = min_top.min(top);
+        max_right = max_right.max(right);
+        max_bottom = max_bottom.max(bottom);
+    }
+    min_left == i64::from(vdesk.left)
+        && min_top == i64::from(vdesk.top)
+        && (max_right - min_left) == i64::from(vdesk.width)
+        && (max_bottom - min_top) == i64::from(vdesk.height)
+}
+
+/// 结合实时虚拟桌面边界解析目标显示器矩形，防止残留的过大/越界缓存尺寸引发鼠标比例漂移。
+///
+/// 约束说明：
+/// - 单屏场景下若唯一缓存屏与实时虚拟桌面尺寸不一致，直接对齐至 `vdesk`；
+/// - 多屏场景下若目标屏缓存矩形超出实时 `vdesk` 边界（例如刷新暂未完成时仍持有旧的 3456×2234），
+///   按 `vdesk` 交集钳制宽高，杜绝绝对鼠标映射出现 1.8x~2.06x 线性外溢漂移。
+pub fn resolve_display_rect_aligned(
+    displays: &std::collections::HashMap<u16, DesktopRect>,
+    primary_display_id: Option<u16>,
+    display_id: u16,
+    vdesk: VirtualDesktopBounds,
+) -> DesktopRect {
+    let vdesk_rect = DesktopRect {
+        left: vdesk.left,
+        top: vdesk.top,
+        width: vdesk.width,
+        height: vdesk.height,
+    };
+    let raw = displays
+        .get(&display_id)
+        .copied()
+        .or_else(|| primary_display_id.and_then(|id| displays.get(&id).copied()));
+    let Some(rect) = raw else {
+        return vdesk_rect;
+    };
+    if displays.len() == 1 && !cached_topology_matches_virtual_desktop(displays, vdesk) {
+        return vdesk_rect;
+    }
+    let v_left = i64::from(vdesk.left);
+    let v_top = i64::from(vdesk.top);
+    let v_right = v_left + i64::from(vdesk.width);
+    let v_bottom = v_top + i64::from(vdesk.height);
+    let r_left = i64::from(rect.left);
+    let r_top = i64::from(rect.top);
+    let r_right = r_left + i64::from(rect.width);
+    let r_bottom = r_top + i64::from(rect.height);
+    if r_left >= v_left && r_top >= v_top && r_right <= v_right && r_bottom <= v_bottom {
+        return rect;
+    }
+    let clamped_left = r_left.clamp(v_left, v_right);
+    let clamped_top = r_top.clamp(v_top, v_bottom);
+    let clamped_right = r_right.clamp(clamped_left, v_right);
+    let clamped_bottom = r_bottom.clamp(clamped_top, v_bottom);
+    let clamped_w = (clamped_right - clamped_left) as u32;
+    let clamped_h = (clamped_bottom - clamped_top) as u32;
+    if clamped_w == 0 || clamped_h == 0 {
+        return vdesk_rect;
+    }
+    DesktopRect {
+        left: clamped_left as i32,
+        top: clamped_top as i32,
+        width: clamped_w,
+        height: clamped_h,
+    }
+}
+
 /// 将目标显示器内的归一化绝对坐标（`0..=65535`）精确映射到全虚拟桌面绝对坐标（`0..=65535`），
 /// 彻底兼容任意多屏排列（包含位于主屏左侧或上方的负坐标显示器）。
 pub fn map_normalized_to_virtual_desktop(

@@ -342,16 +342,18 @@ fn has_connectable_idd_interface() -> bool {
     probe_online_idd_interfaces().has_any_connectable()
 }
 
-/// 在已附着桌面的虚拟或物理显示器上使用强制 `dwFlags = 0`（内存临时态）切换分辨率与刷新率（支持 60/90/120/144Hz）。
+/// 在已附着桌面的虚拟或物理显示器上使用强制 `dwFlags = 0`（内存临时态）切换分辨率与刷新率（支持 60/90/120/144Hz），
+/// 并回读 `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)` 返回 Windows 实际生效的 `(width, height)`。
 ///
-/// 设计铁律：严禁传入注册表持久化标志，保证临时远控分辨率仅驻留内存，绝不污染 Windows 注册表。
+/// 设计铁律：严禁传入注册表持久化标志，保证临时远控分辨率仅驻留内存，绝不污染 Windows 注册表；
+/// 同步回读真实生效尺寸可避免在驱动回退至默认分辨率（如 1920x1080）时把请求尺寸（如 3456x2234）误当作实际桌面宽度。
 #[cfg(windows)]
 pub(crate) fn apply_in_memory_display_mode(
     device_name: &str,
     width: u32,
     height: u32,
     refresh_hz: u16,
-) -> Result<(), InfraError> {
+) -> Result<(u32, u32), InfraError> {
     let supported = enumerate_supported_modes(device_name)?;
     let chosen = select_best_display_mode(&supported, width, height, refresh_hz).unwrap_or(
         DisplayModeCandidate {
@@ -400,7 +402,11 @@ pub(crate) fn apply_in_memory_display_mode(
             ),
         });
     }
-    Ok(())
+    let applied = read_current_display_mode(device_name)
+        .filter(|&(_, _, w, h, _, _)| w > 0 && h > 0)
+        .map(|(_, _, w, h, _, _)| (w, h))
+        .unwrap_or((chosen.width, chosen.height));
+    Ok(applied)
 }
 
 /// 在 IddCx 驱动完成管道/IOCTL 插屏握手后，有界等待 Windows PnP 将新虚拟屏挂载到桌面并返回该适配器。
