@@ -277,41 +277,36 @@ impl HostSessionOrchestrator {
             ControlMessage::RestoreDisplays => {
                 require_full_control(entry.record.granted_mode, "还原远端显示器拓扑")?;
                 if let Some(port) = self.virtual_display_port.as_deref() {
+                    let prev_subscriptions = entry.display_slots.subscribed_displays().clone();
+                    // 批量还原严格限定于当前会话已确认归属的虚拟屏句柄；
+                    // 归属不明或可能由其他进程实例持有的虚拟屏不纳入批量卸载，留给用户显式单屏操作。
                     let owned_handles = state
                         .slot_registry
                         .claim_owned_handles_for_teardown(session_id, &mut entry.display_slots);
-                    let mut detached_ids: Vec<u16> =
-                        owned_handles.iter().map(|h| h.display_id).collect();
+                    let mut detached_ids: Vec<u16> = Vec::with_capacity(owned_handles.len());
+                    let mut failed_handles = Vec::new();
                     let mut first_error: Option<AppError> = None;
-                    for handle in &owned_handles {
-                        match port.restore_physical_topology(handle) {
-                            Ok(()) | Err(AppError::NotFound(_)) => {}
-                            Err(err) if first_error.is_none() => first_error = Some(err),
-                            Err(_) => {}
-                        }
-                    }
-                    // 若当前会话未直接登记句柄，但宿主机拓扑中仍有孤儿/预存在虚拟屏且无其他活跃会话占用，
-                    // 则仅针对当前拓扑中已核验的设备名逐个兜底卸载，绝不调用全机级 `restore_all` 以免影响其他进程实例。
-                    if owned_handles.is_empty()
-                        && !state
-                            .slot_registry
-                            .has_other_session_virtual_displays(session_id)
-                    {
-                        let lingering_virtuals: Vec<(u16, String)> = displays_snapshot
-                            .iter()
-                            .filter(|d| d.is_virtual)
-                            .map(|d| (d.id, d.name.clone()))
-                            .collect();
-                        for (vid, vname) in lingering_virtuals {
-                            match port.detach_untracked_virtual_display(vid, &vname) {
-                                Ok(()) | Err(AppError::NotFound(_)) => {
-                                    entry.display_slots.unsubscribe_display(vid);
-                                    detached_ids.push(vid);
+                    for handle in owned_handles {
+                        match port.restore_physical_topology(&handle) {
+                            // 仅在真正卸载成功或底层已确认设备离线（NotFound）时移除订阅与缓存拓扑；
+                            // 身份无法确认（InvalidState）或其他错误必须保留原状态并明确反馈。
+                            Ok(()) | Err(AppError::NotFound(_)) => {
+                                detached_ids.push(handle.display_id);
+                            }
+                            Err(err) => {
+                                if first_error.is_none() {
+                                    first_error = Some(err);
                                 }
-                                Err(err) if first_error.is_none() => first_error = Some(err),
-                                Err(_) => {}
+                                failed_handles.push(handle);
                             }
                         }
+                    }
+                    for failed in failed_handles {
+                        let prev_sub = prev_subscriptions.get(&failed.display_id).cloned();
+                        state.slot_registry.record_attached(session_id, &failed);
+                        entry
+                            .display_slots
+                            .restore_handle_after_failed_teardown(failed, prev_sub);
                     }
                     purge_detached_virtual_displays(
                         &mut state.config.displays,
@@ -322,7 +317,17 @@ impl HostSessionOrchestrator {
                     let fallback_primary_id = resolve_fallback_primary_id(&updated_displays);
                     entry.record.subscribed_displays =
                         entry.display_slots.subscribed_displays().clone();
-                    entry.record.active_display_id = fallback_primary_id;
+                    if detached_ids.contains(&entry.record.active_display_id)
+                        || !updated_displays
+                            .iter()
+                            .any(|d| d.id == entry.record.active_display_id)
+                    {
+                        entry.record.active_display_id = entry
+                            .display_slots
+                            .active_handles()
+                            .last()
+                            .map_or(fallback_primary_id, |h| h.display_id);
+                    }
                     recompute_session_negotiation(entry, None, &host_caps, &updated_displays, None);
                     if let Some(err) = first_error {
                         return Err(err);

@@ -56,6 +56,7 @@ struct MultiSlotVirtualDisplaySpy {
     next_id: AtomicU16,
     active: Mutex<Vec<VirtualDisplayHandle>>,
     untracked_detached: Mutex<Vec<(u16, String)>>,
+    unverifiable_tokens: Mutex<Vec<String>>,
 }
 
 impl Default for MultiSlotVirtualDisplaySpy {
@@ -64,6 +65,7 @@ impl Default for MultiSlotVirtualDisplaySpy {
             next_id: AtomicU16::new(100),
             active: Mutex::new(Vec::new()),
             untracked_detached: Mutex::new(Vec::new()),
+            unverifiable_tokens: Mutex::new(Vec::new()),
         }
     }
 }
@@ -97,6 +99,18 @@ impl VirtualDisplayPort for MultiSlotVirtualDisplaySpy {
     }
 
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+        if self
+            .unverifiable_tokens
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|t| t == &handle.token)
+        {
+            return Err(AppError::InvalidState(format!(
+                "无法确认虚拟显示器 #{}（{}）的真实设备身份",
+                handle.display_id, handle.token
+            )));
+        }
         self.active
             .lock()
             .expect("lock")
@@ -666,7 +680,8 @@ async fn detach_and_restore_untracked_virtual_display_respects_session_isolation
     );
     assert!(!host.displays().iter().any(|d| d.id == 1 && d.is_virtual));
 
-    // 会话 B 释放自有虚拟屏后，若宿主机再次出现孤儿虚拟屏，`RestoreDisplays` 也应兜底卸载
+    // 会话 B 释放自有虚拟屏后，若宿主机拓扑中仍有归属不明的孤儿虚拟屏：
+    // 批量 `RestoreDisplays` 不得越权盲拆未知归属屏幕，需留给用户显式单屏 `DetachVirtualDisplay` 关闭。
     host.handle_control_message(
         session_b.session_id,
         &ControlMessage::DetachVirtualDisplay { display_id: b_id },
@@ -682,7 +697,23 @@ async fn detach_and_restore_untracked_virtual_display_respects_session_isolation
         &ControlMessage::RestoreDisplays,
         &mut injector,
     )
-    .expect("restore displays detaches orphan");
+    .expect("restore displays skips unowned virtual display");
+    assert_eq!(
+        spy_vdd.untracked_detached.lock().expect("lock").as_slice(),
+        &[(1, "\\\\.\\DISPLAY2".to_owned())]
+    );
+    assert!(
+        host.displays().iter().any(|d| d.id == 1 && d.is_virtual),
+        "RestoreDisplays 不应删除未确认归属的虚拟屏"
+    );
+
+    // 用户显式单屏关闭 #1（\\.\DISPLAY3）时，才按设备名精确兜底卸载
+    host.handle_control_message(
+        session_a.session_id,
+        &ControlMessage::DetachVirtualDisplay { display_id: 1 },
+        &mut injector,
+    )
+    .expect("explicit single-display detach succeeds");
     assert_eq!(
         spy_vdd.untracked_detached.lock().expect("lock").as_slice(),
         &[
@@ -691,4 +722,239 @@ async fn detach_and_restore_untracked_virtual_display_respects_session_isolation
         ]
     );
     assert!(!host.displays().iter().any(|d| d.is_virtual));
+}
+
+/// 回归锁死跨进程隔离：两个独立宿主实例各持有一块虚拟屏时，
+/// 进程 A 执行 `RestoreDisplays` 仅卸载进程 A 确认归属的屏幕，绝不拆掉进程 B 正在使用的虚拟屏。
+#[tokio::test]
+async fn restore_displays_does_not_detach_virtual_display_owned_by_another_process() {
+    let shared_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
+    let mut host_caps = CodecCapabilities::baseline();
+    host_caps.supports_virtual_display = true;
+
+    let build_host = |name: &str| {
+        Arc::new(
+            HostSessionOrchestrator::new(
+                AccessPolicy::default(),
+                HostSessionConfig {
+                    host_name: name.to_owned(),
+                    host_os: DeviceOs::Windows,
+                    capabilities: host_caps.clone(),
+                    displays: vec![physical_display(0, true)],
+                    default_profile: StreamProfile::balanced(),
+                },
+                Arc::new(DefaultHostAuthVerifier),
+                Some(shared_vdd.clone()),
+            )
+            .expect("create host"),
+        )
+    };
+    let host_proc_a = build_host("proc-a");
+    let host_proc_b = build_host("proc-b");
+    let pin_a = host_proc_a
+        .rotate_temporary_pin([3, 3, 4, 5, 6, 7, 8, 9], Utc::now(), 600, false)
+        .expect("pin a");
+    let pin_b = host_proc_b
+        .rotate_temporary_pin([4, 3, 4, 5, 6, 7, 8, 9], Utc::now(), 600, false)
+        .expect("pin b");
+    let sess_a = connect_test_session(&host_proc_a, "host_pa", "viewer_pa", pin_a.code()).await;
+    let sess_b = connect_test_session(&host_proc_b, "host_pb", "viewer_pb", pin_b.code()).await;
+
+    let mut injector = NoopInjector;
+    // 进程 A 与进程 B 各挂载一块虚拟屏
+    host_proc_a
+        .handle_control_message(
+            sess_a.session_id,
+            &ControlMessage::AttachVirtualDisplay {
+                slot: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                mode: VirtualDisplayMode::Extend,
+            },
+            &mut injector,
+        )
+        .expect("proc A attach");
+    host_proc_b
+        .handle_control_message(
+            sess_b.session_id,
+            &ControlMessage::AttachVirtualDisplay {
+                slot: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                mode: VirtualDisplayMode::Extend,
+            },
+            &mut injector,
+        )
+        .expect("proc B attach");
+    let id_a = host_proc_a
+        .active_display_id(sess_a.session_id)
+        .expect("id a");
+    let id_b = host_proc_b
+        .active_display_id(sess_b.session_id)
+        .expect("id b");
+
+    // 两个进程都能在系统拓扑枚举中同时看到这两块在线虚拟屏
+    let combined_topology = vec![
+        physical_display(0, true),
+        virtual_display_desc(id_a, &format!("\\\\.\\DISPLAY{id_a}")),
+        virtual_display_desc(id_b, &format!("\\\\.\\DISPLAY{id_b}")),
+    ];
+    host_proc_a.update_displays(combined_topology.clone());
+    host_proc_b.update_displays(combined_topology);
+
+    // 进程 A 连续两次执行 RestoreDisplays（第一次清自有屏，第二次已无自有句柄但拓扑中仍有进程 B 的虚拟屏）
+    host_proc_a
+        .handle_control_message(
+            sess_a.session_id,
+            &ControlMessage::RestoreDisplays,
+            &mut injector,
+        )
+        .expect("proc A first restore");
+    host_proc_a
+        .handle_control_message(
+            sess_a.session_id,
+            &ControlMessage::RestoreDisplays,
+            &mut injector,
+        )
+        .expect("proc A second restore");
+
+    // 进程 B 持有的虚拟屏必须完好无损地留在底层活跃表中，且未触发任何 untracked 卸载
+    let remaining_active: Vec<u16> = shared_vdd
+        .active
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|h| h.display_id)
+        .collect();
+    assert_eq!(remaining_active, vec![id_b]);
+    assert!(
+        shared_vdd
+            .untracked_detached
+            .lock()
+            .expect("lock")
+            .is_empty()
+    );
+}
+
+/// 回归锁死批量 `RestoreDisplays` 部分失败语义：
+/// 当一块虚拟屏卸载成功、另一块底层返回身份无法确认（`InvalidState`）时，
+/// 仅移除成功项的订阅与缓存拓扑，完整保留无法确认项的状态并返回明确错误。
+#[tokio::test]
+async fn restore_displays_partial_failure_keeps_unverifiable_display_and_removes_succeeded() {
+    let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
+    let mut host_caps = CodecCapabilities::baseline();
+    host_caps.supports_virtual_display = true;
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: "win-partial-restore".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: host_caps,
+                displays: vec![physical_display(0, true)],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(spy_vdd.clone()),
+        )
+        .expect("create host"),
+    );
+
+    let pin = host
+        .rotate_temporary_pin([5, 3, 4, 5, 6, 7, 8, 9], Utc::now(), 600, false)
+        .expect("pin");
+    let session = connect_test_session(&host, "host_partial", "viewer_partial", pin.code()).await;
+    let mut injector = NoopInjector;
+
+    // 挂载两块扩展虚拟屏并分别订阅分窗流
+    host.handle_control_message(
+        session.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("attach slot 0");
+    let id_ok = host.active_display_id(session.session_id).expect("id ok");
+
+    host.handle_control_message(
+        session.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 1,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("attach slot 1");
+    let id_unverifiable = host
+        .active_display_id(session.session_id)
+        .expect("id unverifiable");
+
+    host.update_displays(vec![
+        physical_display(0, true),
+        virtual_display_desc(id_ok, &format!("\\\\.\\DISPLAY{id_ok}")),
+        virtual_display_desc(id_unverifiable, &format!("\\\\.\\DISPLAY{id_unverifiable}")),
+    ]);
+    for vid in [id_ok, id_unverifiable] {
+        host.handle_control_message(
+            session.session_id,
+            &ControlMessage::SubscribeDisplay {
+                display_id: vid,
+                profile: StreamProfile::balanced(),
+            },
+            &mut injector,
+        )
+        .expect("subscribe display");
+    }
+
+    // 模拟 slot 1 对应句柄底层身份无法核实（返回 InvalidState）
+    let unverifiable_token = spy_vdd
+        .active
+        .lock()
+        .expect("lock")
+        .iter()
+        .find(|h| h.display_id == id_unverifiable)
+        .expect("handle exists")
+        .token
+        .clone();
+    spy_vdd
+        .unverifiable_tokens
+        .lock()
+        .expect("lock")
+        .push(unverifiable_token);
+
+    let err = host
+        .handle_control_message(
+            session.session_id,
+            &ControlMessage::RestoreDisplays,
+            &mut injector,
+        )
+        .expect_err("partial failure must return explicit error");
+    assert!(matches!(err, AppError::InvalidState(_)));
+
+    // 成功项 id_ok 已被卸载并从缓存拓扑与订阅移除；无法确认项 id_unverifiable 完整保留
+    assert!(
+        !host.displays().iter().any(|d| d.id == id_ok),
+        "成功卸载项应从缓存拓扑移除"
+    );
+    assert!(
+        host.displays().iter().any(|d| d.id == id_unverifiable),
+        "身份无法确认项必须保留在缓存拓扑中"
+    );
+    let record = host
+        .active_sessions()
+        .into_iter()
+        .find(|r| r.session_id == session.session_id)
+        .expect("session record");
+    assert!(!record.subscribed_displays.contains_key(&id_ok));
+    assert!(record.subscribed_displays.contains_key(&id_unverifiable));
 }

@@ -175,6 +175,26 @@ impl SessionVirtualDisplaySlots {
         (super_handle, extend_handles)
     }
 
+    /// 批量还原部分失败或目标身份无法核实时，将未成功卸载的句柄及原分窗订阅原样恢复到槽位表。
+    pub(crate) fn restore_handle_after_failed_teardown(
+        &mut self,
+        handle: VirtualDisplayHandle,
+        previous_subscription: Option<StreamProfile>,
+    ) {
+        let display_id = handle.display_id;
+        match handle.mode {
+            VirtualDisplayMode::SuperScreenExclusive => {
+                self.super_screen = Some(handle);
+            }
+            VirtualDisplayMode::Extend => {
+                self.extend_slots.insert(handle.slot, handle);
+            }
+        }
+        if let Some(profile) = previous_subscription {
+            self.subscribed_displays.insert(display_id, profile);
+        }
+    }
+
     /// 返回当前单会话内所有已订阅的 `(display_id -> StreamProfile)` 映射快照。
     pub fn subscribed_displays(&self) -> &BTreeMap<u16, StreamProfile> {
         &self.subscribed_displays

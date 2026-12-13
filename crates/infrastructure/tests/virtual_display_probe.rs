@@ -859,12 +859,17 @@ fn system_virtual_display_port_detaches_untracked_virtual_display_by_device_name
     // 先创建一个已受管句柄（display_id = 1, token = mock-1），确保不同设备名但同 ID=1 绝不会误拆它
     let active_handle = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
 
-    // 合成名 / 不存在的设备名即使 display_id 撞上 active_handle，也必须返回 NotFound，绝不假成功、绝不误拆
+    // 合成名（含空白字符）无法核实底层设备身份，即使 display_id 撞上 active_handle 也必须返回 InvalidState，绝不假成功、绝不误拆
     assert!(matches!(
         port.detach_untracked_virtual_display(
             active_handle.display_id,
             "NNDesk Virtual Display #1"
         ),
+        Err(AppError::InvalidState(_))
+    ));
+    // 合法设备名但已不在适配器列表中：已确认离线，返回 NotFound
+    assert!(matches!(
+        port.detach_untracked_virtual_display(active_handle.display_id, "\\\\.\\DISPLAY9"),
         Err(AppError::NotFound(_))
     ));
     assert_eq!(port.active_handles()?.len(), 1);

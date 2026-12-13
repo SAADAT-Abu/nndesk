@@ -461,6 +461,7 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
     }
 
     /// 兜底拔除尚未登记在当前会话槽位表中的孤儿/预存在虚拟显示器（严格按稳定设备名匹配，绝不按数字 ID 回退）。
+    /// 明确区分「身份无法确认」（空名/合成展示名等返回 `InvalidState`）与「已确认离线」（合法设备名已不存在或非活跃返回 `NotFound`）。
     fn detach_untracked_virtual_display(
         &self,
         display_id: u16,
@@ -469,8 +470,8 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
         self.merge_persisted()?;
         let trimmed_dev = device_name.trim();
         if trimmed_dev.is_empty() {
-            return Err(AppError::NotFound(format!(
-                "未找到已激活的虚拟显示器 #{display_id}"
+            return Err(AppError::InvalidState(format!(
+                "无法确认虚拟显示器 #{display_id} 的设备身份（设备名为空），已保留当前状态"
             )));
         }
         // 严格按句柄稳定设备名匹配活跃/持久化句柄，绝不回退到可能复用的数字 display_id。
@@ -487,23 +488,35 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
         if let Some(found) = matched {
             return self.restore_physical_topology(&found);
         }
-        // 校验目标设备名确实对应真实在线虚拟适配器，拒绝合成名或不存在的设备名导致「假成功」。
+        // 校验目标设备名确实对应真实在线虚拟适配器，区分「已确认离线」与「合成名/身份无法确认」。
         let adapters = self.backend.enumerate_adapters()?;
-        let exists_online_virtual = adapters.iter().any(|a| {
-            a.active
-                && a.device_name.eq_ignore_ascii_case(trimmed_dev)
-                && a.detected_virtual_driver.is_some()
+        let matched_adapter = adapters.iter().find(|a| {
+            a.device_name.eq_ignore_ascii_case(trimmed_dev) && a.detected_virtual_driver.is_some()
         });
-        if !exists_online_virtual {
-            return Err(AppError::NotFound(format!(
-                "未找到在线虚拟显示设备 {trimmed_dev}（#{display_id}）"
-            )));
+        match matched_adapter {
+            Some(adapter) if adapter.active => {
+                let fallback_handle =
+                    VirtualDisplayHandle::new(display_id, format!("device={trimmed_dev}"));
+                self.backend
+                    .destroy_virtual_display(&fallback_handle)
+                    .map_err(AppError::from)
+            }
+            Some(_) => Err(AppError::NotFound(format!(
+                "虚拟显示设备 {trimmed_dev}（#{display_id}）已确认离线"
+            ))),
+            None => {
+                // 合成显示名称（含空白字符，例如 `NNDesk Virtual Display #1`）无法对应真实显示设备身份，
+                // 必须返回 `InvalidState` 以便上层保留状态并提示用户，而非当作已离线清理。
+                if trimmed_dev.chars().any(char::is_whitespace) {
+                    return Err(AppError::InvalidState(format!(
+                        "无法确认虚拟显示器 #{display_id}（{trimmed_dev}）的真实设备身份，已保留当前状态"
+                    )));
+                }
+                Err(AppError::NotFound(format!(
+                    "未找到在线虚拟显示设备 {trimmed_dev}（#{display_id}）"
+                )))
+            }
         }
-        let fallback_handle =
-            VirtualDisplayHandle::new(display_id, format!("device={trimmed_dev}"));
-        self.backend
-            .destroy_virtual_display(&fallback_handle)
-            .map_err(AppError::from)
     }
 
     /// 全量卸载所有活跃虚拟显示器并三级保底恢复物理显示拓扑基线。
