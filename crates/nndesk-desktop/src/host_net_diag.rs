@@ -35,10 +35,25 @@ use crate::host_ext_handlers::WebRtcSessionSlot;
 /// 桌面内嵌被控端对外声明支持的扩展特性位全集。
 pub const HOST_EXT_FEATURE_BITS: u64 = nndesk_protocol::KNOWN_FEATURE_BITS;
 
-/// 宣告前重新探测锁屏和会话隔离，不缓存启动时的桌面状态。
+/// 能力与 ALPN 监听保持一致，锁屏只影响实时授权而不改变协议支持。
 pub fn interactive_app_desktop() -> bool {
-    crate::virtual_clip_bridge::is_interactive_desktop_session()
-        && crate::host_pumps::app::interactive()
+    cfg!(windows) && crate::virtual_clip_bridge::is_interactive_desktop_session()
+}
+
+/// 每次握手重新检查交互桌面，防止稳定能力位放开锁屏或安全桌面。
+pub fn standalone_app_authorized() -> bool {
+    standalone_app_authorized_with(
+        interactive_app_desktop(),
+        crate::host_pumps::app::interactive,
+    )
+}
+
+/// 把协议支持与实时检查分开注入，确保锁屏时保留能力而拒绝授权。
+pub fn standalone_app_authorized_with(
+    supported: bool,
+    desktop_ready: impl FnOnce() -> bool,
+) -> bool {
+    supported && desktop_ready()
 }
 
 const STATIC_NIC_REFRESH_TTL: Duration = Duration::from_secs(15);

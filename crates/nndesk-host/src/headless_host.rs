@@ -316,7 +316,7 @@ impl HeadlessHostRuntime {
                 Arc::new(DefaultHostAuthVerifier),
                 Some(Arc::clone(&virtual_display)),
             )?
-            .with_interactive_desktop(crate::host_net_diag::interactive_app_desktop),
+            .with_interactive_desktop(crate::host_net_diag::standalone_app_authorized),
         );
 
         let unattended_secret_loaded = match vault

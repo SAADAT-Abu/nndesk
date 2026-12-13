@@ -111,3 +111,13 @@ fn headless_file_access_guard_protects_config_secrets_and_filters_fs_browser_lis
         other => panic!("expected DirListing, got {other:?}"),
     }
 }
+/// 模拟锁屏仍可宣告协议，但实时权限检查必须拒绝握手。
+#[test]
+fn supported_protocol_does_not_authorize_locked_desktop() {
+    use nndesk_host::host_net_diag::standalone_app_authorized_with;
+    assert!(!standalone_app_authorized_with(true, || false));
+    assert!(standalone_app_authorized_with(true, || true));
+    assert!(!standalone_app_authorized_with(false, || panic!(
+        "无协议能力时不能检查桌面"
+    )));
+}
