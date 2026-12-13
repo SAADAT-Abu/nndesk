@@ -2,102 +2,210 @@
 //! @author kongweiguang
 
 use super::*;
+use nndesk_application::ports::transport::BulkStream;
 
-/// 验证无头被控端真实 TCP 端口转发回环与 64 KiB 流式文件接收（含正常大载荷、篡改摘要拒绝与非法文件名拒绝）。
+/// 每个阶段共享固定预算，分片到达不续期，超时和底层错误都带阶段名返回。
+async fn stage<Output, Failure: std::fmt::Display>(
+    name: &str,
+    operation: impl Future<Output = Result<Output, Failure>>,
+) -> Result<Output, String> {
+    tokio::time::timeout(Duration::from_secs(15), operation)
+        .await
+        .map_err(|_| format!("{name} 超时（15 秒）"))?
+        .map_err(|err| format!("{name} 失败：{err}"))
+}
+
+/// 由父任务持有连接和临时目录，子任务断言失败时仍逐项关闭，保留原始失败和全部清理错误。
+/// 在握手前创建默认下载目录，让文件守卫能同时登记临时路径别名及其规范路径。
 #[tokio::test]
 async fn headless_host_real_tcp_port_forward_and_streaming_file_transfer() -> TestResult {
-    // 1. 启动本地真实 TCP Echo 服务端。
-    let echo_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let echo_port = echo_listener.local_addr()?.port();
-    let echo_task = tokio::spawn(async move {
-        if let Ok((mut sock, _)) = echo_listener.accept().await {
-            let mut buf = vec![0u8; 4096];
-            loop {
-                match sock.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if sock.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    });
-
     let tmp = TempDirGuard::new("bulk")?;
     let layout = DataDirLayout::from_root(tmp.path().to_path_buf())?;
+    let downloads = layout.root().join("downloads");
+    fs::create_dir_all(&downloads)?;
     let master_key = Arc::new(MemoryMasterKeyProvider::with_key([0x22u8; 32]));
     let vdisp = Arc::new(MockVirtualDisplay::default());
     let injector_log = Arc::new(Mutex::new(Vec::new()));
     let sys_adapter =
         SystemControlAdapter::with_backend(Arc::new(ConfigurableSystemControlBackend::new(false)));
 
-    let host = HeadlessHostRuntime::start(
-        &tokio::runtime::Handle::current(),
-        build_test_host_config(
-            layout.clone(),
-            master_key,
-            vdisp,
-            sys_adapter,
-            injector_log,
-            None,
-            None,
+    let host = stage(
+        "启动回环被控端",
+        HeadlessHostRuntime::start(
+            &tokio::runtime::Handle::current(),
+            build_test_host_config(
+                layout,
+                master_key,
+                vdisp,
+                sys_adapter,
+                injector_log,
+                None,
+                None,
+            ),
         ),
     )
     .await?;
-    let host_id = host.local_endpoint_id();
-    let pin = host.initial_pin().to_owned();
-    let host_addr = host.endpoint().local_peer_address()?;
+    let mut endpoint = None;
+    let mut active = None;
+    let result: TestResult = async {
+        let viewer = Arc::new(
+            stage(
+                "绑定回环主控端",
+                IrohTransportEndpoint::bind(EndpointConfig::loopback()),
+            )
+            .await?,
+        );
+        endpoint = Some(Arc::clone(&viewer));
+        let (transport, granted) = connect_tools(&host, viewer).await?;
+        active = Some(Arc::clone(&transport));
+        tokio::spawn(async move {
+            assert_eq!(granted, AccessMode::FullControl, "工具会话授权");
+            check_port_forward(&*transport).await?;
+            stage(
+                "300 KB 分块上传及落盘",
+                check_upload(&*transport, &downloads),
+            )
+            .await?;
+            stage("篡改摘要拒绝", check_corruption(&*transport, &downloads)).await?;
+            stage("穿越文件名拒绝", check_escape(&*transport)).await
+        })
+        .await??;
+        Ok(())
+    }
+    .await;
 
-    let viewer_ep = Arc::new(IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?);
+    let mut failures = Vec::new();
+    if let Err(err) = result {
+        failures.push(err.to_string());
+    }
+    if let Some(transport) = active
+        && let Err(err) = stage(
+            "关闭工具连接",
+            transport.close("done", Instant::now() + Duration::from_secs(2)),
+        )
+        .await
+    {
+        failures.push(err);
+    }
+    if let Some(viewer) = endpoint
+        && let Err(err) = stage(
+            "关闭主控端",
+            viewer.shutdown(Instant::now() + Duration::from_secs(2)),
+        )
+        .await
+    {
+        failures.push(err);
+    }
+    if let Err(err) = stage(
+        "关闭被控端",
+        host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5))),
+    )
+    .await
+    {
+        failures.push(err);
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("；").into());
+    }
+    Ok(())
+}
+
+/// 与生产工具连接一样清空视频能力，保留真实临时 PIN 鉴权和批量流，避免启动无人消费的编码桥。
+async fn connect_tools(
+    host: &HeadlessHostRuntime,
+    viewer: Arc<IrohTransportEndpoint>,
+) -> Result<(Arc<dyn PeerTransport>, AccessMode), Box<dyn Error>> {
     let mut profile = StreamProfile::balanced();
-    profile.preferred_codec = VideoCodecKind::H264;
+    profile.audio_enabled = false;
+    profile.clipboard_sync = false;
     let mut caps = CodecCapabilities::baseline();
-    caps.supported_codecs = vec![VideoCodecKind::H264];
+    caps.supported_codecs.clear();
 
     let viewer_orch = ViewerSessionOrchestrator::new(
-        Arc::clone(&viewer_ep) as Arc<dyn TransportEndpoint>,
-        host_id,
+        viewer,
+        host.local_endpoint_id(),
         None,
         AccessMode::FullControl,
         profile.clone(),
     )?;
-    viewer_orch
-        .connect(
+    let session = stage(
+        "临时 PIN 工具会话握手",
+        viewer_orch.connect(
             ViewerConnectRequest {
-                target: host_addr,
+                target: host.endpoint().local_peer_address()?,
                 device_id: None,
                 access_mode: AccessMode::FullControl,
                 profile,
                 auth_method: AuthMethod::TemporaryPin,
-                credential: pin.into_bytes(),
+                credential: host.initial_pin().as_bytes().to_vec(),
                 capabilities: caps,
                 client_name: "Bulk-Viewer".to_owned(),
                 client_os: DeviceOs::Windows,
             },
             ShutdownDeadline::from_timeout(Duration::from_secs(10)),
-        )
-        .await?;
+        ),
+    )
+    .await?;
     let transport = viewer_orch
         .active_transport()
         .ok_or("建链后必须持有活跃传输句柄")?;
 
-    // 2. 真实 TCP 端口转发回环：打开隧道、双向收发两批载荷并逐字节核验回显。
-    let pf_stream = transport
-        .open_bulk_stream(BulkChannelKind::PortForward)
-        .await?;
+    Ok((transport, session.access_mode))
+}
+
+/// 回显与隧道在同一任务内并发，隧道操作各自限时，完成后才单独计时等待回显端 EOF。
+/// 任一侧出错或断言失败都会释放另一侧的套接字，正常 EOF 先到也要等隧道完成校验。
+async fn check_port_forward(transport: &dyn PeerTransport) -> Result<(), String> {
+    let listener = stage("监听 TCP 回环", TcpListener::bind("127.0.0.1:0")).await?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| format!("读取回环端口：{err}"))?
+        .port();
+    let echo = async {
+        let (mut socket, _) = listener.accept().await?;
+        let mut buffer = [0u8; 4096];
+        loop {
+            let count = socket.read(&mut buffer).await?;
+            if count == 0 {
+                return Ok::<(), std::io::Error>(());
+            }
+            socket.write_all(&buffer[..count]).await?;
+        }
+    };
+    let tunnel = check_tunnel(transport, port);
+    tokio::pin!(echo, tunnel);
+    tokio::select! {
+        result = &mut tunnel => {
+            result?;
+            stage("等待 TCP 回显端 EOF", echo).await
+        }
+        result = &mut echo => {
+            result.map_err(|err| format!("TCP 回显服务失败：{err}"))?;
+            tunnel.await
+        }
+    }
+}
+
+/// 通过真实服务端确认目标已连接，再分别限定两批载荷的往返时间。
+async fn check_tunnel(transport: &dyn PeerTransport, echo_port: u16) -> Result<(), String> {
+    let pf_stream = stage(
+        "打开端口转发流",
+        transport.open_bulk_stream(BulkChannelKind::PortForward),
+    )
+    .await?;
     let stream_id = 42u64;
-    pf_stream
-        .send_frame(&BulkFrame::PortForward(PortForwardFrame::Open {
+    stage(
+        "发送 TCP Open",
+        pf_stream.send_frame(&BulkFrame::PortForward(PortForwardFrame::Open {
             stream_id,
             rule_id: Uuid::new_v4(),
             protocol: PortProtocol::Tcp,
             target_host: "127.0.0.1".to_owned(),
             target_port: echo_port,
-        }))
-        .await?;
-    let ack = pf_stream.recv_frame().await?;
+        })),
+    )
+    .await?;
+    let ack = stage("接收 TCP OpenAck", pf_stream.recv_frame()).await?;
     assert_eq!(
         ack,
         Some(BulkFrame::PortForward(PortForwardFrame::OpenAck {
@@ -107,53 +215,61 @@ async fn headless_host_real_tcp_port_forward_and_streaming_file_transfer() -> Te
         }))
     );
 
-    let msg1 = b"nndesk-real-tcp-tunnel-ping-1".to_vec();
-    pf_stream
-        .send_frame(&BulkFrame::PortForward(PortForwardFrame::Data {
+    stage(
+        "TCP 短消息回环",
+        check_echo(&*pf_stream, stream_id, b"nndesk-real-tcp-tunnel-ping-1"),
+    )
+    .await?;
+    stage(
+        "TCP 20000 字节回环",
+        check_echo(&*pf_stream, stream_id, &[0xAB; 20_000]),
+    )
+    .await?;
+    stage(
+        "发送 TCP Close",
+        pf_stream.send_frame(&BulkFrame::PortForward(PortForwardFrame::Close {
             stream_id,
-            payload: msg1.clone(),
-        }))
-        .await?;
-    let echoed1 = pf_stream.recv_frame().await?;
-    assert_eq!(
-        echoed1,
-        Some(BulkFrame::PortForward(PortForwardFrame::Data {
-            stream_id,
-            payload: msg1,
-        }))
-    );
+            reason: Some("done".to_owned()),
+        })),
+    )
+    .await?;
+    stage("关闭端口转发流", pf_stream.close()).await
+}
 
-    let msg2 = vec![0xABu8; 20_000];
-    pf_stream
+/// TCP 没有消息边界，短包也可能分片；每帧必须属于同一流，整批比较同时拒绝多余字节。
+async fn check_echo(
+    stream: &dyn BulkStream,
+    stream_id: u64,
+    expected: &[u8],
+) -> Result<(), AppError> {
+    stream
         .send_frame(&BulkFrame::PortForward(PortForwardFrame::Data {
             stream_id,
-            payload: msg2.clone(),
+            payload: expected.to_vec(),
         }))
         .await?;
-    let mut received_msg2 = Vec::with_capacity(msg2.len());
-    while received_msg2.len() < msg2.len() {
-        match pf_stream.recv_frame().await? {
+    let mut received = Vec::with_capacity(expected.len());
+    while received.len() < expected.len() {
+        match stream.recv_frame().await? {
             Some(BulkFrame::PortForward(PortForwardFrame::Data {
                 stream_id: id,
                 payload,
-            })) if id == stream_id => {
-                received_msg2.extend_from_slice(&payload);
+            })) if id == stream_id && !payload.is_empty() => {
+                received.extend_from_slice(&payload);
             }
-            other => return Err(format!("端口转发回环收到非预期帧：{other:?}").into()),
+            other => {
+                return Err(AppError::Transport(format!(
+                    "端口转发回环收到非预期帧：{other:?}"
+                )));
+            }
         }
     }
-    assert_eq!(received_msg2, msg2);
+    assert_eq!(received, expected, "TCP 回环 {} 字节", expected.len());
+    Ok(())
+}
 
-    pf_stream
-        .send_frame(&BulkFrame::PortForward(PortForwardFrame::Close {
-            stream_id,
-            reason: Some("done".to_owned()),
-        }))
-        .await?;
-    let _ = pf_stream.close().await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), echo_task).await;
-
-    // 3. 64 KiB 分块流式文件接收（300 KiB 跨多块 + 增量 BLAKE3 校验 + 原子落盘）。
+/// 保留真实 64 KiB 分块发送和磁盘全量比对，避免只凭传输计数判定成功。
+async fn check_upload(transport: &dyn PeerTransport, downloads: &Path) -> Result<(), AppError> {
     let payload: Vec<u8> = (0..300_000usize)
         .map(|i| ((i.wrapping_mul(37) + 11) & 0xFF) as u8)
         .collect();
@@ -171,14 +287,23 @@ async fn headless_host_real_tcp_port_forward_and_streaming_file_transfer() -> Te
             Some(64 * 1024),
         )
         .await?;
-    assert_eq!(completed.transferred_bytes, payload.len() as u64);
-    let _ = ft_stream.close().await;
+    assert_eq!(
+        completed.transferred_bytes,
+        payload.len() as u64,
+        "上传字节计数"
+    );
+    ft_stream.close().await?;
 
-    let saved_path = layout.root().join("downloads").join("streaming-300k.bin");
-    let saved_bytes = tokio::fs::read(&saved_path).await?;
-    assert_eq!(saved_bytes, payload);
+    let saved_path = downloads.join("streaming-300k.bin");
+    let saved_bytes = tokio::fs::read(&saved_path)
+        .await
+        .map_err(|err| AppError::Storage(err.to_string()))?;
+    assert_eq!(saved_bytes, payload, "下载目录落盘内容");
+    Ok(())
+}
 
-    // 4. 验证篡改 BLAKE3 摘要的文件被严格拒绝且绝不落盘。
+/// 先确认服务端接受上传，再验证错误摘要触发拒绝且不发布文件，防止权限拒绝造成假阳性。
+async fn check_corruption(transport: &dyn PeerTransport, downloads: &Path) -> Result<(), AppError> {
     let bad_stream = transport
         .open_bulk_stream(BulkChannelKind::FileTransfer)
         .await?;
@@ -195,10 +320,14 @@ async fn headless_host_real_tcp_port_forward_and_streaming_file_transfer() -> Te
             blake3_hash: wrong_hash,
         }))
         .await?;
-    assert!(matches!(
-        bad_stream.recv_frame().await?,
-        Some(BulkFrame::FileTransfer(FileTransferFrame::Accept { .. }))
-    ));
+    let acceptance = bad_stream.recv_frame().await?;
+    assert!(
+        matches!(
+            acceptance,
+            Some(BulkFrame::FileTransfer(FileTransferFrame::Accept { transfer_id, .. })) if transfer_id == bad_id
+        ),
+        "篡改摘要用例应先接受上传：{acceptance:?}"
+    );
     bad_stream
         .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Chunk {
             transfer_id: bad_id,
@@ -212,20 +341,25 @@ async fn headless_host_real_tcp_port_forward_and_streaming_file_transfer() -> Te
             blake3_hash: wrong_hash,
         }))
         .await?;
-    assert!(matches!(
-        bad_stream.recv_frame().await?,
-        Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { .. }))
-    ));
+    let rejection = bad_stream.recv_frame().await?;
     assert!(
-        !layout
-            .root()
-            .join("downloads")
-            .join("corrupted.bin")
-            .exists()
+        matches!(
+            rejection,
+            Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { transfer_id, .. })) if transfer_id == bad_id
+        ),
+        "完成上传后应拒绝错误摘要：{rejection:?}"
     );
-    let _ = bad_stream.close().await;
+    assert_eq!(
+        bad_stream.recv_frame().await?,
+        None,
+        "拒绝后服务端应清理临时文件并结束流"
+    );
+    assert!(!downloads.join("corrupted.bin").exists());
+    bad_stream.close().await
+}
 
-    // 5. 验证非法穿越文件名在 Accept 前即被 Reject，不创建临时文件。
+/// 首帧必须直接拒绝当前穿越请求，不能接受后再以传输失败代替路径校验。
+async fn check_escape(transport: &dyn PeerTransport) -> Result<(), AppError> {
     let escape_stream = transport
         .open_bulk_stream(BulkChannelKind::FileTransfer)
         .await?;
@@ -240,19 +374,13 @@ async fn headless_host_real_tcp_port_forward_and_streaming_file_transfer() -> Te
             blake3_hash: compute_blake3(b"evil"),
         }))
         .await?;
-    assert!(matches!(
-        escape_stream.recv_frame().await?,
-        Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { .. }))
-    ));
-    let _ = escape_stream.close().await;
-
-    let _ = transport
-        .close("done", Instant::now() + Duration::from_secs(2))
-        .await;
-    let _ = viewer_ep
-        .shutdown(Instant::now() + Duration::from_secs(2))
-        .await;
-    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5)))
-        .await?;
-    Ok(())
+    let rejection = escape_stream.recv_frame().await?;
+    assert!(
+        matches!(
+            rejection,
+            Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { transfer_id, .. })) if transfer_id == esc_id
+        ),
+        "穿越文件名应在接受前被拒绝：{rejection:?}"
+    );
+    escape_stream.close().await
 }
