@@ -14,7 +14,7 @@ use crate::{
 };
 
 impl SystemControlAckTracker {
-    /// 消费一条来自被控端的 `ControlMessage::SystemControlAck` 回执，按 `accepted` 真值提交或丢弃挂起态。
+    /// 挂载和独占屏共用回执类型。挂载确认后只等拓扑，重复回执或迟到的拔除结果不再改变本次等待。
     pub fn apply_ack(&mut self, ack: &SystemControlAck) -> AckOutcome {
         let custom_detail = ack
             .detail
@@ -197,7 +197,23 @@ impl SystemControlAckTracker {
                 }
             }
             SystemControlKind::VirtualDisplay | SystemControlKind::AttachVirtualDisplay => {
-                self.pending_virtual_display = None;
+                if self.pending_virtual_display.is_none()
+                    || self.pending_attach.as_ref().is_some_and(|op| op.accepted)
+                {
+                    return AckOutcome::simple(BannerTone::Info, "");
+                }
+                if ack.accepted
+                    && let Some(attach) = &mut self.pending_attach
+                {
+                    attach.accepted = true;
+                    return AckOutcome {
+                        tone: BannerTone::Info,
+                        message: super::WAITING_FOR_VIRTUAL_TOPOLOGY.to_owned(),
+                        virtual_display_accepted: true,
+                        displays_restored: false,
+                    };
+                }
+                self.clear_virtual_display();
                 if ack.accepted {
                     AckOutcome {
                         tone: BannerTone::Success,
@@ -213,6 +229,9 @@ impl SystemControlAckTracker {
                 }
             }
             SystemControlKind::DetachVirtualDisplay => {
+                if self.pending_attach.is_some() || self.pending_virtual_display.is_none() {
+                    return AckOutcome::simple(BannerTone::Info, "");
+                }
                 self.pending_virtual_display = None;
                 if ack.accepted {
                     AckOutcome::simple(
@@ -227,7 +246,9 @@ impl SystemControlAckTracker {
                 }
             }
             SystemControlKind::RestoreDisplays => {
-                self.pending_restore_displays = None;
+                if self.pending_restore_displays.take().is_none() {
+                    return AckOutcome::simple(BannerTone::Info, "");
+                }
                 if ack.accepted {
                     AckOutcome {
                         tone: BannerTone::Success,

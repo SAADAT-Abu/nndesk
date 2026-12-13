@@ -11,7 +11,8 @@ use std::{sync::Arc, time::Instant};
 
 use gpui_kit::Context;
 use nndesk_application::{
-    CursorShapeUpdate, MacKeyMapping, ViewerSessionSnapshot, ports::media::DecodedFrame,
+    CursorShapeUpdate, MacKeyMapping, SystemControlKind, ViewerSessionSnapshot,
+    ports::media::DecodedFrame,
 };
 use nndesk_domain::{AccessMode, SessionPhase};
 
@@ -33,7 +34,7 @@ use crate::{
             DisplayResolutionMode, commit_resolution_transition, rollback_resolution_transition,
             rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
         },
-        topbar::reconcile_virtual_display_slots,
+        topbar_tabs::{reconcile_session_slots, reconcile_snapshot_slots},
         uipi_elevation_model::is_passive_uipi_block_probe,
     },
 };
@@ -76,7 +77,7 @@ impl RemoteSessionView {
         cx.notify();
     }
 
-    /// 消费被控端返回的 `ControlMessage::SystemControlAck` 真实回执，仅以真实 Ack 更新开关状态。
+    /// 回执消费前区分挂载与独占屏，避免挂载误提交并行的分辨率切换。拓扑先到则用最新快照完成绑定。
     ///
     /// 设计原因与约束：
     /// - `InputElevationRequired` 经由 `uipi_elevation.consume_ack` 过滤被动 `SendInput / UIPI` 阻断探测包，
@@ -84,11 +85,14 @@ impl RemoteSessionView {
     /// - `DisplayMode` 与 `VirtualDisplay` 回执成功时提交目标模式至最新活跃屏，拒绝时立即精确回滚至切换前模式；
     /// - 收到 `displays_restored` 时重置分辨率模式至 `FollowRemote` 并标记待下一帧物理拓扑到达时刷新基线分辨率。
     pub fn apply_system_control_ack(&mut self, ack: SystemControlAck, cx: &mut Context<Self>) {
+        let exclusive_ack = matches!(ack.action, SystemControlKind::VirtualDisplay)
+            && self.control_ack.pending_virtual_display.is_some()
+            && self.control_ack.pending_attach.is_none();
         let outcome = if matches!(
             ack.action,
-            nndesk_application::SystemControlKind::InputElevationRequired
-                | nndesk_application::SystemControlKind::EnableHostService
-                | nndesk_application::SystemControlKind::HostServiceTakeover
+            SystemControlKind::InputElevationRequired
+                | SystemControlKind::EnableHostService
+                | SystemControlKind::HostServiceTakeover
         ) {
             if ack.accepted {
                 self.uac_secure_desktop_warning = false;
@@ -100,11 +104,7 @@ impl RemoteSessionView {
         } else {
             self.control_ack.apply_ack(&ack)
         };
-        if matches!(
-            ack.action,
-            nndesk_application::SystemControlKind::DisplayMode
-                | nndesk_application::SystemControlKind::VirtualDisplay
-        ) {
+        if exclusive_ack || matches!(ack.action, SystemControlKind::DisplayMode) {
             if ack.accepted {
                 let active_id = self.snapshot.active_display_id.unwrap_or(0);
                 commit_resolution_transition(
@@ -122,23 +122,29 @@ impl RemoteSessionView {
             }
         }
         if outcome.virtual_display_accepted {
+            if reconcile_session_slots(
+                &self.snapshot.displays,
+                &mut self.virtual_display_slots,
+                &mut self.control_ack,
+            ) {
+                self.show_banner_note("虚拟屏已创建", cx);
+                return;
+            }
             if let Some(preset) = self.pending_virtual_display_preset.take() {
                 self.resolution_preset = preset;
             }
         } else if matches!(
             ack.action,
-            nndesk_application::SystemControlKind::VirtualDisplay
-                | nndesk_application::SystemControlKind::AttachVirtualDisplay
-                | nndesk_application::SystemControlKind::DetachVirtualDisplay
+            SystemControlKind::VirtualDisplay
+                | SystemControlKind::AttachVirtualDisplay
+                | SystemControlKind::DetachVirtualDisplay
         ) {
             self.pending_virtual_display_preset = None;
-            self.pending_attach_virtual_slot = None;
         }
         if outcome.displays_restored {
             self.resolution_preset = ResolutionPreset::Auto;
             self.pending_virtual_display_preset = None;
             self.virtual_display_slots.clear();
-            self.pending_attach_virtual_slot = None;
             self.adaptive_window_resolution = false;
             self.last_adaptive_target = None;
             self.pending_resolution_transition = None;
@@ -194,7 +200,7 @@ impl RemoteSessionView {
         )
     }
 
-    /// 接收应用层推送的最新只读会话快照，同步修饰键映射，并在发生 4:4:4/HDR 硬件互斥降级时主动弹 Toast 提示。
+    /// 先撤销已失效的在途挂载，并在替换快照前按设备名迁移已确认槽位，避免拔屏后复用旧编号。
     ///
     /// 设计约束（GPU/CPU 节能）：
     /// - 仅在快照视觉字段（阶段、分辨率、遥测有效展示位、端口规则、设备名或整秒计时）实际发生变化时调用 `cx.notify()`，
@@ -208,6 +214,9 @@ impl RemoteSessionView {
             || left_streaming
             || (next.phase.is_terminal() && !self.snapshot.phase.is_terminal())
         {
+            self.control_ack.clear_virtual_display();
+            self.control_ack.pending_restore_displays = None;
+            self.pending_virtual_display_preset = None;
             self.fullscreen_hud.reset_interaction();
             if self.fullscreen_hud.is_active() && self.control_center.open {
                 self.close_control_center(cx);
@@ -231,7 +240,6 @@ impl RemoteSessionView {
             self.game_mode_active = false;
             self.pre_game_profile = None;
             self.resolution_preset = ResolutionPreset::Auto;
-            self.pending_virtual_display_preset = None;
             self.adaptive_window_resolution = false;
             self.last_adaptive_target = None;
             self.baseline_display_resolutions.clear();
@@ -240,7 +248,6 @@ impl RemoteSessionView {
             self.pending_resolution_transition = None;
             self.display_modes_requested_for = None;
             self.virtual_display_slots.clear();
-            self.pending_attach_virtual_slot = None;
             self.local_view_only_override = false;
             self.uac_secure_desktop_warning = false;
             self.uac_warning_dismissed = false;
@@ -335,6 +342,12 @@ impl RemoteSessionView {
         if !viewer_snapshot_visibly_equal(&self.snapshot, &effective_next) {
             ui_changed = true;
         }
+        let attached = reconcile_snapshot_slots(
+            &self.snapshot.displays,
+            &effective_next.displays,
+            &mut self.virtual_display_slots,
+            &mut self.control_ack,
+        );
         self.snapshot = effective_next;
         let next_active_id = self.snapshot.active_display_id.unwrap_or(0);
         // 仅当确实存在在途分辨率切换（例如超物理上限自动回退独占虚拟屏产生新 `display_id`）时才迁移旧屏模式，
@@ -366,12 +379,9 @@ impl RemoteSessionView {
         if self.refresh_baseline_on_next_snapshot && saw_physical {
             self.refresh_baseline_on_next_snapshot = false;
         }
-        // 同步本地虚拟屏槽位表：仅随远端真实拓扑回收已拔除槽位，并将新挂载虚拟屏绑定至 pending 槽位。
-        reconcile_virtual_display_slots(
-            &self.snapshot.displays,
-            &mut self.virtual_display_slots,
-            &mut self.pending_attach_virtual_slot,
-        );
+        if attached {
+            self.show_banner_note("虚拟屏已创建", cx);
+        }
         let has_blocking_overlay = self.has_blocking_overlay();
         sync_input_bridge_from_snapshot_with_overlay(
             &mut self.input_bridge,

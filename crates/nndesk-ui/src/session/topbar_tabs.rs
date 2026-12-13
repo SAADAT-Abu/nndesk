@@ -28,6 +28,9 @@ pub use labels::{
     find_next_available_virtual_slot, format_display_tab_title, is_exclusive_virtual_display,
     reconcile_virtual_display_slots, resolve_display_labels,
 };
+pub(super) use labels::{
+    is_exclusive_in_topology, reconcile_session_slots, reconcile_snapshot_slots,
+};
 use tab_menu::render_tab_context_menu;
 
 /// 渲染顶栏左侧贴底显示器页签栏及右侧紧跟的 `[+]` 一键新建扩展虚拟屏按钮。

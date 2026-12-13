@@ -17,9 +17,8 @@ use gpui_kit::Context;
 use nndesk_application::{DisplayDescriptor, DisplayModeDescriptor};
 
 use crate::session::{
-    RemoteSessionView,
-    capabilities::SYSTEM_CONTROL_ACK_TIMEOUT,
-    topbar::{is_exclusive_virtual_display, resolve_display_labels},
+    RemoteSessionView, capabilities::SYSTEM_CONTROL_ACK_TIMEOUT, topbar::resolve_display_labels,
+    topbar_tabs::is_exclusive_in_topology,
 };
 
 /// 「其他分辨率 ›」三级飞出面板紧凑宽度（适配纯净 `{W} × {H}` + 右侧勾选符 `✓`）。
@@ -379,17 +378,16 @@ pub fn build_display_switcher_labels(displays: &[DisplayDescriptor]) -> Vec<(u16
         .collect()
 }
 
-/// 根据当前显示器列表判定底部独占虚拟屏主动作与扩展虚拟屏关闭入口。
+/// 底部操作与页签按同一屏幕总数判断独占模式，避免无头多屏丢失关闭扩展屏入口。
 ///
 /// 设计原因：当物理屏在线且挂载了扩展 `虚拟屏 1`（`in_super_screen == false` 但存在虚拟屏）时，
 /// 底部必须保留「切换至独占虚拟屏」入口并额外提供「关闭扩展虚拟屏」，杜绝误显示为「退出独占虚拟屏」。
 pub fn resolve_virtual_display_footer_actions(
     displays: &[DisplayDescriptor],
 ) -> VirtualDisplayFooterActions {
-    let physical_count = displays.iter().filter(|d| !d.is_virtual).count();
     let has_super_screen = displays
         .iter()
-        .any(|d| is_exclusive_virtual_display(d, physical_count));
+        .any(|display| is_exclusive_in_topology(display, displays));
     let has_virtual = displays.iter().any(|d| d.is_virtual);
     VirtualDisplayFooterActions {
         in_super_screen: has_super_screen,

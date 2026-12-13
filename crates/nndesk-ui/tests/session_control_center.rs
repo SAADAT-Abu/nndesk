@@ -19,6 +19,25 @@ use nndesk_ui::{
     },
 };
 
+/// 独占屏也使用 VirtualDisplay 回执，但没有挂载槽位，不能进入等待新增屏的阶段。
+#[test]
+fn exclusive_virtual_display_ack_does_not_wait_for_topology() {
+    let mut tracker = SystemControlAckTracker::default();
+    let start = Instant::now();
+    tracker.begin_virtual_display_at(start);
+    tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::VirtualDisplay,
+        accepted: true,
+        detail: None,
+    });
+    assert!(!tracker.has_any_pending());
+    assert!(
+        tracker
+            .expire_stale_pending(start + SYSTEM_CONTROL_ACK_TIMEOUT)
+            .is_empty()
+    );
+}
+
 #[test]
 fn ack_tracker_expires_stale_pending_after_eight_seconds_without_inverting_state() {
     assert_eq!(SYSTEM_CONTROL_ACK_TIMEOUT, Duration::from_secs(8));

@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 use nndesk_application::DisplayDescriptor;
 
+use crate::session::ack_tracker::SystemControlAckTracker;
+
 /// 单块显示器的统一命名解析结果（顶栏页签、显示器选择器与控制中心屏幕列表共享同一真值）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedDisplayLabel {
@@ -26,7 +28,7 @@ pub fn effective_display_tabs(displays: &[DisplayDescriptor]) -> Vec<DisplayDesc
     vec![DisplayDescriptor::default()]
 }
 
-/// 判断给定显示器是否属于独占虚拟屏（兼容新版「独占虚拟屏」与旧版被控端上报的「超级屏」名称）。
+/// 保留按物理屏数量判断的公开契约，兼容旧宿主未命名的独占屏。
 pub fn is_exclusive_virtual_display(display: &DisplayDescriptor, physical_count: usize) -> bool {
     display.is_virtual
         && (physical_count == 0
@@ -34,10 +36,18 @@ pub fn is_exclusive_virtual_display(display: &DisplayDescriptor, physical_count:
             || display.name.contains("超级屏"))
 }
 
-/// 统一计算全部显示器的物理屏序号、扩展虚拟屏序号与展示标题，
-/// 彻底保证顶栏页签、显示器下拉列表与控制中心屏幕列表对同一块物理屏输出 100% 一致的序号与名称。
+/// 有完整拓扑时，无头多屏不能共用单屏的独占推断，否则关闭副屏会还原整套显示器。
+pub(in crate::session) fn is_exclusive_in_topology(
+    display: &DisplayDescriptor,
+    displays: &[DisplayDescriptor],
+) -> bool {
+    let physical_count = displays.iter().filter(|item| !item.is_virtual).count();
+    (physical_count > 0 || displays.len() == 1)
+        && is_exclusive_virtual_display(display, physical_count)
+}
+
+/// 顶栏和控制中心共享同一拓扑判定，避免同一屏幕在不同入口显示不同名称或执行不同关闭动作。
 pub fn resolve_display_labels(displays: &[DisplayDescriptor]) -> Vec<ResolvedDisplayLabel> {
-    let physical_count = displays.iter().filter(|d| !d.is_virtual).count();
     let mut physical_ordinal = 0usize;
     let mut virtual_ordinal = 0usize;
 
@@ -52,7 +62,7 @@ pub fn resolve_display_labels(displays: &[DisplayDescriptor]) -> Vec<ResolvedDis
                 physical_ordinal += 1;
                 (Some(idx + 1), None, idx)
             };
-            let is_exclusive = is_exclusive_virtual_display(display, physical_count);
+            let is_exclusive = is_exclusive_in_topology(display, displays);
             let title =
                 format_display_tab_title(display, list_index, virt_ord.unwrap_or(0), is_exclusive);
             ResolvedDisplayLabel {
@@ -270,27 +280,117 @@ pub fn find_next_available_virtual_slot(
         .and_then(|idx| u8::try_from(idx).ok())
 }
 
-/// 依据最新远端显示器拓扑快照回收已移除的虚拟屏槽位，并将新出现的虚拟屏 `display_id` 绑定到在途槽位。
-///
-/// 设计原因：销毁虚拟屏时不再乐观提前删除 `virtual_display_slots`，统一在远端拓扑确认移除后由本函数回收，
-/// 彻底杜绝销毁被拒或超时后槽位映射提前丢失导致下次新建碰撞。
+/// 保留只持有槽位号的旧调用方契约。缺少创建前快照时只接受唯一未登记屏，避免按枚举顺序猜测。
 pub fn reconcile_virtual_display_slots(
     displays: &[DisplayDescriptor],
     virtual_display_slots: &mut HashMap<u16, u8>,
     pending_attach_virtual_slot: &mut Option<u8>,
 ) {
-    let active_virtual_ids: Vec<u16> = displays
-        .iter()
-        .filter(|d| d.is_virtual)
-        .map(|d| d.id)
-        .collect();
-    virtual_display_slots.retain(|id, _| active_virtual_ids.contains(id));
-    if let Some(pending_slot) = *pending_attach_virtual_slot
-        && let Some(&new_id) = active_virtual_ids
+    virtual_display_slots.retain(|id, _| {
+        displays
             .iter()
-            .find(|id| !virtual_display_slots.contains_key(id))
-    {
-        virtual_display_slots.insert(new_id, pending_slot);
+            .any(|display| display.is_virtual && display.id == *id)
+    });
+    let Some(slot) = *pending_attach_virtual_slot else {
+        return;
+    };
+    let mut candidates = displays
+        .iter()
+        .filter(|display| display.is_virtual && !virtual_display_slots.contains_key(&display.id));
+    if let (Some(display), None) = (candidates.next(), candidates.next()) {
+        virtual_display_slots.insert(display.id, slot);
         *pending_attach_virtual_slot = None;
     }
+}
+
+/// 还原期间冻结映射，挂载期间使用连续的设备身份记录抵御短暂缺屏，普通热插拔按前后快照回收槽位。
+pub(in crate::session) fn reconcile_snapshot_slots(
+    previous: &[DisplayDescriptor],
+    displays: &[DisplayDescriptor],
+    slots: &mut HashMap<u16, u8>,
+    tracker: &mut SystemControlAckTracker,
+) -> bool {
+    if tracker.pending_restore_displays.is_some() || previous == displays {
+        return false;
+    }
+    if tracker.pending_attach.is_some() {
+        return reconcile_session_slots(displays, slots, tracker);
+    }
+    if !slots.is_empty() {
+        let mut remapped = HashMap::new();
+        for display in displays.iter().filter(|display| display.is_virtual) {
+            let name = display.name.trim();
+            if let Some(old_id) = existing_display_id(previous, display.id, name)
+                && let Some(slot) = slots.get(&old_id)
+                && existing_display_id(displays, old_id, name) == Some(display.id)
+            {
+                remapped.insert(display.id, *slot);
+            }
+        }
+        *slots = remapped;
+    }
+    false
+}
+
+/// 先核对创建前的全部设备，缺屏或身份冲突时保留上次完整映射。旧槽位随设备换号，
+/// 无需等待新建回执，只有新增槽位须同时满足回执成功、候选唯一两个条件。
+pub(in crate::session) fn reconcile_session_slots(
+    displays: &[DisplayDescriptor],
+    slots: &mut HashMap<u16, u8>,
+    tracker: &mut SystemControlAckTracker,
+) -> bool {
+    let Some(attach) = &mut tracker.pending_attach else {
+        return false;
+    };
+    let mut candidates = Vec::new();
+    for display in displays.iter().filter(|display| display.is_virtual) {
+        if candidates.contains(&display.id) {
+            return false;
+        }
+        candidates.push(display.id);
+    }
+    let mut matched = Vec::with_capacity(attach.existing.len());
+    for (id, name) in &attach.existing {
+        let Some(previous) = existing_display_id(displays, *id, name) else {
+            return false;
+        };
+        let Some(index) = candidates
+            .iter()
+            .position(|candidate| *candidate == previous)
+        else {
+            return false;
+        };
+        matched.push(candidates.swap_remove(index));
+    }
+    let mut remapped = HashMap::new();
+    for ((id, _), current_id) in attach.existing.iter_mut().zip(matched) {
+        if let Some(slot) = slots.get(id) {
+            remapped.insert(current_id, *slot);
+        }
+        *id = current_id;
+    }
+    *slots = remapped;
+    if !attach.accepted {
+        return false;
+    }
+    let [new_id] = candidates.as_slice() else {
+        return false;
+    };
+    slots.insert(*new_id, attach.slot);
+    tracker.clear_virtual_display();
+    true
+}
+
+/// DXGI 编号可能被新屏复用，优先认设备名。无名屏仅在名称仍为空且编号一致时降级匹配。
+fn existing_display_id(displays: &[DisplayDescriptor], id: u16, name: &str) -> Option<u16> {
+    let mut matches = displays
+        .iter()
+        .filter(|display| display.is_virtual && display.name.trim().eq_ignore_ascii_case(name));
+    if !name.is_empty() {
+        let mut named = matches.clone();
+        if let (Some(display), None) = (named.next(), named.next()) {
+            return Some(display.id);
+        }
+    }
+    matches.any(|display| display.id == id).then_some(id)
 }
