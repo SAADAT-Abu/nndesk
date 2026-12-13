@@ -22,26 +22,6 @@ use nndesk_infrastructure::{
 };
 use tracing::warn;
 
-const SENSITIVE_CONFIG_ENTRIES: &[&str] = &[
-    "devices.sqlite",
-    "devices.sqlite-wal",
-    "devices.sqlite-shm",
-    "settings.toml",
-    "vault.toml",
-    "vault.bin",
-    "vault.key",
-    "local_vault.key",
-    "host_prefs.json",
-    "ui_preferences.json",
-    "virtual_display_state.json",
-    "audio_endpoint_state.json",
-    "display_dpi_memory.json",
-    "physical_display_dpi_state.json",
-    "viewport_ledger.json",
-    "terminal_helpers",
-    "logs",
-];
-
 /// 检测当前进程是否运行于 Windows `LocalSystem` 等系统特权服务令牌下。
 pub fn detect_is_system_service_process() -> bool {
     cfg!(windows) && crate::terminal_security::ensure_current_process_non_system_user(None).is_err()
@@ -84,14 +64,12 @@ pub fn build_headless_file_access_guard(
         ));
     }
 
-    // 隔离回环测试或默认 `config_root/downloads` 布局下，精确拉黑根内全部配置/密钥/数据库项并保留合法 `downloads` 子目录。
-    let mut forbidden_roots: Vec<PathBuf> = collect_default_forbidden_roots(&resolved_root)
+    let forbidden_roots: Vec<PathBuf> = collect_default_forbidden_roots(&resolved_root)
         .into_iter()
-        .filter(|root| !is_path_within_root(download_dir, root))
+        .filter(|root| {
+            !is_path_within_root(root, &resolved_root) || !is_path_within_root(&resolved_root, root)
+        })
         .collect();
-    for entry in SENSITIVE_CONFIG_ENTRIES {
-        forbidden_roots.push(resolved_root.join(entry));
-    }
     let allowed_roots = if cfg!(windows) && is_system_service {
         let mut allowed = vec![download_dir.to_path_buf()];
         let mut has_user = false;
@@ -108,12 +86,15 @@ pub fn build_headless_file_access_guard(
     } else {
         None
     };
-    Arc::new(HostFileAccessGuard::with_policy(HostFileAccessPolicy {
-        forbidden_roots,
-        allowed_roots,
-        session_trust,
-        allow_assist_file_transfer,
-    }))
+    Arc::new(
+        HostFileAccessGuard::with_policy(HostFileAccessPolicy {
+            forbidden_roots,
+            allowed_roots,
+            session_trust,
+            allow_assist_file_transfer,
+        })
+        .with_config_download_exception(&resolved_root, download_dir),
+    )
 }
 
 /// 构造绑定跨进程共享视口账本路径的无头/系统服务 `HostPowerControlPort` 与 `HostViewportFitController`，

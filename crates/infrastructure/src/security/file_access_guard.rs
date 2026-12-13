@@ -79,6 +79,9 @@ pub struct HostFileAccessPolicy {
 #[derive(Clone, Debug)]
 pub struct HostFileAccessGuard {
     forbidden_keys: Vec<String>,
+    config_root_keys: Vec<String>,
+    config_listable_keys: Vec<String>,
+    config_download_keys: Vec<String>,
     allowed_roots: Option<Vec<PathBuf>>,
     allowed_keys: Option<Vec<String>>,
     session_trust: FileSessionTrust,
@@ -94,6 +97,9 @@ impl HostFileAccessGuard {
         let allowed_keys = policy.allowed_roots.as_deref().map(normalize_root_list);
         Self {
             forbidden_keys,
+            config_root_keys: Vec::new(),
+            config_listable_keys: Vec::new(),
+            config_download_keys: Vec::new(),
             allowed_roots: policy.allowed_roots,
             allowed_keys,
             session_trust: policy.session_trust,
@@ -147,6 +153,38 @@ impl HostFileAccessGuard {
     /// 返回受限模式下（如 Windows `SYSTEM` 服务态）允许浏览的根目录集合；非受限模式返回 `None`。
     pub fn allowed_roots(&self) -> Option<&[PathBuf]> {
         self.allowed_roots.as_deref()
+    }
+
+    /// 仅豁免默认下载子目录；服务数据根合并保护且绝不豁免系统敏感路径。
+    pub fn with_config_download_exception(mut self, root: &Path, download: &Path) -> Self {
+        self.config_root_keys = normalize_root_list(&[root.to_path_buf()]);
+        self.config_listable_keys = self.config_root_keys.clone();
+        let default_download_keys = normalize_root_list(&[root.join("downloads")]);
+        self.config_download_keys = normalize_root_list(&[download.to_path_buf()])
+            .into_iter()
+            .filter(|download_key| {
+                default_download_keys.contains(download_key)
+                    && self.config_root_keys.iter().any(|root_key| {
+                        download_key != root_key && is_key_within_root(download_key, root_key)
+                    })
+            })
+            .collect();
+        #[cfg(windows)]
+        if let Some(program_data) = std::env::var_os("ProgramData") {
+            let parent = PathBuf::from(program_data).join("nnDesk");
+            let parent_keys = normalize_root_list(&[parent]);
+            let applicable: Vec<_> = parent_keys
+                .into_iter()
+                .filter(|parent_key| {
+                    self.config_listable_keys
+                        .iter()
+                        .any(|root_key| is_key_within_root(root_key, parent_key))
+                })
+                .collect();
+            self.forbidden_keys.retain(|key| !applicable.contains(key));
+            self.config_root_keys.extend(applicable);
+        }
+        self
     }
 
     /// 校验当前会话是否获准枚举被控端根目录（替代脆弱的 `dirs::home_dir()` 探测，避免 `SYSTEM` 进程
@@ -273,7 +311,11 @@ impl HostFileAccessGuard {
         let key = canonical_compare_key(&canonical);
 
         // 1. 绝对黑名单：严禁读取或篡改 NNDesk 自身凭据/密钥目录及操作系统敏感目录。
-        if self.is_forbidden_key(&key) {
+        if self.is_forbidden_key(&key)
+            && !(operation == FileAccessOperation::ListDir
+                && self.config_listable_keys.contains(&key)
+                && !self.is_always_forbidden_key(&key))
+        {
             return Err(InfraError::PermissionDenied {
                 action: "file_access",
                 reason: "目标路径位于 NNDesk 配置密钥区或系统敏感目录，已禁止访问".to_owned(),
@@ -316,6 +358,19 @@ impl HostFileAccessGuard {
 
     /// 判断规范化路径键是否命中黑名单或 Windows `systemprofile`。
     fn is_forbidden_key(&self, key: &str) -> bool {
+        self.is_always_forbidden_key(key)
+            || (self
+                .config_root_keys
+                .iter()
+                .any(|root| is_key_within_root(key, root))
+                && !self
+                    .config_download_keys
+                    .iter()
+                    .any(|root| is_key_within_root(key, root)))
+    }
+
+    /// 操作系统与其他配置根禁止访问，不受下载目录例外影响。
+    fn is_always_forbidden_key(&self, key: &str) -> bool {
         if key.contains("/systemprofile/") || key.ends_with("/systemprofile") {
             return true;
         }

@@ -21,25 +21,6 @@ use nndesk_infrastructure::{
 };
 use tracing::warn;
 
-const SENSITIVE_CONFIG_ENTRIES: &[&str] = &[
-    "devices.sqlite",
-    "devices.sqlite-wal",
-    "devices.sqlite-shm",
-    "settings.toml",
-    "vault.toml",
-    "vault.bin",
-    "vault.key",
-    "local_vault.key",
-    "host_prefs.json",
-    "ui_preferences.json",
-    "virtual_display_state.json",
-    "audio_endpoint_state.json",
-    "display_dpi_memory.json",
-    "physical_display_dpi_state.json",
-    "viewport_ledger.json",
-    "logs",
-];
-
 /// 将鉴权方式映射为文件系统信任等级（同账号免密与无人值守机主为 `TrustedOwner`，临时协助码为 `AssistPin`）。
 pub const fn map_auth_to_file_trust(auth_method: AuthMethod) -> FileSessionTrust {
     match auth_method {
@@ -76,20 +57,21 @@ pub fn build_desktop_file_access_guard(
         ));
     }
 
-    // 隔离回环测试将 `download_dir` 置于临时 `config_root/downloads` 下时，精确拉黑根内全部配置/密钥/数据库项。
-    let mut forbidden_roots: Vec<PathBuf> = collect_default_forbidden_roots(&resolved_root)
+    let forbidden_roots: Vec<PathBuf> = collect_default_forbidden_roots(&resolved_root)
         .into_iter()
-        .filter(|root| !is_path_within_root(download_dir, root))
+        .filter(|root| {
+            !is_path_within_root(root, &resolved_root) || !is_path_within_root(&resolved_root, root)
+        })
         .collect();
-    for entry in SENSITIVE_CONFIG_ENTRIES {
-        forbidden_roots.push(resolved_root.join(entry));
-    }
-    Arc::new(HostFileAccessGuard::with_policy(HostFileAccessPolicy {
-        forbidden_roots,
-        allowed_roots: None,
-        session_trust,
-        allow_assist_file_transfer,
-    }))
+    Arc::new(
+        HostFileAccessGuard::with_policy(HostFileAccessPolicy {
+            forbidden_roots,
+            allowed_roots: None,
+            session_trust,
+            allow_assist_file_transfer,
+        })
+        .with_config_download_exception(&resolved_root, download_dir),
+    )
 }
 
 /// 构造绑定跨进程共享视口账本路径的桌面端 `HostPowerControlPort` 与 `HostViewportFitController`，
