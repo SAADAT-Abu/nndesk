@@ -427,11 +427,19 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
         self.merge_persisted()?;
         let (matched, restore_base, restore_ccd) = {
             let g = self.lock_state()?;
-            let found = g
-                .active_handles
-                .iter()
-                .find(|x| *x == handle || x.display_id == handle.display_id)
-                .cloned();
+            let has_stable_token = !handle.token.trim().is_empty();
+            let found = if has_stable_token {
+                // 有稳定令牌时严格全表按 token 精确匹配，绝不回退到可能已被其他虚拟屏复用的数字 display_id。
+                g.active_handles
+                    .iter()
+                    .find(|x| x.token == handle.token)
+                    .cloned()
+            } else {
+                g.active_handles
+                    .iter()
+                    .find(|x| *x == handle || x.display_id == handle.display_id)
+                    .cloned()
+            };
             let last = g.active_handles.len() == 1 && found.is_some();
             (
                 found,

@@ -76,7 +76,7 @@ impl VirtualDisplayPort for MultiSlotVirtualDisplaySpy {
             id,
             spec.slot,
             spec.mode,
-            format!("vdd-slot-{}-id-{id}", spec.slot),
+            format!("slot={};device=\\\\.\\DISPLAY{}", spec.slot, id),
         );
         self.active.lock().expect("lock").push(handle.clone());
         Ok(handle)
@@ -401,4 +401,181 @@ fn stream_negotiation_unlocks_144hz_for_virtual_display_and_arbitrates_444_hdr_e
             .iter()
             .any(|r| r.contains("真彩"))
     );
+}
+
+fn virtual_display_desc(id: u16, device_name: &str) -> DisplayDescriptor {
+    DisplayDescriptor {
+        id,
+        name: device_name.to_owned(),
+        model_name: Some("Virtual Display".to_owned()),
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        x: 1024 + i32::from(id) * 1920,
+        y: 0,
+        is_primary: false,
+        is_virtual: true,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    }
+}
+
+async fn connect_test_session(
+    host: &Arc<HostSessionOrchestrator>,
+    host_tag: &str,
+    viewer_tag: &str,
+    pin_code: &str,
+) -> nndesk_application::HostSessionRecord {
+    let viewer_id = endpoint(viewer_tag);
+    let host_id = endpoint(host_tag);
+    let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
+
+    let host_clone = Arc::clone(host);
+    let now = Utc::now();
+    let accept_task = tokio::spawn(async move {
+        let incoming = host_ep.accept().await.expect("accept");
+        host_clone
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+            .expect("host handshake")
+    });
+
+    let viewer = ViewerSessionOrchestrator::new(
+        viewer_ep,
+        host_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer");
+
+    viewer
+        .connect(
+            ViewerConnectRequest {
+                target: PeerAddress::from_endpoint(host_id),
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin_code.as_bytes().to_vec(),
+                capabilities: CodecCapabilities::baseline(),
+                client_name: viewer_tag.to_owned(),
+                client_os: DeviceOs::MacOs,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+        )
+        .await
+        .expect("viewer connected");
+
+    accept_task.await.expect("record")
+}
+
+/// 回归锁死虚拟屏编号漂移根因：
+/// 1. 驱动返回的初始 `handle.display_id` 与 DXGI 真实 `display_id` 不一致时，经 `rebind_virtual_display_id` 对齐后可精确拔除；
+/// 2. 拔除第 1 块虚拟屏导致第 2 块虚拟屏 DXGI 编号从 2 顺移至 1 时，`update_displays` 按设备名统一校正句柄编号、活跃屏与分窗订阅。
+#[tokio::test]
+async fn rebind_and_reconcile_virtual_display_ids_allow_clean_detach() {
+    let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
+    let mut host_caps = CodecCapabilities::baseline();
+    host_caps.supports_virtual_display = true;
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: "win-server-host".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: host_caps,
+                displays: vec![physical_display(0, true)],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(spy_vdd.clone()),
+        )
+        .expect("create host"),
+    );
+
+    let pin = host
+        .rotate_temporary_pin([9, 8, 7, 6, 5, 4, 3, 2], Utc::now(), 600, false)
+        .expect("pin");
+    let record = connect_test_session(&host, "host_win_srv", "viewer_win_srv", pin.code()).await;
+
+    let mut injector = NoopInjector;
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("attach vdd #1");
+    let first_handle_id = host
+        .active_display_id(record.session_id)
+        .expect("active id");
+    assert_eq!(first_handle_id, 100);
+    assert!(host.rebind_virtual_display_id(record.session_id, first_handle_id, 1));
+    assert_eq!(host.active_display_id(record.session_id), Some(1));
+
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 1,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("attach vdd #2");
+    host.update_displays(vec![
+        physical_display(0, true),
+        virtual_display_desc(1, "\\\\.\\DISPLAY100"),
+        virtual_display_desc(2, "\\\\.\\DISPLAY101"),
+    ]);
+    assert_eq!(host.active_display_id(record.session_id), Some(2));
+
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::SubscribeDisplay {
+            display_id: 2,
+            profile: StreamProfile::balanced(),
+        },
+        &mut injector,
+    )
+    .expect("subscribe shifted target");
+
+    // 关闭虚拟屏 #1（DXGI ID=1）
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::DetachVirtualDisplay { display_id: 1 },
+        &mut injector,
+    )
+    .expect("detach rebound vdd #1");
+    assert_eq!(host.session_virtual_displays(record.session_id).len(), 1);
+
+    // DXGI 刷新拓扑：剩余的 DISPLAY101 从 ID=2 顺移为 ID=1
+    host.update_displays(vec![
+        physical_display(0, true),
+        virtual_display_desc(1, "\\\\.\\DISPLAY101"),
+    ]);
+    assert_eq!(host.active_display_id(record.session_id), Some(1));
+    assert!(host.subscribed_displays(record.session_id).contains_key(&1));
+
+    // 再次关闭虚拟屏 #1（原 DISPLAY101）
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::DetachVirtualDisplay { display_id: 1 },
+        &mut injector,
+    )
+    .expect("detach shifted vdd #2 at id 1");
+    assert!(host.session_virtual_displays(record.session_id).is_empty());
+    assert!(spy_vdd.active.lock().expect("lock").is_empty());
 }

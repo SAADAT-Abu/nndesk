@@ -789,3 +789,44 @@ fn virtual_display_capability_never_false_positives_on_stale_xml_without_online_
     ));
     Ok(())
 }
+
+/// 回归锁死 `SystemVirtualDisplayPort` 严格按稳定 `token` 匹配卸载：
+/// 1. 当活跃列表里 A 的旧 ID 为 1、B 重编号后也变成 1 时，按 B 的 token 卸载只销毁 B，A 必须完好保留；
+/// 2. 携带有效但不存在的 token 即使 display_id 与 A 相同，也必须返回 `NotFound`，绝不误拆 A。
+#[test]
+fn system_virtual_display_port_matches_rebound_handle_by_token() -> TestResult {
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+
+    let handle_a = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+    let handle_b = port.create_or_activate(VirtualDisplaySpec::extend(1, 2560, 1440, 60))?;
+    assert_ne!(handle_a.token, handle_b.token);
+
+    // 模拟 B 重编号后与 A 的旧 display_id 冲突（均等于 handle_a.display_id）
+    let mut rebound_b = handle_b.clone();
+    rebound_b.display_id = handle_a.display_id;
+
+    // 携带不存在的有效 token 即使 display_id 撞上 A，也绝不能回退到数字 ID 误拆 A
+    let unknown_same_id = VirtualDisplayHandle::with_slot_mode(
+        handle_a.display_id,
+        0,
+        handle_a.mode,
+        "slot=0;device=\\\\.\\DISPLAY999",
+    );
+    assert!(matches!(
+        port.restore_physical_topology(&unknown_same_id),
+        Err(AppError::NotFound(_))
+    ));
+    assert_eq!(port.active_handles()?.len(), 2);
+
+    // 按 B 的稳定 token 卸载：必须只销毁 B，A 依然保留在 active_handles 中
+    port.restore_physical_topology(&rebound_b)?;
+    assert_eq!(port.active_handles()?, vec![handle_a.clone()]);
+    let destroyed = backend
+        .destroyed
+        .lock()
+        .map_err(|_| "mock lock poisoned")?
+        .clone();
+    assert_eq!(destroyed, vec![handle_b.display_id]);
+    Ok(())
+}

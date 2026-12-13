@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use nndesk_domain::{
     MAX_EXTEND_VIRTUAL_DISPLAYS, MAX_TOTAL_DISPLAYS, StreamProfile, VirtualDisplayMode,
 };
+use nndesk_protocol::DisplayDescriptor;
 
 use crate::{
     error::AppError,
@@ -63,6 +64,82 @@ impl SessionVirtualDisplaySlots {
     /// 判断本会话是否已占用指定的扩展虚拟屏槽位。
     pub(crate) fn has_extend_slot(&self, slot: u8) -> bool {
         self.extend_slots.contains_key(&slot)
+    }
+
+    /// 在宿主机轮询到真实 DXGI/OS `display_id` 后，将对应虚拟屏句柄及分窗订阅从驱动临时编号重绑定至真实编号。
+    ///
+    /// 设计意图：Windows 预挂虚拟适配器、多物理屏主机或 macOS `CGVirtualDisplay` 返回的驱动句柄 `display_id`
+    /// 往往与 DXGI/OS 0-based 枚举序号不一致；及时重绑定可保证后续 `DetachVirtualDisplay { display_id }` 精确命中。
+    pub(crate) fn rebind_display_id(&mut self, old_display_id: u16, new_display_id: u16) -> bool {
+        if old_display_id == new_display_id {
+            return false;
+        }
+        let mut updated = false;
+        if let Some(super_handle) = self.super_screen.as_mut()
+            && super_handle.display_id == old_display_id
+        {
+            super_handle.display_id = new_display_id;
+            updated = true;
+        }
+        for handle in self.extend_slots.values_mut() {
+            if handle.display_id == old_display_id {
+                handle.display_id = new_display_id;
+                updated = true;
+            }
+        }
+        if updated && let Some(profile) = self.subscribed_displays.remove(&old_display_id) {
+            self.subscribed_displays
+                .entry(new_display_id)
+                .or_insert(profile);
+        }
+        updated
+    }
+
+    /// 根据最新系统显示器拓扑中的设备名（如 `\\.\DISPLAY2`）对齐全部活跃虚拟屏句柄的真实 `display_id`，
+    /// 返回所有发生重映射的 `(old_id, new_id)` 列表供上层同步活跃屏编号。
+    ///
+    /// 设计意图：在多块扩展虚拟屏中关闭前序虚拟屏时，Windows DXGI/GDI 会对剩余活跃显示器重新从 0 顺序编号；
+    /// 按设备名自动校正 `handle.display_id` 与分窗订阅映射，可防止后续关闭剩余虚拟屏时出现编号漂移。
+    pub(crate) fn reconcile_display_ids(
+        &mut self,
+        displays: &[DisplayDescriptor],
+    ) -> Vec<(u16, u16)> {
+        let mut remapped: Vec<(u16, u16)> = Vec::new();
+        let find_live_id = |handle: &VirtualDisplayHandle| -> Option<u16> {
+            let dev = handle.device_name()?;
+            displays
+                .iter()
+                .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+                .map(|d| d.id)
+        };
+        if let Some(super_handle) = self.super_screen.as_mut()
+            && let Some(live_id) = find_live_id(super_handle)
+            && super_handle.display_id != live_id
+        {
+            remapped.push((super_handle.display_id, live_id));
+            super_handle.display_id = live_id;
+        }
+        for handle in self.extend_slots.values_mut() {
+            if let Some(live_id) = find_live_id(handle)
+                && handle.display_id != live_id
+            {
+                remapped.push((handle.display_id, live_id));
+                handle.display_id = live_id;
+            }
+        }
+        if remapped.is_empty() {
+            return remapped;
+        }
+        let mut migrated = Vec::new();
+        for &(old_id, new_id) in &remapped {
+            if let Some(profile) = self.subscribed_displays.remove(&old_id) {
+                migrated.push((new_id, profile));
+            }
+        }
+        for (new_id, profile) in migrated {
+            self.subscribed_displays.entry(new_id).or_insert(profile);
+        }
+        remapped
     }
 
     /// 摘出本会话持有的超级屏与逆序扩展屏句柄并同步清理对应分窗订阅，供编排器按全局归属表执行安全还原。

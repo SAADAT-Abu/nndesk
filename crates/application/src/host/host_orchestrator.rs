@@ -281,14 +281,53 @@ impl HostSessionOrchestrator {
             .clone()
     }
 
-    /// 在虚拟显示器增删或物理拓扑恢复后原子刷新被控端显示器清单，并同步更新最近已知物理屏兜底快照。
+    /// 在虚拟显示器增删或物理拓扑恢复后原子刷新被控端显示器清单，并按设备名统一对齐全部活跃会话的虚拟屏真实 `display_id` 与分窗订阅。
     pub fn update_displays(&self, displays: Vec<DisplayDescriptor>) {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let physical = extract_physical_displays(&displays);
         if !physical.is_empty() {
             guard.last_physical_displays = physical;
         }
+        for entry in guard.sessions.values_mut() {
+            let remapped = entry.display_slots.reconcile_display_ids(&displays);
+            if !remapped.is_empty() {
+                entry.record.subscribed_displays =
+                    entry.display_slots.subscribed_displays().clone();
+                if let Some(&(_, new_active)) = remapped
+                    .iter()
+                    .find(|&&(old_id, _)| old_id == entry.record.active_display_id)
+                {
+                    entry.record.active_display_id = new_active;
+                }
+            }
+        }
         guard.config.displays = displays;
+    }
+
+    /// 在宿主机轮询到新挂载虚拟屏的真实 DXGI/OS `display_id` 后，同步修正会话槽位表与活跃屏幕编号。
+    pub fn rebind_virtual_display_id(
+        &self,
+        session_id: SessionId,
+        old_display_id: u16,
+        new_display_id: u16,
+    ) -> bool {
+        if old_display_id == new_display_id {
+            return false;
+        }
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let Some(entry) = guard.sessions.get_mut(&session_id) else {
+            return false;
+        };
+        let rebound = entry
+            .display_slots
+            .rebind_display_id(old_display_id, new_display_id);
+        if rebound {
+            entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
+            if entry.record.active_display_id == old_display_id {
+                entry.record.active_display_id = new_display_id;
+            }
+        }
+        rebound
     }
 
     /// 返回当前被控端已缓存的显示器拓扑快照。

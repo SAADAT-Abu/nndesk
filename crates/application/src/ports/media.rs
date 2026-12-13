@@ -302,6 +302,24 @@ impl VirtualDisplayHandle {
             token: token.into(),
         }
     }
+
+    /// 从句柄复合令牌（如 `slot=0;device=\\.\DISPLAY2`）中提取底层显示设备名。
+    ///
+    /// 设计意图：跨 Windows DXGI/GDI 与 macOS 拓扑刷新时，`display_id` 会随系统活跃输出列表动态重排，
+    /// 通过稳定的设备名令牌可在编排层自动对齐真实 `display_id`，防止拔除虚拟屏时出现误报「未找到」。
+    pub fn device_name(&self) -> Option<&str> {
+        let trimmed = self.token.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(dev) = trimmed
+            .split(';')
+            .find_map(|segment| segment.trim().strip_prefix("device=").map(str::trim))
+        {
+            return (!dev.is_empty()).then_some(dev);
+        }
+        (!trimmed.starts_with("slot=")).then_some(trimmed)
+    }
 }
 
 /// 屏幕采集端口（DXGI Desktop Duplication / ScreenCaptureKit / PipeWire / X11 等实现）。
