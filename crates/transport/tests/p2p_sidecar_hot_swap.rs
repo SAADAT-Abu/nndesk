@@ -381,7 +381,10 @@ async fn automatic_round_survives_silent_udp_blackhole() {
             tokio::task::yield_now().await;
         }
         let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_millis(100), "{elapsed:?}");
+        // `direct_blackhole_timeout = 75ms` + `direct_heartbeat_interval = 15ms`，
+        // 在共享 CI Runner（Windows 15.6ms 时钟粒度 / macOS 虚拟化调度抖动）下双端收敛常见 100~130ms，
+        // 250ms 预算与上方 `four_planes_survive_switch_and_direct_loss` 对齐且远低于 20s QUIC 空闲超时。
+        assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
         println!("双向 UDP 黑洞回退 {elapsed:?}");
         proxy.resume();
         if relay.is_some() {
