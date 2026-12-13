@@ -28,7 +28,7 @@ use nndesk_transport::{
     VideoRecvEvent, duration_to_ceil_millis_u32, duration_to_millis_f32,
 };
 
-/// 构造指定路径与 RTT 的 `AbrSample` 辅助函数。
+/// 隔离路径与 RTT 对发送预算的影响，不模拟与预算无关的诊断文案。
 fn make_sample(path_kind: TransportPathKind, rtt_ms: u32, sampled_at: Instant) -> AbrSample {
     AbrSample {
         stats: PeerConnectionStats {
@@ -39,6 +39,7 @@ fn make_sample(path_kind: TransportPathKind, rtt_ms: u32, sampled_at: Instant) -
             rx_bitrate_kbps: 0,
             remote_addr: None,
             p2p_upgrade_phase: Default::default(),
+            p2p_diagnostics: String::new(),
         },
         dropped_video_frames: 0,
         sampled_at,
@@ -191,6 +192,7 @@ fn single_frame_drop_or_reset_immediately_requests_idr_and_backlog_separates_kee
                 rx_bitrate_kbps: 64,
                 remote_addr: None,
                 p2p_upgrade_phase: Default::default(),
+                p2p_diagnostics: String::new(),
             },
             dropped_video_frames: 1,
             sampled_at: now,
@@ -220,6 +222,7 @@ fn single_frame_drop_or_reset_immediately_requests_idr_and_backlog_separates_kee
                 rx_bitrate_kbps: 64,
                 remote_addr: None,
                 p2p_upgrade_phase: Default::default(),
+                p2p_diagnostics: String::new(),
             },
             dropped_video_frames: 1,
             sampled_at: now,

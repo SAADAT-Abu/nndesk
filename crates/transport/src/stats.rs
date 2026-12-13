@@ -82,16 +82,19 @@ pub use crate::path_addr::{
     select_local_display_ip, select_local_display_ip_for_remote,
 };
 
-/// 从 Iroh `Connection` 采样当前选中的活跃网络路径标识、类型、对端可读地址与微秒级 RTT。
+/// 保留原有统计在切换期间使用候选路径的行为，避免改变发送预算和升级判定。
 pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
-    let paths = conn.paths();
-    let selected = paths
-        .iter()
-        .find(|path| path.is_selected())
-        .or_else(|| paths.iter().next());
+    inspect_iroh_path(conn).0
+}
 
-    let Some(path) = selected else {
-        return ConnectionPathSnapshot {
+/// 同一次读取中区分统计候选与已选路径，防止把尚未承载业务的首个候选报告为直连。
+fn inspect_iroh_path(conn: &Connection) -> (ConnectionPathSnapshot, TransportPathKind) {
+    let paths = conn.paths();
+    let selected = paths.iter().find(|path| path.is_selected());
+    let has_selected = selected.is_some();
+
+    let Some(path) = selected.or_else(|| paths.iter().next()) else {
+        let snapshot = ConnectionPathSnapshot {
             path_id: None,
             path_kind: TransportPathKind::Connecting,
             rtt: Duration::ZERO,
@@ -100,6 +103,7 @@ pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
             remote_addr: None,
             path_stats: None,
         };
+        return (snapshot, TransportPathKind::Connecting);
     };
 
     let path_id = Some(path.id());
@@ -119,7 +123,7 @@ pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
     let rtt_ms_f32 = duration_to_millis_f32(rtt);
     let rtt_ms = duration_to_ceil_millis_u32(rtt);
 
-    ConnectionPathSnapshot {
+    let snapshot = ConnectionPathSnapshot {
         path_id,
         path_kind,
         rtt,
@@ -127,7 +131,13 @@ pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
         rtt_ms,
         remote_addr,
         path_stats: Some(stats),
-    }
+    };
+    let active = if has_selected {
+        path_kind
+    } else {
+        TransportPathKind::Connecting
+    };
+    (snapshot, active)
 }
 
 /// 提取当前活跃路径扣除 PLPMTUD MTU 探针后的有效已发包与真实丢包计数。
@@ -318,20 +328,26 @@ impl ConnectionStatsTracker {
         self.sample_route(&crate::quic_adapter::QuicConn::Iroh(conn.clone()), 0)
     }
 
-    /// 优先从实际承载业务的 QUIC 端点采样，不混算两条连接的累计字节。
+    /// 仅按实际承载业务的连接判断升级是否已切换，探测和冷却等动态阶段仍由会话单独采样。
     pub(crate) fn sample_route(
         &mut self,
         conn: &crate::quic_adapter::QuicConn,
         epoch: u64,
     ) -> PeerConnectionStats {
-        let path = inspect_route(conn, epoch);
+        let (path, raw, diagnostics) = match conn {
+            crate::quic_adapter::QuicConn::Iroh(primary) => {
+                let (path, active) = inspect_iroh_path(primary);
+                (path, primary.stats(), p2p_diagnostics(active, false))
+            }
+            crate::quic_adapter::QuicConn::Noq(direct) => {
+                let path = inspect_route(conn, epoch);
+                let diagnostics = p2p_diagnostics(path.path_kind, true);
+                (path, direct.stats(), diagnostics)
+            }
+        };
         self.last_jitter_ms =
             smooth_rtt_jitter_ms(self.last_jitter_ms, self.last_rtt_ms_f32, path.rtt_ms_f32);
         self.last_rtt_ms_f32 = path.rtt_ms_f32;
-        let raw = match conn {
-            crate::quic_adapter::QuicConn::Iroh(primary) => primary.stats(),
-            crate::quic_adapter::QuicConn::Noq(direct) => direct.stats(),
-        };
         let now = Instant::now();
         let (cur_sent, cur_lost) = path
             .path_stats
@@ -425,8 +441,22 @@ impl ConnectionStatsTracker {
             rx_bitrate_kbps: self.last_rx_kbps,
             remote_addr: path.remote_addr,
             p2p_upgrade_phase: nndesk_domain::P2pUpgradePhase::Unavailable,
+            p2p_diagnostics: diagnostics,
         }
     }
+}
+
+/// 仅从已观测的路径和切换结果选择固定文案，未取得路径时不根据连接对象推断承载状态。
+fn p2p_diagnostics(path: TransportPathKind, upgraded: bool) -> String {
+    match (path, upgraded) {
+        (TransportPathKind::Connecting, _) => "连接中",
+        (TransportPathKind::Relay, _) => "中继 · 原生路径",
+        (TransportPathKind::DirectLan, false) => "局域网直连 · 原生路径",
+        (TransportPathKind::DirectWan, false) => "广域网直连 · 原生路径",
+        (TransportPathKind::DirectLan, true) => "局域网直连 · P2P 升级路径",
+        (TransportPathKind::DirectWan, true) => "广域网直连 · P2P 升级路径",
+    }
+    .to_owned()
 }
 
 /// 使用高位代次隔离 sidecar 与 Iroh 的路径编号空间。

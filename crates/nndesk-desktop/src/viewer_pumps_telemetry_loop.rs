@@ -92,6 +92,7 @@ pub fn update_telemetry_ewma_ms(
 }
 
 /// 生成 `200ms` 交互无帧 `800ms` 看门狗检查与 `500ms` 遥测汇总协程。
+/// 直接沿用传输层的脱敏诊断，避免从展示地址或历史遥测反推升级状态。
 pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
     args: TelemetryTaskArgs,
 ) -> tokio::task::JoinHandle<()> {
@@ -206,6 +207,7 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
                     let snapshot = TelemetrySnapshot {
                         path_kind: peer_stats.path_kind,
                         p2p_upgrade_phase: peer_stats.p2p_upgrade_phase,
+                        p2p_diagnostics: peer_stats.p2p_diagnostics,
                         rtt_ms: measured_rtt,
                         encode_ms,
                         decode_ms,

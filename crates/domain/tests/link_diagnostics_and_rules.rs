@@ -245,10 +245,11 @@ fn proxy_rule_and_ai_prompt_generators_cover_all_flavors_and_sanitize_inputs() {
     }
 }
 
-/// 空快照不应触发升级中的 HUD 提示。
+/// 空快照缺少真实观测，不能产生升级提示或诊断结论。
 #[test]
 fn telemetry_snapshot_new_fields_default_cleanly() {
     let snap = TelemetrySnapshot::default();
+    assert!(snap.p2p_diagnostics.is_empty());
     assert_eq!(
         snap.p2p_upgrade_phase,
         nndesk_domain::P2pUpgradePhase::Unavailable

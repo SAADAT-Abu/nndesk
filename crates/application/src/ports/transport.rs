@@ -60,6 +60,8 @@ pub struct PeerConnectionStats {
     /// 当前活跃路径的对端 IP（直连时为已去映射的纯 IP，中继时为活跃中继主机名）。
     pub remote_addr: Option<String>,
     pub p2p_upgrade_phase: P2pUpgradePhase,
+    /// 已选路径及实际升级切换结果的脱敏摘要，后台探测阶段由独立字段提供。
+    pub p2p_diagnostics: String,
 }
 
 /// 默认视频发送积压背压触发阈值（25ms）：当某屏幕全部活跃订阅发送槽位的最旧待发帧滞留均超过该阈值时，

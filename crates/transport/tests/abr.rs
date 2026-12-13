@@ -11,7 +11,7 @@ use nndesk_transport::{
     aggregate_sliding_loss_pct, compute_window_loss_pct, initial_bitrate_for_path,
 };
 
-/// 构造指定路径、RTT、丢包与丢帧反馈的采样输入。
+/// 只注入影响码率的路径与反馈，避免让 ABR 测试依赖诊断文案。
 fn sample(
     path_kind: TransportPathKind,
     rtt_ms: u32,
@@ -28,6 +28,7 @@ fn sample(
             rx_bitrate_kbps: 0,
             remote_addr: None,
             p2p_upgrade_phase: Default::default(),
+            p2p_diagnostics: String::new(),
         },
         dropped_video_frames,
         sampled_at,

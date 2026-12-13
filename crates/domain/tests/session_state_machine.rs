@@ -116,6 +116,7 @@ fn generation_advances_on_reconnect_and_disconnect_and_rejects_stale_telemetry()
         host_hw_encode: Some(true),
         capture_backend: Some("DXGI".to_owned()),
         p2p_upgrade_phase: nndesk_domain::P2pUpgradePhase::UpgradedDirect,
+        p2p_diagnostics: "局域网直连 · P2P 升级路径".to_owned(),
     };
     session
         .record_telemetry(gen1, snapshot.clone(), now)

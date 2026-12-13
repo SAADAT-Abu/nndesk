@@ -157,6 +157,7 @@ impl PeerTransport for MockUploadDirTransport {
             rx_bitrate_kbps: 0,
             remote_addr: None,
             p2p_upgrade_phase: Default::default(),
+            p2p_diagnostics: String::new(),
         }
     }
 

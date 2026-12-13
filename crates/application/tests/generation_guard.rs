@@ -22,6 +22,23 @@ use nndesk_domain::{
 };
 use support::MemoryEndpoint;
 
+/// 用同一份快照模拟新旧格式，保证缺少诊断时只清空该字段，保留已观测的路径。
+#[test]
+fn telemetry_preserves_diagnostics_and_accepts_legacy_snapshots() {
+    let mut snapshot = TelemetrySnapshot {
+        path_kind: TransportPathKind::DirectLan,
+        p2p_diagnostics: "局域网直连 · 原生路径".to_owned(),
+        ..TelemetrySnapshot::default()
+    };
+    let mut value = serde_json::to_value(&snapshot).expect("serialize telemetry");
+    let fields = value.as_object_mut().expect("telemetry object");
+    let diagnostics = fields.remove("p2p_diagnostics").expect("diagnostics");
+    assert_eq!(diagnostics, snapshot.p2p_diagnostics);
+    snapshot.p2p_diagnostics.clear();
+    let legacy: TelemetrySnapshot = serde_json::from_value(value).expect("legacy telemetry");
+    assert_eq!(legacy, snapshot);
+}
+
 #[tokio::test]
 async fn viewer_orchestrator_rejects_stale_generation_telemetry() {
     let viewer_id = EndpointIdentity::parse("nndesk_gen_viewer_0123456789").expect("valid");

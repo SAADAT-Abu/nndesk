@@ -288,6 +288,9 @@ pub struct TelemetrySnapshot {
     pub capture_backend: Option<String>,
     #[serde(default)]
     pub p2p_upgrade_phase: P2pUpgradePhase,
+    /// 仅记录本次采样的脱敏路径与升级状态，旧快照缺失时保留空值。
+    #[serde(default)]
+    pub p2p_diagnostics: String,
 }
 
 impl TelemetrySnapshot {

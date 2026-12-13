@@ -1,6 +1,6 @@
 //! 真实双端点与临时双向 TLS 直连的四平面交接回归。@author kongweiguang
 
-use nndesk_application::ports::transport::PeerTransport;
+use nndesk_application::ports::transport::{PeerConnectionStats, PeerTransport};
 use nndesk_domain::P2pUpgradePhase;
 use nndesk_protocol::{
     BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, FrameFlags, KNOWN_FEATURE_BITS,
@@ -315,7 +315,21 @@ async fn four_planes_survive_switch_and_direct_loss() {
     server.close("done", deadline).await.unwrap();
 }
 
+/// 以底层选路为采样前提，避免把建连或回退时短暂的候选路径当成已恢复的主路径。
+async fn selected_primary_stats(peer: &IrohPeerTransport) -> PeerConnectionStats {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let primary = peer.connection();
+        while !primary.paths().iter().any(|path| path.is_selected()) {
+            tokio::task::yield_now().await;
+        }
+        peer.stats()
+    })
+    .await
+    .expect("主连接未在时限内选定路径")
+}
+
 /// 在环回隔离模式快速推进中继触发条件，直接丢弃线上 UDP 包测量静默故障检测时延。
+/// 校验升级前、升级后和回退后的完整文案，防止泄露地址或在回退后残留升级状态。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn automatic_round_survives_silent_udp_blackhole() {
     let mut config = EndpointConfig::loopback();
@@ -343,29 +357,32 @@ async fn automatic_round_survives_silent_udp_blackhole() {
     let client = Arc::new(client.unwrap());
     let server = Arc::new(server.unwrap());
     let proxy = punch_proxy::PunchProxy::start().await;
+    let initial = selected_primary_stats(&client).await;
+    assert_eq!(initial.p2p_upgrade_phase, P2pUpgradePhase::Unavailable);
     if relay.is_some() {
-        assert_eq!(
-            client.stats().path_kind,
-            nndesk_domain::TransportPathKind::Relay
-        );
+        assert_eq!(initial.path_kind, nndesk_domain::TransportPathKind::Relay);
+        assert_eq!(initial.p2p_diagnostics, "中继 · 原生路径");
+    } else {
+        assert_eq!(initial.p2p_diagnostics, "局域网直连 · 原生路径");
     }
     let _client_rx = pump(client.clone(), Some(proxy.clone()));
     let mut host_rx = pump(server.clone(), Some(proxy.clone()));
     client.configure_p2p_upgrade(KNOWN_FEATURE_BITS);
     server.configure_p2p_upgrade(KNOWN_FEATURE_BITS);
     tokio::time::timeout(Duration::from_secs(2), async {
-        while [
-            client.stats().p2p_upgrade_phase,
-            server.stats().p2p_upgrade_phase,
-        ] != [P2pUpgradePhase::UpgradedDirect; 2]
+        while [client.p2p_upgrade_phase(), server.p2p_upgrade_phase()]
+            != [P2pUpgradePhase::UpgradedDirect; 2]
         {
             tokio::task::yield_now().await;
         }
         datagram(&client, &server, 4).await;
+        let upgraded = client.stats();
+        assert_eq!(upgraded.p2p_upgrade_phase, P2pUpgradePhase::UpgradedDirect);
         assert_eq!(
-            client.stats().path_kind,
+            upgraded.path_kind,
             nndesk_domain::TransportPathKind::DirectLan
         );
+        assert_eq!(upgraded.p2p_diagnostics, "局域网直连 · P2P 升级路径");
         let start = Instant::now();
         proxy.blackhole();
         client
@@ -386,13 +403,11 @@ async fn automatic_round_survives_silent_udp_blackhole() {
         // 250ms 预算与上方 `four_planes_survive_switch_and_direct_loss` 对齐且远低于 20s QUIC 空闲超时。
         assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
         println!("双向 UDP 黑洞回退 {elapsed:?}");
+        let restored = selected_primary_stats(&client).await;
+        assert_ne!(restored.p2p_upgrade_phase, P2pUpgradePhase::UpgradedDirect);
+        assert_eq!(restored.path_kind, initial.path_kind);
+        assert_eq!(restored.p2p_diagnostics, initial.p2p_diagnostics);
         proxy.resume();
-        if relay.is_some() {
-            assert_eq!(
-                client.stats().path_kind,
-                nndesk_domain::TransportPathKind::Relay
-            );
-        }
         assert_eq!(host_rx.recv().await, Some(33));
         video(&client, &server, 2).await;
         datagram(&client, &server, 5).await;
