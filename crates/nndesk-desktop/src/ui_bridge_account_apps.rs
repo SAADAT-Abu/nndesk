@@ -22,6 +22,9 @@ use nndesk_ui::{AccountSessionSnapshot, ServerProbeResult, SessionLaunchRequest}
 use tracing::warn;
 use uuid::Uuid;
 
+#[path = "ui_bridge_app_edit_wait.rs"]
+mod app_edit_wait;
+
 use super::{DesktopUiBridge, await_off_gui};
 use crate::{
     runtime::{UNATTENDED_CHALLENGE_SECRET_VAULT_KEY, WindowCommand},
@@ -394,7 +397,7 @@ impl DesktopUiBridge {
         .map(|_| ())
     }
 
-    /// 统一在后台等待真实事务结果，误从 GUI 调用时拒绝而非把旧快照冒充成功。
+    /// 等待锁时允许取消，开始写入后等待实际结果，避免超时后仍悄悄提交。
     fn persist_apps<F, Fut>(&self, device_id: DeviceId, apply: F) -> Result<Device, String>
     where
         F: FnOnce(Arc<nndesk_application::DeviceDirectoryService>, DeviceId) -> Fut
@@ -402,13 +405,19 @@ impl DesktopUiBridge {
             + 'static,
         Fut: Future<Output = Result<Device, nndesk_application::AppError>> + Send + 'static,
     {
+        if is_real_gui_thread() {
+            return Err("内部安全拦截：禁止在 GPUI 主渲染线程同步等待网络或磁盘 I/O".into());
+        }
         let discovered = self
             .runtime
             .resolve_device_record(device_id)
             .filter(|dev| dev.discovery_source == DeviceDiscoverySource::LanMdns);
         let rt = Arc::clone(&self.runtime);
-        let work = async move {
+        let work = move |state: Arc<std::sync::atomic::AtomicU8>| async move {
             let _guard = rt.app_edit_lock.lock().await;
+            if !app_edit_wait::begin_edit(&state) {
+                return Err("等待后台异步操作响应超时".into());
+            }
             let id = match discovered {
                 Some(device) => rt
                     .directory
@@ -438,7 +447,7 @@ impl DesktopUiBridge {
             }
             Ok(updated)
         };
-        await_off_gui(&self.runtime.runtime_handle, Duration::from_secs(12), work)
+        app_edit_wait::wait_for_edit(&self.runtime.runtime_handle, Duration::from_secs(12), work)
     }
 
     /// 旧界面继续使用基础描述符，底层仍优先请求增强目录。
