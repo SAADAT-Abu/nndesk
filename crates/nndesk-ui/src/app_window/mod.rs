@@ -1,0 +1,179 @@
+//! 独立远程应用窗口：只绑定单一窗口流，不继承桌面会话的显示器与全局控制能力。
+//! @author kongweiguang
+
+pub mod bridge;
+mod canvas;
+mod input;
+mod menu;
+mod overlays;
+mod render;
+mod resize;
+pub mod state;
+mod topbar;
+
+use std::sync::Arc;
+
+use gpui_kit::{
+    Bounds, Context, FocusHandle, Pixels, RenderImage, ScrollHandle, Subscription, Task, Window,
+};
+use nndesk_application::ports::media::DecodedFrame;
+
+use crate::{InputBridge, VideoFrameStore};
+pub use bridge::{AppWindowInputEvent, StandaloneAppWindowBridge};
+pub use resize::ResizeSync;
+pub use state::*;
+pub use topbar::decode_app_icon_png;
+
+pub struct StandaloneAppWindowView {
+    interaction: WindowInteraction,
+    focus: FocusHandle,
+    keyboard: InputBridge,
+    pressed: Vec<gpui_kit::MouseButton>,
+    frames: VideoFrameStore,
+    icon: Option<Arc<RenderImage>>,
+    selection: usize,
+    scroll: ScrollHandle,
+    viewport: Option<(Bounds<Pixels>, f32, bool)>,
+    resize: ResizeSync,
+    preview: Option<Task<()>>,
+    commit: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl StandaloneAppWindowView {
+    /// 每个实体独占焦点、纹理与关闭回调，组合根只需回推快照和有绑定标识的帧。
+    pub fn new(
+        snapshot: StandaloneAppWindowSnapshot,
+        bridge: Arc<dyn StandaloneAppWindowBridge>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        let owner = window.window_handle();
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, app| {
+            if let Some(entity) = weak.upgrade() {
+                entity.update(app, |view, _| view.close(window));
+            }
+            true
+        });
+        let subscriptions = vec![
+            cx.on_focus(&focus, window, |view, window, _| {
+                view.interaction.set_focused(window.is_window_active());
+            }),
+            cx.on_blur(&focus, window, |view, _, cx| view.blur(cx)),
+            cx.observe_window_activation(window, |view, window, cx| {
+                if window.is_window_active() {
+                    window.focus(&view.focus, cx);
+                    view.interaction.set_focused(true);
+                } else {
+                    view.blur(cx);
+                }
+            }),
+            cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            cx.on_release(move |view, app| {
+                view.interaction.close();
+                let mut images = view.frames.drain_all();
+                images.extend(view.icon.take());
+                if !images.is_empty() {
+                    app.defer(move |app| {
+                        if let Err(error) =
+                            owner.update(app, |_, window, _| drop_images(window, images))
+                        {
+                            tracing::debug!(%error, "窗口已释放，图集由平台回收");
+                        }
+                    });
+                }
+            }),
+        ];
+        let icon = topbar::icon_image(snapshot.icon_png.as_deref());
+        let mut interaction = WindowInteraction::new(snapshot, bridge);
+        window.focus(&focus, cx);
+        interaction.set_focused(window.is_window_active());
+        Self {
+            interaction,
+            focus,
+            keyboard: InputBridge::new(),
+            pressed: Vec::new(),
+            frames: VideoFrameStore::default(),
+            icon,
+            selection: 0,
+            scroll: ScrollHandle::new(),
+            viewport: None,
+            resize: ResizeSync::default(),
+            preview: None,
+            commit: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// 快照跨流或离开推流时立即清空视频，安全桌面和锁屏不得残留上一张画面。
+    pub fn apply_snapshot(
+        &mut self,
+        next: StandaloneAppWindowSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.interaction.snapshot.icon_png != next.icon_png {
+            drop_images(window, self.icon.take());
+            self.icon = topbar::icon_image(next.icon_png.as_deref());
+        }
+        if self.interaction.apply_snapshot(next) {
+            self.reset_input();
+            self.selection = 0;
+            self.scroll = ScrollHandle::new();
+            self.cancel_resize();
+            drop_images(window, self.frames.drain_all());
+        }
+        cx.notify();
+    }
+
+    /// 消费解码帧所有权；旧槽位、旧代次及非推流帧均在上传 GPU 前丢弃。
+    pub fn push_decoded_frame_owned(
+        &mut self,
+        window_id: u64,
+        stream_slot: u16,
+        generation: u64,
+        frame: DecodedFrame,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        if !self.interaction.streaming()
+            || self.interaction.snapshot.binding() != (window_id, Some(stream_slot), generation)
+        {
+            return Ok(false);
+        }
+        self.frames.push_decoded_frame_owned(frame)?;
+        cx.notify();
+        Ok(true)
+    }
+
+    /// 在焦点交还本地前同时清除按键与鼠标配对记录。
+    fn reset_input(&mut self) {
+        self.keyboard = InputBridge::new();
+        self.pressed.clear();
+    }
+
+    /// 系统切窗和实体失焦共用释放逻辑，不依赖下一次鼠标事件。
+    fn blur(&mut self, cx: &mut Context<Self>) {
+        self.interaction.set_focused(false);
+        self.reset_input();
+        cx.notify();
+    }
+
+    /// 原生窗口仍然可用时先释放纹理，再通知组合根执行本地解绑。
+    fn close(&mut self, window: &mut Window) {
+        self.cancel_resize();
+        drop_images(window, self.frames.drain_all());
+        drop_images(window, self.icon.take());
+        self.interaction.close();
+    }
+}
+
+/// 图集上传成功的帧需要显式驱逐，不能只释放 CPU 端引用。
+fn drop_images(window: &mut Window, images: impl IntoIterator<Item = Arc<RenderImage>>) {
+    for image in images {
+        if let Err(error) = window.drop_image(image) {
+            tracing::debug!(%error, "回收应用窗口纹理失败");
+        }
+    }
+}

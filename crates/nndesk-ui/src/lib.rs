@@ -8,6 +8,7 @@
 pub use gpui_kit;
 pub use gpui_pre;
 
+pub mod app_window;
 pub mod bridge;
 pub mod console;
 pub mod controlled_banner;
@@ -17,6 +18,11 @@ pub mod session;
 pub mod terminal;
 pub mod theme;
 
+pub use app_window::{
+    AppWindowCandidate, AppWindowInputEvent, AppWindowPauseReason, AppWindowQualityPreset,
+    StandaloneAppWindowBridge, StandaloneAppWindowSnapshot, StandaloneAppWindowStatus,
+    StandaloneAppWindowView,
+};
 pub use bridge::{
     AccountSessionSnapshot, AssistAuthMode, AudioDeviceItem, ConsoleLinkDiagOutcome,
     CursorShapeUpdate, DisplayModeDescriptor, DriverChoiceOption, DriverReadiness,

@@ -19,6 +19,32 @@ pub const MAX_APP_USER_MODEL_ID_CHARS: usize = 128;
 /// 主控制台与进程级默认 `AppUserModelID`（`Company.Product.SubProduct` 三段式）。
 pub const CONSOLE_TASKBAR_APP_ID: &str = "NNDesk.Desktop.Console";
 
+/// 会话和远端窗口双重隔离，避免同一应用的多个窗口被 Shell 合并。
+pub fn standalone_app_taskbar_app_id(session_id: SessionId, window_id: u64) -> String {
+    format!(
+        "NNDesk.StandaloneApp.S{}.W{window_id}",
+        session_id.0.simple()
+    )
+}
+
+/// 临时代理没有本地启动命令，必须在公布应用身份之前禁止固定。
+pub fn assign_standalone_app_taskbar_identity(
+    target: &SessionWindowTarget,
+    session_id: SessionId,
+    window_id: u64,
+) -> Result<String, String> {
+    if target.session_id != session_id {
+        return Err("窗口与远程应用会话不匹配".to_owned());
+    }
+    let app_id = standalone_app_taskbar_app_id(session_id, window_id);
+    #[cfg(windows)]
+    {
+        let hwnd = crate::win_window_ops::resolve_verified_own_hwnd(target)?;
+        win32_store::set_hwnd_app_user_model_id(hwnd, Some(&app_id), true)?;
+    }
+    Ok(app_id)
+}
+
 /// 为指定远控会话窗口（主会话窗或拆出的独立副屏窗口）生成确定性、合法的 Windows `AppUserModelID`。
 ///
 /// 设计约束：
@@ -85,7 +111,7 @@ pub fn assign_session_window_taskbar_identity(
     #[cfg(windows)]
     {
         let hwnd = crate::win_window_ops::resolve_verified_own_hwnd(target)?;
-        win32_store::set_hwnd_app_user_model_id(hwnd, Some(&app_id))?;
+        win32_store::set_hwnd_app_user_model_id(hwnd, Some(&app_id), false)?;
     }
     #[cfg(not(windows))]
     {
@@ -115,11 +141,13 @@ pub fn read_session_window_taskbar_identity(
     }
 }
 
-/// 在远程会话窗口或副屏窗口关闭前，将其 `PKEY_AppUserModel_ID` 清回 `VT_EMPTY`，避免 Shell 属性表残留。
+/// 销毁窗口之前清空分组与禁止固定属性，避免 Shell 持有已失效的代理身份。
 pub fn clear_session_window_taskbar_identity(target: &SessionWindowTarget) {
     #[cfg(windows)]
-    if let Ok(hwnd) = crate::win_window_ops::resolve_verified_own_hwnd(target) {
-        let _ = win32_store::set_hwnd_app_user_model_id(hwnd, None);
+    if let Ok(hwnd) = crate::win_window_ops::resolve_verified_own_hwnd(target)
+        && let Err(error) = win32_store::set_hwnd_app_user_model_id(hwnd, None, false)
+    {
+        tracing::warn!(%error, "清除窗口任务栏身份失败");
     }
     #[cfg(not(windows))]
     let _ = target;
@@ -137,7 +165,7 @@ mod win32_store {
                     CoTaskMemAlloc,
                     StructuredStorage::{PROPVARIANT, PropVariantClear},
                 },
-                Variant::VT_LPWSTR,
+                Variant::{VT_BOOL, VT_LPWSTR},
             },
             UI::Shell::PropertiesSystem::SHGetPropertyStoreForWindow,
         },
@@ -153,6 +181,11 @@ mod win32_store {
     const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
         fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
         pid: 5,
+    };
+
+    const PREVENT_PINNING: PROPERTYKEY = PROPERTYKEY {
+        pid: 9,
+        ..PKEY_APP_USER_MODEL_ID
     };
 
     /// Win32 `propsys.h` 定义的 `IPropertyStore` 虚函数表布局（严格对齐 `IUnknown` + 5 个顺序方法）。
@@ -221,10 +254,11 @@ mod win32_store {
         }
     }
 
-    /// 向窗口属性存储写入（`Some(app_id)`）或清空（`None` -> `VT_EMPTY`）`PKEY_AppUserModel_ID`。
+    /// Shell 要求先写禁止固定标志再写 ID；清理时两项都使用空变体。
     pub(super) fn set_hwnd_app_user_model_id(
         hwnd: HWND,
         app_id: Option<&str>,
+        transient: bool,
     ) -> Result<(), String> {
         if let Some(id) = app_id
             && !is_valid_taskbar_app_id(id)
@@ -251,16 +285,32 @@ mod win32_store {
         }
 
         // SAFETY: `store` 与 `pv` 均有效；无论 `SetValue`/`Commit` 成败，统一执行 `PropVariantClear` 释放 COM 字符串。
-        let (set_hr, commit_hr) = unsafe {
-            let set_hr = (store.vtbl().set_value)(store.as_void(), &PKEY_APP_USER_MODEL_ID, &pv);
+        let mut pin = PROPVARIANT::default();
+        let (pin_hr, set_hr, commit_hr) = unsafe {
+            if transient {
+                pin.Anonymous.Anonymous.vt = VT_BOOL;
+                pin.Anonymous.Anonymous.Anonymous.boolVal = -1;
+            }
+            let set = store.vtbl().set_value;
+            let pin_hr = set(store.as_void(), &PREVENT_PINNING, &pin);
+            let set_hr = if pin_hr >= 0 || app_id.is_none() {
+                set(store.as_void(), &PKEY_APP_USER_MODEL_ID, &pv)
+            } else {
+                pin_hr
+            };
             let commit_hr = if set_hr >= 0 {
                 (store.vtbl().commit)(store.as_void())
             } else {
                 0
             };
             let _ = PropVariantClear(&mut pv);
-            (set_hr, commit_hr)
+            (pin_hr, set_hr, commit_hr)
         };
+        if pin_hr < 0 {
+            return Err(format!(
+                "写入 PreventPinning 失败（HRESULT=0x{pin_hr:08X}）"
+            ));
+        }
         if set_hr < 0 {
             return Err(format!(
                 "写入窗口 PKEY_AppUserModel_ID 失败（HRESULT=0x{set_hr:08X}）"

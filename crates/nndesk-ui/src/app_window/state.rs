@@ -1,0 +1,212 @@
+//! 独立窗口快照和呈现门禁，不依赖平台事件循环。
+//! @author kongweiguang
+
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
+use super::{AppWindowInputEvent, StandaloneAppWindowBridge};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppWindowCandidate {
+    pub window_id: u64,
+    pub title: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppWindowQualityPreset {
+    #[default]
+    Auto,
+    Smooth,
+    Balanced,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppWindowPauseReason {
+    Minimized,
+    Occluded,
+    FocusLost,
+    UacOrSecureDesktop,
+    Locked,
+    BudgetSuspended,
+    CaptureError,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StandaloneAppWindowStatus {
+    Connecting {
+        stage: String,
+    },
+    Launching {
+        app_name: String,
+        can_cancel: bool,
+    },
+    SelectCandidate {
+        app_name: String,
+        candidates: Vec<AppWindowCandidate>,
+    },
+    Streaming,
+    Paused {
+        reason: AppWindowPauseReason,
+        can_restore: bool,
+    },
+    Reconnecting {
+        attempt: u32,
+        max_attempts: u32,
+    },
+    RemoteClosed {
+        app_name: String,
+    },
+    Conflict {
+        message: String,
+    },
+    UpgradeRequired {
+        message: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+impl Default for StandaloneAppWindowStatus {
+    /// 初始状态没有窗口绑定和呈现许可，不能提前投递输入。
+    fn default() -> Self {
+        Self::Connecting {
+            stage: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StandaloneAppWindowSnapshot {
+    pub status: StandaloneAppWindowStatus,
+    pub window_id: u64,
+    pub stream_slot: Option<u16>,
+    pub generation: u64,
+    pub app_name: String,
+    pub window_title: String,
+    pub device_name: String,
+    pub icon_png: Option<Arc<[u8]>>,
+    pub quality_preset: AppWindowQualityPreset,
+    pub clipboard_enabled: bool,
+    pub rtt_ms: Option<u32>,
+    pub fps: Option<u32>,
+    pub path_label: String,
+    pub remote_width: u32,
+    pub remote_height: u32,
+    pub dpi_scale_percent: u16,
+    pub can_restore_original_bounds: bool,
+}
+
+impl StandaloneAppWindowSnapshot {
+    /// 槽位会被复用，帧和输入必须同时匹配窗口、槽位与代次。
+    pub fn binding(&self) -> (u64, Option<u16>, u64) {
+        (self.window_id, self.stream_slot, self.generation)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Presentation(Rc<Cell<bool>>);
+
+impl Presentation {
+    /// 只有成功完成画布绘制才置位；旧绘制闭包持有的是旧代次的独立标志。
+    pub fn mark_painted(&self) {
+        self.0.set(true);
+    }
+}
+
+pub struct WindowInteraction {
+    pub(super) bridge: Arc<dyn StandaloneAppWindowBridge>,
+    pub(super) snapshot: StandaloneAppWindowSnapshot,
+    pub(super) menu_open: bool,
+    focused: bool,
+    presentation: Presentation,
+    closed: bool,
+}
+
+impl WindowInteraction {
+    /// 即使初始快照已经推流，仍需等待当前窗口的首次实际呈现。
+    pub fn new(
+        snapshot: StandaloneAppWindowSnapshot,
+        bridge: Arc<dyn StandaloneAppWindowBridge>,
+    ) -> Self {
+        Self {
+            snapshot,
+            bridge,
+            menu_open: false,
+            focused: false,
+            presentation: Presentation::default(),
+            closed: false,
+        }
+    }
+
+    /// 保留同一推流代次的绘制许可，避免每次遥测刷新都阻断按键。
+    pub fn apply_snapshot(&mut self, next: StandaloneAppWindowSnapshot) -> bool {
+        let reset =
+            self.snapshot.binding() != next.binding() || self.snapshot.status != next.status;
+        if reset {
+            if self.streaming() {
+                self.release();
+            }
+            self.presentation = Presentation::default();
+            self.menu_open = false;
+        }
+        self.snapshot = next;
+        reset
+    }
+
+    /// 只为活跃推流提供当前绘制许可，暂停期的迟到帧不能开启输入。
+    pub fn presentation(&self) -> Option<Presentation> {
+        self.streaming().then(|| self.presentation.clone())
+    }
+
+    /// 关闭后拒绝所有滞留的异步任务。
+    pub fn streaming(&self) -> bool {
+        !self.closed && self.snapshot.status == StandaloneAppWindowStatus::Streaming
+    }
+
+    /// 焦点、遮罩与首帧缺一不可，窗口激活本身不等于画面就绪。
+    pub fn accepts_input(&self) -> bool {
+        self.streaming() && self.focused && !self.menu_open && self.presentation.0.get()
+    }
+
+    /// 所有普通键鼠输入走同一出口，拒绝黑屏期和遮罩后的迟到事件。
+    pub fn send_input(&self, event: AppWindowInputEvent) {
+        if self.accepts_input() {
+            self.bridge.send_input(event);
+        }
+    }
+
+    /// 系统失活和 GPUI 失焦可能连续到达，按边沿释放一次。
+    pub fn set_focused(&mut self, focused: bool) {
+        if self.focused && !focused {
+            self.release();
+            self.menu_open = false;
+        }
+        self.focused = focused;
+    }
+
+    /// 菜单不转移系统焦点，因此显式切断修饰键序列。
+    pub fn set_menu_open(&mut self, open: bool) {
+        if open && !self.menu_open {
+            self.release();
+        }
+        self.menu_open = open;
+    }
+
+    /// 清理是唯一可以越过门禁的控制事件，避免远端卡键。
+    pub(super) fn release(&self) {
+        if !self.closed {
+            self.bridge
+                .send_input(AppWindowInputEvent::ReleaseAllModifiers);
+        }
+    }
+
+    /// 原生关闭、快捷键和实体析构共享幂等的解绑路径。
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.release();
+            self.closed = true;
+            self.bridge.detach_and_close();
+        }
+    }
+}
