@@ -67,6 +67,7 @@ pub(crate) struct ControlRxArgs {
     pub(crate) orchestrator: Arc<HostSessionOrchestrator>,
     pub(crate) clipboard: Option<Arc<SystemClipboardPort>>,
     pub(crate) clipboard_sync_enabled: Arc<AtomicBool>,
+    pub(crate) clip_gate: Arc<crate::session_pumps::clip_bulk::ClipGate>,
     pub(crate) audio_enabled: Arc<AtomicBool>,
     pub(crate) selected_output_device: Arc<Mutex<Option<String>>>,
     pub(crate) selected_input_device: Arc<Mutex<Option<String>>>,
@@ -109,6 +110,7 @@ pub(crate) struct ControlContext {
     pub(crate) orchestrator: Arc<HostSessionOrchestrator>,
     pub(crate) clipboard: Option<Arc<SystemClipboardPort>>,
     pub(crate) clipboard_sync_enabled: Arc<AtomicBool>,
+    pub(crate) clip_gate: Arc<crate::session_pumps::clip_bulk::ClipGate>,
     pub(crate) audio_enabled: Arc<AtomicBool>,
     pub(crate) selected_output_device: Arc<Mutex<Option<String>>>,
     pub(crate) selected_input_device: Arc<Mutex<Option<String>>>,
@@ -162,6 +164,7 @@ impl From<ControlRxArgs> for ControlContext {
             orchestrator: args.orchestrator,
             clipboard: args.clipboard,
             clipboard_sync_enabled: args.clipboard_sync_enabled,
+            clip_gate: args.clip_gate,
             audio_enabled: args.audio_enabled,
             selected_output_device: args.selected_output_device,
             selected_input_device: args.selected_input_device,
@@ -202,11 +205,16 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
     let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
     let ctx = Arc::new(ControlContext::from(args));
     tokio::spawn(async move {
-        let clip_writer = ctx.clipboard.clone().map(|clip| {
-            let writer = HostLatestClipboardWriter::default();
-            let handle = writer.spawn_worker(clip, ctx.cancel.clone());
-            (writer, handle)
-        });
+        let mut clip_writer = if ctx.app.is_none() {
+            ctx.clipboard.clone().map(|clip| {
+                let token = ctx.cancel.child_token();
+                let writer = HostLatestClipboardWriter::default();
+                let handle = writer.spawn_worker(clip, token.clone());
+                (writer, handle, token)
+            })
+        } else {
+            None
+        };
         // 独立单所有权 QUIC Plane 0 读取任务：避免非取消安全的 `recv_control()` 在 `select!` 中被 WebRTC 帧打断破坏帧边界。
         let (quic_ctrl_tx, mut quic_ctrl_rx) = mpsc::channel::<ControlMessage>(256);
         let peer_quic_reader = Arc::clone(&ctx.peer);
@@ -335,9 +343,26 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 );
             }
 
+            if ctx.app.is_some() && matches!(&msg, ControlMessage::ClipboardUpdate(_)) {
+                let epoch = ctx.clip_gate.token();
+                if clip_writer
+                    .as_ref()
+                    .is_some_and(|(_, _, token)| token.is_cancelled())
+                    && let Some((_, handle, _)) = clip_writer.take()
+                {
+                    handle.abort();
+                }
+                if clip_writer.is_none()
+                    && let (Some(token), Some(clip)) = (epoch, ctx.clipboard.clone())
+                {
+                    let writer = HostLatestClipboardWriter::default();
+                    let handle = writer.spawn_worker(clip, token.clone());
+                    clip_writer = Some((writer, handle, token));
+                }
+            }
             dispatch_authorized_control_side_effects(
                 &ctx,
-                clip_writer.as_ref().map(|(w, _)| w),
+                clip_writer.as_ref().map(|(w, _, _)| w),
                 msg,
             );
 
@@ -347,11 +372,17 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             }
         }
         quic_reader_task.abort();
-        if let Some((_, handle)) = clip_writer {
+        if let Some((_, handle, token)) = clip_writer {
+            token.cancel();
             handle.abort();
         }
         if let Some(app) = &ctx.app {
-            app.shutdown().await;
+            if tokio::time::timeout(std::time::Duration::from_secs(2), app.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!("关闭单应用会话超时");
+            }
             if let Err(error) = ctx
                 .orchestrator
                 .disconnect_session(

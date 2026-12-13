@@ -94,6 +94,7 @@ pub(crate) struct ControlRxArgs {
     pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
     pub audio_rebind_notify: Arc<Notify>,
     pub clipboard_sync: Arc<AtomicBool>,
+    pub(crate) clip_gate: Arc<crate::host_pumps::clip_bulk::ClipGate>,
     pub mic_passthrough_enabled: Arc<AtomicBool>,
     pub voice_intercom_enabled: Arc<AtomicBool>,
     pub mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
@@ -144,6 +145,7 @@ pub(crate) struct ControlRxContext {
     pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
     pub audio_rebind_notify: Arc<Notify>,
     pub clipboard_sync: Arc<AtomicBool>,
+    pub(crate) clip_gate: Arc<crate::host_pumps::clip_bulk::ClipGate>,
     pub mic_passthrough_enabled: Arc<AtomicBool>,
     pub voice_intercom_enabled: Arc<AtomicBool>,
     pub mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
@@ -202,6 +204,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             preferred_virtual_mic: args.preferred_virtual_mic,
             audio_rebind_notify: args.audio_rebind_notify,
             clipboard_sync: args.clipboard_sync,
+            clip_gate: args.clip_gate,
             mic_passthrough_enabled: args.mic_passthrough_enabled,
             voice_intercom_enabled: args.voice_intercom_enabled,
             mic_player: args.mic_player,
@@ -229,11 +232,16 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
     let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
     let ctx = Arc::new(ControlRxContext::from(args));
     tokio::spawn(async move {
-        let clip_writer = ctx.clipboard.clone().map(|clip| {
-            let writer = LatestClipboardWriter::default();
-            let handle = writer.spawn_worker(clip, ctx.cancel_ctrl.clone());
-            (writer, handle)
-        });
+        let mut clip_writer = if ctx.app.is_none() {
+            ctx.clipboard.clone().map(|clip| {
+                let token = ctx.cancel_ctrl.child_token();
+                let writer = LatestClipboardWriter::default();
+                let handle = writer.spawn_worker(clip, token.clone());
+                (writer, handle, token)
+            })
+        } else {
+            None
+        };
         // 独立单所有权 QUIC Plane 0 读取任务：将非取消安全的 `recv_control()` (`read_exact`) 隔离出 `select!`，
         // 防止 WebRTC 控制帧到达打断半帧读取而永久破坏 QUIC 流帧边界。
         let (quic_ctrl_tx, mut quic_ctrl_rx) = mpsc::channel::<ControlMessage>(256);
@@ -331,9 +339,26 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                             None,
                         );
                     }
+                    if ctx.app.is_some() && matches!(&msg, ControlMessage::ClipboardUpdate(_)) {
+                        let epoch = ctx.clip_gate.token();
+                        if clip_writer
+                            .as_ref()
+                            .is_some_and(|(_, _, token)| token.is_cancelled())
+                            && let Some((_, handle, _)) = clip_writer.take()
+                        {
+                            handle.abort();
+                        }
+                        if clip_writer.is_none()
+                            && let (Some(token), Some(clip)) = (epoch, ctx.clipboard.clone())
+                        {
+                            let writer = LatestClipboardWriter::default();
+                            let handle = writer.spawn_worker(clip, token.clone());
+                            clip_writer = Some((writer, handle, token));
+                        }
+                    }
                     dispatch_authorized_side_effects(
                         &ctx,
-                        clip_writer.as_ref().map(|(w, _)| w),
+                        clip_writer.as_ref().map(|(w, _, _)| w),
                         msg,
                     );
                 }
@@ -377,11 +402,17 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             }
         }
         quic_reader_task.abort();
-        if let Some((_, handle)) = clip_writer {
+        if let Some((_, handle, token)) = clip_writer {
+            token.cancel();
             handle.abort();
         }
         if let Some(app) = &ctx.app {
-            app.shutdown().await;
+            if tokio::time::timeout(std::time::Duration::from_secs(2), app.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!("关闭单应用会话超时");
+            }
             if let Err(error) = ctx
                 .orchestrator
                 .disconnect_session(

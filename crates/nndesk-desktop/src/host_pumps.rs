@@ -5,6 +5,8 @@
 
 #[path = "host_standalone_app.rs"]
 pub(crate) mod app;
+#[path = "../../nndesk-host/src/standalone_clipboard_bulk.rs"]
+pub(crate) mod clip_bulk;
 #[path = "host_pumps_running.rs"]
 mod running;
 #[path = "host_pumps_subordinate.rs"]
@@ -275,6 +277,9 @@ pub async fn spawn_session_pumps(
 
     let input_uipi_blocked = Arc::new(AtomicBool::new(false));
     let local_clip_shelf = Arc::new(VirtualClipboardShelf::new());
+    let clip_gate = Arc::new(clip_bulk::ClipGate::new(
+        clipboard_sync.load(Ordering::SeqCst),
+    ));
     let vclip_mount = Arc::new(crate::virtual_clip_bridge::DesktopVirtualClipboardMount::new());
     let reclaim_notify = CancellationToken::new();
     let app = standalone.then(|| {
@@ -328,6 +333,7 @@ pub async fn spawn_session_pumps(
         preferred_virtual_mic,
         audio_rebind_notify: Arc::clone(&audio_rebind_notify),
         clipboard_sync: Arc::clone(&clipboard_sync),
+        clip_gate: Arc::clone(&clip_gate),
         mic_passthrough_enabled: Arc::clone(&mic_passthrough_enabled),
         voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
         mic_player: Arc::clone(&mic_player),
@@ -345,6 +351,16 @@ pub async fn spawn_session_pumps(
     }));
 
     // 4. Plane 1 Datagram 接收泵（高频鼠标移动 + 相对游戏位移 + 反向虚拟麦克风/语音对讲 + 携带编码耗时的 RTT Pong）。
+    if standalone {
+        tasks.push(clip_bulk::spawn_clipboard_bulk(
+            Arc::clone(&peer),
+            Arc::clone(&deps.file_transfer),
+            Arc::clone(&local_clip_shelf),
+            Arc::clone(&clip_gate),
+            session_cancel.clone(),
+        ));
+    }
+
     if !standalone {
         tasks.push(subordinate::spawn_datagram_rx_task(DatagramRxArgs {
             peer_dgram: Arc::clone(&peer),
@@ -400,6 +416,7 @@ pub async fn spawn_session_pumps(
                 peer_clip: Arc::clone(&peer),
                 webrtc_slot: webrtc_slot.clone(),
                 clip_enabled: clipboard_sync,
+                clip_gate: standalone.then(|| Arc::clone(&clip_gate)),
                 cancel_clip: session_cancel.clone(),
             }));
         }

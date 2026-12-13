@@ -269,6 +269,7 @@ pub(crate) struct ClipboardTxArgs {
     pub peer_clip: Arc<IrohPeerTransport>,
     pub webrtc_slot: WebRtcSessionSlot,
     pub clip_enabled: Arc<AtomicBool>,
+    pub clip_gate: Option<Arc<crate::host_pumps::clip_bulk::ClipGate>>,
     pub cancel_clip: CancellationToken,
 }
 
@@ -288,6 +289,8 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                     if !args.clip_enabled.load(Ordering::Relaxed) {
                         continue;
                     }
+                    let epoch = args.clip_gate.as_ref().and_then(|gate| gate.token());
+                    if args.clip_gate.is_some() && epoch.is_none() { continue; }
                     let seq_before = args.clipboard.change_sequence();
                     if seq_before.is_some() && seq_before == last_polled_seq {
                         continue;
@@ -301,22 +304,31 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let fg = Arc::clone(&args.file_guard);
                             let sh = Arc::clone(&args.local_clip_shelf);
                             let ext = peer_ext.clone();
+                            let gate = args.clip_gate.clone();
+                            let offer_epoch = epoch.clone();
                             let maybe_msg = tokio::task::spawn_blocking(move || {
                                 let raw = sc.poll_changed_files().ok().flatten()?;
                                 if raw.is_empty() {
                                     return None;
                                 }
-                                let allowed = fg.replace_clipboard_offered_files(&raw);
-                                if allowed.is_empty() {
-                                    return None;
-                                }
-                                let snap = sh.offer_paths(&allowed);
-                                snap.to_control_message_for_peer(&ext, true)
+                                let offer = || {
+                                    let allowed = fg.replace_clipboard_offered_files(&raw);
+                                    if allowed.is_empty() { return None; }
+                                    sh.offer_paths(&allowed).to_control_message_for_peer(&ext, true)
+                                };
+                                if let (Some(gate), Some(token)) = (gate, offer_epoch) {
+                                    gate.with_epoch(&token, offer).flatten()
+                                } else { offer() }
                             })
                             .await
                             .ok()
                             .flatten();
                             if let Some(msg) = maybe_msg {
+                                if epoch.as_ref().is_some_and(|token| token.is_cancelled()) {
+                                    args.local_clip_shelf.clear_and_withdraw();
+                                    args.file_guard.clear_clipboard_offered_files();
+                                    continue;
+                                }
                                 if args
                                     .webrtc_slot
                                     .send_control_prefer_p2p(&args.peer_clip, &msg)
@@ -336,6 +348,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             })
                             .await
                             {
+                                if epoch.as_ref().is_some_and(|token| token.is_cancelled()) { continue; }
                                 let offer_id = next_offer_id;
                                 next_offer_id = next_offer_id.saturating_add(1);
                                 if args
@@ -356,6 +369,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                     }
                     match args.clipboard.read().await {
                         Ok(Some(payload)) => {
+                            if epoch.as_ref().is_some_and(|token| token.is_cancelled()) { continue; }
                             args.file_guard.clear_clipboard_offered_files();
                             args.local_clip_shelf.clear_and_withdraw();
                             let mut hasher = blake3::Hasher::new();

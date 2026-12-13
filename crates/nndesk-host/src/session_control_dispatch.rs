@@ -51,6 +51,18 @@ pub(super) fn dispatch_authorized_control_side_effects(
             ControlMessage::ClipboardUpdate(_) | ControlMessage::ClipboardVirtualFilesOffer { .. }
         )
     {
+        if let ControlMessage::UpdateProfile(profile) = &msg
+            && profile.validate().is_ok()
+        {
+            ctx.clipboard_sync_enabled
+                .store(profile.clipboard_sync, Ordering::SeqCst);
+            ctx.clip_gate.set_enabled(profile.clipboard_sync);
+            if !profile.clipboard_sync {
+                ctx.virtual_clip_shelf.clear_and_withdraw();
+                ctx.file_guard.clear_clipboard_offered_files();
+                ctx.vclip_mount.withdraw();
+            }
+        }
         if let Some(app) = &ctx.app {
             app.submit(msg);
         }
@@ -158,7 +170,14 @@ pub(super) fn dispatch_authorized_control_side_effects(
             entries,
             ..
         } if ctx.granted_mode == AccessMode::FullControl
-            && ctx.clipboard_sync_enabled.load(Ordering::SeqCst) =>
+            && ctx.clipboard_sync_enabled.load(Ordering::SeqCst)
+            && (ctx.app.is_none()
+                || ctx
+                    .orchestrator
+                    .peer_capabilities_ext(ctx.session_id)
+                    .is_some_and(|caps| {
+                        caps.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE)
+                    })) =>
         {
             if withdrawn || entries.is_empty() {
                 ctx.vclip_mount.withdraw();

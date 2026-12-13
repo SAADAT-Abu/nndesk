@@ -4,6 +4,8 @@
 
 #[path = "session_standalone_app.rs"]
 pub(crate) mod app;
+#[path = "standalone_clipboard_bulk.rs"]
+pub(crate) mod clip_bulk;
 #[path = "session_pumps_media.rs"]
 mod media;
 #[path = "session_pumps_running.rs"]
@@ -278,6 +280,9 @@ pub async fn spawn_session_pumps(
     let voice_op_lock = Arc::new(AsyncMutex::new(()));
     let input_uipi_blocked = Arc::new(AtomicBool::new(false));
     let virtual_clip_shelf = Arc::new(VirtualClipboardShelf::new());
+    let clip_gate = Arc::new(clip_bulk::ClipGate::new(
+        clipboard_sync_enabled.load(Ordering::SeqCst),
+    ));
     let vclip_mount = Arc::new(HostVirtualClipboardMount::new(deps.clipboard.clone()));
     let reclaim_notify = CancellationToken::new();
     let app = standalone.then(|| {
@@ -312,6 +317,7 @@ pub async fn spawn_session_pumps(
         orchestrator: Arc::clone(&deps.orchestrator),
         clipboard: deps.clipboard.clone(),
         clipboard_sync_enabled: Arc::clone(&clipboard_sync_enabled),
+        clip_gate: Arc::clone(&clip_gate),
         audio_enabled: Arc::clone(&audio_enabled),
         selected_output_device: Arc::clone(&selected_output_device),
         selected_input_device,
@@ -355,8 +361,19 @@ pub async fn spawn_session_pumps(
             allow_file_transfer: deps.allow_file_transfer,
             clipboard: Arc::clone(clip),
             clipboard_sync_enabled: Arc::clone(&clipboard_sync_enabled),
+            clip_gate: standalone.then(|| Arc::clone(&clip_gate)),
             cancel: session_cancel.clone(),
         }));
+    }
+
+    if standalone {
+        tasks.push(clip_bulk::spawn_clipboard_bulk(
+            Arc::clone(&peer),
+            Arc::clone(&deps.file_transfer),
+            Arc::clone(&virtual_clip_shelf),
+            Arc::clone(&clip_gate),
+            session_cancel.clone(),
+        ));
     }
 
     if !standalone {
