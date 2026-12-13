@@ -266,7 +266,11 @@ impl WindowsDisplayBackend {
         Self { idd_controller }
     }
 
-    /// 根据当前在线显示适配器元数据解析孤儿虚拟屏所属的 IddCx 控制协议，并统计同协议下其余仍处于活跃状态的屏幕数。
+    /// 根据当前显示适配器元数据解析孤儿虚拟屏所属的 IddCx 控制协议，并统计同协议下其余所有适配器数（含非活跃）。
+    ///
+    /// 设计约束：
+    /// - 统计包含同协议下的**非活跃与未登记**适配器，确保存在任何其他同协议屏时都不触发 MttVDD 全局 `count=0` 误删；
+    /// - Amyuni 未登记孤儿屏无法确定真实槽位号（不一定在 slot 0），因此仅做 CCD 路径分离而不盲关 slot 0。
     fn resolve_untracked_driver_protocol(
         &self,
         device_name: &str,
@@ -277,15 +281,6 @@ impl WindowsDisplayBackend {
                 Some(VirtualDisplayDriverKind::IddSampleOrMttVdd) => {
                     Some(IddDriverProtocol::MttVdd)
                 }
-                Some(VirtualDisplayDriverKind::ThirdPartyVirtualDisplay) => {
-                    let text = format!(
-                        "{} {}",
-                        adapter.device_string.to_ascii_lowercase(),
-                        adapter.device_id.to_ascii_lowercase()
-                    );
-                    (text.contains("amyuni") || text.contains("usbmmidd"))
-                        .then_some(IddDriverProtocol::AmyuniUsbmmiddV2)
-                }
                 _ => None,
             }
         };
@@ -293,15 +288,14 @@ impl WindowsDisplayBackend {
             .iter()
             .find(|item| item.device_name.eq_ignore_ascii_case(device_name))?;
         let protocol = protocol_of(target)?;
-        let other_active_same_protocol = adapters
+        let other_same_protocol_adapters = adapters
             .iter()
             .filter(|item| {
-                item.active
-                    && !item.device_name.eq_ignore_ascii_case(device_name)
+                !item.device_name.eq_ignore_ascii_case(device_name)
                     && protocol_of(item) == Some(protocol)
             })
             .count();
-        Some((protocol, other_active_same_protocol))
+        Some((protocol, other_same_protocol_adapters))
     }
 }
 

@@ -29,6 +29,7 @@ struct MockTopologyDriverBackend {
     fail_on_create: bool,
     fail_on_restore_topology: bool,
     fail_destroy_ids: Vec<u16>,
+    virtual_display2_active: bool,
     destroyed: Mutex<Vec<u16>>,
     restored_snapshots: Mutex<Vec<DisplayTopologySnapshot>>,
 }
@@ -73,7 +74,7 @@ impl MockTopologyDriverBackend {
 
 impl VirtualDisplayDriverBackend for MockTopologyDriverBackend {
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
-        Ok(vec![
+        let mut list = vec![
             DisplayAdapterInfo {
                 device_name: "\\\\.\\DISPLAY1".to_owned(),
                 device_string: "NVIDIA GeForce RTX 5080".to_owned(),
@@ -87,12 +88,24 @@ impl VirtualDisplayDriverBackend for MockTopologyDriverBackend {
                 device_name: "\\\\.\\DISPLAY2".to_owned(),
                 device_string: "SudoMaker Virtual Display Driver".to_owned(),
                 device_id: "ROOT\\MTTVDD\\0000".to_owned(),
-                active: false,
+                active: self.virtual_display2_active,
                 primary: false,
                 mirroring_driver: false,
                 detected_virtual_driver: Some(VirtualDisplayDriverKind::IddSampleOrMttVdd),
             },
-        ])
+        ];
+        if self.virtual_display2_active {
+            list.push(DisplayAdapterInfo {
+                device_name: "\\\\.\\DISPLAY3".to_owned(),
+                device_string: "SudoMaker Virtual Display Driver".to_owned(),
+                device_id: "ROOT\\MTTVDD\\0000".to_owned(),
+                active: true,
+                primary: false,
+                mirroring_driver: false,
+                detected_virtual_driver: Some(VirtualDisplayDriverKind::IddSampleOrMttVdd),
+            });
+        }
+        Ok(list)
     }
 
     fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, InfraError> {
@@ -831,18 +844,43 @@ fn system_virtual_display_port_matches_rebound_handle_by_token() -> TestResult {
     Ok(())
 }
 
-/// 回归锁死 `SystemVirtualDisplayPort::detach_untracked_virtual_display` 按设备名兜底卸载孤儿虚拟屏。
+/// 回归锁死 `SystemVirtualDisplayPort::detach_untracked_virtual_display` 的三项安全约束：
+/// 1. 在线孤儿虚拟屏（`\\.\DISPLAY2`）按设备名精确卸载成功；
+/// 2. 合成名或离线/不存在设备名必须返回 `NotFound`，绝不报「假成功」；
+/// 3. 设备名未命中活跃句柄时绝不回退到可能复用的数字 `display_id` 误拆其他活跃句柄。
 #[test]
 fn system_virtual_display_port_detaches_untracked_virtual_display_by_device_name() -> TestResult {
-    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let backend = Arc::new(MockTopologyDriverBackend {
+        virtual_display2_active: true,
+        ..Default::default()
+    });
     let port = SystemVirtualDisplayPort::with_backend(backend.clone());
 
-    port.detach_untracked_virtual_display(1, "\\\\.\\DISPLAY2")?;
+    // 先创建一个已受管句柄（display_id = 1, token = mock-1），确保不同设备名但同 ID=1 绝不会误拆它
+    let active_handle = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+
+    // 合成名 / 不存在的设备名即使 display_id 撞上 active_handle，也必须返回 NotFound，绝不假成功、绝不误拆
+    assert!(matches!(
+        port.detach_untracked_virtual_display(
+            active_handle.display_id,
+            "NNDesk Virtual Display #1"
+        ),
+        Err(AppError::NotFound(_))
+    ));
+    assert_eq!(port.active_handles()?.len(), 1);
+
+    // 真实在线孤儿虚拟屏 \\.\DISPLAY3（即使传入与 active_handle 相同的 display_id）仅走未登记设备分离，绝不误删 active_handle（\\.\DISPLAY2）
+    port.detach_untracked_virtual_display(active_handle.display_id, "\\\\.\\DISPLAY3")?;
+    assert_eq!(port.active_handles()?.len(), 1);
     let destroyed = backend
         .destroyed
         .lock()
         .map_err(|_| "mock lock poisoned")?
         .clone();
-    assert_eq!(destroyed, vec![1]);
+    assert_eq!(destroyed, vec![active_handle.display_id]);
+
+    // 按 \\.\DISPLAY2 卸载时精确命中并移除 active_handle
+    port.detach_untracked_virtual_display(99, "\\\\.\\DISPLAY2")?;
+    assert!(port.active_handles()?.is_empty());
     Ok(())
 }

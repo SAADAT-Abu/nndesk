@@ -291,7 +291,7 @@ impl HostSessionOrchestrator {
                         }
                     }
                     // 若当前会话未直接登记句柄，但宿主机拓扑中仍有孤儿/预存在虚拟屏且无其他活跃会话占用，
-                    // 则兜底执行整机虚拟屏还原并按设备名清理残留虚拟屏。
+                    // 则仅针对当前拓扑中已核验的设备名逐个兜底卸载，绝不调用全机级 `restore_all` 以免影响其他进程实例。
                     if owned_handles.is_empty()
                         && !state
                             .slot_registry
@@ -302,20 +302,14 @@ impl HostSessionOrchestrator {
                             .filter(|d| d.is_virtual)
                             .map(|d| (d.id, d.name.clone()))
                             .collect();
-                        if !lingering_virtuals.is_empty() {
-                            if let Err(err) = port.restore_all()
-                                && first_error.is_none()
-                            {
-                                first_error = Some(err);
-                            }
-                            for (vid, vname) in lingering_virtuals {
-                                match port.detach_untracked_virtual_display(vid, &vname) {
-                                    Ok(()) | Err(AppError::NotFound(_)) => {}
-                                    Err(err) if first_error.is_none() => first_error = Some(err),
-                                    Err(_) => {}
+                        for (vid, vname) in lingering_virtuals {
+                            match port.detach_untracked_virtual_display(vid, &vname) {
+                                Ok(()) | Err(AppError::NotFound(_)) => {
+                                    entry.display_slots.unsubscribe_display(vid);
+                                    detached_ids.push(vid);
                                 }
-                                entry.display_slots.unsubscribe_display(vid);
-                                detached_ids.push(vid);
+                                Err(err) if first_error.is_none() => first_error = Some(err),
+                                Err(_) => {}
                             }
                         }
                     }

@@ -539,34 +539,29 @@ impl IddDriverController {
             .unwrap_or_default()
     }
 
-    /// 针对尚未登记在 `active_slots` 中的孤儿/预存在 IddCx 虚拟屏，在确认同协议已无其他活跃屏时同步下调底层驱动屏数/槽位。
+    /// 针对尚未登记在 `active_slots` 中的孤儿/预存在 MttVDD 虚拟屏，在确认同协议已无其他任何适配器时同步下调屏数为 0。
     ///
     /// 设计约束：
-    /// - 若 `other_active_same_protocol > 0`（例如同时存在两块未登记 MttVDD 屏只关闭其中一块），
-    ///   或本进程仍有同协议受管槽位，则绝不执行全局 `count=0` / 拔槽改写，防止误伤其余未关闭的屏幕；
-    /// - 仅当确认目标屏为同协议最后一块活跃屏时，才同步写入 `count=0` 或关闭槽位 0，并将驱动写入错误明确向上反馈。
+    /// - 若 `other_same_protocol_adapters > 0`（含同协议下其他活跃或非活跃屏）或本进程仍有同协议受管槽位，
+    ///   则绝不执行全局 `count=0` 改写，防止误伤其余未关闭的屏幕；
+    /// - Amyuni 等按槽位寻址的驱动在未知槽位时不盲关 slot 0，保持 `Ok(())` 仅由 CCD 完成分离。
     pub fn unplug_untracked_protocol(
         &self,
         protocol: IddDriverProtocol,
-        other_active_same_protocol: usize,
+        other_same_protocol_adapters: usize,
     ) -> Result<(), InfraError> {
-        if other_active_same_protocol > 0 {
+        if other_same_protocol_adapters > 0 {
             return Ok(());
         }
-        let (remaining_mtt, has_amyuni) = {
+        let remaining_mtt = {
             let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
                 reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
             })?;
-            let mtt = guard
+            guard
                 .active_slots
                 .iter()
                 .filter(|s| s.protocol == IddDriverProtocol::MttVdd)
-                .count();
-            let amyuni = guard
-                .active_slots
-                .iter()
-                .any(|s| s.protocol == IddDriverProtocol::AmyuniUsbmmiddV2);
-            (mtt, amyuni)
+                .count()
         };
         match protocol {
             IddDriverProtocol::MttVdd => {
@@ -578,16 +573,9 @@ impl IddDriverController {
                     .mtt_set_display_count(0, gpu.as_ref(), None)
                     .map_err(MttVddOpError::into_infra_error)
             }
-            IddDriverProtocol::AmyuniUsbmmiddV2 => {
-                if has_amyuni {
-                    Ok(())
-                } else {
-                    self.transport
-                        .amyuni_set_slot(0, false)
-                        .map_err(VirtualDisplayDiagnostic::into_infra_error)
-                }
-            }
-            IddDriverProtocol::ParsecVdd | IddDriverProtocol::PreAttachedIdd => Ok(()),
+            IddDriverProtocol::AmyuniUsbmmiddV2
+            | IddDriverProtocol::ParsecVdd
+            | IddDriverProtocol::PreAttachedIdd => Ok(()),
         }
     }
 

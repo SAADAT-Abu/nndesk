@@ -460,7 +460,7 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
         Ok(())
     }
 
-    /// 兜底拔除尚未登记在当前会话槽位表中的孤儿/预存在虚拟显示器（按设备名或持久化句柄精确卸载）。
+    /// 兜底拔除尚未登记在当前会话槽位表中的孤儿/预存在虚拟显示器（严格按稳定设备名匹配，绝不按数字 ID 回退）。
     fn detach_untracked_virtual_display(
         &self,
         display_id: u16,
@@ -468,32 +468,35 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
     ) -> Result<(), AppError> {
         self.merge_persisted()?;
         let trimmed_dev = device_name.trim();
+        if trimmed_dev.is_empty() {
+            return Err(AppError::NotFound(format!(
+                "未找到已激活的虚拟显示器 #{display_id}"
+            )));
+        }
+        // 严格按句柄稳定设备名匹配活跃/持久化句柄，绝不回退到可能复用的数字 display_id。
         let matched = {
             let g = self.lock_state()?;
-            (!trimmed_dev.is_empty())
-                .then(|| {
-                    g.active_handles
-                        .iter()
-                        .find(|x| {
-                            device_name_from_token(&x.token)
-                                .is_some_and(|dev| dev.eq_ignore_ascii_case(trimmed_dev))
-                        })
-                        .cloned()
+            g.active_handles
+                .iter()
+                .find(|x| {
+                    x.device_name()
+                        .is_some_and(|dev| dev.eq_ignore_ascii_case(trimmed_dev))
                 })
-                .flatten()
-                .or_else(|| {
-                    g.active_handles
-                        .iter()
-                        .find(|x| x.display_id == display_id)
-                        .cloned()
-                })
+                .cloned()
         };
         if let Some(found) = matched {
             return self.restore_physical_topology(&found);
         }
-        if trimmed_dev.is_empty() {
+        // 校验目标设备名确实对应真实在线虚拟适配器，拒绝合成名或不存在的设备名导致「假成功」。
+        let adapters = self.backend.enumerate_adapters()?;
+        let exists_online_virtual = adapters.iter().any(|a| {
+            a.active
+                && a.device_name.eq_ignore_ascii_case(trimmed_dev)
+                && a.detected_virtual_driver.is_some()
+        });
+        if !exists_online_virtual {
             return Err(AppError::NotFound(format!(
-                "未找到已激活的虚拟显示器 #{display_id}"
+                "未找到在线虚拟显示设备 {trimmed_dev}（#{display_id}）"
             )));
         }
         let fallback_handle =
