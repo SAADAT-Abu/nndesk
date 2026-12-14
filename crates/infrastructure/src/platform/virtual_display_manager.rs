@@ -23,7 +23,7 @@ use crate::{
         },
         virtual_display::{
             DisplayTopologySnapshot, VirtualDisplayDriverBackend, VirtualDisplayOwnerKind,
-            VirtualDisplayProbeReport, device_name_from_token, probe_from_adapters,
+            VirtualDisplayProbeReport, probe_from_adapters,
         },
         virtual_display_state::*,
         virtual_display_topology::validate_virtual_display_spec,
@@ -300,7 +300,16 @@ impl SystemVirtualDisplayPort {
         self.attach_slot_with_owner(slot, spec, mode, owner)
     }
 
-    /// 在驱动调用前拒绝复用已登记的槽位，串行覆盖检查到登记，避免新请求覆盖旧屏所有权。
+    /// 挂载与防窥均先取操作锁再短暂访问状态簿，禁止持有状态锁等待操作锁或调用后端。
+    pub(super) fn lock_mount(&self) -> Result<MutexGuard<'_, ()>, InfraError> {
+        self.mount_lock
+            .lock()
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "虚拟显示器挂载锁已中毒".to_owned(),
+            })
+    }
+
+    /// 显式槽位与自动分配共同使用加锁后的校验入口，避免防窥选槽后递归加锁。
     pub fn attach_slot_with_owner(
         &self,
         slot: u8,
@@ -308,18 +317,12 @@ impl SystemVirtualDisplayPort {
         mode: VirtualDisplayMountMode,
         owner: VirtualDisplayOwnerKind,
     ) -> Result<VirtualDisplayHandle, AppError> {
-        validate_virtual_display_spec(spec)?;
-        let mount = self
-            .mount_lock
-            .lock()
-            .map_err(|_| InfraError::VirtualDisplay {
-                reason: "虚拟显示器挂载锁已中毒".to_owned(),
-            })?;
+        let mount = self.lock_mount()?;
         self.attach_slot_with_owner_locked(&mount, slot, spec, mode, owner)
     }
 
-    /// 已持有 `mount_lock` 时执行合并恢复状态、防覆写校验、驱动插屏与状态落盘，消除选槽与挂载间的 TOCTOU 竞态。
-    fn attach_slot_with_owner_locked(
+    /// 在挂载锁内从同一份合并状态计算配额和设备排除名单，防止选槽时已避开的旧屏在驱动枚举时被重用。
+    pub(super) fn attach_slot_with_owner_locked(
         &self,
         _mount: &std::sync::MutexGuard<'_, ()>,
         slot: u8,
@@ -327,21 +330,22 @@ impl SystemVirtualDisplayPort {
         mode: VirtualDisplayMountMode,
         owner: VirtualDisplayOwnerKind,
     ) -> Result<VirtualDisplayHandle, AppError> {
+        validate_virtual_display_spec(spec)?;
         self.merge_persisted()?;
         let live_snapshot = self.backend.capture_topology_snapshot()?;
-        let (virt_count, claimed, need_base) = {
+        let (virt_count, claimed, need_base, records) = {
             let g = self.lock_state()?;
             if g.is_slot_occupied(slot) {
                 return Err(AppError::Conflict(format!(
                     "虚拟屏槽位 {slot} 已被占用，请选择其他槽位"
                 )));
             }
-            let c = g
-                .active_handles
-                .iter()
-                .filter_map(|h| device_name_from_token(&h.token).map(str::to_owned))
-                .collect::<Vec<_>>();
-            (g.active_handles.len(), c, g.baseline_snapshot.is_none())
+            (
+                g.active_slot_count(&live_snapshot),
+                g.claimed_devices(None),
+                g.baseline_snapshot.is_none(),
+                g.active_idd_slots.clone(),
+            )
         };
         let live_ccd = need_base
             .then(|| self.backend.capture_ccd_topology_snapshot())
@@ -360,6 +364,7 @@ impl SystemVirtualDisplayPort {
         )
         .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
 
+        self.backend.observe_idd_slots(&records, &live_snapshot)?;
         let (mut handle, maybe_idd) = self
             .backend
             .create_virtual_display_in_slot(slot, spec, mode, &claimed)?;
@@ -378,13 +383,14 @@ impl SystemVirtualDisplayPort {
             if !g.active_handles.contains(&handle) {
                 g.active_handles.push(handle.clone());
             }
-            if let Some(idd) = maybe_idd {
-                if !g.in_process_slots.contains(&idd.slot) {
-                    g.in_process_slots.push(idd.slot);
-                }
-                if !g.active_idd_slots.iter().any(|s| s.slot == idd.slot) {
-                    g.active_idd_slots.push(idd);
-                }
+            // 归属以句柄为准：预挂载等无驱动记录的屏同样是本进程绑定，不能因磁盘缺失被误判为恢复项。
+            if !g.in_process_slots.contains(&slot) {
+                g.in_process_slots.push(slot);
+            }
+            if let Some(idd) = maybe_idd
+                && !g.active_idd_slots.iter().any(|s| s.slot == idd.slot)
+            {
+                g.active_idd_slots.push(idd);
             }
         }
         self.sync_persisted()?;
@@ -439,6 +445,12 @@ impl SystemVirtualDisplayPort {
         )))
     }
 
+    /// 防窥拓扑核验是否以实时快照为权威：真实平台后端（含 macOS）必须严格；
+    /// 只有注入的轻量/模拟后端才允许显式声明为兼容模式，未声明时不会影响真实平台路径。
+    pub(super) fn privacy_topology_is_authoritative(&self) -> bool {
+        self.uses_os_backend || self.backend.topology_reports_virtual_displays()
+    }
+
     /// 获取虚拟显示器运行时状态互斥锁守卫。
     pub(crate) fn lock_state(
         &self,
@@ -449,18 +461,28 @@ impl SystemVirtualDisplayPort {
     }
 
     /// 合并跨进程持久化状态文件中的遗留句柄与基线快照。
+    /// 合并前先按磁盘权威记录收敛内存态：另一个实例已清理的恢复项不能继续当作自有设备参与归零，
+    /// 本进程绑定的槽位与尚未落盘的自有记录不受影响。
     pub(crate) fn merge_persisted(&self) -> Result<(), InfraError> {
         let Some(ref path) = self.state_path else {
             return Ok(());
         };
-        let Some(disk) = load_persisted_state(path)? else {
-            return Ok(());
-        };
-        if disk.active_handles.is_empty() && disk.active_idd_slots.is_empty() {
-            let _ = remove_persisted_state(path);
-            return Ok(());
+        let disk = load_persisted_state(path)?;
+        let mut state = self.lock_state()?;
+        match disk {
+            Some(disk) if disk.active_handles.is_empty() && disk.active_idd_slots.is_empty() => {
+                state.drop_recovered_entries();
+                drop(state);
+                let _ = remove_persisted_state(path);
+            }
+            Some(disk) => {
+                state.drop_recovered_entries();
+                state.merge_disk(disk);
+            }
+            None => {
+                state.drop_recovered_entries();
+            }
         }
-        self.lock_state()?.merge_disk(disk);
         Ok(())
     }
 
@@ -474,19 +496,13 @@ impl SystemVirtualDisplayPort {
 }
 
 impl VirtualDisplayPort for SystemVirtualDisplayPort {
-    /// 手动请求在 `mount_lock` 临界区内先合并恢复记录再按统一占槽口径（活跃句柄 + 底层 IddCx 槽位）选空槽，
-    /// 避免默认槽 0 与已持久化的底层槽位记录或并发挂载的无头主屏发生冲突。
+    /// 与防窥共用挂载锁，自动选槽到驱动登记期间不允许另一申请取走候选槽位。
     fn create_or_activate(
         &self,
         mut spec: VirtualDisplaySpec,
     ) -> Result<VirtualDisplayHandle, AppError> {
         validate_virtual_display_spec(spec)?;
-        let mount = self
-            .mount_lock
-            .lock()
-            .map_err(|_| InfraError::VirtualDisplay {
-                reason: "虚拟显示器挂载锁已中毒".to_owned(),
-            })?;
+        let mount = self.lock_mount()?;
         self.merge_persisted()?;
         let slot = {
             let g = self.lock_state()?;
@@ -509,10 +525,11 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
         )
     }
 
-    /// 受管和孤儿入口都在选定目标时核验实时占用，保留无引用时的回收与防窥初始化失败回滚路径。
+    /// 等防窥选定借用屏并完成接管后再核验占用，恢复物理拓扑时仍保留其他 IDD 记录的屏幕。
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+        let _mount = self.lock_mount()?;
         self.merge_persisted()?;
-        let (matched, restore_base, restore_ccd) = {
+        let (matched, restore, records, conflict, recovered) = {
             let g = self.lock_state()?;
             let found = g
                 .active_handles
@@ -538,11 +555,23 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
                     ));
                 }
             }
-            let last = g.active_handles.len() == 1 && found.is_some();
+            let restore = match (&found, &g.baseline_snapshot) {
+                (Some(target), Some(base)) if g.active_handles.len() == 1 => Some((
+                    base.clone(),
+                    g.baseline_ccd_snapshot.clone(),
+                    g.claimed_devices(Some(VirtualDisplayRuntimeState::effective_slot(target))),
+                )),
+                _ => None,
+            };
+            let recovered = found
+                .as_ref()
+                .and_then(|target| g.recovered_idd_record(target));
             (
                 found,
-                last.then(|| g.baseline_snapshot.clone()).flatten(),
-                last.then(|| g.baseline_ccd_snapshot.clone()).flatten(),
+                restore,
+                g.active_idd_slots.clone(),
+                g.conflicting_slot_device(),
+                recovered,
             )
         };
         let Some(target) = matched else {
@@ -554,12 +583,30 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
                 "设备 {device} 仍在线，但句柄已失效，请刷新显示器列表后重试"
             )));
         };
-        if let Some(ref base) = restore_base {
-            self.backend
-                .restore_topology_preserving_virtuals(base, restore_ccd.as_ref(), &[])?;
+        // 句柄与恢复记录对不上时，后续拆屏/删记录会拆错设备，必须在任何破坏性操作前拒绝。
+        if let Some(slot) = conflict {
+            return Err(AppError::InvalidState(format!(
+                "虚拟屏槽位 {slot} 的设备记录冲突，已停止操作并保留恢复记录，请刷新显示器列表后重试"
+            )));
         }
-        self.backend.destroy_virtual_display(&target)?;
+        // 恢复的 Parsec/Amyuni 屏无法确认旧索引归属，逐个拔除会误伤复用槽位，只能交给全量恢复。
+        if let Some(record) = &recovered
+            && recovered_index_unconfirmed(record)
+        {
+            return Err(unconfirmed_recovered_index_error(&record.device_name));
+        }
+        // CCD 分离、拓扑恢复和全局屏数写入都会真正改动硬件，必须先按实时拓扑复核全部 MttVDD 归属；
+        // 普通单屏卸载的失败必须零副作用，不能借机点亮或改写物理拓扑。
+        verify_idd_recovery_without_relight(self, &records)?;
+        if let Some((base, ccd, preserved)) = restore {
+            self.backend
+                .restore_topology_preserving_virtuals(&base, ccd.as_ref(), &preserved)?;
+        }
         let slot = VirtualDisplayRuntimeState::effective_slot(&target);
+        self.backend.destroy_virtual_display(&target)?;
+        if let Some(record) = recovered {
+            self.backend.release_protected_idd_slot(&record)?;
+        }
         self.lock_state()?.remove_slot_records(&target, slot);
         self.sync_persisted()?;
         Ok(())
@@ -615,8 +662,9 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
         Ok(())
     }
 
-    /// 全量卸载所有活跃虚拟显示器并三级保底恢复物理显示拓扑基线。
+    /// 全量恢复与在途接管互斥，防止熄屏成功后引用的句柄已被拔除。
     fn restore_all(&self) -> Result<(), AppError> {
+        let _mount = self.lock_mount()?;
         drain_all_virtual_displays_on_port(self)
     }
 }

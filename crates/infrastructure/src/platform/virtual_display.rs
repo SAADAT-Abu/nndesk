@@ -139,6 +139,15 @@ impl VirtualDisplayProbeReport {
 
 /// 超级屏驱动控制与拓扑快照后端抽象。
 pub trait VirtualDisplayDriverBackend: Send + Sync {
+    /// 核对全局计数并返回是否可批量清理，逐屏驱动不受全局屏数影响。
+    fn observe_idd_slots(
+        &self,
+        _records: &[PluggedIddSlot],
+        _live: &DisplayTopologySnapshot,
+    ) -> Result<bool, InfraError> {
+        Ok(true)
+    }
+
     /// 枚举当前主机显示适配器列表。
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError>;
 
@@ -219,6 +228,18 @@ pub trait VirtualDisplayDriverBackend: Send + Sync {
     /// 冷启动或全量清理时按持久化槽位表通知 IddCx 驱动彻底拔屏。
     fn unplug_persisted_idd_slots(&self, _slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
         Ok(())
+    }
+
+    /// 崩溃恢复的受保护屏被单独关闭后同步释放其驱动屏数；无驱动状态的后端无需处理。
+    fn release_protected_idd_slot(&self, _record: &PluggedIddSlot) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    /// 实时拓扑是否保证包含刚创建或正在借用的虚拟屏。真实平台后端默认由端口的平台后端判定为权威；
+    /// 仅注入的轻量/模拟后端需要显式返回 `true` 才会走严格核验，未声明时允许专属屏暂未出现，
+    /// 但实时出现的同名物理屏/歧义仍会被拒绝。
+    fn topology_reports_virtual_displays(&self) -> bool {
+        false
     }
 
     /// 设置用户首选虚拟显示器驱动标识（`None` 或 `"auto"` 表示自动选择，默认无操作）。
@@ -315,6 +336,15 @@ impl WindowsDisplayBackend {
 }
 
 impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
+    /// 全量恢复与挂载共用核对结果，避免用挂载时的旧快照决定清理范围。
+    fn observe_idd_slots(
+        &self,
+        records: &[PluggedIddSlot],
+        live: &DisplayTopologySnapshot,
+    ) -> Result<bool, InfraError> {
+        self.idd_controller.observe_idd_slots(records, live)
+    }
+
     /// 枚举当前 Windows 宿主在线显示适配器。
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
         enumerate_host_display_adapters()
@@ -370,7 +400,7 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         self.create_virtual_display_in_slot(spec.slot, spec, mode, &[])
             .map(|(h, _)| h)
     }
-    /// 主动插屏从驱动记录派生句柄，使跨进程清理可恢复同一身份，预挂载适配器仍遵循枚举编号。
+    /// 主动插屏的到达、快照与激活共用回滚路径，只撤销本次尚未绑定的申请，保留后来的设备绑定。
     fn create_virtual_display_in_slot(
         &self,
         slot: u8,
@@ -422,33 +452,22 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
 
         let plugged_diag = match self.idd_controller.plug_in_slot(slot, w, h, hz, mode) {
             Ok((protocol, driver_index)) => {
-                let arrived = wait_for_plugged_virtual_adapter(
+                let activated = wait_for_plugged_virtual_adapter(
                     claimed_devices,
                     Some(protocol.stable_id()),
                     IDD_ARRIVAL_TIMEOUT,
-                );
-                let adapter = match arrived {
-                    Ok(a) => a,
-                    Err(e) => {
-                        let _ = self.idd_controller.unplug_slot(slot);
-                        return Err(e);
-                    }
-                };
-                let snapshot = self.capture_topology_snapshot()?;
-                if let Err(err) = try_activate(&adapter, &snapshot) {
-                    let _ = self.idd_controller.unplug_slot(slot);
-                    return Err(err);
-                }
-                let _ = self
-                    .idd_controller
-                    .bind_slot_device_name(slot, adapter.device_name.clone());
-                let record = PluggedIddSlot {
+                )
+                .and_then(|adapter| {
+                    try_activate(&adapter, &self.capture_topology_snapshot()?)?;
+                    Ok(adapter.device_name)
+                });
+                let record = self.idd_controller.finish_plug(
                     slot,
                     protocol,
                     driver_index,
-                    device_name: adapter.device_name.clone(),
                     mode,
-                };
+                    activated,
+                )?;
                 return Ok((idd_slot_handle(&record), Some(record)));
             }
             Err(diag) => Some(diag),
@@ -514,6 +533,14 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
     /// 批量拔除跨进程持久化的遗留 IddCx 虚拟屏槽位。
     fn unplug_persisted_idd_slots(&self, slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
         self.idd_controller.unplug_persisted_slots(slots)
+    }
+    /// 冷启动恢复屏逐个关闭时通知控制器收起保护并下调全局屏数，避免驱动保留已关闭槽位。
+    fn release_protected_idd_slot(&self, record: &PluggedIddSlot) -> Result<(), InfraError> {
+        self.idd_controller.release_protected_mtt(record)
+    }
+    /// 真实 Windows 后端会等待新屏到达并激活，实时拓扑必须能确认防窥目标，不能靠缺失放行。
+    fn topology_reports_virtual_displays(&self) -> bool {
+        true
     }
     /// 更新 IddCx 控制器首选虚拟屏驱动选择器。
     fn set_preferred_driver(&self, preferred: Option<String>) {

@@ -6,7 +6,7 @@
 mod virtual_display_restore_tracker;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -33,7 +33,7 @@ use crate::{
             SystemVirtualDisplayPort, VirtualDisplayProbeReport, idd_slot_handle,
         },
         virtual_display_ccd_restore::CcdActiveTopologySnapshot,
-        win_idd_driver::{MAX_EXTENDED_VIRTUAL_DISPLAYS, PluggedIddSlot},
+        win_idd_driver::{IddDriverProtocol, MAX_EXTENDED_VIRTUAL_DISPLAYS, PluggedIddSlot},
     },
     storage::atomic::{atomic_write_file, ensure_regular_or_missing},
 };
@@ -75,6 +75,10 @@ pub(crate) struct VirtualDisplayRuntimeState {
     pub(crate) headless_generation: u64,
     pub(crate) privacy_takeover_refs: usize,
     pub(crate) privacy_reused_slot: Option<u8>,
+    /// 本次防窥借用的设备名：仅用于退出时把该屏写进 CCD 保留名单，不参与驱动归属/计数，
+    /// 也不随恢复文件落盘，避免把已撤销/已刷新的旧记录重新赋予所有权。
+    pub(crate) privacy_reused_devices: Vec<String>,
+    pub(crate) privacy_recovery_pending: bool,
 }
 
 impl VirtualDisplayRuntimeState {
@@ -94,18 +98,6 @@ impl VirtualDisplayRuntimeState {
             .cloned()
     }
 
-    /// 收集当前所有非 `PrivacyTakeover` 角色持有的虚拟屏 GDI 设备名列表。
-    pub(crate) fn collect_non_privacy_virtual_devices(&self) -> Vec<String> {
-        self.active_handles
-            .iter()
-            .filter(|h| {
-                self.slot_owners.get(&Self::effective_slot(h))
-                    != Some(&VirtualDisplayOwnerKind::PrivacyTakeover)
-            })
-            .filter_map(|h| device_name_from_token(&h.token).map(str::to_owned))
-            .collect()
-    }
-
     /// 判断指定槽位是否已被活跃句柄或已持久化/在途的底层 IddCx 槽位记录占用（统一真值源）。
     pub(crate) fn is_slot_occupied(&self, slot: u8) -> bool {
         self.active_handles
@@ -114,28 +106,131 @@ impl VirtualDisplayRuntimeState {
             || self.active_idd_slots.iter().any(|entry| entry.slot == slot)
     }
 
-    /// 分配下一个未被活跃句柄与底层 IddCx 槽位记录占用的空闲虚拟显示器槽位编号。
-    pub(crate) fn next_free_slot(&self) -> Result<u8, InfraError> {
-        if let Some(c) =
-            (0..(MAX_EXTENDED_VIRTUAL_DISPLAYS as u8)).find(|&c| !self.is_slot_occupied(c))
-        {
-            return Ok(c);
+    /// 选屏、防窥熄屏和单屏卸载共用设备名单，尚无句柄的 IDD 记录也要保护，只排除调用方明确指定要拆卸的槽位。
+    /// 正在借用的防窥屏设备名单独并入，只用于 CCD 保留，不授予旧恢复记录的驱动归属。
+    pub(crate) fn claimed_devices(&self, detaching: Option<u8>) -> Vec<String> {
+        let handles = self.active_handles.iter().filter_map(|handle| {
+            Some((
+                Self::effective_slot(handle),
+                device_name_from_token(&handle.token)?,
+            ))
+        });
+        let records = self
+            .active_idd_slots
+            .iter()
+            .map(|record| (record.slot, record.device_name.trim()));
+        let mut claimed = Vec::<String>::new();
+        for (slot, name) in handles.chain(records) {
+            if Some(slot) != detaching
+                && !name.is_empty()
+                && !claimed.iter().any(|item| item.eq_ignore_ascii_case(name))
+            {
+                claimed.push(name.to_owned());
+            }
         }
-        u8::try_from(MAX_EXTENDED_VIRTUAL_DISPLAYS).map_err(|_| state_err("槽位编号溢出"))
+        for name in &self.privacy_reused_devices {
+            let name = name.trim();
+            if !name.is_empty() && !claimed.iter().any(|item| item.eq_ignore_ascii_case(name)) {
+                claimed.push(name.to_owned());
+            }
+        }
+        claimed
     }
 
-    /// 当全部活跃虚拟屏句柄与持久化插屏槽位均已清空时重置基线快照与引用计数。
+    /// 仅当实时拓扑确认旧虚拟屏在线时才补计配额，按槽位去重，不据恢复记录推断句柄或所有权。
+    pub(crate) fn active_slot_count(&self, live: &DisplayTopologySnapshot) -> usize {
+        let mut slots: BTreeSet<_> = self
+            .active_handles
+            .iter()
+            .map(Self::effective_slot)
+            .collect();
+        for record in &self.active_idd_slots {
+            let name = record.device_name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if live.entries.iter().any(|entry| {
+                entry.active
+                    && entry.width > 0
+                    && entry.device_name.eq_ignore_ascii_case(name)
+                    && is_virtual_topology_entry(entry)
+            }) {
+                slots.insert(record.slot);
+            }
+        }
+        slots.len()
+    }
+
+    /// 按编号升序跳过活跃句柄和持久化 IDD 占槽，满槽时直接报告资源冲突，避免配额校验误报输入越界。
+    pub(crate) fn next_free_slot(&self) -> Result<u8, InfraError> {
+        (0..MAX_EXTENDED_VIRTUAL_DISPLAYS as u8)
+            .find(|&slot| !self.is_slot_occupied(slot))
+            .ok_or_else(|| InfraError::Conflict {
+                reason: "虚拟显示器槽位已满，请先关闭一块不再使用的虚拟屏后重试".to_owned(),
+            })
+    }
+
+    /// 全部设备释放后才能丢弃基线和未完成的防窥恢复标记，避免重试时误认仍在熄屏。
     pub(crate) fn clear_all_if_drained(&mut self) {
         if self.active_handles.is_empty() && self.active_idd_slots.is_empty() {
             self.in_process_slots.clear();
             self.slot_owners.clear();
+            self.privacy_recovery_pending = false;
             (self.baseline_snapshot, self.baseline_ccd_snapshot) = (None, None);
             (
                 self.headless_session_refs,
                 self.privacy_takeover_refs,
                 self.privacy_reused_slot,
             ) = (0, 0, None);
+            self.privacy_reused_devices.clear();
         }
+    }
+
+    /// 判断指定句柄是否来自跨进程恢复：只有不在本进程绑定里的槽位才需要在单独关闭后补写驱动屏数。
+    pub(crate) fn recovered_idd_record(
+        &self,
+        handle: &VirtualDisplayHandle,
+    ) -> Option<PluggedIddSlot> {
+        let slot = Self::effective_slot(handle);
+        if self.in_process_slots.contains(&slot) {
+            return None;
+        }
+        let device = handle.device_name()?.trim();
+        self.active_idd_slots
+            .iter()
+            .find(|record| {
+                record.slot == slot && record.device_name.trim().eq_ignore_ascii_case(device)
+            })
+            .cloned()
+    }
+
+    /// 同一槽位的句柄与恢复记录必须同时一致：只允许槽位和设备都不同的其他设备共存。
+    /// 单屏卸载、防窥释放与全量恢复共用这一判据，避免拿旧句柄拆新设备或删错同名记录。
+    pub(crate) fn conflicting_slot_device(&self) -> Option<u8> {
+        for entry in &self.active_idd_slots {
+            for handle in &self.active_handles {
+                let same_slot = Self::effective_slot(handle) == entry.slot;
+                let same_device = handle
+                    .device_name()
+                    .is_some_and(|device| device.eq_ignore_ascii_case(entry.device_name.trim()));
+                if same_slot != same_device {
+                    return Some(entry.slot);
+                }
+            }
+        }
+        None
+    }
+
+    /// 恢复项一律以磁盘为准：先移除所有非本进程绑定的条目，再由 `merge_disk` 重新采纳磁盘版本，
+    /// 避免另一个实例重建同一槽位后仍沿用旧的协议/驱动索引。借用身份由独立的仅内存列表保留，
+    /// 不占句柄/记录/owner，因此旧恢复项不会遮住新索引，也不会在恢复文件删除后被复活。
+    pub(crate) fn drop_recovered_entries(&mut self) {
+        let in_process = self.in_process_slots.clone();
+        self.active_handles
+            .retain(|handle| in_process.contains(&Self::effective_slot(handle)));
+        self.active_idd_slots
+            .retain(|record| in_process.contains(&record.slot));
+        self.slot_owners.retain(|slot, _| in_process.contains(slot));
     }
 
     /// 将磁盘持久化状态合并进当前内存状态簿，确保跨进程残留槽位不会遗漏清理。
@@ -173,40 +268,131 @@ impl VirtualDisplayRuntimeState {
     }
 }
 
-/// 磁盘记录不可用时，仅正在防窥的实例有可靠的会前基线。锁外尝试点亮物理屏并保留所有虚拟屏。
-fn relight_from_live_takeover(port: &SystemVirtualDisplayPort) -> Result<(), InfraError> {
-    let (baseline, ccd, preserved) = {
-        let state = port.lock_state()?;
+/// 清理预检失败时只点亮本进程接管的物理屏。未登记的在线设备也要保留，不能因为点屏而误拆。
+fn relight_from_live_takeover(
+    port: &SystemVirtualDisplayPort,
+    live: Option<&DisplayTopologySnapshot>,
+) -> Result<(), InfraError> {
+    let (baseline, ccd, mut preserved) = {
+        let mut state = port.lock_state()?;
         let Some(base) = &state.baseline_snapshot else {
             return Ok(());
         };
         if state.privacy_takeover_refs == 0 || base.active_physical_count() == 0 {
             return Ok(());
         }
-        let devices = state
-            .active_handles
-            .iter()
-            .filter_map(|handle| handle.device_name().map(str::to_owned))
-            .collect::<Vec<_>>();
-        (base.clone(), state.baseline_ccd_snapshot.clone(), devices)
+        let baseline = base.clone();
+        state.privacy_recovery_pending = true;
+        (
+            baseline,
+            state.baseline_ccd_snapshot.clone(),
+            state.claimed_devices(None),
+        )
     };
+    if let Some(snapshot) = live {
+        for entry in &snapshot.entries {
+            if entry.active
+                && is_virtual_topology_entry(entry)
+                && !entry.device_name.is_empty()
+                && !preserved
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&entry.device_name))
+            {
+                preserved.push(entry.device_name.clone());
+            }
+        }
+    }
     port.backend()
         .restore_topology_preserving_virtuals(&baseline, ccd.as_ref(), &preserved)
 }
 
-/// 恢复文件加载失败时尝试解除防窥熄屏，禁止拔屏或覆盖重试依据。
-/// 批量拔屏会将 MttVDD 全局屏数归零，任一单屏失败都必须推迟整批操作。
+/// 点屏成功也必须保留清理失败的原始类型，点屏失败则同时报告两项原因，供调用方安全重试。
+pub(super) fn recovery_error(
+    port: &SystemVirtualDisplayPort,
+    error: AppError,
+    live: Option<&DisplayTopologySnapshot>,
+) -> AppError {
+    match relight_from_live_takeover(port, live) {
+        Ok(()) => error,
+        Err(restore) => state_err(format!("{error}，物理屏恢复失败，{restore}")).into(),
+    }
+}
+
+/// 崩溃恢复的 Parsec/Amyuni 屏无法确认旧驱动索引归属，逐个拔除可能误伤复用槽位，只能交给全量恢复。
+pub(super) fn recovered_index_unconfirmed(record: &PluggedIddSlot) -> bool {
+    matches!(
+        record.protocol,
+        IddDriverProtocol::ParsecVdd | IddDriverProtocol::AmyuniUsbmmiddV2
+    )
+}
+
+/// 恢复索引无法确认时统一提示显式全量还原，避免用户反复点单个关闭或防窥退出。
+pub(super) fn unconfirmed_recovered_index_error(device: &str) -> AppError {
+    AppError::InvalidState(format!(
+        "虚拟屏 {device} 来自上次会话的恢复记录，无法确认驱动索引归属；请先执行“恢复物理显示器”（全量还原）清理旧会话虚拟屏后重试"
+    ))
+}
+
+/// 退出防窥与全量恢复先复核全局计数，失败时允许保底点亮被接管的物理屏。
+pub(super) fn verify_idd_recovery(
+    port: &SystemVirtualDisplayPort,
+    records: &[PluggedIddSlot],
+) -> Result<(), AppError> {
+    verify_idd_recovery_impl(port, records, true)
+}
+
+/// 普通单屏卸载只做只读复核：冲突必须零硬件副作用返回，不能借机点亮或改写物理拓扑。
+pub(super) fn verify_idd_recovery_without_relight(
+    port: &SystemVirtualDisplayPort,
+    records: &[PluggedIddSlot],
+) -> Result<(), AppError> {
+    verify_idd_recovery_impl(port, records, false)
+}
+
+/// 两类调用共用同一判据，只有“明确退出防窥/全量恢复”才允许在校验失败时点亮物理屏。
+fn verify_idd_recovery_impl(
+    port: &SystemVirtualDisplayPort,
+    records: &[PluggedIddSlot],
+    relight: bool,
+) -> Result<(), AppError> {
+    if !records
+        .iter()
+        .any(|record| record.protocol == IddDriverProtocol::MttVdd)
+    {
+        return Ok(());
+    }
+    let fail = |error: AppError, live: Option<&DisplayTopologySnapshot>| {
+        if relight {
+            recovery_error(port, error, live)
+        } else {
+            error
+        }
+    };
+    let live = port
+        .backend()
+        .capture_topology_snapshot()
+        .map_err(|error| fail(error.into(), None))?;
+    if !port
+        .backend()
+        .observe_idd_slots(records, &live)
+        .map_err(|error| fail(error.into(), Some(&live)))?
+    {
+        let error = AppError::Conflict(
+            "无法确认全部虚拟屏的归属，已保留现有屏幕并暂停操作，请核对显示器列表后重试".to_owned(),
+        );
+        return Err(fail(error, Some(&live)));
+    }
+    Ok(())
+}
+
+/// 恢复文件或设备归属核验失败时尝试解除防窥熄屏，禁止拔屏或覆盖重试依据。
 /// 先前已分离但尚未完成驱动清理的设备可能重新上线，每轮都要补齐临时句柄重新核验 CCD。
 pub(crate) fn drain_all_virtual_displays_on_port(
     port: &SystemVirtualDisplayPort,
 ) -> Result<(), AppError> {
-    if let Err(load_error) = port.merge_persisted() {
-        relight_from_live_takeover(port).map_err(|restore_error| {
-            state_err(format!("{load_error}，物理屏恢复失败，{restore_error}"))
-        })?;
-        return Err(load_error.into());
-    }
-    let (mut handles, idd_slots, in_proc_slots, baseline, ccd_base) = {
+    port.merge_persisted()
+        .map_err(|error| recovery_error(port, error.into(), None))?;
+    let (mut handles, idd_slots, in_proc_slots, baseline, ccd_base, conflict) = {
         let g = port.lock_state()?;
         (
             g.active_handles.clone(),
@@ -214,28 +400,25 @@ pub(crate) fn drain_all_virtual_displays_on_port(
             g.in_process_slots.clone(),
             g.baseline_snapshot.clone(),
             g.baseline_ccd_snapshot.clone(),
+            g.conflicting_slot_device(),
         )
     };
+    if let Some(slot) = conflict {
+        let error = AppError::InvalidState(format!(
+            "虚拟屏槽位 {slot} 的设备记录冲突，已停止清理并保留恢复记录"
+        ));
+        return Err(recovery_error(port, error, None));
+    }
     let mut failures = Vec::new();
     for entry in &idd_slots {
-        let mut matched = false;
-        for handle in &handles {
-            let same_slot = VirtualDisplayRuntimeState::effective_slot(handle) == entry.slot;
-            let same_device = handle
-                .device_name()
-                .is_some_and(|device| device.eq_ignore_ascii_case(&entry.device_name));
-            if same_slot != same_device {
-                return Err(AppError::InvalidState(format!(
-                    "虚拟屏槽位 {} 的设备记录冲突，已停止清理并保留恢复记录",
-                    entry.slot
-                )));
-            }
-            matched |= same_slot;
-        }
+        let matched = handles
+            .iter()
+            .any(|handle| VirtualDisplayRuntimeState::effective_slot(handle) == entry.slot);
         if !matched {
             handles.push(idd_slot_handle(entry));
         }
     }
+    verify_idd_recovery(port, &idd_slots)?;
     if !handles.is_empty()
         && let Some(ref snap) = baseline
         && let Err(e) =

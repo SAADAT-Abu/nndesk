@@ -14,9 +14,10 @@ use nndesk_application::{
 };
 use nndesk_infrastructure::{
     DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot,
-    InfraError, OnlineIddInterfaces, SystemVirtualDisplayPort, VirtualDisplayDriverBackend,
-    VirtualDisplayDriverKind, classify_virtual_driver, compute_primary_switch_shifts,
-    evaluate_virtual_display_capability, probe_from_adapters, select_best_display_mode,
+    IddDriverProtocol, InfraError, OnlineIddInterfaces, PluggedIddSlot, SystemVirtualDisplayPort,
+    VirtualDisplayDriverBackend, VirtualDisplayDriverKind, VirtualDisplayMountMode,
+    classify_virtual_driver, compute_primary_switch_shifts, evaluate_virtual_display_capability,
+    pick_plugged_virtual_adapter, probe_from_adapters, select_best_display_mode,
     virtual_display_state_path,
 };
 
@@ -26,6 +27,10 @@ type TestResult = Result<(), Box<dyn Error>>;
 #[derive(Default)]
 struct MockTopologyDriverBackend {
     next_id: Mutex<u16>,
+    snapshot_calls: Mutex<usize>,
+    mount_snapshot: Option<DisplayTopologySnapshot>,
+    claimed: Mutex<Vec<Vec<String>>>,
+    destroyed_devices: Mutex<Vec<String>>,
     fail_on_create: bool,
     fail_on_enumerate: bool,
     fail_on_restore_topology: bool,
@@ -34,6 +39,7 @@ struct MockTopologyDriverBackend {
     virtual_display2_active: bool,
     virtual_device_name: Option<&'static str>,
     destroyed: Mutex<Vec<u16>>,
+    created_screens: Mutex<Vec<(u16, String)>>,
     restored_snapshots: Mutex<Vec<DisplayTopologySnapshot>>,
     preserved_devices: Mutex<Vec<String>>,
 }
@@ -77,7 +83,7 @@ impl MockTopologyDriverBackend {
 }
 
 impl VirtualDisplayDriverBackend for MockTopologyDriverBackend {
-    /// 让枚举与创建令牌独立变化，以覆盖系统别名和查询失败时不能推断设备离线的约束。
+    /// 新屏到达与旧屏在线状态分开控制，确保枚举失败或旧屏离线时不会伪造已知设备。
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
         if self.fail_on_enumerate {
             return Err(InfraError::VirtualDisplay {
@@ -107,7 +113,7 @@ impl VirtualDisplayDriverBackend for MockTopologyDriverBackend {
                 detected_virtual_driver: Some(VirtualDisplayDriverKind::IddSampleOrMttVdd),
             },
         ];
-        if self.virtual_display2_active {
+        if self.virtual_display2_active || self.mount_snapshot.is_some() {
             list.push(DisplayAdapterInfo {
                 device_name: "\\\\.\\DISPLAY3".to_owned(),
                 device_string: "SudoMaker Virtual Display Driver".to_owned(),
@@ -121,13 +127,56 @@ impl VirtualDisplayDriverBackend for MockTopologyDriverBackend {
         Ok(list)
     }
 
-    /// 允许从无物理输出的基线走真实会话申请流程，避免测试直接伪造槽位或引用数。
+    /// 保留插屏前的拓扑，令新设备仅在驱动插屏后参与候选筛选，同时记录满槽时是否发生探测。
     fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, InfraError> {
+        *self.snapshot_calls.lock().unwrap() += 1;
+        if let Some(snapshot) = &self.mount_snapshot {
+            return Ok(snapshot.clone());
+        }
         let mut snapshot = Self::sample_physical_snapshot();
+        // 真实驱动插屏后会把新屏枚举为在线虚拟屏；模拟后端也必须表达这一点，
+        // 否则防窥核验无法区分“目标未到达”和“假后端不枚举”。
+        let created = self
+            .created_screens
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        for (_, device_name) in created {
+            if let Some(entry) = snapshot
+                .entries
+                .iter_mut()
+                .find(|entry| entry.device_name.eq_ignore_ascii_case(&device_name))
+            {
+                entry.active = true;
+                entry.width = 1920;
+                entry.height = 1080;
+                entry.detected_virtual_driver = Some(VirtualDisplayDriverKind::IddSampleOrMttVdd);
+            } else {
+                snapshot.entries.push(DisplayTopologyEntry {
+                    device_name,
+                    device_string: "SudoMaker Virtual Display Driver".to_owned(),
+                    device_id: "ROOT\\MTTVDD\\0000".to_owned(),
+                    active: true,
+                    primary: false,
+                    position_x: 0,
+                    position_y: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    bits_per_pel: 32,
+                    detected_virtual_driver: Some(VirtualDisplayDriverKind::IddSampleOrMttVdd),
+                });
+            }
+        }
         if self.headless {
             snapshot.entries.clear();
         }
         Ok(snapshot)
+    }
+
+    /// 模拟后端与真实驱动一致：刚创建/借用的虚拟屏可被实时拓扑确认。
+    fn topology_reports_virtual_displays(&self) -> bool {
+        true
     }
 
     /// 同时核对点屏时交给 CCD 的保留清单，避免只检查驱动未拔屏而遗漏虚拟路径被分离。
@@ -160,9 +209,10 @@ impl VirtualDisplayDriverBackend for MockTopologyDriverBackend {
         Ok(())
     }
 
+    /// 保留实际传入的槽位与模式，避免默认零号槽掩盖非零槽位的分配错误。
     fn create_virtual_display(
         &self,
-        _spec: VirtualDisplaySpec,
+        spec: VirtualDisplaySpec,
     ) -> Result<VirtualDisplayHandle, InfraError> {
         if self.fail_on_create {
             return Err(InfraError::VirtualDisplay {
@@ -177,12 +227,55 @@ impl VirtualDisplayDriverBackend for MockTopologyDriverBackend {
             })?;
         *guard += 1;
         let id = *guard;
-        Ok(VirtualDisplayHandle::new(
-            id,
-            format!("\\\\.\\DISPLAY{}", id + 1),
+        let device = format!("\\\\.\\DISPLAY{}", id + 1);
+        if let Ok(mut created) = self.created_screens.lock() {
+            created.push((id, device.clone()));
+        }
+        Ok(VirtualDisplayHandle::with_slot_mode(
+            id, spec.slot, spec.mode, device,
         ))
     }
 
+    /// 复用生产筛选逻辑，让同驱动旧屏排在新屏之前，遗漏排除名单就会选回旧设备。
+    fn create_virtual_display_in_slot(
+        &self,
+        slot: u8,
+        spec: VirtualDisplaySpec,
+        mode: VirtualDisplayMountMode,
+        claimed_devices: &[String],
+    ) -> Result<(VirtualDisplayHandle, Option<PluggedIddSlot>), InfraError> {
+        self.claimed.lock().unwrap().push(claimed_devices.to_vec());
+        if self.mount_snapshot.is_none() {
+            return Ok((self.create_virtual_display(spec)?, None));
+        }
+        let protocol = IddDriverProtocol::MttVdd;
+        let adapter = pick_plugged_virtual_adapter(
+            &self.enumerate_adapters()?,
+            |adapter| adapter.active,
+            claimed_devices,
+            Some(protocol.stable_id()),
+            false,
+        )
+        .ok_or_else(|| InfraError::VirtualDisplay {
+            reason: "未找到未认领的同驱动设备".to_owned(),
+        })?;
+        let handle = VirtualDisplayHandle::with_slot_mode(
+            u16::from(slot) + 1,
+            slot,
+            spec.mode,
+            format!("slot={slot};device={}", adapter.device_name),
+        );
+        let record = PluggedIddSlot {
+            slot,
+            protocol,
+            driver_index: u16::from(slot),
+            device_name: adapter.device_name,
+            mode,
+        };
+        Ok((handle, Some(record)))
+    }
+
+    /// 同时记录真实设备名，避免仅凭可复用的显示编号误判卸载目标。
     fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
         if self.fail_destroy_ids.contains(&handle.display_id) {
             return Err(InfraError::VirtualDisplay {
@@ -196,6 +289,15 @@ impl VirtualDisplayDriverBackend for MockTopologyDriverBackend {
                 reason: "锁中毒".to_owned(),
             })?;
         guard.push(handle.display_id);
+        if let Ok(mut created) = self.created_screens.lock() {
+            created.retain(|(id, _)| *id != handle.display_id);
+        }
+        if let Some(device) = handle.device_name() {
+            self.destroyed_devices
+                .lock()
+                .unwrap()
+                .push(device.to_owned());
+        }
         Ok(())
     }
 }
@@ -509,6 +611,42 @@ fn virtual_display_cross_process_crash_recovery_via_persisted_state() -> TestRes
             .len(),
         1
     );
+    Ok(())
+}
+
+/// 本进程挂载但不带驱动记录的屏同样是自有绑定：恢复文件被外部删除后，全量恢复仍必须回收它，
+/// 不能把它当成可丢弃的恢复缓存而遗留一个无人管理的虚拟屏。
+#[test]
+fn restore_all_keeps_unpersisted_self_binding_without_record() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port = SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.clone());
+    let handle = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+    assert!(path.exists());
+    std::fs::remove_file(&path)?;
+    port.restore_all()?;
+    assert_eq!(*backend.destroyed.lock().unwrap(), vec![handle.display_id]);
+    assert!(port.active_handles()?.is_empty());
+    assert!(!path.exists());
+    Ok(())
+}
+
+/// 防窥专用屏没有 IDD 记录时同样是本进程绑定：恢复文件被外部删除后，退出防窥仍须实际拆屏，
+/// 不能因为不在 in_process_slots 而静默丢掉句柄与记录。
+#[test]
+fn privacy_release_cleans_unpersisted_self_binding_after_state_loss() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port = SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.clone());
+    let private = port.acquire_privacy_takeover(1920, 1080, 60)?;
+    assert!(path.exists());
+    std::fs::remove_file(&path)?;
+    port.release_privacy_takeover()?;
+    assert_eq!(*backend.destroyed.lock().unwrap(), vec![private.display_id]);
+    assert!(port.active_handles()?.is_empty());
+    assert!(!path.exists());
     Ok(())
 }
 
@@ -1231,18 +1369,69 @@ fn system_virtual_display_port_detaches_untracked_virtual_display_by_device_name
     Ok(())
 }
 
-/// 回归锁死 `create_or_activate` 统一按 `active_handles + active_idd_slots` 判空并在 `mount_lock` 内原子选槽：
-/// 当持久化状态中仅剩 `active_idd_slots[slot=0]`（`active_handles` 为空）时，
-/// 请求默认槽 0 不得再因选槽漏判 `active_idd_slots` 而报「虚拟屏槽位 0 已被占用」，必须自动顺延到槽位 1。
+/// 满槽必须在选槽阶段提示释放资源，不能进入拓扑探测或把内部产生的越界编号归咎于用户。
 #[test]
-fn create_or_activate_skips_slot_occupied_only_in_persisted_idd_slots() -> TestResult {
-    let dir = std::env::temp_dir().join(format!(
-        "nndesk-vdd-slot0-idd-only-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir)?;
-    let state_path = dir.join("virtual_display_state.json");
-    let seeded = serde_json::json!({
+fn full_slots_conflict_before_driver_and_reuse_released_slot() -> TestResult {
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+    let spec = VirtualDisplaySpec::default();
+    for slot in 0..3 {
+        assert_eq!(port.create_or_activate(spec)?.slot, slot);
+    }
+    let snapshots = *backend.snapshot_calls.lock().unwrap();
+    let error = port.create_or_activate(spec).unwrap_err();
+    assert_eq!(*backend.next_id.lock().unwrap(), 3);
+    assert!(
+        matches!(&error, AppError::Conflict(reason) if reason.contains("槽位已满")),
+        "{error:?}"
+    );
+    assert_eq!(*backend.snapshot_calls.lock().unwrap(), snapshots);
+    port.detach_slot(1)?;
+    assert_eq!(port.create_or_activate(spec)?.slot, 1);
+    assert_eq!(*backend.next_id.lock().unwrap(), 4);
+    Ok(())
+}
+
+/// 冷启动时仅有持久化 IDD 记录也能占满全部槽位，拒绝新建时须保留原恢复依据。
+#[test]
+fn full_slots_from_persisted_idd_only_conflict_before_driver() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let state_path = virtual_display_state_path(dir.path());
+    let entries: Vec<_> = (0..3)
+        .map(|slot| {
+            serde_json::json!({
+                "slot": slot,
+                "protocol": "MttVdd",
+                "driver_index": slot,
+                "device_name": format!(r"\\.\DISPLAY{}", slot + 2),
+                "mode": "Extended"
+            })
+        })
+        .collect();
+    let seeded = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "active_idd_slots": entries
+    }))?;
+    std::fs::write(&state_path, &seeded)?;
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port =
+        SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), state_path.clone());
+    let error = port
+        .create_or_activate(VirtualDisplaySpec::default())
+        .unwrap_err();
+    assert_eq!(*backend.next_id.lock().unwrap(), 0);
+    assert!(
+        matches!(&error, AppError::Conflict(reason) if reason.contains("槽位已满")),
+        "{error:?}"
+    );
+    assert_eq!(*backend.snapshot_calls.lock().unwrap(), 0);
+    assert_eq!(std::fs::read(&state_path)?, seeded);
+    Ok(())
+}
+
+/// 模拟旧进程只留下驱动记录的恢复窗口，不预先补造应用层句柄。
+fn persisted_idd_only() -> serde_json::Value {
+    serde_json::json!({
         "schema_version": 1,
         "active_handles": [],
         "active_idd_slots": [
@@ -1254,17 +1443,135 @@ fn create_or_activate_skips_slot_occupied_only_in_persisted_idd_slots() -> TestR
                 "mode": "HeadlessPrimary"
             }
         ]
-    });
-    std::fs::write(&state_path, serde_json::to_vec(&seeded)?)?;
+    })
+}
 
-    let backend = Arc::new(MockTopologyDriverBackend::default());
-    let port = SystemVirtualDisplayPort::with_backend_and_state_file(backend, state_path.clone());
+/// 插屏前只有旧虚拟屏，插屏后才枚举到同驱动的新屏，避免把恢复记录直接当作在线证据。
+fn idd_arrival_backend(physical_count: usize, old_online: bool) -> Arc<MockTopologyDriverBackend> {
+    let mut snapshot = MockTopologyDriverBackend::sample_physical_snapshot();
+    let old = &mut snapshot.entries[1];
+    if old_online {
+        old.active = true;
+        old.width = 1920;
+        old.height = 1080;
+    }
+    for index in 1..physical_count {
+        let mut physical = snapshot.entries[0].clone();
+        physical.primary = false;
+        physical.device_name = format!(r"\\.\DISPLAY{}", index + 3);
+        snapshot.entries.push(physical);
+    }
+    Arc::new(MockTopologyDriverBackend {
+        mount_snapshot: Some(snapshot),
+        virtual_display2_active: old_online,
+        ..Default::default()
+    })
+}
+
+/// 恢复基线早于旧屏上线，单屏卸载时还须核对拓扑计划，不能只凭驱动销毁目标判断旧屏安全。
+#[test]
+fn create_or_activate_skips_slot_occupied_only_in_persisted_idd_slots() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let state_path = virtual_display_state_path(dir.path());
+    let mut seeded = persisted_idd_only();
+    seeded["baseline_snapshot"] =
+        serde_json::to_value(MockTopologyDriverBackend::sample_physical_snapshot())?;
+    std::fs::write(&state_path, serde_json::to_vec(&seeded)?)?;
+    let backend = idd_arrival_backend(1, true);
+    let port =
+        SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), state_path.clone());
     let attached = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
     assert_eq!(
         attached.slot, 1,
         "槽位 0 被持久化 active_idd_slots 占用时必须顺延分配到槽位 1，绝不报 Conflict"
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        attached.device_name(),
+        Some(r"\\.\DISPLAY3"),
+        "驱动收到的排除名单为 {:?}",
+        backend.claimed.lock().unwrap()
+    );
+    assert_eq!(backend.claimed.lock().unwrap()[0], [r"\\.\DISPLAY2"]);
+    assert_eq!(port.active_handles()?, [attached]);
+    port.detach_slot(1)?;
+    assert_eq!(
+        *backend.destroyed_devices.lock().unwrap(),
+        [r"\\.\DISPLAY3"]
+    );
+    let mut live = backend.mount_snapshot.clone().unwrap();
+    let mut new_display = live.entries[1].clone();
+    new_display.device_name = r"\\.\DISPLAY3".to_owned();
+    live.entries.push(new_display);
+    let plan = nndesk_infrastructure::plan_topology_restore_preserving_virtuals(
+        &backend.restored_snapshots.lock().unwrap()[0],
+        &live,
+        &backend.preserved_devices.lock().unwrap(),
+    );
+    let detached: Vec<_> = plan
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            nndesk_infrastructure::TopologyRestoreOp::DetachVirtual { device_name } => {
+                Some(device_name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(detached, [r"\\.\DISPLAY3"]);
+    assert!(port.active_handles()?.is_empty());
+    let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&state_path)?)?;
+    assert_eq!(disk["active_idd_slots"], seeded["active_idd_slots"]);
+    assert_eq!(disk["active_handles"], seeded["active_handles"]);
+    Ok(())
+}
+
+/// 四块物理屏时，只有实时拓扑确认的旧虚拟屏才占用第五个名额，离线记录仍保留设备名和槽位。
+#[test]
+fn persisted_idd_only_counts_toward_quota_when_live() -> TestResult {
+    for online in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let state_path = virtual_display_state_path(dir.path());
+        std::fs::write(&state_path, serde_json::to_vec(&persisted_idd_only())?)?;
+        let backend = idd_arrival_backend(4, online);
+        let port =
+            SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), state_path);
+        let result = port.create_or_activate(VirtualDisplaySpec::default());
+        if online {
+            assert!(
+                matches!(result, Err(AppError::InvalidState(reason)) if reason.contains("总上限"))
+            );
+            assert!(backend.claimed.lock().unwrap().is_empty());
+            assert!(port.active_handles()?.is_empty());
+        } else {
+            assert_eq!(result?.slot, 1);
+            assert_eq!(backend.claimed.lock().unwrap()[0], [r"\\.\DISPLAY2"]);
+        }
+    }
+    Ok(())
+}
+
+/// 同槽位句柄和驱动记录只占一份配额，设备名忽略大小写去重，未绑定的空白名称不得传给驱动。
+#[test]
+fn persisted_idd_claims_deduplicate_names_and_slots() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let state_path = virtual_display_state_path(dir.path());
+    let mut seeded = persisted_idd_only();
+    seeded["active_handles"] = serde_json::json!([VirtualDisplayHandle::new(1, r"\\.\display2")]);
+    let mut pending = seeded["active_idd_slots"][0].clone();
+    pending["slot"] = serde_json::json!(1);
+    pending["driver_index"] = serde_json::json!(1);
+    pending["device_name"] = serde_json::json!("  ");
+    seeded["active_idd_slots"]
+        .as_array_mut()
+        .unwrap()
+        .push(pending);
+    std::fs::write(&state_path, serde_json::to_vec(&seeded)?)?;
+    let backend = idd_arrival_backend(3, true);
+    let port = SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), state_path);
+    let attached = port.create_or_activate(VirtualDisplaySpec::default())?;
+    assert_eq!(attached.slot, 2);
+    assert_eq!(attached.device_name(), Some(r"\\.\DISPLAY3"));
+    assert_eq!(backend.claimed.lock().unwrap()[0], [r"\\.\display2"]);
     Ok(())
 }

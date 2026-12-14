@@ -7,7 +7,7 @@ use std::{
     error::Error,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -38,6 +38,186 @@ use nndesk_infrastructure::{
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+/// 额外的同驱动设备会阻止归零，重新核对后即使旧屏路径也已分离，显式恢复仍可完成。
+#[test]
+fn cold_mtt_cleanup_preserves_unlisted_device_until_recheck() -> TestResult {
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+    let records = [PluggedIddSlot {
+        slot: 0,
+        protocol: IddDriverProtocol::MttVdd,
+        driver_index: 0,
+        device_name: r"\\.\DISPLAY8".to_owned(),
+        mode: VirtualDisplayMountMode::Extended,
+    }];
+    let mut live = DisplayTopologySnapshot {
+        entries: [8, 9]
+            .map(|number| DisplayTopologyEntry {
+                device_name: format!(r"\\.\DISPLAY{number}"),
+                detected_virtual_driver: Some(
+                    nndesk_infrastructure::VirtualDisplayDriverKind::IddSampleOrMttVdd,
+                ),
+                active: true,
+                width: 1920,
+                height: 1080,
+                ..Default::default()
+            })
+            .into(),
+    };
+    ctrl.observe_idd_slots(&records, &live)?;
+    assert!(ctrl.unplug_persisted_slots(&records).is_err());
+    assert!(transport.events().is_empty());
+    live.entries.clear();
+    assert!(ctrl.observe_idd_slots(&records, &live)?);
+    ctrl.unplug_persisted_slots(&records)?;
+    assert_eq!(transport.events(), ["mtt:count=0:gpu=none"]);
+    Ok(())
+}
+
+/// 旧屏不归新控制器所有。首次申请未绑定就回滚，第二次完成绑定再卸载，只有显式全量清理能归零。
+#[test]
+fn cold_mtt_survives_rollback_and_normal_detach() -> TestResult {
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+    let persisted = [PluggedIddSlot {
+        slot: 0,
+        protocol: IddDriverProtocol::MttVdd,
+        driver_index: 0,
+        device_name: r"\\.\DISPLAY8".to_owned(),
+        mode: VirtualDisplayMountMode::Extended,
+    }];
+    let live = DisplayTopologySnapshot {
+        entries: vec![DisplayTopologyEntry {
+            device_name: r"\\.\display8".to_owned(),
+            detected_virtual_driver: Some(
+                nndesk_infrastructure::VirtualDisplayDriverKind::IddSampleOrMttVdd,
+            ),
+            active: true,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        }],
+    };
+    ctrl.observe_idd_slots(&persisted, &DisplayTopologySnapshot::default())?;
+    assert!(
+        ctrl.plug_in_slot(1, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+            .is_err()
+    );
+    assert!(transport.events().is_empty());
+    let mut ambiguous = live.clone();
+    ambiguous.entries.push(live.entries[0].clone());
+    ctrl.observe_idd_slots(&persisted, &ambiguous)?;
+    assert!(
+        ctrl.plug_in_slot(1, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+            .is_err()
+    );
+    assert!(transport.events().is_empty());
+    ctrl.observe_idd_slots(&persisted, &live)?;
+    ctrl.observe_idd_slots(&persisted, &live)?;
+    assert!(ctrl.active_slots_and_heartbeat().0.is_empty());
+    for bound in [false, true] {
+        let mode = VirtualDisplayMountMode::Extended;
+        let (protocol, index) = ctrl
+            .plug_in_slot(1, 1920, 1080, 60, mode)
+            .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+        if bound {
+            ctrl.finish_plug(1, protocol, index, mode, Ok(r"\\.\DISPLAY9".to_owned()))?;
+            let mut stale = persisted.clone();
+            stale[0].slot = 1;
+            let before = ctrl.active_slots_and_heartbeat();
+            assert!(ctrl.observe_idd_slots(&stale, &live).is_err());
+            assert_eq!(ctrl.active_slots_and_heartbeat(), before);
+            ctrl.unplug_slot(1)?;
+        } else {
+            let timeout = InfraError::VirtualDisplay {
+                reason: "到达超时".to_owned(),
+            };
+            let error = ctrl
+                .finish_plug(1, protocol, index, mode, Err(timeout))
+                .unwrap_err();
+            assert!(error.to_string().contains("到达超时"));
+        }
+        assert!(ctrl.active_slots_and_heartbeat().0.is_empty());
+    }
+    ctrl.unplug_untracked_protocol(IddDriverProtocol::MttVdd, 0)?;
+    ctrl.unplug_persisted_slots(&persisted)?;
+    assert_eq!(
+        transport.events(),
+        [2, 1, 2, 1, 0].map(|count| format!("mtt:count={count}:gpu=none"))
+    );
+    Ok(())
+}
+
+/// 无法确认冷启动屏数量时仍可使用逐槽协议，禁止向 MttVDD 发送任何试探性全局更新。
+#[test]
+fn uncertain_mtt_allows_amyuni_without_global_writes() -> TestResult {
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    *transport.amyuni_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+    let unknown = PluggedIddSlot {
+        slot: 0,
+        protocol: IddDriverProtocol::MttVdd,
+        driver_index: 0,
+        device_name: String::new(),
+        mode: VirtualDisplayMountMode::Extended,
+    };
+    ctrl.observe_idd_slots(&[unknown], &DisplayTopologySnapshot::default())?;
+    let (protocol, _) = ctrl
+        .plug_in_slot(1, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    assert_eq!(protocol, IddDriverProtocol::AmyuniUsbmmiddV2);
+    ctrl.unplug_slot(1)?;
+    assert_eq!(
+        transport.events(),
+        ["amyuni:slot=1:plug=true", "amyuni:slot=1:plug=false"]
+    );
+    Ok(())
+}
+
+/// 保护集合必须跟随权威恢复记录重建：记录移除后离线旧屏不再占位，仍在线则按未知设备拒绝。
+#[test]
+fn idd_protection_follows_authoritative_records() -> TestResult {
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+    let record = PluggedIddSlot {
+        slot: 0,
+        protocol: IddDriverProtocol::MttVdd,
+        driver_index: 0,
+        device_name: r"\\.\DISPLAY8".to_owned(),
+        mode: VirtualDisplayMountMode::Extended,
+    };
+    let online = DisplayTopologySnapshot {
+        entries: vec![DisplayTopologyEntry {
+            device_name: r"\\.\DISPLAY8".to_owned(),
+            detected_virtual_driver: Some(
+                nndesk_infrastructure::VirtualDisplayDriverKind::IddSampleOrMttVdd,
+            ),
+            active: true,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        }],
+    };
+    assert!(ctrl.observe_idd_slots(std::slice::from_ref(&record), &online)?);
+    assert!(
+        !ctrl.observe_idd_slots(&[], &online)?,
+        "记录已被移除但屏幕仍在线时必须按未知设备拒绝，不能沿用旧保护"
+    );
+    assert!(ctrl.observe_idd_slots(&[], &DisplayTopologySnapshot::default())?);
+    let mode = VirtualDisplayMountMode::Extended;
+    let (protocol, index) = ctrl
+        .plug_in_slot(1, 1920, 1080, 60, mode)
+        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    assert_eq!(protocol, IddDriverProtocol::MttVdd);
+    ctrl.finish_plug(1, protocol, index, mode, Ok(r"\\.\DISPLAY9".to_owned()))?;
+    assert_eq!(transport.events(), ["mtt:count=1:gpu=none"]);
+    Ok(())
+}
 
 /// 模拟支持 MttVDD / Parsec VDD / Amyuni 三套协议切换与心跳计数的零副作用传输桩。
 #[derive(Default)]
@@ -302,17 +482,86 @@ fn idd_controller_handles_mtt_parsec_100ms_heartbeat_amyuni_and_elevation_diag()
 /// 模拟支持可配置物理屏数量与槽位创建的后端，用于验证 3 扩展屏/5 总屏上限、无头自动主屏与冷启动自愈。
 #[derive(Default)]
 struct QuotaMockBackend {
+    controller: Option<Arc<IddDriverController>>,
+    extra_mtt: AtomicUsize,
+    old_offline: AtomicBool,
+    old_physical: AtomicBool,
+    old_physical_after: AtomicUsize,
+    old_parsec: AtomicBool,
+    extra0_parsec: AtomicBool,
+    extra0_offline: AtomicBool,
+    binding_physical: AtomicBool,
+    binding_inactive: AtomicBool,
+    hide_bindings: AtomicBool,
+    captures: AtomicUsize,
+    capture_fail_at: AtomicUsize,
+    blanked_with: Mutex<Vec<Vec<String>>>,
+    detach_calls: AtomicUsize,
+    relit_with: Mutex<Vec<Vec<String>>>,
     physical_count: usize,
     detach_failure: Mutex<Option<(u8, &'static str)>>,
     unplugged_persisted: Mutex<Vec<u8>>,
 }
 
 impl VirtualDisplayDriverBackend for QuotaMockBackend {
+    /// 记录防窥切换时额外保留的设备，主虚拟屏已独立传递，不应再占用一条保留路径。
+    fn blank_physical_displays_for_privacy(
+        &self,
+        primary: &str,
+        _width: u32,
+        preserved: &[String],
+    ) -> Result<(), InfraError> {
+        assert!(
+            !preserved
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(primary))
+        );
+        self.blanked_with.lock().unwrap().push(preserved.to_vec());
+        Ok(())
+    }
+
+    /// 记录点亮物理屏时需要保持在线的虚拟路径，区分安全恢复和直接退出。
+    fn restore_topology_preserving_virtuals(
+        &self,
+        snapshot: &DisplayTopologySnapshot,
+        _ccd: Option<&nndesk_infrastructure::CcdActiveTopologySnapshot>,
+        preserved: &[String],
+    ) -> Result<(), InfraError> {
+        if snapshot.active_physical_count() > 0 {
+            self.relit_with.lock().unwrap().push(preserved.to_vec());
+        }
+        Ok(())
+    }
+
+    /// 挂载和清理均透传生产控制器的安全判定，拓扑和真实驱动调用由内存替身隔离。
+    fn observe_idd_slots(
+        &self,
+        records: &[PluggedIddSlot],
+        live: &DisplayTopologySnapshot,
+    ) -> Result<bool, InfraError> {
+        if let Some(controller) = &self.controller {
+            return nndesk_infrastructure::platform::virtual_display::WindowsDisplayBackend::with_idd_controller(controller.clone())
+                .observe_idd_slots(records, live);
+        }
+        Ok(true)
+    }
+
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
         Ok(Vec::new())
     }
 
+    /// 独立控制旧屏离线、进程内绑定和后来到达的外部屏，避免把控制器账本当作完整实时拓扑。
     fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, InfraError> {
+        let capture = self.captures.fetch_add(1, Ordering::SeqCst) + 1;
+        let fail_at = self.capture_fail_at.load(Ordering::SeqCst);
+        if fail_at != 0 && capture == fail_at {
+            return Err(InfraError::VirtualDisplay {
+                reason: "模拟实时拓扑捕获失败".to_owned(),
+            });
+        }
+        let old_physical = self.old_physical.load(Ordering::SeqCst)
+            || (self.old_physical_after.load(Ordering::SeqCst) != 0
+                && capture > self.old_physical_after.load(Ordering::SeqCst));
         let mut entries = Vec::new();
         for i in 0..self.physical_count {
             entries.push(DisplayTopologyEntry {
@@ -330,7 +579,79 @@ impl VirtualDisplayDriverBackend for QuotaMockBackend {
                 detected_virtual_driver: None,
             });
         }
+        let mut devices = Vec::<(String, bool, bool)>::new();
+        if let Some(controller) = &self.controller {
+            if !self.old_offline.load(Ordering::SeqCst) {
+                devices.push((r"\\.\DISPLAY10".to_owned(), !old_physical, true));
+            }
+            if !self.hide_bindings.load(Ordering::SeqCst) {
+                let binding_active = !self.binding_inactive.load(Ordering::SeqCst);
+                let binding_virtual = !self.binding_physical.load(Ordering::SeqCst);
+                for binding in controller.active_slots_and_heartbeat().0 {
+                    devices.push((binding.device_name, binding_virtual, binding_active));
+                }
+            }
+        }
+        for offset in 0..self.extra_mtt.load(Ordering::SeqCst) {
+            // 借用首屏可单独下线，模拟撤销后退出防窥的重试。
+            if offset == 0 && self.extra0_offline.load(Ordering::SeqCst) {
+                continue;
+            }
+            devices.push((format!(r"\\.\DISPLAY{}", 11 + offset), true, true));
+        }
+        devices.sort();
+        devices.dedup();
+        for (device_name, virtual_display, active) in devices {
+            entries.push(DisplayTopologyEntry {
+                device_name,
+                device_string: if virtual_display {
+                    "SudoMaker Virtual Display Driver".to_owned()
+                } else {
+                    "NVIDIA GeForce RTX 5080".to_owned()
+                },
+                device_id: if virtual_display {
+                    "ROOT\\MTTVDD\\0000".to_owned()
+                } else {
+                    "PCI\\VEN_10DE".to_owned()
+                },
+                detected_virtual_driver: virtual_display
+                    .then_some(nndesk_infrastructure::VirtualDisplayDriverKind::IddSampleOrMttVdd),
+                active,
+                width: 1920,
+                height: 1080,
+                ..Default::default()
+            });
+        }
+        // 旧屏可模拟为非 Mtt 协议，验证保留名单物理复用时不把其误判成未知 Mtt 屏。
+        if self.old_parsec.load(Ordering::SeqCst)
+            && let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| entry.device_name.eq_ignore_ascii_case(r"\\.\DISPLAY10"))
+            && entry.detected_virtual_driver.is_some()
+        {
+            entry.device_string = "Parsec Virtual Display Adapter".to_owned();
+            entry.device_id = "ROOT\\PARSEC\\0000".to_owned();
+            entry.detected_virtual_driver =
+                Some(nndesk_infrastructure::VirtualDisplayDriverKind::ParsecVdd);
+        }
+        // 借用首屏可模拟为 Parsec，验证同槽同名记录的驱动索引刷新而非沿用旧索引。
+        if self.extra0_parsec.load(Ordering::SeqCst)
+            && let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| entry.device_name.eq_ignore_ascii_case(r"\\.\DISPLAY11"))
+            && entry.detected_virtual_driver.is_some()
+        {
+            entry.device_string = "Parsec Virtual Display Adapter".to_owned();
+            entry.device_id = "ROOT\\PARSEC\\0000".to_owned();
+            entry.detected_virtual_driver =
+                Some(nndesk_infrastructure::VirtualDisplayDriverKind::ParsecVdd);
+        }
         Ok(DisplayTopologySnapshot { entries })
+    }
+
+    /// 模拟后端与真实 Windows 后端一致：虚拟屏可被实时拓扑确认，防窥核验必须严格要求目标在线。
+    fn topology_reports_virtual_displays(&self) -> bool {
+        true
     }
 
     fn create_virtual_display(
@@ -345,6 +666,7 @@ impl VirtualDisplayDriverBackend for QuotaMockBackend {
         ))
     }
 
+    /// 有控制器时只模拟即插即用到达，所有屏数写入仍由真实计数逻辑决定。
     fn create_virtual_display_in_slot(
         &self,
         slot: u8,
@@ -353,6 +675,14 @@ impl VirtualDisplayDriverBackend for QuotaMockBackend {
         _claimed: &[String],
     ) -> Result<(VirtualDisplayHandle, Option<PluggedIddSlot>), InfraError> {
         let handle = self.create_virtual_display(spec)?;
+        if let Some(controller) = &self.controller {
+            let (protocol, index) = controller
+                .plug_in_slot(slot, spec.width, spec.height, spec.refresh_hz, mode)
+                .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+            let device = handle.device_name().unwrap().to_owned();
+            let plugged = controller.finish_plug(slot, protocol, index, mode, Ok(device))?;
+            return Ok((handle, Some(plugged)));
+        }
         let plugged = PluggedIddSlot {
             slot,
             protocol: IddDriverProtocol::MttVdd,
@@ -363,8 +693,35 @@ impl VirtualDisplayDriverBackend for QuotaMockBackend {
         Ok((handle, Some(plugged)))
     }
 
-    /// 精确拒绝一个槽位，便于同时观察其他屏正常分离及失败槽位的跨进程恢复记录。
+    /// 用实际卸载次数区分拓扑变更前的拒绝和批量写入前才发现的故障。
     fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
+        self.detach_calls.fetch_add(1, Ordering::SeqCst);
+        // 真实 Windows 会拒绝按物理屏名称分离；替身也必须拒绝，避免错误路径被“模拟一定成功”掩盖。
+        if let Some(device) = handle.device_name() {
+            let old_physical = self.old_physical.load(Ordering::SeqCst)
+                || (self.old_physical_after.load(Ordering::SeqCst) != 0
+                    && self.captures.load(Ordering::SeqCst)
+                        > self.old_physical_after.load(Ordering::SeqCst));
+            let controller_binding = self.controller.as_ref().is_some_and(|controller| {
+                controller
+                    .active_slots_and_heartbeat()
+                    .0
+                    .iter()
+                    .any(|binding| binding.device_name.eq_ignore_ascii_case(device))
+            });
+            if (device.eq_ignore_ascii_case(r"\\.\DISPLAY10") && old_physical)
+                || (controller_binding && self.binding_physical.load(Ordering::SeqCst))
+            {
+                return Err(InfraError::VirtualDisplay {
+                    reason: format!("拒绝分离物理显示器 {device}"),
+                });
+            }
+        }
+        if let Some(controller) = &self.controller {
+            return nndesk_infrastructure::platform::virtual_display::execute_windows_virtual_display_destroy(
+                handle, None, controller, |_| Ok(()),
+            );
+        }
         if let Some((slot, reason)) = *self.detach_failure.lock().unwrap()
             && handle.slot == slot
         {
@@ -375,12 +732,1115 @@ impl VirtualDisplayDriverBackend for QuotaMockBackend {
         Ok(())
     }
 
+    /// 持久化旧屏只允许在显式批量恢复阶段归零。
     fn unplug_persisted_idd_slots(&self, slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
+        if let Some(controller) = &self.controller {
+            return controller.unplug_persisted_slots(slots);
+        }
         if let Ok(mut g) = self.unplugged_persisted.lock() {
             g.extend(slots.iter().map(|s| s.slot));
         }
         Ok(())
     }
+
+    /// 恢复屏逐个关闭时透传生产控制器的屏数释放，避免替身绕过真实计数逻辑。
+    fn release_protected_idd_slot(&self, record: &PluggedIddSlot) -> Result<(), InfraError> {
+        if let Some(controller) = &self.controller {
+            return controller.release_protected_mtt(record);
+        }
+        Ok(())
+    }
+}
+
+/// 冷启动端口、控制用模拟后端与模拟传输的组合，避免在长返回类型里重复展开三段结构。
+type ColdMttPort = (
+    SystemVirtualDisplayPort,
+    Arc<QuotaMockBackend>,
+    Arc<MockIddTransport>,
+);
+
+/// 共享无句柄的旧屏记录和模拟传输，避免不同清理入口使用不一致的初始拓扑。
+fn cold_mtt_port(path: &std::path::Path) -> Result<ColdMttPort, Box<dyn Error>> {
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let controller = Arc::new(IddDriverController::with_transport(transport.clone()));
+    let backend = Arc::new(QuotaMockBackend {
+        controller: Some(controller),
+        physical_count: 1,
+        ..Default::default()
+    });
+    let old = PluggedIddSlot {
+        slot: 0,
+        protocol: IddDriverProtocol::MttVdd,
+        driver_index: 0,
+        device_name: r"\\.\DISPLAY10".to_owned(),
+        mode: VirtualDisplayMountMode::Extended,
+    };
+    std::fs::write(
+        path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1, "active_idd_slots": [old]
+        }))?,
+    )?;
+    let port =
+        SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.to_owned());
+    Ok((port, backend, transport))
+}
+
+/// 防窥中发现名单外的同驱动屏时只点亮物理屏，退出防窥也须复核冲突，不能绕过全量恢复的保护。
+#[test]
+fn blocked_mtt_cleanup_relights_without_detaching_or_granting_privacy() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, transport) = cold_mtt_port(&path)?;
+    let private = port.acquire_privacy_takeover(1920, 1080, 60)?;
+    assert_eq!(private.slot, 2);
+    let before = std::fs::read(&path)?;
+    backend.extra_mtt.store(2, Ordering::SeqCst);
+    assert!(matches!(port.restore_all(), Err(AppError::Conflict(_))));
+    let restores = backend.relit_with.lock().unwrap().clone();
+    assert_eq!(restores.len(), 1);
+    let mut kept = restores[0].clone();
+    kept.sort();
+    assert_eq!(kept, [r"\\.\DISPLAY10", r"\\.\DISPLAY11", r"\\.\DISPLAY12"]);
+    assert_eq!(port.active_handles()?, [private]);
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(transport.events(), ["mtt:count=2:gpu=none"]);
+    assert_eq!(std::fs::read(&path)?, before);
+    assert!(port.acquire_privacy_takeover(1920, 1080, 60).is_err());
+    assert_eq!(port.privacy_takeover_ref_count()?, 1);
+    assert!(port.release_privacy_takeover().is_err());
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(port.privacy_takeover_ref_count()?, 1);
+    backend.extra_mtt.store(0, Ordering::SeqCst);
+    port.release_privacy_takeover()?;
+    assert_eq!(port.privacy_takeover_ref_count()?, 0);
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        backend.relit_with.lock().unwrap().last().unwrap(),
+        &[r"\\.\DISPLAY10"]
+    );
+    assert!(path.exists());
+    port.acquire_privacy_takeover(1920, 1080, 60)?;
+    port.restore_all()?;
+    assert!(!path.exists());
+    assert_eq!(port.privacy_takeover_ref_count()?, 0);
+    assert_eq!(
+        transport.events(),
+        [2, 1, 2, 1, 0].map(|count| format!("mtt:count={count}:gpu=none"))
+    );
+    Ok(())
+}
+
+/// 同一份旧屏记录在专属接管和满槽借用时均应保留，借用屏退出后仍属于原用户。
+#[test]
+fn privacy_keeps_live_idd_only_devices() -> TestResult {
+    for borrowed in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (port, backend, _) = cold_mtt_port(&virtual_display_state_path(dir.path()))?;
+        if borrowed {
+            port.create_or_activate(VirtualDisplaySpec::default())?;
+            port.create_or_activate(VirtualDisplaySpec::default())?;
+        }
+        let original = port.active_handles()?;
+        let primary = port.acquire_privacy_takeover(1920, 1080, 60)?;
+        assert_eq!(primary.slot, if borrowed { 1 } else { 2 });
+        let mut kept = backend.blanked_with.lock().unwrap()[0].clone();
+        kept.sort();
+        let mut expected = vec![r"\\.\DISPLAY10"];
+        if borrowed {
+            expected.push(r"\\.\DISPLAY12");
+        }
+        assert_eq!(kept, expected);
+        port.release_privacy_takeover()?;
+        assert_eq!(port.active_handles()?, original);
+        let mut restored = backend.relit_with.lock().unwrap()[0].clone();
+        restored.sort();
+        if borrowed {
+            expected.insert(1, r"\\.\DISPLAY11");
+        }
+        assert_eq!(restored, expected);
+    }
+    Ok(())
+}
+
+/// 旧屏持续离线时，全量还原必须释放新绑定；外部屏尚在时则连第一步分离也不能执行。
+#[test]
+fn missing_old_mtt_can_drain_owned_screen_after_external_leaves() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, transport) = cold_mtt_port(&path)?;
+    let current = port.create_or_activate(VirtualDisplaySpec::default())?;
+    let before = std::fs::read(&path)?;
+    backend.old_offline.store(true, Ordering::SeqCst);
+    backend.extra_mtt.store(2, Ordering::SeqCst);
+    assert!(matches!(port.restore_all(), Err(AppError::Conflict(_))));
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&path)?, before);
+    assert_eq!(port.active_handles()?, [current]);
+    backend.extra_mtt.store(0, Ordering::SeqCst);
+    port.restore_all()?;
+    port.restore_all()?;
+    assert!(port.active_handles()?.is_empty());
+    assert!(
+        backend
+            .controller
+            .as_ref()
+            .unwrap()
+            .active_slots_and_heartbeat()
+            .0
+            .is_empty()
+    );
+    assert!(!path.exists());
+    assert_eq!(
+        transport.events(),
+        ["mtt:count=2:gpu=none", "mtt:count=0:gpu=none"]
+    );
+    Ok(())
+}
+
+/// 从恢复文件进入挂载与清理流程，新增外部屏时必须在单屏分离前停止，重试应重新核对实时设备。
+#[test]
+fn cold_mtt_count_reaches_controller_through_port() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, transport) = cold_mtt_port(&path)?;
+    let controller = backend.controller.as_ref().unwrap();
+    let new = port.create_or_activate(VirtualDisplaySpec::default())?;
+    assert_eq!(new.slot, 1);
+    assert_eq!(controller.active_slots_and_heartbeat().0.len(), 1);
+    let original = std::fs::read(&path)?;
+    backend.extra_mtt.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        port.restore_physical_topology(&new),
+        Err(AppError::Conflict(_))
+    ));
+    assert!(backend.relit_with.lock().unwrap().is_empty());
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(transport.events(), ["mtt:count=2:gpu=none"]);
+    assert_eq!(port.active_handles()?, std::slice::from_ref(&new));
+    assert_eq!(std::fs::read(&path)?, original);
+    backend.extra_mtt.store(0, Ordering::SeqCst);
+    port.restore_physical_topology(&new)?;
+    assert!(controller.active_slots_and_heartbeat().0.is_empty());
+    assert!(path.exists());
+    let before = std::fs::read(&path)?;
+    backend.extra_mtt.store(1, Ordering::SeqCst);
+    assert!(port.restore_all().is_err());
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(&path)?, before);
+    backend.extra_mtt.store(0, Ordering::SeqCst);
+    port.restore_all()?;
+    assert!(!path.exists());
+    assert_eq!(
+        transport.events(),
+        [2, 1, 0].map(|count| format!("mtt:count={count}:gpu=none"))
+    );
+    Ok(())
+}
+
+/// 崩溃恢复的受保护屏被单独关闭时必须同步扣减驱动屏数，否则记录已删而驱动仍占槽位。
+#[test]
+fn recovered_idd_handle_detach_lowers_mtt_count() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, transport) = cold_mtt_port(&path)?;
+    let record = PluggedIddSlot {
+        slot: 0,
+        protocol: IddDriverProtocol::MttVdd,
+        driver_index: 0,
+        device_name: r"\\.\DISPLAY10".to_owned(),
+        mode: VirtualDisplayMountMode::Extended,
+    };
+    let handle = VirtualDisplayHandle::new(11, r"slot=0;device=\\.\DISPLAY10");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "active_handles": [handle],
+            "active_idd_slots": [record],
+        }))?,
+    )?;
+    port.detach_slot(0)?;
+    assert!(port.active_handles()?.is_empty());
+    assert_eq!(transport.events(), ["mtt:count=0:gpu=none"]);
+    backend.old_offline.store(true, Ordering::SeqCst);
+    let next = port.create_or_activate(VirtualDisplaySpec::default())?;
+    assert_eq!(next.slot, 0);
+    assert_eq!(
+        transport.events(),
+        ["mtt:count=0:gpu=none", "mtt:count=1:gpu=none"]
+    );
+    Ok(())
+}
+
+/// 崩溃恢复的防窥专用屏退出防窥时同样要扣减驱动屏数，不能被 destroy 的绑定检查绕过。
+#[test]
+fn recovered_privacy_handle_release_lowers_mtt_count() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, _, transport) = cold_mtt_port(&path)?;
+    let old = PluggedIddSlot {
+        slot: 0,
+        protocol: IddDriverProtocol::MttVdd,
+        driver_index: 0,
+        device_name: r"\\.\DISPLAY10".to_owned(),
+        mode: VirtualDisplayMountMode::Extended,
+    };
+    let private = PluggedIddSlot {
+        slot: 2,
+        protocol: IddDriverProtocol::MttVdd,
+        driver_index: 2,
+        device_name: r"\\.\DISPLAY12".to_owned(),
+        mode: VirtualDisplayMountMode::Extended,
+    };
+    let mut handle = VirtualDisplayHandle::new(12, r"slot=2;device=\\.\DISPLAY12");
+    handle.slot = 2;
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "active_handles": [handle],
+            "active_idd_slots": [old, private],
+            "slot_owners": { "2": "PrivacyTakeover" },
+        }))?,
+    )?;
+    port.release_privacy_takeover()?;
+    assert!(port.active_handles()?.is_empty());
+    assert_eq!(transport.events(), ["mtt:count=1:gpu=none"]);
+    let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(disk["active_idd_slots"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+/// 另一实例用同一槽位/设备重建但更换驱动索引时，内存缓存不得沿用旧索引；全量恢复应按磁盘新索引拔除。
+#[test]
+fn restore_all_adopts_disk_record_index_over_stale_cache() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, _, transport) = cold_mtt_port(&path)?;
+    let handle = VirtualDisplayHandle::new(13, r"slot=0;device=\\.\DISPLAY9");
+    let stale = PluggedIddSlot {
+        slot: 0,
+        protocol: IddDriverProtocol::ParsecVdd,
+        driver_index: 7,
+        device_name: r"\\.\DISPLAY9".to_owned(),
+        mode: VirtualDisplayMountMode::Extended,
+    };
+    let seeded = serde_json::json!({
+        "schema_version": 1,
+        "active_handles": [handle.clone()],
+        "active_idd_slots": [stale],
+    });
+    std::fs::write(&path, serde_json::to_vec(&seeded)?)?;
+    // 先经端口合并一次；单屏卸载因恢复的 Parsec 索引不可确认而被拒绝，但旧记录已进入内存缓存。
+    assert!(port.restore_physical_topology(&handle).is_err());
+    let mut rebuilt = seeded;
+    rebuilt["active_idd_slots"][0]["driver_index"] = serde_json::json!(9);
+    std::fs::write(&path, serde_json::to_vec(&rebuilt)?)?;
+    port.restore_all()?;
+    assert_eq!(transport.events(), ["parsec:remove:9"]);
+    assert!(!path.exists());
+    Ok(())
+}
+
+/// 接管前发现历史 IDD 名称已被物理屏复用时，满槽借用与有空槽两条路径都必须零挂载拒绝；
+/// 冲突解除后可重试成功，且不把物理屏写进保留名单。
+#[test]
+fn privacy_rejects_physical_reuse_before_mount() -> TestResult {
+    for borrowed in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = virtual_display_state_path(dir.path());
+        let (port, backend, transport) = cold_mtt_port(&path)?;
+        if borrowed {
+            port.create_or_activate(VirtualDisplaySpec::default())?;
+            port.create_or_activate(VirtualDisplaySpec::default())?;
+        }
+        let handles = port.active_handles()?;
+        let events = transport.events();
+        let before = std::fs::read(&path)?;
+        backend.old_physical.store(true, Ordering::SeqCst);
+        let error = port.acquire_privacy_takeover(1920, 1080, 60).unwrap_err();
+        assert!(
+            matches!(&error, AppError::Conflict(reason) if reason.contains("物理屏")),
+            "{error:?}"
+        );
+        assert_eq!(port.privacy_takeover_ref_count()?, 0);
+        assert_eq!(port.active_handles()?, handles);
+        assert!(backend.blanked_with.lock().unwrap().is_empty());
+        assert_eq!(transport.events(), events);
+        assert_eq!(std::fs::read(&path)?, before);
+
+        backend.old_physical.store(false, Ordering::SeqCst);
+        let private = port.acquire_privacy_takeover(1920, 1080, 60)?;
+        assert_eq!(private.slot, if borrowed { 1 } else { 2 });
+        assert_eq!(port.privacy_takeover_ref_count()?, 1);
+        let kept = backend.blanked_with.lock().unwrap();
+        assert_eq!(kept.len(), 1);
+        let mut names = kept[0].clone();
+        names.sort();
+        let expected: Vec<String> = if borrowed {
+            vec![r"\\.\DISPLAY10".to_owned(), r"\\.\DISPLAY12".to_owned()]
+        } else {
+            vec![r"\\.\DISPLAY10".to_owned()]
+        };
+        assert_eq!(names, expected);
+    }
+    Ok(())
+}
+
+/// 目标在实时拓扑里是物理屏时无法安全分离，必须保留待恢复屏、零引用、零点亮；显式恢复后可重试。
+#[test]
+fn dedicated_privacy_keeps_pending_screen_when_target_is_physical() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, transport) = cold_mtt_port(&path)?;
+    let old = PluggedIddSlot {
+        slot: 0,
+        protocol: IddDriverProtocol::MttVdd,
+        driver_index: 0,
+        device_name: r"\\.\DISPLAY10".to_owned(),
+        mode: VirtualDisplayMountMode::Extended,
+    };
+    backend.binding_physical.store(true, Ordering::SeqCst);
+    let error = port.acquire_privacy_takeover(1920, 1080, 60).unwrap_err();
+    let message = error.to_string();
+    assert!(matches!(error, AppError::InvalidState(_)), "{message}");
+    assert!(
+        message.contains("防窥虚拟屏") && message.contains("已保留待恢复"),
+        "{message}"
+    );
+    assert_eq!(port.privacy_takeover_ref_count()?, 0);
+    assert_eq!(port.active_handles()?.len(), 1);
+    assert_eq!(
+        port.slot_owner(2)?,
+        Some(nndesk_infrastructure::VirtualDisplayOwnerKind::PrivacyTakeover)
+    );
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert!(backend.relit_with.lock().unwrap().is_empty());
+    assert!(backend.blanked_with.lock().unwrap().is_empty());
+    assert_eq!(transport.events(), ["mtt:count=2:gpu=none"]);
+    let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(disk["active_idd_slots"].as_array().unwrap().len(), 2);
+    // 替身也必须像真实 Windows 一样拒绝按物理屏名称分离，防止错误路径用“模拟成功”掩盖。
+    let pending = port
+        .active_handles()?
+        .into_iter()
+        .next()
+        .ok_or("待恢复屏应保留")?;
+    let rejected = backend.destroy_virtual_display(&pending).unwrap_err();
+    assert!(
+        rejected.to_string().contains("拒绝分离物理显示器"),
+        "{rejected}"
+    );
+
+    // 冲突解除后先显式退出防窥回收待恢复屏，再重试接管。
+    backend.binding_physical.store(false, Ordering::SeqCst);
+    port.release_privacy_takeover()?;
+    assert!(port.active_handles()?.is_empty());
+    assert_eq!(port.slot_owner(2)?, None);
+    assert_eq!(
+        transport.events(),
+        ["mtt:count=2:gpu=none", "mtt:count=1:gpu=none"]
+    );
+    let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(disk["active_idd_slots"], serde_json::json!([old]));
+    assert_eq!(disk["active_handles"], serde_json::json!([]));
+    let private = port.acquire_privacy_takeover(1920, 1080, 60)?;
+    assert_eq!(private.slot, 2);
+    assert_eq!(port.privacy_takeover_ref_count()?, 1);
+    assert_eq!(transport.events().last().unwrap(), "mtt:count=2:gpu=none");
+    Ok(())
+}
+
+/// 建屏后实时快照失败时必须保留可恢复记录并给出可操作错误，不能静默留下零引用句柄。
+#[test]
+fn dedicated_privacy_keeps_pending_screen_when_snapshot_fails() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, transport) = cold_mtt_port(&path)?;
+    backend.capture_fail_at.store(3, Ordering::SeqCst);
+    let error = port.acquire_privacy_takeover(1920, 1080, 60).unwrap_err();
+    let message = error.to_string();
+    assert!(matches!(error, AppError::InvalidState(_)), "{message}");
+    assert!(
+        message.contains("模拟实时拓扑捕获失败") && message.contains("已保留待恢复"),
+        "{message}"
+    );
+    assert_eq!(port.privacy_takeover_ref_count()?, 0);
+    assert_eq!(port.active_handles()?.len(), 1);
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert!(backend.relit_with.lock().unwrap().is_empty());
+    assert!(backend.blanked_with.lock().unwrap().is_empty());
+    assert_eq!(transport.events(), ["mtt:count=2:gpu=none"]);
+    assert!(port.acquire_privacy_takeover(1920, 1080, 60).is_err());
+
+    backend.capture_fail_at.store(0, Ordering::SeqCst);
+    port.release_privacy_takeover()?;
+    assert!(port.active_handles()?.is_empty());
+    assert_eq!(
+        transport.events(),
+        ["mtt:count=2:gpu=none", "mtt:count=1:gpu=none"]
+    );
+    let private = port.acquire_privacy_takeover(1920, 1080, 60)?;
+    assert_eq!(private.slot, 2);
+    assert_eq!(port.privacy_takeover_ref_count()?, 1);
+    Ok(())
+}
+
+/// 预检后旧屏名被物理屏复用时，用同一份最新快照重验并定向撤销新屏；不得重放基线。
+#[test]
+fn post_mount_physical_reuse_rolls_back_without_baseline_replay() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, transport) = cold_mtt_port(&path)?;
+    let old = PluggedIddSlot {
+        slot: 0,
+        protocol: IddDriverProtocol::ParsecVdd,
+        driver_index: 5,
+        device_name: r"\\.\DISPLAY10".to_owned(),
+        mode: VirtualDisplayMountMode::Extended,
+    };
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "active_idd_slots": [old.clone()],
+        }))?,
+    )?;
+    backend.old_physical_after.store(2, Ordering::SeqCst);
+    backend.old_parsec.store(true, Ordering::SeqCst);
+    let error = port.acquire_privacy_takeover(1920, 1080, 60).unwrap_err();
+    assert!(
+        matches!(&error, AppError::Conflict(reason) if reason.contains("物理屏")),
+        "{error:?}"
+    );
+    assert_eq!(port.privacy_takeover_ref_count()?, 0);
+    assert!(port.active_handles()?.is_empty());
+    assert_eq!(port.slot_owner(2)?, None);
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 1);
+    assert!(backend.relit_with.lock().unwrap().is_empty());
+    assert!(backend.blanked_with.lock().unwrap().is_empty());
+    assert_eq!(
+        transport.events(),
+        ["mtt:count=1:gpu=none", "mtt:count=0:gpu=none"]
+    );
+    let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(disk["active_idd_slots"], serde_json::json!([old]));
+    assert_eq!(disk["active_handles"], serde_json::json!([]));
+
+    backend.old_physical_after.store(0, Ordering::SeqCst);
+    let private = port.acquire_privacy_takeover(1920, 1080, 60)?;
+    assert_eq!(private.slot, 2);
+    assert_eq!(port.privacy_takeover_ref_count()?, 1);
+    assert_eq!(transport.events().last().unwrap(), "mtt:count=1:gpu=none");
+    Ok(())
+}
+
+/// 防窥目标缺失或未激活时不得报成功；保留待恢复屏，显式退出后可重试。
+#[test]
+fn privacy_target_must_be_listed_and_online() -> TestResult {
+    for hidden in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = virtual_display_state_path(dir.path());
+        let (port, backend, transport) = cold_mtt_port(&path)?;
+        if hidden {
+            backend.hide_bindings.store(true, Ordering::SeqCst);
+        } else {
+            backend.binding_inactive.store(true, Ordering::SeqCst);
+        }
+        let error = port.acquire_privacy_takeover(1920, 1080, 60).unwrap_err();
+        let message = error.to_string();
+        assert!(matches!(error, AppError::InvalidState(_)), "{message}");
+        assert!(
+            message.contains("防窥虚拟屏") && message.contains("已保留待恢复"),
+            "{message}"
+        );
+        assert_eq!(port.privacy_takeover_ref_count()?, 0);
+        assert_eq!(port.active_handles()?.len(), 1);
+        assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+        assert!(backend.blanked_with.lock().unwrap().is_empty());
+        assert_eq!(transport.events(), ["mtt:count=2:gpu=none"]);
+
+        backend.hide_bindings.store(false, Ordering::SeqCst);
+        backend.binding_inactive.store(false, Ordering::SeqCst);
+        port.release_privacy_takeover()?;
+        assert!(port.active_handles()?.is_empty());
+        let private = port.acquire_privacy_takeover(1920, 1080, 60)?;
+        assert_eq!(private.slot, 2);
+        assert_eq!(port.privacy_takeover_ref_count()?, 1);
+    }
+    Ok(())
+}
+
+/// 恢复的防窥专用 Parsec 屏同样无法确认旧索引：单屏卸载与防窥退出都必须拒绝并保留记录。
+#[test]
+fn recovered_privacy_parsec_requires_full_restore() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, _) = cold_mtt_port(&path)?;
+    let mut private = VirtualDisplayHandle::new(12, r"slot=2;device=\\.\DISPLAY12");
+    private.slot = 2;
+    let seeded = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "active_handles": [private.clone()],
+        "active_idd_slots": [PluggedIddSlot {
+            slot: 2,
+            protocol: IddDriverProtocol::ParsecVdd,
+            driver_index: 7,
+            device_name: r"\\.\DISPLAY12".to_owned(),
+            mode: VirtualDisplayMountMode::Extended,
+        }],
+        "slot_owners": { "2": "PrivacyTakeover" },
+    }))?;
+    std::fs::write(&path, &seeded)?;
+    let error = port.restore_physical_topology(&private).unwrap_err();
+    assert!(
+        matches!(&error, AppError::InvalidState(reason) if reason.contains("恢复物理显示器")),
+        "{error:?}"
+    );
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(port.active_handles()?, [private.clone()]);
+    assert_eq!(std::fs::read(&path)?, seeded);
+
+    let error = port.release_privacy_takeover().unwrap_err();
+    assert!(
+        matches!(&error, AppError::InvalidState(reason) if reason.contains("恢复物理显示器")),
+        "{error:?}"
+    );
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(port.active_handles()?, [private]);
+    assert_eq!(std::fs::read(&path)?, seeded);
+    Ok(())
+}
+
+/// 借用首屏的恢复项端口：三槽全为恢复项，slot0 可指定 Parsec 索引，用于验证磁盘索引刷新。
+struct BorrowFixture {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+    port: SystemVirtualDisplayPort,
+    backend: Arc<QuotaMockBackend>,
+    transport: Arc<MockIddTransport>,
+}
+
+/// 读取当前落盘的恢复状态，便于断言退出后没有复活旧记录或旧索引。
+fn read_state_json(path: &std::path::Path) -> Result<serde_json::Value, Box<dyn Error>> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+/// 构造三槽全为恢复项且借用首屏的端口；首屏可模拟为 Parsec 以验证索引刷新。
+fn seeded_borrow_fixture(parsec_index: Option<u16>) -> Result<BorrowFixture, Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, transport) = cold_mtt_port(&path)?;
+    backend.old_offline.store(true, Ordering::SeqCst);
+    backend.extra_mtt.store(3, Ordering::SeqCst);
+    if parsec_index.is_some() {
+        backend.extra0_parsec.store(true, Ordering::SeqCst);
+    }
+    let devices = [r"\\.\DISPLAY11", r"\\.\DISPLAY12", r"\\.\DISPLAY13"];
+    let mut handles = Vec::new();
+    let mut records = Vec::new();
+    for (slot, device) in devices.iter().enumerate() {
+        let slot = u8::try_from(slot)?;
+        let mut handle =
+            VirtualDisplayHandle::new(20 + u16::from(slot), format!("slot={slot};device={device}"));
+        handle.slot = slot;
+        handles.push(handle);
+        records.push(PluggedIddSlot {
+            slot,
+            protocol: if slot == 0 && parsec_index.is_some() {
+                IddDriverProtocol::ParsecVdd
+            } else {
+                IddDriverProtocol::MttVdd
+            },
+            driver_index: if slot == 0 {
+                parsec_index.unwrap_or(0)
+            } else {
+                u16::from(slot)
+            },
+            device_name: (*device).to_owned(),
+            mode: VirtualDisplayMountMode::Extended,
+        });
+    }
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "active_handles": handles,
+            "active_idd_slots": records,
+        }))?,
+    )?;
+    Ok(BorrowFixture {
+        _dir: dir,
+        path,
+        port,
+        backend,
+        transport,
+    })
+}
+
+/// 三槽全为恢复项、防窥借用其中一块后：满槽正常退出、文件删除/撤销不复活旧归属、
+/// 槽位复用恢复后二次退出可开启；全部场景必须实际点亮且不误拆。
+#[test]
+fn privacy_release_restores_after_recovery_merge_without_dropping_borrow() -> TestResult {
+    let devices = [r"\\.\DISPLAY11", r"\\.\DISPLAY12", r"\\.\DISPLAY13"];
+    let mut expected_all: Vec<String> = devices.iter().map(|device| (*device).to_owned()).collect();
+    expected_all.sort();
+
+    // 1. 满槽正常退出：三块恢复屏完整保留，实际点亮物理屏，无拆屏/计数写入。
+    {
+        let f = seeded_borrow_fixture(None)?;
+        let borrowed = f.port.acquire_privacy_takeover(1920, 1080, 60)?;
+        assert_eq!(borrowed.slot, 0);
+        assert_eq!(f.port.privacy_takeover_ref_count()?, 1);
+        assert_eq!(
+            f.backend.blanked_with.lock().unwrap()[0],
+            [devices[1].to_owned(), devices[2].to_owned()]
+        );
+        assert_eq!(f.backend.detach_calls.load(Ordering::SeqCst), 0);
+        assert!(f.transport.events().is_empty());
+        f.port.release_privacy_takeover()?;
+        assert_eq!(f.port.privacy_takeover_ref_count()?, 0);
+        let relit = f
+            .backend
+            .relit_with
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        let mut relit = relit;
+        relit.sort();
+        assert_eq!(relit, expected_all);
+        assert_eq!(f.backend.detach_calls.load(Ordering::SeqCst), 0);
+        assert!(f.transport.events().is_empty());
+        let disk = read_state_json(&f.path)?;
+        assert_eq!(disk["active_idd_slots"].as_array().unwrap().len(), 3);
+        assert_eq!(disk["active_handles"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            disk["active_idd_slots"][0]["device_name"],
+            serde_json::json!(devices[0])
+        );
+    }
+
+    // 2. 文件删除：不得复活旧归属；借用身份仅用于点亮保留，退出后不残留文件/记录。
+    {
+        let f = seeded_borrow_fixture(None)?;
+        f.port.acquire_privacy_takeover(1920, 1080, 60)?;
+        std::fs::remove_file(&f.path)?;
+        f.port.release_privacy_takeover()?;
+        assert_eq!(f.port.privacy_takeover_ref_count()?, 0);
+        assert!(f.port.active_handles()?.is_empty());
+        assert!(!f.path.exists());
+        let relit = f
+            .backend
+            .relit_with
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        let mut relit = relit;
+        relit.sort();
+        // 真实 Windows 精确 CCD 恢复会按保留名单过滤，未登记但在线的 12/13 也必须保留。
+        assert_eq!(relit, expected_all);
+        assert_eq!(f.backend.detach_calls.load(Ordering::SeqCst), 0);
+        assert!(f.transport.events().is_empty());
+    }
+
+    // 2b. 实时快照失败：不得用不完整保留名单恢复；保留状态可重试。
+    {
+        let f = seeded_borrow_fixture(None)?;
+        f.port.acquire_privacy_takeover(1920, 1080, 60)?;
+        std::fs::remove_file(&f.path)?;
+        f.backend.capture_fail_at.store(2, Ordering::SeqCst);
+        let error = f.port.release_privacy_takeover().unwrap_err();
+        assert!(error.to_string().contains("实时显示拓扑"), "{error}");
+        assert_eq!(f.port.privacy_takeover_ref_count()?, 1);
+        assert!(f.backend.relit_with.lock().unwrap().is_empty());
+        assert!(!f.path.exists());
+        f.backend.capture_fail_at.store(0, Ordering::SeqCst);
+        f.port.release_privacy_takeover()?;
+        assert_eq!(f.port.privacy_takeover_ref_count()?, 0);
+        let relit = f
+            .backend
+            .relit_with
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        let mut relit = relit;
+        relit.sort();
+        assert_eq!(relit, expected_all);
+        assert_eq!(f.backend.detach_calls.load(Ordering::SeqCst), 0);
+        assert!(f.transport.events().is_empty());
+        assert!(!f.path.exists());
+    }
+
+    // 3. 撤销槽0：先安全拒绝且不写回旧记录；借用屏撤销后重试成功且仍不复活。
+    {
+        let f = seeded_borrow_fixture(None)?;
+        f.port.acquire_privacy_takeover(1920, 1080, 60)?;
+        let mut disk = read_state_json(&f.path)?;
+        disk["active_idd_slots"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|record| record["slot"].as_u64() != Some(0));
+        disk["active_handles"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|handle| handle["slot"].as_u64() != Some(0));
+        std::fs::write(&f.path, serde_json::to_vec(&disk)?)?;
+        assert!(matches!(
+            f.port.release_privacy_takeover(),
+            Err(AppError::Conflict(_))
+        ));
+        assert_eq!(f.port.privacy_takeover_ref_count()?, 1);
+        let relit = f
+            .backend
+            .relit_with
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        let mut relit = relit;
+        relit.sort();
+        assert_eq!(relit, expected_all);
+        assert_eq!(f.backend.detach_calls.load(Ordering::SeqCst), 0);
+        let disk = read_state_json(&f.path)?;
+        assert!(
+            disk["active_idd_slots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|record| record["slot"].as_u64() != Some(0))
+        );
+
+        f.backend.extra0_offline.store(true, Ordering::SeqCst);
+        f.port.release_privacy_takeover()?;
+        assert_eq!(f.port.privacy_takeover_ref_count()?, 0);
+        let relit = f
+            .backend
+            .relit_with
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        let mut relit = relit;
+        relit.sort();
+        assert_eq!(relit, expected_all);
+        assert_eq!(f.backend.detach_calls.load(Ordering::SeqCst), 0);
+        assert!(f.transport.events().is_empty());
+        let disk = read_state_json(&f.path)?;
+        let records = disk["active_idd_slots"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(
+            records
+                .iter()
+                .all(|record| record["slot"].as_u64() != Some(0))
+        );
+    }
+
+    // 4. 槽0被复用后现场/磁盘恢复原设备：首次冲突，二次退出成功并可再次开启防窥。
+    {
+        let f = seeded_borrow_fixture(None)?;
+        f.port.acquire_privacy_takeover(1920, 1080, 60)?;
+        let mut disk = read_state_json(&f.path)?;
+        disk["active_idd_slots"][0]["device_name"] = serde_json::json!(r"\\.\DISPLAY14");
+        disk["active_handles"][0]["token"] = serde_json::json!(r"slot=0;device=\\.\DISPLAY14");
+        std::fs::write(&f.path, serde_json::to_vec(&disk)?)?;
+        assert!(f.port.release_privacy_takeover().is_err());
+        assert_eq!(f.port.privacy_takeover_ref_count()?, 1);
+        let mut expected_reused = expected_all.clone();
+        expected_reused.push(r"\\.\DISPLAY14".to_owned());
+        expected_reused.sort();
+        let relit = f
+            .backend
+            .relit_with
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        let mut relit = relit;
+        relit.sort();
+        assert_eq!(relit, expected_reused);
+        assert_eq!(f.backend.detach_calls.load(Ordering::SeqCst), 0);
+
+        let mut disk = read_state_json(&f.path)?;
+        disk["active_idd_slots"][0]["device_name"] = serde_json::json!(devices[0]);
+        disk["active_idd_slots"][0]["driver_index"] = serde_json::json!(0);
+        disk["active_handles"][0]["token"] =
+            serde_json::json!(format!("slot=0;device={}", devices[0]));
+        std::fs::write(&f.path, serde_json::to_vec(&disk)?)?;
+        f.port.release_privacy_takeover()?;
+        assert_eq!(f.port.privacy_takeover_ref_count()?, 0);
+        let relit = f
+            .backend
+            .relit_with
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        let mut relit = relit;
+        relit.sort();
+        assert_eq!(relit, expected_all);
+        assert_eq!(f.backend.detach_calls.load(Ordering::SeqCst), 0);
+        assert!(f.transport.events().is_empty());
+        let disk = read_state_json(&f.path)?;
+        assert_eq!(
+            disk["active_idd_slots"][0]["device_name"],
+            serde_json::json!(devices[0])
+        );
+
+        let again = f.port.acquire_privacy_takeover(1920, 1080, 60)?;
+        assert_eq!(again.slot, 0);
+        assert_eq!(f.port.privacy_takeover_ref_count()?, 1);
+        let blanked = f.backend.blanked_with.lock().unwrap();
+        assert_eq!(blanked.len(), 2);
+        assert_eq!(blanked[1], [devices[1].to_owned(), devices[2].to_owned()]);
+        assert_eq!(f.backend.detach_calls.load(Ordering::SeqCst), 0);
+        assert!(f.transport.events().is_empty());
+    }
+    Ok(())
+}
+
+/// 借用期间同槽同名 Parsec 索引 7→9：退出后磁盘必须是新索引，全量恢复只拔 9。
+#[test]
+fn privacy_release_adopts_reindexed_parsec_record_and_full_restore_uses_it() -> TestResult {
+    let f = seeded_borrow_fixture(Some(7))?;
+    let borrowed = f.port.acquire_privacy_takeover(1920, 1080, 60)?;
+    assert_eq!(borrowed.slot, 0);
+    let mut disk = read_state_json(&f.path)?;
+    disk["active_idd_slots"][0]["driver_index"] = serde_json::json!(9);
+    std::fs::write(&f.path, serde_json::to_vec(&disk)?)?;
+    f.port.release_privacy_takeover()?;
+    assert_eq!(f.port.privacy_takeover_ref_count()?, 0);
+    let relit = f
+        .backend
+        .relit_with
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    let mut relit = relit;
+    relit.sort();
+    assert_eq!(
+        relit,
+        [
+            r"\\.\DISPLAY11".to_owned(),
+            r"\\.\DISPLAY12".to_owned(),
+            r"\\.\DISPLAY13".to_owned()
+        ]
+    );
+    assert_eq!(f.backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert!(f.transport.events().is_empty());
+    let disk = read_state_json(&f.path)?;
+    assert_eq!(disk["active_idd_slots"][0]["driver_index"], 9);
+    assert_eq!(
+        disk["active_idd_slots"][0]["protocol"],
+        serde_json::json!("ParsecVdd")
+    );
+
+    f.port.restore_all()?;
+    let events = f.transport.events();
+    assert!(events.contains(&"parsec:remove:9".to_owned()), "{events:?}");
+    assert!(
+        !events.iter().any(|event| event == "parsec:remove:7"),
+        "旧索引不得被全量恢复使用：{events:?}"
+    );
+    assert!(!f.path.exists());
+    Ok(())
+}
+
+/// 防窥开启时普通单屏卸载撞上未知在线 Mtt 屏，必须零副作用拒绝：不点亮、不拆屏、不写驱动、不改记录。
+#[test]
+fn privacy_detach_conflict_has_no_side_effects() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, transport) = cold_mtt_port(&path)?;
+    let manual = port.create_or_activate(VirtualDisplaySpec::default())?;
+    let private = port.acquire_privacy_takeover(1920, 1080, 60)?;
+    assert_eq!(private.slot, 2);
+    let before = std::fs::read(&path)?;
+    let events = transport.events();
+    backend.extra_mtt.store(3, Ordering::SeqCst);
+    let error = port.restore_physical_topology(&manual).unwrap_err();
+    assert!(matches!(error, AppError::Conflict(_)), "{error:?}");
+    assert_eq!(port.privacy_takeover_ref_count()?, 1);
+    assert!(backend.relit_with.lock().unwrap().is_empty());
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(transport.events(), events);
+    assert_eq!(port.active_handles()?, [manual.clone(), private.clone()]);
+    assert_eq!(std::fs::read(&path)?, before);
+
+    backend.extra_mtt.store(0, Ordering::SeqCst);
+    port.restore_physical_topology(&manual)?;
+    assert_eq!(port.privacy_takeover_ref_count()?, 1);
+    assert_eq!(port.active_handles()?, [private]);
+    assert_eq!(transport.events().last().unwrap(), "mtt:count=2:gpu=none");
+    Ok(())
+}
+
+/// 同槽句柄与恢复记录设备不一致时，单屏卸载和防窥释放都必须在任何破坏性操作前拒绝并保留记录。
+#[test]
+fn slot_device_mismatch_blocks_detach_and_privacy_release() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, _) = cold_mtt_port(&path)?;
+    let handle = VirtualDisplayHandle::new(11, r"slot=0;device=\\.\DISPLAY9");
+    let seeded = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "active_handles": [handle.clone()],
+        "active_idd_slots": [PluggedIddSlot {
+            slot: 0,
+            protocol: IddDriverProtocol::MttVdd,
+            driver_index: 0,
+            device_name: r"\\.\DISPLAY10".to_owned(),
+            mode: VirtualDisplayMountMode::Extended,
+        }],
+    }))?;
+    std::fs::write(&path, &seeded)?;
+    let error = port.restore_physical_topology(&handle).unwrap_err();
+    assert!(
+        matches!(&error, AppError::InvalidState(reason) if reason.contains("设备记录冲突")),
+        "{error:?}"
+    );
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(port.active_handles()?, [handle]);
+    assert_eq!(std::fs::read(&path)?, seeded);
+
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, _) = cold_mtt_port(&path)?;
+    let mut private = VirtualDisplayHandle::new(12, r"slot=2;device=\\.\DISPLAY9");
+    private.slot = 2;
+    let seeded = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "active_handles": [private.clone()],
+        "active_idd_slots": [PluggedIddSlot {
+            slot: 2,
+            protocol: IddDriverProtocol::MttVdd,
+            driver_index: 2,
+            device_name: r"\\.\DISPLAY10".to_owned(),
+            mode: VirtualDisplayMountMode::Extended,
+        }],
+        "slot_owners": { "2": "PrivacyTakeover" },
+    }))?;
+    std::fs::write(&path, &seeded)?;
+    let error = port.release_privacy_takeover().unwrap_err();
+    assert!(
+        matches!(&error, AppError::InvalidState(reason) if reason.contains("设备记录冲突")),
+        "{error:?}"
+    );
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(port.active_handles()?, [private]);
+    assert_eq!(std::fs::read(&path)?, seeded);
+    Ok(())
+}
+
+/// 恢复的 Parsec 屏无法确认旧索引，单屏卸载必须先拒绝；全量恢复与本进程正常挂载仍照常工作。
+#[test]
+fn recovered_parsec_requires_full_restore_but_in_process_detach_works() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = virtual_display_state_path(dir.path());
+    let (port, backend, transport) = cold_mtt_port(&path)?;
+    let handle = VirtualDisplayHandle::new(13, r"slot=0;device=\\.\DISPLAY9");
+    let seeded = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "active_handles": [handle.clone()],
+        "active_idd_slots": [PluggedIddSlot {
+            slot: 0,
+            protocol: IddDriverProtocol::ParsecVdd,
+            driver_index: 7,
+            device_name: r"\\.\DISPLAY9".to_owned(),
+            mode: VirtualDisplayMountMode::Extended,
+        }],
+    }))?;
+    std::fs::write(&path, &seeded)?;
+    let error = port.restore_physical_topology(&handle).unwrap_err();
+    assert!(
+        matches!(&error, AppError::InvalidState(reason) if reason.contains("恢复物理显示器")),
+        "{error:?}"
+    );
+    assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+    assert!(transport.events().is_empty());
+    assert_eq!(std::fs::read(&path)?, seeded);
+    assert_eq!(port.active_handles()?, [handle]);
+
+    port.restore_all()?;
+    assert!(port.active_handles()?.is_empty());
+    assert!(!path.exists());
+    assert_eq!(transport.events(), ["parsec:remove:7"]);
+
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.parsec_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let controller = Arc::new(IddDriverController::with_transport(transport.clone()));
+    let backend = Arc::new(QuotaMockBackend {
+        controller: Some(controller.clone()),
+        physical_count: 1,
+        ..Default::default()
+    });
+    let port = SystemVirtualDisplayPort::with_backend(backend);
+    let mounted = port.create_or_activate(VirtualDisplaySpec::default())?;
+    assert!(
+        controller
+            .active_slots_and_heartbeat()
+            .0
+            .iter()
+            .all(|binding| binding.protocol == IddDriverProtocol::ParsecVdd)
+    );
+    port.restore_physical_topology(&mounted)?;
+    assert!(controller.active_slots_and_heartbeat().0.is_empty());
+    assert!(transport.events().contains(&"parsec:remove:2".to_owned()));
+    Ok(())
+}
+
+/// 另一实例从磁盘移除旧恢复记录后，`restore_all` 不得把内存缓存当作有权清理的屏；文件不存在同样成立。
+#[test]
+fn restore_all_ignores_stale_recovered_records_after_external_rewrite() -> TestResult {
+    for remove_file in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = virtual_display_state_path(dir.path());
+        let (port, backend, transport) = cold_mtt_port(&path)?;
+        let local = port.create_or_activate(VirtualDisplaySpec::default())?;
+        assert_eq!(local.slot, 1);
+        let controller = backend.controller.as_ref().unwrap();
+        assert_eq!(controller.active_slots_and_heartbeat().0.len(), 1);
+        if remove_file {
+            std::fs::remove_file(&path)?;
+        } else {
+            let mut disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let slots = disk["active_idd_slots"].as_array_mut().unwrap();
+            slots.retain(|record| record["slot"].as_u64() != Some(0));
+            std::fs::write(&path, serde_json::to_vec(&disk)?)?;
+        }
+        let before = std::fs::read(&path).ok();
+        let events = transport.events();
+        let error = port.restore_all().unwrap_err();
+        assert!(matches!(error, AppError::Conflict(_)), "{error:?}");
+        assert_eq!(transport.events(), events);
+        assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(port.active_handles()?, std::slice::from_ref(&local));
+        assert_eq!(controller.active_slots_and_heartbeat().0.len(), 1);
+        assert_eq!(std::fs::read(&path).ok(), before);
+
+        backend.old_offline.store(true, Ordering::SeqCst);
+        port.restore_all()?;
+        assert!(port.active_handles()?.is_empty());
+        assert!(!path.exists());
+        assert_eq!(
+            transport.events(),
+            [events.as_slice(), &["mtt:count=0:gpu=none".to_owned()]].concat()
+        );
+    }
+    Ok(())
 }
 
 /// 单屏失败时必须阻止整批 MttVDD 归零，保留失败身份，恢复后只清理尚未完成的驱动记录。
