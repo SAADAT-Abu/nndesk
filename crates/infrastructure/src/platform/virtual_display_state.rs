@@ -106,19 +106,22 @@ impl VirtualDisplayRuntimeState {
             .collect()
     }
 
-    /// 分配下一个未被占用的空闲虚拟显示器槽位编号。
+    /// 判断指定槽位是否已被活跃句柄或已持久化/在途的底层 IddCx 槽位记录占用（统一真值源）。
+    pub(crate) fn is_slot_occupied(&self, slot: u8) -> bool {
+        self.active_handles
+            .iter()
+            .any(|h| Self::effective_slot(h) == slot)
+            || self.active_idd_slots.iter().any(|entry| entry.slot == slot)
+    }
+
+    /// 分配下一个未被活跃句柄与底层 IddCx 槽位记录占用的空闲虚拟显示器槽位编号。
     pub(crate) fn next_free_slot(&self) -> Result<u8, InfraError> {
-        if self.active_handles.len() < MAX_EXTENDED_VIRTUAL_DISPLAYS
-            && let Some(c) = (0..(MAX_EXTENDED_VIRTUAL_DISPLAYS as u8)).find(|&c| {
-                !self
-                    .active_handles
-                    .iter()
-                    .any(|h| Self::effective_slot(h) == c)
-            })
+        if let Some(c) =
+            (0..(MAX_EXTENDED_VIRTUAL_DISPLAYS as u8)).find(|&c| !self.is_slot_occupied(c))
         {
             return Ok(c);
         }
-        u8::try_from(self.active_handles.len()).map_err(|_| state_err("槽位编号溢出"))
+        u8::try_from(MAX_EXTENDED_VIRTUAL_DISPLAYS).map_err(|_| state_err("槽位编号溢出"))
     }
 
     /// 当全部活跃虚拟屏句柄与持久化插屏槽位均已清空时重置基线快照与引用计数。

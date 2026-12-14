@@ -2126,3 +2126,48 @@ async fn disabling_keep_virtual_displays_purges_renumbered_retained_display_by_d
     );
     assert!(snap.displays.iter().any(|d| d.id == 2 && d.name == dev_b));
 }
+
+/// 回归锁死：当底层因无头主屏占着槽位 0 而将客户端请求的 `slot=0` 顺延分配到 `slot=1` 时，
+/// `SessionVirtualDisplaySlots` 必须保留底层返回的真实槽位 `1`（而非覆写回 `0`），
+/// 保证后续再新建第二块扩展屏时不会与已挂载的 `slot=1` 碰撞。
+#[test]
+fn extend_virtual_display_preserves_backend_fallback_slot_when_slot_zero_occupied() {
+    struct HeadlessSlot0Port {
+        next_id: AtomicU16,
+    }
+    impl VirtualDisplayPort for HeadlessSlot0Port {
+        fn create_or_activate(
+            &self,
+            spec: VirtualDisplaySpec,
+        ) -> Result<VirtualDisplayHandle, AppError> {
+            let actual_slot = if spec.slot == 0 { 1 } else { spec.slot };
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            Ok(VirtualDisplayHandle::with_slot_mode(
+                id,
+                actual_slot,
+                spec.mode,
+                format!("slot={actual_slot};device=\\\\.\\DISPLAY{id}"),
+            ))
+        }
+        fn restore_physical_topology(
+            &self,
+            _handle: &VirtualDisplayHandle,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn restore_all(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    let port = HeadlessSlot0Port {
+        next_id: AtomicU16::new(10),
+    };
+    let mut slots = nndesk_application::SessionVirtualDisplaySlots::default();
+    let h1 = slots
+        .attach_virtual_display(&port, 0, VirtualDisplaySpec::extend(0, 1920, 1080, 60))
+        .expect("fallback slot 1");
+    assert_eq!(h1.slot, 1, "必须保留底层顺延分配的真实槽位 1");
+    let active_slots: Vec<u8> = slots.active_handles().iter().map(|h| h.slot).collect();
+    assert_eq!(active_slots, vec![1]);
+}
