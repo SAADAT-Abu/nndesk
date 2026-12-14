@@ -267,13 +267,14 @@ pub fn win_key_action_to_input(action: WinKeyAction) -> INPUT {
     }
 }
 
-/// 检测到缓存拓扑与实时虚拟桌面边界失配时，触发 DXGI 实时自愈重枚举的最小冷却间隔（250ms）。
-const TOPOLOGY_SELF_HEAL_COOLDOWN: Duration = Duration::from_millis(250);
+#[path = "win_pointer.rs"]
+mod pointer;
+pub use pointer::{PointerIntent, PointerPlan};
 
 /// Windows `SendInput` 键鼠注入器（底层绑定 `WinSendInputWorker` 纯净零窗口桌面跟随线程）。
 pub struct WinSendInputInjector {
     topology: super::DisplayInputTopologyCache,
-    last_topology_refresh_at: Option<Instant>,
+    last_probe: Option<pointer::PointerProbe>,
     pressed_keys: HashSet<ResolvedWinKey>,
     pressed_mouse_buttons: HashSet<MouseButton>,
     uipi_probe: UipiTargetProbe,
@@ -293,11 +294,11 @@ impl Drop for WinSendInputInjector {
 }
 
 impl WinSendInputInjector {
-    /// 按初始显示器拓扑构造 `WinSendInputInjector`（专用输入线程按需懒启动并在 `Drop` 时优雅回收）。
+    /// 会话独立持有编号历史，重连后从新握手拓扑重新建立绑定，不继承旧会话的冲突。
     pub fn new(displays: Vec<DisplayInfo>) -> Self {
         let mut injector = Self {
             topology: super::DisplayInputTopologyCache::default(),
-            last_topology_refresh_at: None,
+            last_probe: None,
             pressed_keys: HashSet::new(),
             pressed_mouse_buttons: HashSet::new(),
             uipi_probe: UipiTargetProbe::new(),
@@ -327,8 +328,9 @@ impl WinSendInputInjector {
         self.topology.primary_display_id()
     }
 
-    /// 内部刷新显示器映射表与主屏编号；若拓扑未显式标记主屏则取最小 `display_id` 兜底。
+    /// 广播快照会替换几何，不能继续复用上次验证旧矩形时的冷却窗口。
     fn apply_display_topology(&mut self, displays: Vec<DisplayInfo>) {
+        self.last_probe = None;
         self.topology.update_displays(displays);
     }
 
@@ -347,77 +349,10 @@ impl WinSendInputInjector {
         )
     }
 
-    /// 当联合虚拟桌面边界失配、目标屏缺失或单屏分辨率在总边界不变下发生改变时，按冷却窗口以稳定设备名核对自愈。
-    fn refresh_displays_if_stale(&mut self, display_id: u16, vdesk: VirtualDesktopBounds) {
-        let bounds_match = self.topology.matches_virtual_desktop(vdesk);
-        let now = Instant::now();
-        if self
-            .last_topology_refresh_at
-            .is_some_and(|prev| now.saturating_duration_since(prev) < TOPOLOGY_SELF_HEAL_COOLDOWN)
-        {
-            return;
-        }
-        if !bounds_match || self.topology.display_rect(display_id).is_none() {
-            self.last_topology_refresh_at = Some(now);
-            if let Ok(live_displays) = crate::capture::win_dxgi_enum::enumerate_dxgi_displays()
-                && !live_displays.is_empty()
-            {
-                self.topology.reconcile_live_displays(&live_displays);
-            }
-            return;
-        }
-        // 总边界不变场景（如左主屏 2560x1440 + 右副屏 1920x1080 -> 1920x720）：
-        // 按冷却窗口通过单次 `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)` 核对目标设备真实几何。
-        if let Some(device_name) = self.topology.device_name(display_id).map(str::to_owned) {
-            self.last_topology_refresh_at = Some(now);
-            match query_live_display_rect(&device_name) {
-                Some(live_rect) => {
-                    let _ = self.topology.update_target_rect(display_id, live_rect);
-                }
-                None => {
-                    if let Ok(live_displays) =
-                        crate::capture::win_dxgi_enum::enumerate_dxgi_displays()
-                        && !live_displays.is_empty()
-                    {
-                        self.topology.reconcile_live_displays(&live_displays);
-                    }
-                }
-            }
-        }
-    }
-
     /// 将单键事件交由专用零窗口线程执行 `SendInput`。
     fn send_resolved_key(&self, key: ResolvedWinKey, pressed: bool) -> Result<(), AppError> {
         let input = win_key_action_to_input(WinKeyAction { key, pressed });
         self.worker.dispatch_inputs(vec![input])
-    }
-
-    /// 执行绝对鼠标移动 `SendInput` 并返回目标虚拟桌面整数像素坐标；
-    /// 若目标 `display_id` 已消失或对应设备已被移除，暂停本次定位输入并返回 `Ok(None)`，绝不回退主屏或误点其他屏幕。
-    fn dispatch_mouse_move_raw(
-        &mut self,
-        display_id: u16,
-        x_norm: u16,
-        y_norm: u16,
-    ) -> Result<Option<(i32, i32)>, AppError> {
-        let vdesk = query_virtual_desktop_bounds();
-        self.refresh_displays_if_stale(display_id, vdesk);
-        let Some(display_rect) = self.topology.resolve_input_target(display_id, vdesk) else {
-            return Ok(None);
-        };
-        let (dx, dy) = map_normalized_to_virtual_desktop(display_rect, vdesk, x_norm, y_norm);
-        let input = build_mouse_input(
-            dx,
-            dy,
-            0,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        );
-        self.worker.dispatch_inputs(vec![input])?;
-        Ok(Some(map_normalized_to_screen_pixel(
-            display_rect,
-            x_norm,
-            y_norm,
-        )))
     }
 
     /// 通过 `KEYEVENTF_UNICODE` 注入任意 UTF-8 字符串（经 `plan_unicode_text_inputs` 保持代理对连续按下）。
@@ -435,7 +370,7 @@ impl WinSendInputInjector {
 pub(super) mod held;
 
 impl InputInjector for WinSendInputInjector {
-    /// 仅记账已送达且通过目标完整性校验的按键，避免失败按下或释放污染重试集合。
+    /// 鼠标先核验设备，再成批投递移动和按键；仅成功投递且通过完整性校验的事件改变账本。
     fn inject_reliable(&mut self, event: &ReliableInputEvent) -> Result<(), AppError> {
         if matches!(event, ReliableInputEvent::ReleaseAllModifiers) {
             return self.release_all_modifiers();
@@ -473,24 +408,35 @@ impl InputInjector for WinSendInputInjector {
                 pos,
             } => {
                 let pressed = *state == KeyState::Pressed;
-                let target_screen_pt = if let Some(coord) = pos {
-                    match self.dispatch_mouse_move_raw(*display_id, coord.x, coord.y)? {
-                        Some(pt) => Some(pt),
-                        None if pressed => return Ok(()),
-                        None => None,
-                    }
+                let intent = if pressed {
+                    PointerIntent::Press
                 } else {
-                    None
+                    PointerIntent::Release {
+                        held: self.pressed_mouse_buttons.contains(button),
+                    }
+                };
+                let mut batch = Vec::with_capacity(2);
+                let target_screen_pt = match self.checked_pointer(*display_id, intent) {
+                    (PointerPlan::Skip, _) => return Ok(()),
+                    (PointerPlan::ReleaseOnly, _) => None,
+                    (PointerPlan::Target(rect), vdesk) => match pos {
+                        Some(coord) => {
+                            batch.push(pointer::absolute_move(rect, vdesk, coord.x, coord.y));
+                            Some(map_normalized_to_screen_pixel(rect, coord.x, coord.y))
+                        }
+                        None if pressed && !pointer::cursor_inside(rect) => return Ok(()),
+                        None => None,
+                    },
                 };
                 let (flags, mouse_data) = encode_mouse_button_flags(*button, pressed);
-                let input = build_mouse_input(0, 0, mouse_data, flags);
+                batch.push(build_mouse_input(0, 0, mouse_data, flags));
                 let result =
-                    self.worker.dispatch_inputs(vec![input]).and_then(
-                        |()| match target_screen_pt {
+                    self.worker
+                        .dispatch_inputs(batch)
+                        .and_then(|()| match target_screen_pt {
                             Some((sx, sy)) => self.uipi_probe.check_point(sx, sy),
                             None => self.uipi_probe.check_cursor_point(),
-                        },
-                    );
+                        });
                 held::commit(&mut self.pressed_mouse_buttons, *button, pressed, result)
             }
             ReliableInputEvent::MouseWheel {
@@ -522,7 +468,7 @@ impl InputInjector for WinSendInputInjector {
         result
     }
 
-    /// 鼠标数据报同样经过交接门禁，不能在窗口旧代次撤销期间注入。
+    /// 普通移动与按住按钮的拖动都走目标设备实时核验，避免冷却期内首条拖动落到替换屏。
     fn inject_mouse_move(
         &mut self,
         display_id: u16,
@@ -530,11 +476,14 @@ impl InputInjector for WinSendInputInjector {
         y_norm: u16,
     ) -> Result<(), AppError> {
         let _input_guard = super::win_window_input::acquire_desktop_input()?;
-        let Some((screen_x, screen_y)) =
-            self.dispatch_mouse_move_raw(display_id, x_norm, y_norm)?
+        let (PointerPlan::Target(rect), vdesk) =
+            self.checked_pointer(display_id, PointerIntent::Move)
         else {
             return Ok(());
         };
+        self.worker
+            .dispatch_inputs(vec![pointer::absolute_move(rect, vdesk, x_norm, y_norm)])?;
+        let (screen_x, screen_y) = map_normalized_to_screen_pixel(rect, x_norm, y_norm);
         self.uipi_probe.check_point(screen_x, screen_y)
     }
 
@@ -577,48 +526,32 @@ impl InputInjector for WinSendInputInjector {
     }
 }
 
-/// 通过 `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)` 低成本查询单个显示设备的实时桌面矩形，
-/// 用于在虚拟桌面总边界未变（如副屏高度缩小）时即时感知单屏分辨率变化或设备离线。
-fn query_live_display_rect(device_name: &str) -> Option<DesktopRect> {
-    use windows::{
-        Win32::Graphics::Gdi::{
-            DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, EnumDisplaySettingsExW,
-        },
-        core::PCWSTR,
+/// 按缓存矩形的左上像素查询实际挂载的监视器。禁用最近屏回退，并同时核对设备名与完整矩形。
+fn live_target_matches(device_name: &str, rect: DesktopRect) -> bool {
+    use windows::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromPoint},
     };
-
-    let wide: Vec<u16> = device_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut mode = DEVMODEW {
-        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-        ..Default::default()
+    let point = POINT {
+        x: rect.left,
+        y: rect.top,
     };
-    // SAFETY: `wide` 为 NUL 结尾 UTF-16 设备名，`mode` 已清零并填充准确 `dmSize`。
-    let ok = unsafe {
-        EnumDisplaySettingsExW(
-            PCWSTR(wide.as_ptr()),
-            ENUM_CURRENT_SETTINGS,
-            &mut mode,
-            ENUM_DISPLAY_SETTINGS_FLAGS(0),
-        )
-        .as_bool()
-    };
-    if !ok || mode.dmPelsWidth == 0 || mode.dmPelsHeight == 0 {
-        return None;
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if monitor.is_invalid() || !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool()
+    {
+        return false;
     }
-    // SAFETY: `dmPosition` 属于 `DEVMODEW` 显示分支成员，调用 `EnumDisplaySettingsExW` 成功后该分支有效。
-    let (left, top) = unsafe {
-        (
-            mode.Anonymous1.Anonymous2.dmPosition.x,
-            mode.Anonymous1.Anonymous2.dmPosition.y,
-        )
-    };
-    Some(DesktopRect {
-        left,
-        top,
-        width: mode.dmPelsWidth,
-        height: mode.dmPelsHeight,
-    })
+    let live = info.monitorInfo.rcMonitor;
+    live.left == rect.left
+        && live.top == rect.top
+        && live.right.abs_diff(live.left) == rect.width
+        && live.bottom.abs_diff(live.top) == rect.height
+        && info
+            .szDevice
+            .iter()
+            .copied()
+            .take_while(|unit| *unit != 0)
+            .eq(device_name.encode_utf16())
 }

@@ -36,7 +36,6 @@ use tracing::debug;
 use super::{SessionPumpDeps, subordinate::SubordinateDisplayMap};
 use crate::{
     host_ext_handlers::WebRtcSessionSlot, host_net_diag::default_platform_capture_backend_label,
-    shared_peer::display_infos_to_descriptors,
 };
 
 /// 根据宿主机基础 `StreamProfile` 与真实协商出的 `StreamNegotiation` 合成会话初始有效配置。
@@ -263,7 +262,7 @@ pub(super) struct AbrTaskArgs {
     pub cancel: CancellationToken,
 }
 
-/// 生成 250ms 静止感知 ABR 调节循环，并附带零额外任务的采集分辨率漂移自愈核验。
+/// 复用 250ms ABR 循环重试拓扑探测，保留漂移设备身份，避免旧帧阻塞拔屏后的输入恢复。
 ///
 /// 设计约束：启动瞬间及每次码率决策落地后，同步调用 `IrohPeerTransport::set_video_target_bitrate_kbps`，
 /// 使传输层发送槽位按真实目标码率动态放宽大体积 4K IDR 传输预算，与桌面内嵌被控端组合根保持对称。
@@ -286,8 +285,7 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
         peer.set_video_target_bitrate_kbps(initial_kbps);
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut last_abr_idr_at: Option<Instant> = None;
-        let mut sync_state =
-            SessionTopologySyncState::new(drift_sync.orchestrator.displays_with_generation().0);
+        let mut sync_state = SessionTopologySyncState::for_startup();
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -305,11 +303,12 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                         .take_topology_resync_requested();
                     let (base_gen, cached_displays) =
                         drift_sync.orchestrator.displays_with_generation();
-                    let captured_drifted = captured_dims.is_some_and(|(cap_id, cap_w, cap_h)| {
+                    let drifted = captured_dims.and_then(|(cap_id, cap_w, cap_h)| {
                         cached_displays
                             .iter()
                             .find(|d| d.id == cap_id)
-                            .is_some_and(|d| is_display_resolution_drifted(d.width, d.height, cap_w, cap_h))
+                            .filter(|d| is_display_resolution_drifted(d.width, d.height, cap_w, cap_h))
+                            .map(|display| (display, cap_w, cap_h))
                     });
                     let now = Instant::now();
                     if drift_sync.allow_live_enumerate
@@ -317,7 +316,7 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                             now,
                             Duration::from_secs(1),
                             resync_requested,
-                            captured_drifted,
+                            drifted.is_some(),
                         )
                     {
                         sync_state.mark_probed(now);
@@ -326,18 +325,14 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                         })
                         .await
                         .unwrap_or_default();
-                        let should_commit = if captured_drifted {
-                            captured_dims.is_some_and(|(cap_id, cap_w, cap_h)| {
-                                refreshed.iter().find(|d| d.id == cap_id).is_some_and(|d| {
-                                    !is_display_resolution_drifted(d.width, d.height, cap_w, cap_h)
-                                })
+                        let descriptors = SessionTopologySyncState::probe_descriptors(&refreshed);
+                        if !cancel.is_cancelled() && drifted.is_none_or(|(previous, cap_w, cap_h)| {
+                            sync_state.accepts_drift_probe(previous, &descriptors, |display| {
+                                !is_display_resolution_drifted(display.width, display.height, cap_w, cap_h)
                             })
-                        } else {
-                            !refreshed.is_empty()
-                        };
-                        if should_commit {
-                            let descriptors = display_infos_to_descriptors(&refreshed);
-                            let _ = drift_sync.orchestrator.try_commit_drifted_displays(
+                        }) {
+                            let _ = sync_state.commit_probe(
+                                &drift_sync.orchestrator,
                                 drift_sync.session_id,
                                 base_gen,
                                 descriptors,
@@ -348,14 +343,13 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                         sync_state.pending_delivery(&drift_sync.orchestrator, drift_sync.session_id)
                     {
                         if need_inj_sync {
-                            drift_sync
-                                .injector
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .update_displays(descriptors_to_display_infos(&descriptors));
-                            sync_state.mark_injector_synced(cur_gen);
+                            let mut injector = drift_sync.injector.lock().unwrap_or_else(|p| p.into_inner());
+                            if !cancel.is_cancelled() && drift_sync.orchestrator.session_has_topology(drift_sync.session_id, cur_gen) {
+                                injector.update_displays(descriptors_to_display_infos(&descriptors));
+                                sync_state.mark_injector_synced(cur_gen);
+                            }
                         }
-                        if webrtc_slot
+                        if !cancel.is_cancelled() && drift_sync.orchestrator.session_has_topology(drift_sync.session_id, cur_gen) && webrtc_slot
                             .send_control_prefer_p2p(
                                 &peer,
                                 &ControlMessage::DisplayTopology(descriptors),

@@ -22,12 +22,15 @@ pub(crate) use elevation::{
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
-use nndesk_application::{AppError, ControlMessage, SystemControlKind};
+use nndesk_application::{
+    AppError, ControlMessage, SystemControlKind, host::host_orchestrator::PendingDisplayAttach,
+};
 use nndesk_domain::{PrivacyScreenMode, VirtualDisplayMode};
 use tracing::warn;
 
 use topology::{
-    enumerate_displays_blocking, poll_dxgi_virtual_display, switch_runner_and_broadcast_topology,
+    apply_runner_and_broadcast_topology, enumerate_displays_blocking, poll_dxgi_virtual_display,
+    switch_runner_and_broadcast_topology,
 };
 
 use crate::host_control::{
@@ -99,7 +102,7 @@ pub(crate) fn spawn_privacy_mode_op(ctx: Arc<ControlRxContext>, mode: PrivacyScr
     );
 }
 
-/// 异步派发旧版 `RequestVirtualDisplay` 兼容请求。
+/// 旧版请求与多槽请求共享设备身份校验，不再按分辨率猜测新屏归属。
 pub(crate) fn spawn_virtual_display_op(
     ctx: Arc<ControlRxContext>,
     width: u32,
@@ -109,8 +112,6 @@ pub(crate) fn spawn_virtual_display_op(
 ) {
     run_virtual_display_attach_task(
         ctx,
-        width,
-        height,
         ControlMessage::RequestVirtualDisplay {
             width,
             height,
@@ -120,7 +121,7 @@ pub(crate) fn spawn_virtual_display_op(
     );
 }
 
-/// 异步派发多槽位 `AttachVirtualDisplay`：挂载新虚拟屏、轮询真实 DXGI 编号并广播拓扑。
+/// 多槽位请求只通过控制消息传递尺寸，设备识别遵循挂载句柄。
 pub(crate) fn spawn_attach_virtual_display_op(
     ctx: Arc<ControlRxContext>,
     slot: u8,
@@ -131,8 +132,6 @@ pub(crate) fn spawn_attach_virtual_display_op(
 ) {
     run_virtual_display_attach_task(
         ctx,
-        width,
-        height,
         ControlMessage::AttachVirtualDisplay {
             slot,
             width,
@@ -143,15 +142,14 @@ pub(crate) fn spawn_attach_virtual_display_op(
     );
 }
 
-/// 在已持有 `ctx.display_op_lock` 的前提下执行虚拟显示器挂载、轮询对齐真实 DXGI `display_id` 并广播最新拓扑与指定 `ack_kind` 成功回执。
+/// 挂载只执行一次，枚举期间代际变化时仅对同一槽位和令牌重新探测，避免重复创建设备或发送回执。
 ///
 /// 设计原因与约束：
 /// - 供显式挂载虚拟屏（`SystemControlKind::VirtualDisplay`）与物理分辨率超上限自动回退超级屏（`SystemControlKind::DisplayMode`）复用同一闭环；
-/// - 调用方必须已获取 `ctx.display_op_lock`，内部严禁再次获取该锁以免发生非重入异步互斥锁死锁。
+/// - 调用方必须已获取 `ctx.display_op_lock`，内部严禁再次获取该锁以免发生非重入异步互斥锁死锁；
+/// - 最终未被系统确认时按挂载前快照定向回收本次新增句柄，避免驱动已建屏却持续探测不到目标时累积占槽。
 async fn attach_virtual_display_locked(
     ctx: &Arc<ControlRxContext>,
-    width: u32,
-    height: u32,
     req_msg: ControlMessage,
     ack_kind: SystemControlKind,
 ) -> Result<(), String> {
@@ -161,6 +159,8 @@ async fn attach_virtual_display_locked(
         .into_iter()
         .map(|d| d.name)
         .collect();
+    // 本次尝试的确认状态：提交成功后即使后续缺屏/送达失败也不再允许回滚。
+    let mut attempt = PendingDisplayAttach::begin(&ctx.orchestrator, ctx.session_id);
 
     let orch = Arc::clone(&ctx.orchestrator);
     let inj = Arc::clone(&ctx.injector_for_ctrl);
@@ -175,59 +175,80 @@ async fn attach_virtual_display_locked(
         return Ok(());
     }
 
-    let handle_display_id = ctx.orchestrator.active_display_id(sid).unwrap_or(0);
-    let expected_device_name = ctx
-        .orchestrator
-        .session_virtual_displays(sid)
-        .into_iter()
-        .find(|h| h.display_id == handle_display_id)
-        .and_then(|h| h.device_name().map(str::to_owned));
-    let (real_dxgi_id, refreshed) = poll_dxgi_virtual_display(
-        &prev_names,
-        expected_device_name.as_deref(),
-        handle_display_id,
-        width,
-        height,
-    )
-    .await;
+    let Some((mut base_gen, mut handle)) = ctx.orchestrator.active_display_attachment(sid) else {
+        rollback_attach_attempt(ctx, &attempt).await;
+        return Err("未找到当前会话的虚拟屏".into());
+    };
+    for _ in 0..2 {
+        let observed = tokio::select! {
+            _ = ctx.cancel_ctrl.cancelled() => return Ok(()),
+            observed = poll_dxgi_virtual_display(&ctx.orchestrator, &prev_names, handle.device_name()) => observed,
+        };
 
-    if real_dxgi_id != handle_display_id {
-        let _ = ctx
-            .orchestrator
-            .rebind_virtual_display_id(sid, handle_display_id, real_dxgi_id);
-        let mut inj_guard = ctx
-            .injector_for_ctrl
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let _ = ctx.orchestrator.handle_control_message(
-            sid,
-            &ControlMessage::SwitchDisplay {
-                display_id: real_dxgi_id,
-            },
-            &mut **inj_guard,
-        );
+        if let Some((real_dxgi_id, refreshed)) = observed {
+            let outcome = apply_runner_and_broadcast_topology(
+                ctx,
+                base_gen,
+                ack_kind,
+                refreshed,
+                Some((&handle, real_dxgi_id)),
+            )
+            .await;
+            // 提交即确认身份：后半程（切屏/发送）失败不得让回滚拆掉已确认设备。
+            attempt.observe_commit(outcome.committed);
+            if outcome.delivered {
+                send_system_control_ack(&ctx.peer_ctrl, &ctx.webrtc_slot, ack_kind, true, None)
+                    .await;
+                return Ok(());
+            }
+        }
+        if ctx.cancel_ctrl.is_cancelled() || !ctx.orchestrator.is_session_active(sid) {
+            return Ok(());
+        }
+        let Some((generation, current)) = ctx.orchestrator.active_display_attachment(sid) else {
+            break;
+        };
+        if current.slot != handle.slot
+            || current.token != handle.token
+            || current.mode != handle.mode
+        {
+            break;
+        }
+        base_gen = generation;
+        handle = current;
     }
-
-    switch_runner_and_broadcast_topology(ctx, Some(real_dxgi_id), refreshed, ack_kind).await;
-    Ok(())
+    rollback_attach_attempt(ctx, &attempt).await;
+    Err("虚拟屏尚未完成同步，请刷新显示器列表".into())
 }
 
-fn run_virtual_display_attach_task(
-    ctx: Arc<ControlRxContext>,
-    width: u32,
-    height: u32,
-    req_msg: ControlMessage,
-) {
+/// 挂载最终未被系统确认时，按本次新增句柄定向回收并交还原主流；已确认的尝试直接跳过。
+///
+/// 设计原因：驱动已建屏但枚举始终看不到目标时，临时号会持续占着会话主流与槽位，客户端重试会累积占槽。
+/// 回收只覆盖“挂载前快照之外新增且仍未进入拓扑”的唯一屏幕，已确认设备（含被重排编号）、后来选中的屏、
+/// 被替换句柄与其他会话均不受影响；驱动卸载失败只记录告警并保留句柄，作为还原/断线清理的重试依据，
+/// 绝不把清理失败或本次送达失败升级成会话错误，也不把失败包装成成功。
+async fn rollback_attach_attempt(ctx: &Arc<ControlRxContext>, attempt: &PendingDisplayAttach) {
+    let attempt = attempt.clone();
+    let orch = Arc::clone(&ctx.orchestrator);
+    let sid = ctx.session_id;
+    let result = run_blocking_bounded("回收未确认虚拟屏", move || {
+        attempt.rollback(&orch, sid)
+    })
+    .await;
+    if let Err(error) = result {
+        warn!(
+            session_id = %sid,
+            "未确认虚拟屏定向回收失败，已保留句柄等待还原重试：{error}"
+        );
+    }
+}
+
+/// 保持挂载与轮询串行，只有整个操作失败才发一次失败回执。
+fn run_virtual_display_attach_task(ctx: Arc<ControlRxContext>, req_msg: ControlMessage) {
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
-        if let Err(reason) = attach_virtual_display_locked(
-            &ctx,
-            width,
-            height,
-            req_msg,
-            SystemControlKind::VirtualDisplay,
-        )
-        .await
+        if let Err(reason) =
+            attach_virtual_display_locked(&ctx, req_msg, SystemControlKind::VirtualDisplay).await
         {
             warn!(session_id = %ctx.session_id, "挂载虚拟显示器失败：{reason}");
             send_system_control_ack(
@@ -242,7 +263,7 @@ fn run_virtual_display_attach_task(
     });
 }
 
-/// 异步派发 `DetachVirtualDisplay`：先回收该屏从属编码器，再卸载指定虚拟屏并刷新拓扑。
+/// 卸载本身会推进代际，因此在卸载之后、异步枚举之前取得基线。
 pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, display_id: u16) {
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
@@ -275,22 +296,11 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, displa
             return;
         }
 
-        let refreshed = enumerate_displays_blocking().await;
-        let next_active = ctx
-            .orchestrator
-            .active_display_id(sid)
-            .filter(|id| refreshed.is_empty() || refreshed.iter().any(|d| d.id == *id))
-            .or_else(|| {
-                refreshed
-                    .iter()
-                    .find(|d| d.is_primary)
-                    .or_else(|| refreshed.first())
-                    .map(|d| d.id)
-            });
-
+        let base_gen = ctx.orchestrator.displays_with_generation().0;
+        let refreshed = enumerate_displays_blocking(&ctx.orchestrator).await;
         switch_runner_and_broadcast_topology(
             &ctx,
-            next_active,
+            base_gen,
             refreshed,
             SystemControlKind::DetachVirtualDisplay,
         )
@@ -298,7 +308,7 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, displa
     });
 }
 
-/// 异步派发 `RestoreDisplays`：还原全部虚拟显示器与物理分辨率/DPI 缩放并广播拓扑。
+/// 还原完成才取得代际，避免旧枚举反向覆盖其他会话的更新。
 pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlRxContext>) {
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
@@ -338,17 +348,11 @@ pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlRxContext>) {
             return;
         }
 
-        let refreshed = enumerate_displays_blocking().await;
-        let target_display = refreshed
-            .iter()
-            .find(|d| d.is_primary)
-            .or_else(|| refreshed.first())
-            .map(|d| d.id)
-            .unwrap_or_else(|| ctx.orchestrator.active_display_id(sid).unwrap_or(0));
-
+        let base_gen = ctx.orchestrator.displays_with_generation().0;
+        let refreshed = enumerate_displays_blocking(&ctx.orchestrator).await;
         switch_runner_and_broadcast_topology(
             &ctx,
-            Some(target_display),
+            base_gen,
             refreshed,
             SystemControlKind::RestoreDisplays,
         )
@@ -356,7 +360,7 @@ pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlRxContext>) {
     });
 }
 
-/// 异步派发 `SetDisplayMode`：
+/// 模式变更成功后才确定异步枚举的代际，拒绝其间已失效的显示器快照。
 /// - 物理屏支持目标模式时直接切换并标记 `power_guard` 以便断开时复原；
 /// - 遇到物理屏上限/任意尺寸不匹配（`physical_display_mode_mismatch`）时，自动无感回退挂载独占超级屏承载目标分辨率；
 /// - 若被控端尚未安装虚拟屏驱动导致超级屏回退亦失败，返回干净人性化的中文引导，绝不向用户裸露 `physical_display_mode_mismatch` 内部码。
@@ -381,10 +385,11 @@ pub(crate) fn spawn_set_display_mode_op(
                     restore_power_guard_bounded(ctx.power_guard.clone(), true).await;
                     return;
                 }
-                let refreshed = enumerate_displays_blocking().await;
+                let base_gen = ctx.orchestrator.displays_with_generation().0;
+                let refreshed = enumerate_displays_blocking(&ctx.orchestrator).await;
                 switch_runner_and_broadcast_topology(
                     &ctx,
-                    None,
+                    base_gen,
                     refreshed,
                     SystemControlKind::DisplayMode,
                 )
@@ -419,8 +424,6 @@ pub(crate) fn spawn_set_display_mode_op(
                 };
                 if let Err(fallback_err) = attach_virtual_display_locked(
                     &ctx,
-                    width,
-                    height,
                     fallback_msg,
                     SystemControlKind::DisplayMode,
                 )

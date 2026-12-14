@@ -15,6 +15,40 @@ mod reconnect_harness;
 #[path = "support/mod.rs"]
 mod support;
 
+/// 注入器的请求只能消费一次，冷却命中和枚举失败后即使不再移动鼠标也必须继续重试。
+#[test]
+fn topology_resync_survives_cooldown_and_failed_probe() {
+    let mut sync = nndesk_application::SessionTopologySyncState::new(1);
+    let start = Instant::now();
+    let cooldown = Duration::from_secs(1);
+    sync.mark_probed(start);
+    assert!(!sync.should_probe_drift(start, cooldown, true, false));
+    assert!(sync.should_probe_drift(start + cooldown, cooldown, false, false));
+    sync.mark_probed(start + cooldown);
+    assert!(!sync.should_probe_drift(start + cooldown, cooldown, false, false));
+    assert!(sync.should_probe_drift(start + cooldown * 2, cooldown, false, false));
+}
+
+/// 已移除设备的最后一帧不能永久阻止输入重同步，同一设备仍需通过采集尺寸校验。
+#[test]
+fn pending_input_resync_is_not_vetoed_by_a_removed_displays_last_frame() {
+    let mut sync = nndesk_application::SessionTopologySyncState::new(1);
+    let mut displays = build_host(SpyVirtualDisplayPort::new()).displays();
+    let previous = displays[0].clone();
+    let mut remaining = previous.clone();
+    remaining.id = 1;
+    remaining.name = "remaining".into();
+    let other = [remaining];
+    assert!(!sync.accepts_drift_probe(&previous, &other, |_| false));
+    assert!(sync.should_probe_drift(Instant::now(), Duration::from_secs(1), true, true));
+    assert!(!sync.accepts_drift_probe(&previous, &[], |_| false));
+    assert!(!sync.accepts_drift_probe(&previous, &displays, |_| false));
+    assert!(sync.accepts_drift_probe(&previous, &displays, |_| true));
+    assert!(sync.accepts_drift_probe(&previous, &other, |_| false));
+    displays[0].name = "replacement".into();
+    assert!(sync.accepts_drift_probe(&previous, &displays, |_| false));
+}
+
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -25,6 +59,7 @@ use nndesk_application::{
     AUTO_VIRTUAL_DISPLAY_SLOT, AppError, AuthMethod, CodecCapabilities, ControlMessage,
     DisplayDescriptor, HostSessionOrchestrator, HostSessionRecord, ShutdownDeadline,
     ViewerConnectRequest,
+    host::host_orchestrator::PendingDisplayAttach,
     ports::transport::{ConnectionPurpose, PeerAddress, PeerTransport, TransportEndpoint},
     viewer::handshake::execute_viewer_auth,
 };
@@ -923,6 +958,578 @@ async fn update_displays_recomputes_session_negotiation_after_virtual_display_mo
     );
 }
 
+/// 没有设备名的驱动只能认领唯一新增虚拟屏，相同尺寸和临时编号都不能证明归属。
+#[test]
+fn attachment_poll_rejects_multiple_candidates_and_missing_named_device() {
+    use nndesk_application::{SessionTopologySyncState, ports::media::DisplayInfo};
+    let previous = std::collections::HashSet::from(["OLD".to_owned()]);
+    let screens = ["old", "first", "second"].map(|name| DisplayInfo {
+        name: name.to_owned(),
+        is_virtual: true,
+        ..DisplayInfo::default()
+    });
+    let find = |name| SessionTopologySyncState::attachment_target(&screens, &previous, name);
+    assert!(find(None).is_none());
+    assert!(find(Some("missing")).is_none());
+    assert_eq!(find(Some("SECOND")).unwrap().name, "second");
+    assert_eq!(
+        SessionTopologySyncState::attachment_target(&screens[..2], &previous, None)
+            .unwrap()
+            .name,
+        "first"
+    );
+}
+
+/// 切屏队列失败或本地发送失败时不能确认操作成功，过期时也不能再把旧快照交给传输层。
+#[tokio::test]
+async fn direct_topology_requires_switch_and_send_before_success() {
+    use nndesk_application::SessionTopologySyncState;
+    use std::cell::Cell;
+
+    let failed_switch = SessionTopologySyncState::publish_control(
+        || true,
+        || Err(AppError::Media("切屏队列满".into())),
+        async { Ok(()) },
+    )
+    .await;
+    assert!(matches!(failed_switch, Err(AppError::Media(_))));
+    let failed_send = SessionTopologySyncState::publish_control(|| true, || Ok(()), async {
+        Err(AppError::Transport("发送失败".into()))
+    })
+    .await;
+    assert!(matches!(failed_send, Err(AppError::Transport(_))));
+    let current = Cell::new(true);
+    let changed = SessionTopologySyncState::publish_control(
+        || current.get(),
+        || {
+            current.set(false);
+            Ok(())
+        },
+        async { panic!("切屏期间代际已变化") },
+    )
+    .await;
+    assert!(changed.is_err());
+    current.set(true);
+    let cancelled = SessionTopologySyncState::publish_control(|| current.get(), || Ok(()), async {
+        current.set(false);
+        Ok(())
+    })
+    .await;
+    assert!(cancelled.is_err());
+    assert!(
+        SessionTopologySyncState::publish_control(|| true, || Ok(()), async { Ok(()) })
+            .await
+            .is_ok()
+    );
+}
+
+/// 握手和同步任务启动之间发生的更新必须补发，发送失败后的下一轮也必须保留。
+#[tokio::test]
+async fn startup_sync_replays_the_snapshot_that_raced_the_handshake() {
+    let host = build_host(SpyVirtualDisplayPort::new());
+    let pin = host
+        .rotate_temporary_pin([5, 6, 7, 8, 1, 2, 3, 4], Utc::now(), 600, false)
+        .unwrap();
+    let (record, _) = handshake(
+        &host,
+        endpoint_id("startup_sync"),
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut latest = host.displays();
+    latest[0].height = 720;
+    host.update_displays(latest.clone());
+    let mut sync = nndesk_application::SessionTopologySyncState::for_startup();
+    let generation = host.displays_with_generation().0;
+    let now = Instant::now();
+    assert!(sync.should_probe_drift(now, Duration::ZERO, true, false));
+    for bad in [latest.clone(), {
+        let mut duplicate = latest[0].clone();
+        duplicate.id += 1;
+        duplicate.name = duplicate.name.to_ascii_uppercase();
+        vec![duplicate]
+    }] {
+        let mut ambiguous = latest.clone();
+        ambiguous.extend(bad);
+        assert_eq!(
+            sync.commit_probe(&host, record.session_id, generation, ambiguous.clone()),
+            None
+        );
+        assert_eq!(
+            host.try_commit_control_displays(record.session_id, generation, ambiguous, None),
+            None
+        );
+        assert!(sync.should_probe_drift(now, Duration::ZERO, false, false));
+    }
+    let (generation, refresh, displays) = sync
+        .pending_delivery(&host, record.session_id)
+        .expect("补发启动前推进的代际");
+    assert_eq!(displays, latest);
+    assert!(refresh);
+    sync.mark_injector_synced(generation);
+    assert!(sync.pending_delivery(&host, record.session_id).is_some());
+    sync.mark_delivered(generation);
+    assert!(sync.pending_delivery(&host, record.session_id).is_none());
+}
+
+/// 关闭前序虚拟屏会让剩余屏换号。即使旧号仍在线，采集也必须跟随提交后的设备身份。
+#[tokio::test]
+async fn detach_switch_follows_remapped_screen_even_when_old_id_is_reused() {
+    let host = build_host(SpyVirtualDisplayPort::new());
+    let pin = host
+        .rotate_temporary_pin([5, 6, 7, 8, 1, 2, 3, 4], Utc::now(), 600, false)
+        .unwrap();
+    let (record, _) = handshake(
+        &host,
+        endpoint_id("detach_sync"),
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        None,
+    )
+    .await
+    .unwrap();
+    let sid = record.session_id;
+    let mut injector = NoopInjector;
+    let mut screens = host.displays();
+    for slot in [0, 1] {
+        host.handle_control_message(
+            sid,
+            &ControlMessage::AttachVirtualDisplay {
+                slot,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                mode: VirtualDisplayMode::Extend,
+            },
+            &mut injector,
+        )
+        .unwrap();
+        let (_, handle) = host.active_display_attachment(sid).unwrap();
+        let mut added = screens[0].clone();
+        added.id = handle.display_id;
+        added.name = handle.device_name().unwrap().to_owned();
+        added.is_virtual = true;
+        added.is_primary = false;
+        screens.push(added);
+        host.update_displays(screens.clone());
+    }
+    let removed = screens.remove(1);
+    host.handle_control_message(
+        sid,
+        &ControlMessage::DetachVirtualDisplay {
+            display_id: removed.id,
+        },
+        &mut injector,
+    )
+    .unwrap();
+    let old_id = host.active_display_id(sid).unwrap();
+    assert_eq!(old_id, screens[1].id);
+    let base = host.displays_with_generation().0;
+    let mut replacement = screens[1].clone();
+    replacement.name = "replacement".into();
+    screens[1].id = removed.id;
+    screens.push(replacement);
+    let generation = host
+        .try_commit_control_displays(sid, base, screens, None)
+        .unwrap();
+    assert_eq!(
+        host.control_switch_target(sid, generation),
+        Some(removed.id)
+    );
+    assert_eq!(host.control_switch_target(sid, base), None);
+    assert!(host.control_target_current(sid, generation, Some(removed.id)));
+    host.handle_control_message(
+        sid,
+        &ControlMessage::SwitchDisplay { display_id: 0 },
+        &mut injector,
+    )
+    .unwrap();
+    assert!(host.session_has_topology(sid, generation));
+    assert!(!host.control_target_current(sid, generation, Some(removed.id)));
+    assert!(host.control_target_current(sid, generation, Some(0)));
+}
+
+/// 直接挂载的异步枚举结果只能和原会话、原句柄、原代际一起提交，拒绝时不得先改编号。
+#[tokio::test]
+async fn stale_attachment_cannot_rebind_before_commit_or_resurrect_a_closed_display() {
+    let host = build_host(SpyVirtualDisplayPort::new());
+    let pin = host
+        .rotate_temporary_pin([5, 6, 7, 8, 1, 2, 3, 4], Utc::now(), 600, false)
+        .unwrap();
+    let (record, _) = handshake(
+        &host,
+        endpoint_id("attach_sync"),
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        None,
+    )
+    .await
+    .unwrap();
+    let sid = record.session_id;
+    let mut injector = NoopInjector;
+    host.handle_control_message(
+        sid,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .unwrap();
+    let (base, handle) = host.active_display_attachment(sid).unwrap();
+    let mut snapshot = host.displays();
+    let mut added = snapshot[0].clone();
+    let real_id = handle.display_id + 1;
+    added.id = real_id;
+    added.name = handle.device_name().unwrap_or("new-screen").to_owned();
+    added.is_virtual = true;
+    added.is_primary = false;
+    snapshot.push(added);
+    host.update_displays(host.displays());
+    let latest = host.displays_with_generation();
+    assert_eq!(
+        host.try_commit_control_displays(sid, base, snapshot.clone(), Some((&handle, real_id))),
+        None
+    );
+    assert_eq!(host.active_display_id(sid), Some(handle.display_id));
+    assert_eq!(host.displays_with_generation(), latest);
+    let mut wrong = handle.clone();
+    wrong.token.push_str("-stale");
+    assert_eq!(
+        host.try_commit_control_displays(sid, latest.0, snapshot.clone(), Some((&wrong, real_id))),
+        None
+    );
+    let committed = host
+        .try_commit_control_displays(sid, latest.0, snapshot.clone(), Some((&handle, real_id)))
+        .unwrap();
+    assert_eq!(host.active_display_id(sid), Some(real_id));
+    let (_, bound) = host.active_display_attachment(sid).unwrap();
+    host.handle_control_message(
+        sid,
+        &ControlMessage::DetachVirtualDisplay {
+            display_id: real_id,
+        },
+        &mut injector,
+    )
+    .unwrap();
+    assert_eq!(
+        host.try_commit_control_displays(sid, committed, snapshot.clone(), Some((&bound, real_id))),
+        None
+    );
+    assert!(!host.displays().iter().any(|display| display.id == real_id));
+    host.disconnect_session(
+        sid,
+        "断线后拒绝异步快照",
+        ShutdownDeadline::from_timeout(Duration::from_secs(1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        host.try_commit_control_displays(sid, host.displays_with_generation().0, snapshot, None),
+        None
+    );
+}
+
+/// 定向回收只处理本次新增且未被系统确认的挂载：主流与订阅回到挂载前，
+/// 已确认设备（含被重排编号）、后来选中的屏、其他会话与清理失败现场分别保留。
+#[tokio::test]
+async fn unconfirmed_attachment_rollback_restores_previous_stream_only() -> Result<(), AppError> {
+    let vdd = SpyVirtualDisplayPort::new();
+    let host = build_host(Arc::clone(&vdd));
+    let pin = host
+        .rotate_temporary_pin([6, 3, 1, 2, 8, 5, 7, 4], Utc::now(), 600, false)
+        .expect("pin");
+    let (record, _) = handshake(
+        &host,
+        endpoint_id("rollback"),
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        None,
+    )
+    .await?;
+    let sid = record.session_id;
+    let mut injector = NoopInjector;
+    let baseline_handles = host.session_virtual_displays(sid);
+    let baseline_subscribed = host.subscribed_displays(sid);
+    let (baseline_generation, baseline_topology) = host.displays_with_generation();
+    // 主流基线与尝试一致：同时记编号与设备身份，旧号被热插拔屏复用时不会切错屏。
+    let baseline_primary = baseline_topology[0].clone();
+    assert!(baseline_handles.is_empty(), "会话初始不应持有虚拟屏");
+    assert_eq!(host.active_display_id(sid), Some(0));
+
+    // 1) 未确认挂载（枚举始终只有物理屏）：回收后主流与订阅回到挂载前，
+    // 对外拓扑内容不变但代际必须前进，使已发出的在途枚举快照失效。
+    attach_extend(&host, sid, 0, &mut injector)?;
+    let created = host.session_virtual_displays(sid);
+    assert_eq!(created.len(), 1);
+    assert!(vdd.active_specs().contains_key(&created[0].display_id));
+    assert_eq!(host.active_display_id(sid), Some(created[0].display_id));
+    host.rollback_unconfirmed_attachment(sid, &baseline_handles, Some(&baseline_primary))?;
+    assert!(host.session_virtual_displays(sid).is_empty());
+    assert!(vdd.active_specs().is_empty(), "驱动侧设备必须被定向卸载");
+    assert_eq!(host.active_display_id(sid), Some(0));
+    assert_eq!(host.subscribed_displays(sid), baseline_subscribed);
+    let (rolled_back_generation, rolled_back_topology) = host.displays_with_generation();
+    assert_eq!(
+        rolled_back_topology, baseline_topology,
+        "回滚不得改动对外拓扑内容"
+    );
+    assert!(
+        rolled_back_generation > baseline_generation,
+        "定向回收成功必须推进代际使在途快照失效"
+    );
+    // 在途枚举（旧代际、含刚被回收的屏）不得再被提交回来。
+    let mut in_flight = baseline_topology.clone();
+    let mut recycled = in_flight[0].clone();
+    recycled.id = created[0].display_id;
+    recycled.name = created[0].device_name().unwrap_or("recycled").to_owned();
+    recycled.is_virtual = true;
+    recycled.is_primary = false;
+    in_flight.push(recycled);
+    assert_eq!(
+        host.try_commit_drifted_displays(sid, baseline_generation, in_flight.clone()),
+        None,
+        "旧代际的在途快照必须被拒绝"
+    );
+    assert_eq!(
+        host.try_commit_control_displays(sid, baseline_generation, in_flight, None),
+        None,
+        "旧代际的在途快照不得绕过漂移入口重新广播"
+    );
+
+    // 2) 已确认屏（已进入拓扑，即“已确认但后续发送失败”的现场）不得被回收。
+    attach_extend(&host, sid, 0, &mut injector)?;
+    let (base, confirmed) = host
+        .active_display_attachment(sid)
+        .expect("confirmed attach");
+    let mut live = host.displays();
+    let mut added = live[0].clone();
+    let real_id = confirmed.display_id + 10;
+    added.id = real_id;
+    added.name = confirmed.device_name().unwrap_or("confirmed").to_owned();
+    added.is_virtual = true;
+    added.is_primary = false;
+    live.push(added);
+    host.try_commit_control_displays(sid, base, live, Some((&confirmed, real_id)))
+        .expect("commit confirmed screen");
+    let generation_before = host.displays_with_generation().0;
+    host.rollback_unconfirmed_attachment(sid, &baseline_handles, Some(&baseline_primary))?;
+    assert_eq!(
+        host.session_virtual_displays(sid).len(),
+        1,
+        "已确认设备不得被回收"
+    );
+    assert_eq!(host.active_display_id(sid), Some(real_id));
+    assert!(!vdd.active_specs().is_empty());
+    assert_eq!(
+        host.displays_with_generation().0,
+        generation_before,
+        "已确认或无动作时不得误推进代际"
+    );
+    let confirmed_handles = host.session_virtual_displays(sid);
+    let confirmed_descriptor = host
+        .displays()
+        .into_iter()
+        .find(|display| display.id == real_id)
+        .expect("confirmed descriptor");
+
+    // 3) 后来选中的屏不被误拆：再挂一块未确认屏并切回已确认屏，回收只针对新屏。
+    attach_extend(&host, sid, 1, &mut injector)?;
+    let pending = host
+        .session_virtual_displays(sid)
+        .into_iter()
+        .find(|handle| handle.slot == 1)
+        .expect("pending screen");
+    host.handle_control_message(
+        sid,
+        &ControlMessage::SwitchDisplay {
+            display_id: real_id,
+        },
+        &mut injector,
+    )?;
+    host.rollback_unconfirmed_attachment(sid, &confirmed_handles, Some(&confirmed_descriptor))?;
+    assert_eq!(
+        host.active_display_id(sid),
+        Some(real_id),
+        "后选中的屏不得被改动"
+    );
+    assert_eq!(host.session_virtual_displays(sid), confirmed_handles);
+    assert!(!vdd.active_specs().contains_key(&pending.display_id));
+
+    // 4) 其他（未知）会话无法回收本会话的屏幕。
+    let generation_before = host.displays_with_generation().0;
+    host.rollback_unconfirmed_attachment(
+        nndesk_domain::SessionId::new(),
+        &baseline_handles,
+        Some(&baseline_primary),
+    )?;
+    assert_eq!(host.session_virtual_displays(sid), confirmed_handles);
+    assert!(!vdd.active_specs().is_empty());
+    assert_eq!(
+        host.displays_with_generation().0,
+        generation_before,
+        "未知会话的无动作调用不得推进代际"
+    );
+
+    // 5) 清理失败保留句柄作为重试依据，且主流仍交还原屏。
+    vdd.fail_restore
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let before_failure = host.session_virtual_displays(sid);
+    attach_extend(&host, sid, 2, &mut injector)?;
+    let generation_before = host.displays_with_generation().0;
+    let error = host
+        .rollback_unconfirmed_attachment(sid, &before_failure, Some(&confirmed_descriptor))
+        .expect_err("驱动卸载失败必须上报");
+    assert!(matches!(error, AppError::InvalidState(_)));
+    assert!(
+        host.session_virtual_displays(sid)
+            .iter()
+            .any(|handle| handle.slot == 2),
+        "清理失败必须保留句柄供还原/断线重试"
+    );
+    assert_eq!(host.active_display_id(sid), Some(real_id));
+    assert_eq!(
+        host.displays_with_generation().0,
+        generation_before,
+        "清理失败不得推进代际"
+    );
+    vdd.fail_restore
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    host.rollback_unconfirmed_attachment(sid, &before_failure, Some(&confirmed_descriptor))?;
+    assert!(
+        !host
+            .session_virtual_displays(sid)
+            .iter()
+            .any(|handle| handle.slot == 2),
+        "恢复驱动后必须能完成重试回收"
+    );
+    assert!(
+        host.displays_with_generation().0 > generation_before,
+        "重试回收成功同样必须推进代际"
+    );
+    Ok(())
+}
+
+/// 回归锁死：首次探测已提交确认后，即使另一会话随后提交缺屏快照、第二次探测失败，
+/// 本次尝试也不得回滚已确认设备；未确认的尝试仍能被定向回收，失败也不会被包装成成功。
+#[tokio::test]
+async fn confirmed_attachment_survives_a_missing_screen_snapshot() -> Result<(), AppError> {
+    let vdd = SpyVirtualDisplayPort::new();
+    let host = build_host(Arc::clone(&vdd));
+    let pin = host
+        .rotate_temporary_pin([2, 7, 1, 8, 2, 8, 1, 8], Utc::now(), 600, false)
+        .expect("pin");
+    let (record, _) = handshake(
+        &host,
+        endpoint_id("confirmed_attempt"),
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        None,
+    )
+    .await?;
+    let sid = record.session_id;
+    let mut injector = NoopInjector;
+
+    // 首轮：驱动建屏后拓扑提交成功（等价于“已提交但后半程送达失败”的一轮）。
+    let mut attempt = PendingDisplayAttach::begin(&host, sid);
+    attach_extend(&host, sid, 0, &mut injector)?;
+    let (base, handle) = host
+        .active_display_attachment(sid)
+        .expect("unconfirmed attach");
+    let mut live = host.displays();
+    let mut added = live[0].clone();
+    added.id = handle.display_id;
+    added.name = handle.device_name().unwrap_or("virtual").to_owned();
+    added.is_virtual = true;
+    added.is_primary = false;
+    live.push(added);
+    host.try_commit_control_displays(sid, base, live, Some((&handle, handle.display_id)))
+        .expect("commit confirms the screen");
+    // 调用方只观察到后半程失败，但必须记住身份已确认。
+    attempt.observe_commit(true);
+    assert!(attempt.is_confirmed());
+
+    // 另一会话随后提交缺该屏的快照（该屏暂时从拓扑消失）。
+    let physical_only = vec![host.displays()[0].clone()];
+    host.update_displays(physical_only);
+    assert_eq!(
+        host.session_virtual_displays(sid).len(),
+        1,
+        "已确认句柄必须继续保留"
+    );
+    let generation = host.displays_with_generation().0;
+
+    // 第二轮探测失败后的回滚：已确认，必须完全不动（不拆屏幕、不推进代际）。
+    attempt.rollback(&host, sid)?;
+    assert_eq!(
+        host.session_virtual_displays(sid).len(),
+        1,
+        "已确认设备不得因快照缺屏被误拆"
+    );
+    assert!(!vdd.active_specs().is_empty(), "驱动侧已确认设备不得被卸载");
+    assert_eq!(
+        host.displays_with_generation().0,
+        generation,
+        "已确认尝试的无动作回滚不得推进代际"
+    );
+
+    // 对照：未确认的尝试仍可定向回收，且只回收本次新增的屏。
+    let unconfirmed = PendingDisplayAttach::begin(&host, sid);
+    attach_extend(&host, sid, 1, &mut injector)?;
+    let pending = host
+        .session_virtual_displays(sid)
+        .into_iter()
+        .find(|handle| handle.slot == 1)
+        .expect("new screen");
+    unconfirmed.rollback(&host, sid)?;
+    assert!(
+        !host
+            .session_virtual_displays(sid)
+            .iter()
+            .any(|handle| handle.slot == 1)
+    );
+    assert!(
+        host.session_virtual_displays(sid)
+            .iter()
+            .any(|handle| handle.slot == 0),
+        "已确认屏不得被连坐回收"
+    );
+    assert!(!vdd.active_specs().contains_key(&pending.display_id));
+    Ok(())
+}
+
+/// 以扩展模式挂载指定槽位的虚拟屏，供未确认回收回归复用。
+fn attach_extend(
+    host: &HostSessionOrchestrator,
+    session_id: nndesk_domain::SessionId,
+    slot: u8,
+    injector: &mut NoopInjector,
+) -> Result<(), AppError> {
+    host.handle_control_message(
+        session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        injector,
+    )
+}
+
+/// 同时核对一次性重同步请求的消费边界，过期探测继续重试，有效提交才结束本轮探测。
 /// 回归验证（评审意见 2）：
 /// 1. 双会话并发时，会话 A 触发漂移提交新代际并送达后，会话 B 仍能感知新代际并同步注入器与控制端，绝不漏更新；
 /// 2. 首次发送失败时，不推进 `last_delivered_generation`，下个 tick 自动重试直至发送成功；
@@ -1007,10 +1614,27 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
     let mut settled = initial_with_vdisp.clone();
     settled.last_mut().expect("vdisp").width = 1920;
     settled.last_mut().expect("vdisp").height = 1080;
-    let new_gen = host
-        .try_commit_drifted_displays(rec_a.session_id, gen_before_drift, settled.clone())
+    let now = Instant::now();
+    let cooldown = Duration::from_secs(1);
+    assert!(sync_a.should_probe_drift(now, cooldown, true, false));
+    sync_a.mark_probed(now);
+    assert_eq!(
+        sync_a.commit_probe(
+            &host,
+            rec_a.session_id,
+            gen_before_drift,
+            SessionTopologySyncState::probe_descriptors(&[])
+        ),
+        None
+    );
+    assert_eq!(host.displays_with_generation().0, gen_before_drift);
+    assert!(sync_a.should_probe_drift(now + cooldown, cooldown, false, false));
+    sync_a.mark_probed(now + cooldown);
+    let new_gen = sync_a
+        .commit_probe(&host, rec_a.session_id, gen_before_drift, settled.clone())
         .expect("commit drifted displays");
     assert!(new_gen > gen_before_drift);
+    assert!(!sync_a.should_probe_drift(now + cooldown * 2, cooldown, false, false));
 
     // 会话 A 同步注入器并成功送达
     let (a_gen, a_need_inj, _) = sync_a
@@ -1056,8 +1680,11 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
         !host.displays().iter().any(|d| d.id == vdisp_id),
         "关闭后虚拟屏应已从拓扑移除"
     );
+    assert!(sync_a.should_probe_drift(now + cooldown * 2, cooldown, true, false));
+    sync_a.mark_probed(now + cooldown * 2);
     assert_eq!(
-        host.try_commit_drifted_displays(
+        sync_a.commit_probe(
+            &host,
             rec_a.session_id,
             gen_before_enum,
             stale_snapshot_with_vdisp
@@ -1065,6 +1692,7 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
         None,
         "枚举期间代际已推进，过期快照绝不能写回已删除的虚拟屏"
     );
+    assert!(sync_a.should_probe_drift(now + cooldown * 3, cooldown, false, false));
     assert!(
         !host.displays().iter().any(|d| d.id == vdisp_id),
         "拒绝过期快照后已删除的虚拟屏仍保持不存在"

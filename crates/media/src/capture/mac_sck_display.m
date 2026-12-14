@@ -212,6 +212,8 @@ uint32_t nndesk_sck_enumerate_displays(NNDeskMacDisplayInfo *out_displays, uint3
         nndesk_query_display_metrics(did, &bounds, &info->pixel_width, &info->pixel_height,
                                      &info->refresh_hz);
         info->cg_display_id = did;
+        // 厂商号是虚拟屏唯一的可靠身份来源：不允许按枚举序号或“外接即虚拟”猜测。
+        info->vendor_id = CGDisplayVendorNumber(did);
         info->logical_x = (int32_t)llround(bounds.origin.x);
         info->logical_y = (int32_t)llround(bounds.origin.y);
         info->logical_width = (uint32_t)MAX(1.0, llround(bounds.size.width));

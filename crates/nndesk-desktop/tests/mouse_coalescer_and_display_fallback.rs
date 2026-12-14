@@ -12,12 +12,16 @@ use std::{
 
 use chrono::Utc;
 use nndesk_application::{
-    AppError, AuthMethod, CodecCapabilities, DefaultHostAuthVerifier, DisplayDescriptor,
-    FileTransferService, HostPlatformCapabilities, HostSessionConfig, HostSessionOrchestrator,
-    KeyState, MouseButton, ReliableInputEvent, RemotePowerAction, ShutdownDeadline,
-    SystemControlKind, ViewerConnectRequest,
+    AUTO_VIRTUAL_DISPLAY_SLOT, AppError, AuthMethod, CodecCapabilities, DefaultHostAuthVerifier,
+    DisplayDescriptor, FileTransferService, HostPlatformCapabilities, HostSessionConfig,
+    HostSessionOrchestrator, KeyState, MouseButton, ReliableInputEvent, RemotePowerAction,
+    ShutdownDeadline, SystemControlKind, ViewerConnectRequest,
+    host::host_orchestrator::DisplayEnumerator,
     ports::{
-        media::{InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
+        media::{
+            DisplayInfo, InputInjector, VirtualDisplayHandle, VirtualDisplayPort,
+            VirtualDisplaySpec,
+        },
         system::HostPowerControlPort,
         transport::TransportEndpoint,
     },
@@ -244,10 +248,46 @@ impl HostPowerControlPort for PhysicalLimitPowerControl {
 }
 
 /// 观测型超级屏虚拟显示器端口：记录自动回退挂载的 `VirtualDisplaySpec` 与还原次数。
+///
+/// 与真实 IddCx 驱动一致，插屏后模拟设备立即出现在系统枚举中、卸载后立即消失，句柄令牌里的设备名
+/// 就是枚举名；宿主因此能按真实设备身份确认新屏是否可见，而不是靠临时编号猜屏。
 #[derive(Default)]
 struct RecordingVirtualDisplayPort {
     specs: Mutex<Vec<VirtualDisplaySpec>>,
+    visible: Mutex<Vec<DisplayInfo>>,
     restores: AtomicUsize,
+}
+
+impl RecordingVirtualDisplayPort {
+    /// 构造始终带一块物理内屏（与 `HostSessionConfig` 一致）的模拟宿主枚举源。
+    fn with_physical_panel() -> Arc<Self> {
+        let port = Self::default();
+        port.visible
+            .lock()
+            .expect("visible lock")
+            .push(physical_panel());
+        Arc::new(port)
+    }
+
+    /// 供被控端枚举依赖读取的当前可见显示器快照（物理内屏加已插上的模拟虚拟屏）。
+    fn enumerate(&self) -> Vec<DisplayInfo> {
+        self.visible.lock().expect("visible lock").clone()
+    }
+}
+
+/// 模拟宿主真实存在且与初始拓扑一致的物理内屏。
+fn physical_panel() -> DisplayInfo {
+    DisplayInfo {
+        id: 0,
+        name: "Physical Panel".to_owned(),
+        width: 2240,
+        height: 1400,
+        refresh_hz: 60,
+        is_primary: true,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+        ..DisplayInfo::default()
+    }
 }
 
 impl VirtualDisplayPort for RecordingVirtualDisplayPort {
@@ -256,19 +296,59 @@ impl VirtualDisplayPort for RecordingVirtualDisplayPort {
         spec: VirtualDisplaySpec,
     ) -> Result<VirtualDisplayHandle, AppError> {
         self.specs.lock().expect("specs lock").push(spec);
-        Ok(VirtualDisplayHandle {
-            display_id: 100,
-            slot: spec.slot,
-            mode: spec.mode,
-            token: "super-screen-100".to_owned(),
-        })
+        let device = "NNDesk Super Screen".to_owned();
+        let mut visible = self.visible.lock().expect("visible lock");
+        // 真实驱动插上的屏幕会排在现有枚举末尾；编号与设备名必须同时落下，避免两次加锁出现不一致快照。
+        let next_id = visible
+            .iter()
+            .map(|display| display.id + 1)
+            .max()
+            .unwrap_or(0);
+        // 独占超级屏必须是唯一主屏，与 `synthesize_virtual_display_list` 的语义保持一致。
+        if spec.make_primary {
+            for display in visible.iter_mut() {
+                display.is_primary = false;
+            }
+        }
+        visible.push(DisplayInfo {
+            id: next_id,
+            name: device.clone(),
+            width: spec.width,
+            height: spec.height,
+            refresh_hz: spec.refresh_hz,
+            is_primary: spec.make_primary,
+            is_virtual: true,
+            scale_percent: 100,
+            dpi_scale_percent: 100,
+            ..DisplayInfo::default()
+        });
+        Ok(VirtualDisplayHandle::with_slot_mode(
+            next_id,
+            spec.slot,
+            spec.mode,
+            format!("slot={};device={device}", spec.slot),
+        ))
     }
-    fn restore_physical_topology(&self, _handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+
+    /// 卸载按句柄设备名生效，与生产驱动一致：编号可能被后续屏幕复用，不能用作身份。
+    fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
         self.restores.fetch_add(1, Ordering::SeqCst);
+        let Some(device) = handle.device_name() else {
+            return Ok(());
+        };
+        self.visible
+            .lock()
+            .expect("visible lock")
+            .retain(|display| !display.is_virtual || !display.name.eq_ignore_ascii_case(device));
         Ok(())
     }
+
     fn restore_all(&self) -> Result<(), AppError> {
         self.restores.fetch_add(1, Ordering::SeqCst);
+        self.visible
+            .lock()
+            .expect("visible lock")
+            .retain(|display| !display.is_virtual);
         Ok(())
     }
 }
@@ -279,14 +359,22 @@ struct DesktopLoopbackHarness {
     host_ep: Arc<IrohTransportEndpoint>,
     viewer_ep: Arc<IrohTransportEndpoint>,
     host_svc: Arc<HostRuntimeService>,
+    host_orch: Arc<HostSessionOrchestrator>,
     viewer: Arc<LiveViewerSession>,
     bridge: Arc<DesktopSessionBridge>,
     simulate_uipi: Arc<AtomicBool>,
 }
 
 impl DesktopLoopbackHarness {
-    /// 启动带可选虚拟屏端口的环回被控端并建立指定权限模式的主控会话。
-    async fn start(vdd_port: Option<Arc<dyn VirtualDisplayPort>>, access_mode: AccessMode) -> Self {
+    /// 启动带可选虚拟屏端口与显示器枚举依赖的环回被控端，并建立指定权限模式的主控会话。
+    ///
+    /// 枚举依赖必须与虚拟屏端口共享同一份可见设备快照，否则模拟驱动插上的设备在系统枚举里不可见，
+    /// 宿主的身份确认永远失败；生产环境传 `None` 时保持真实 DXGI/SCK 枚举。
+    async fn start(
+        vdd_port: Option<Arc<dyn VirtualDisplayPort>>,
+        display_enumerator: Option<DisplayEnumerator>,
+        access_mode: AccessMode,
+    ) -> Self {
         let temp = TempDir::new().expect("tempdir");
         let rt = tokio::runtime::Handle::current();
         let host_ep = Arc::new(
@@ -304,8 +392,14 @@ impl DesktopLoopbackHarness {
             host_os: current_device_os(),
             capabilities: h264_software_caps(),
             displays: vec![DisplayDescriptor {
+                id: 0,
+                name: "Physical Panel".to_owned(),
                 width: 2240,
                 height: 1400,
+                refresh_hz: 60,
+                is_primary: true,
+                scale_percent: 100,
+                dpi_scale_percent: 100,
                 ..DisplayDescriptor::default()
             }],
             default_profile: StreamProfile::balanced(),
@@ -315,17 +409,25 @@ impl DesktopLoopbackHarness {
             ..AccessPolicy::default()
         };
         let auth = Arc::new(DefaultHostAuthVerifier);
-        let host_orch =
-            Arc::new(HostSessionOrchestrator::new(policy, host_config, auth, vdd_port).unwrap());
+        // 注入枚举依赖时以它的首帧为初始可见拓扑，避免夹具内“配置拓扑”与“枚举拓扑”两套事实源。
+        let cap_info = match &display_enumerator {
+            Some(enumerate) => enumerate(),
+            None => vec![AcceptanceDesktopCapturer::display_info(320, 240)],
+        };
+        let host_orch = HostSessionOrchestrator::new(policy, host_config, auth, vdd_port).unwrap();
+        let host_orch = match display_enumerator {
+            Some(enumerate) => host_orch.with_display_enumerator(enumerate),
+            None => host_orch,
+        };
+        let host_orch = Arc::new(host_orch);
         let pin = host_orch
             .rotate_temporary_pin([2, 4, 6, 8, 1, 3, 5, 7], Utc::now(), 300, false)
             .expect("pin");
 
         let ft = Arc::new(FileTransferService::new());
-        let cap_info = vec![AcceptanceDesktopCapturer::display_info(320, 240)];
         let mut deps = HostRuntimeDeps::production(
             Arc::clone(&host_ep),
-            host_orch,
+            Arc::clone(&host_orch),
             Arc::clone(&ft),
             None,
             cap_info,
@@ -378,6 +480,7 @@ impl DesktopLoopbackHarness {
             host_ep,
             viewer_ep,
             host_svc,
+            host_orch,
             viewer,
             bridge,
             simulate_uipi,
@@ -419,7 +522,7 @@ impl DesktopLoopbackHarness {
 async fn desktop_host_set_display_mode_mismatch_falls_back_to_super_screen_or_clean_chinese_hint() {
     let kind_elev = SystemControlKind::InputElevationRequired;
     // 场景 A：未启用虚拟屏驱动返回人性化引导 + 真实生产 UIPI 全文（含「管理员提权窗口」）必须点亮 uac_warning
-    let h_a = DesktopLoopbackHarness::start(None, AccessMode::FullControl).await;
+    let h_a = DesktopLoopbackHarness::start(None, None, AccessMode::FullControl).await;
     h_a.bridge.set_display_mode(0, 3840, 2160, 60).unwrap();
     let rejected_ack = h_a.wait_for_ack(SystemControlKind::DisplayMode).await;
     assert!(!rejected_ack.accepted);
@@ -443,7 +546,7 @@ async fn desktop_host_set_display_mode_mismatch_falls_back_to_super_screen_or_cl
     assert!(!should_activate_uac_warning_for_rejection(Some("普通拒绝")));
 
     // 场景 B：观看模式请求远程高权限接管时不弹 UAC、通过 EnableHostService 回传中文拒绝详情且不误置 uac_warning
-    let h_vo = DesktopLoopbackHarness::start(None, AccessMode::ViewOnly).await;
+    let h_vo = DesktopLoopbackHarness::start(None, None, AccessMode::ViewOnly).await;
     assert!(!h_vo.viewer.uac_warning());
     h_vo.bridge.request_input_elevation().unwrap();
     let elev_ack = h_vo
@@ -455,9 +558,15 @@ async fn desktop_host_set_display_mode_mismatch_falls_back_to_super_screen_or_cl
     h_vo.teardown().await;
 
     // 场景 C：已挂载虚拟屏驱动 -> 自动无感回退独占超级屏 -> RestoreDisplays 自动还原闭环
-    let vdd = Arc::new(RecordingVirtualDisplayPort::default());
+    let vdd = RecordingVirtualDisplayPort::with_physical_panel();
     let vdd_port: Arc<dyn VirtualDisplayPort> = Arc::clone(&vdd) as _;
-    let h_b = DesktopLoopbackHarness::start(Some(vdd_port), AccessMode::FullControl).await;
+    let enumerate: DisplayEnumerator = {
+        let vdd = Arc::clone(&vdd);
+        Arc::new(move || vdd.enumerate())
+    };
+    let h_b =
+        DesktopLoopbackHarness::start(Some(vdd_port), Some(enumerate), AccessMode::FullControl)
+            .await;
     h_b.bridge.set_display_mode(0, 3840, 2160, 0).unwrap();
     let fb_ack = h_b.wait_for_ack(SystemControlKind::DisplayMode).await;
     assert!(fb_ack.accepted, "超级屏回退必须成功：{fb_ack:?}");
@@ -468,10 +577,81 @@ async fn desktop_host_set_display_mode_mismatch_falls_back_to_super_screen_or_cl
     assert_eq!((spec.width, spec.height, spec.refresh_hz), (3840, 2160, 60));
     assert!(spec.make_primary);
     assert_eq!(spec.mode, VirtualDisplayMode::SuperScreenExclusive);
+    assert!(
+        vdd.enumerate()
+            .iter()
+            .any(|display| display.is_virtual && display.width == 3840),
+        "模拟驱动插屏后系统枚举必须真实可见 3840x2160 超级屏"
+    );
 
     h_b.bridge.restore_physical_displays().unwrap();
     let restore_ack = h_b.wait_for_ack(SystemControlKind::RestoreDisplays).await;
     assert!(restore_ack.accepted);
     assert!(vdd.restores.load(Ordering::SeqCst) >= 1);
+    assert!(
+        vdd.enumerate().iter().all(|display| !display.is_virtual),
+        "还原后模拟虚拟屏必须从系统枚举中消失"
+    );
     h_b.teardown().await;
+}
+
+/// 驱动已建屏但枚举始终只显示原物理屏时：挂载必须以失败回执有界收尾，
+/// 本次未确认屏按句柄定向回收（重试不累积占槽），原会话主流物理屏与订阅不被破坏，不得 panic 拖死测试。
+#[tokio::test]
+async fn failed_virtual_display_attach_reclaims_only_unconfirmed_screen() {
+    let vdd = RecordingVirtualDisplayPort::with_physical_panel();
+    let vdd_port: Arc<dyn VirtualDisplayPort> = Arc::clone(&vdd) as _;
+    // 枚举源永远只返回物理内屏：模拟驱动已插屏、但系统从未暴露目标设备的持续超时现场。
+    let enumerate: DisplayEnumerator = Arc::new(|| vec![physical_panel()]);
+    let h = DesktopLoopbackHarness::start(Some(vdd_port), Some(enumerate), AccessMode::FullControl)
+        .await;
+    let session = h.host_orch.active_sessions();
+    let sid = session
+        .first()
+        .expect("会话握手完成后必须存在活跃会话")
+        .session_id;
+
+    // 两次自动选槽重试：若未回收未确认屏，第二次会因槽位被占而顺延，累积多块虚拟屏。
+    for attempt in 1..=2 {
+        h.bridge
+            .attach_virtual_display(AUTO_VIRTUAL_DISPLAY_SLOT, 1920, 1080, 60)
+            .unwrap();
+        let ack = h.wait_for_ack(SystemControlKind::VirtualDisplay).await;
+        assert!(
+            !ack.accepted,
+            "第 {attempt} 次未确认挂载必须回执失败：{ack:?}"
+        );
+        assert!(
+            ack.detail.unwrap_or_default().contains("同步"),
+            "失败原因必须提示尚未完成同步"
+        );
+        assert!(
+            vdd.enumerate().iter().all(|display| !display.is_virtual),
+            "第 {attempt} 次失败后不得残留未确认虚拟屏"
+        );
+        assert_eq!(
+            h.host_orch.active_display_id(sid),
+            Some(0),
+            "回收后主流必须回到原物理屏"
+        );
+    }
+    assert_eq!(
+        vdd.specs.lock().expect("specs lock").len(),
+        2,
+        "两次重试确实都新建了设备"
+    );
+    assert!(
+        vdd.restores.load(Ordering::SeqCst) >= 2,
+        "每次失败都必须向驱动发起定向卸载"
+    );
+    assert!(vdd.enumerate().iter().all(|display| !display.is_virtual));
+
+    // 原物理主屏仍可正常调节分辨率，证明失败回收没有拖垮会话主流与订阅。
+    h.bridge.set_display_mode(0, 2240, 1400, 60).unwrap();
+    let accepted = h.wait_for_ack(SystemControlKind::DisplayMode).await;
+    assert!(
+        accepted.accepted,
+        "失败回收后原物理屏必须仍可用：{accepted:?}"
+    );
+    h.teardown().await;
 }

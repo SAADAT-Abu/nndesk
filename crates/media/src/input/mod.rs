@@ -96,8 +96,8 @@ pub fn cached_topology_matches_virtual_desktop(
 /// 结合实时虚拟桌面边界解析目标显示器矩形，防止残留的过大/越界缓存尺寸引发鼠标比例漂移。
 ///
 /// 约束说明：
-/// - 单屏场景下若唯一缓存屏与实时虚拟桌面尺寸不一致，直接对齐至 `vdesk`；
-/// - 多屏场景下若目标屏缓存矩形超出实时 `vdesk` 边界（例如刷新暂未完成时仍持有旧的 3456×2234），
+/// - 诊断快照可能只剩一个已知目标，不能把扩屏后的整个桌面当作该目标；
+/// - 若目标屏缓存矩形超出实时 `vdesk` 边界（例如刷新暂未完成时仍持有旧的 3456×2234），
 ///   按 `vdesk` 交集钳制宽高，杜绝绝对鼠标映射出现 1.8x~2.06x 线性外溢漂移。
 pub fn resolve_display_rect_aligned(
     displays: &std::collections::HashMap<u16, DesktopRect>,
@@ -118,9 +118,6 @@ pub fn resolve_display_rect_aligned(
     let Some(rect) = raw else {
         return vdesk_rect;
     };
-    if displays.len() == 1 && !cached_topology_matches_virtual_desktop(displays, vdesk) {
-        return vdesk_rect;
-    }
     let v_left = i64::from(vdesk.left);
     let v_top = i64::from(vdesk.top);
     let v_right = v_left + i64::from(vdesk.width);
@@ -153,28 +150,40 @@ pub fn resolve_display_rect_aligned(
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CachedDisplayTarget {
     device_name: String,
-    rect: DesktopRect,
+    rect: Option<DesktopRect>,
 }
 
 /// 面向定位输入的安全显示器拓扑缓存：
-/// - 权威更新（`update_displays`）由编排器同步最新 `DisplayTopology` 时写入，建立 `display_id -> (device_name, rect)` 映射；
+/// - 广播快照只更新几何和诊断信息。会话内曾指向多个设备的编号没有可用的输入代际，必须隔离至重连；
 /// - 自愈核对（`reconcile_live_displays`）严格按稳定 `device_name` 原地更新既有 `display_id` 的矩形，
-///   被拔除的屏幕立即摘除且绝不让顺移复用该编号的其他屏幕顶替，同时置位 `needs_resync` 通知上层重新广播拓扑；
+///   被拔除的屏幕立即清除矩形，保留设备名以便原屏恢复，同时置位 `needs_resync` 通知上层重新广播拓扑；
 /// - 单屏尺寸刷新（`update_target_rect`）可在虚拟桌面总边界不变（如副屏高度缩小）时即时校正该屏坐标；
 /// - `resolve_input_target` 在编号缺失或对应设备已消失时返回 `None` 并置位 `needs_resync`，暂停本次定位输入绝不回退主屏。
 #[derive(Clone, Debug, Default)]
 pub struct DisplayInputTopologyCache {
     targets: std::collections::HashMap<u16, CachedDisplayTarget>,
+    published_names: std::collections::HashMap<u16, Option<String>>,
     primary_display_id: Option<u16>,
     needs_resync: bool,
 }
 
 impl DisplayInputTopologyCache {
-    /// 按权威 `DisplayTopology` 快照整体刷新缓存并清除待同步标志。
+    /// 两条广播路径都在发送前调用。失败、重发和本地发送成功均不能排除旧输入，故冲突记为不可逆的 None。
     pub fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
         self.targets.clear();
         self.primary_display_id = None;
-        for info in displays {
+        self.needs_resync |= displays.is_empty();
+        for info in &displays {
+            let binding = self
+                .published_names
+                .entry(info.id)
+                .or_insert_with(|| Some(info.name.clone()));
+            if binding.as_ref().is_some_and(|name| {
+                !name.eq_ignore_ascii_case(&info.name) || !unique_display(&displays, info)
+            }) {
+                *binding = None;
+                self.needs_resync = true;
+            }
             if info.is_primary {
                 self.primary_display_id = Some(info.id);
             }
@@ -182,74 +191,53 @@ impl DisplayInputTopologyCache {
                 info.id,
                 CachedDisplayTarget {
                     device_name: info.name.clone(),
-                    rect: DesktopRect::from_display(&info),
+                    rect: Some(DesktopRect::from_display(info)),
                 },
             );
         }
         if self.primary_display_id.is_none() {
             self.primary_display_id = self.targets.keys().copied().min();
         }
-        self.needs_resync = false;
     }
 
-    /// 注入器内部自愈刷新：在控制端尚未收到新版 `DisplayTopology` 前，严格按稳定设备名核对已有 `display_id`：
-    /// - 同设备仍在线：保留客户端已知的 `old_id` 并更新其最新矩形；若新枚举编号发生变化则置位 `needs_resync`；
-    /// - 同设备已消失：立即摘除 `old_id` 且绝不让其他顺移屏幕复用该编号，同时置位 `needs_resync`。
+    /// 实时枚举只能改变已发布设备的可用性，不能增删绑定。短暂漏枚举后仅同名且唯一的原屏可恢复。
     pub fn reconcile_live_displays(&mut self, live_displays: &[DisplayInfo]) {
-        if self.targets.is_empty() {
-            self.update_displays(live_displays.to_vec());
-            return;
-        }
-        let mut updated = std::collections::HashMap::with_capacity(self.targets.len());
-        let mut changed = false;
-        for (&old_id, cached) in &self.targets {
-            let matched = if !cached.device_name.trim().is_empty() {
-                live_displays
-                    .iter()
-                    .find(|d| d.name.eq_ignore_ascii_case(&cached.device_name))
-            } else {
-                None
-            };
-            if let Some(live) = matched {
-                let new_rect = DesktopRect::from_display(live);
-                if new_rect != cached.rect || live.id != old_id {
-                    changed = true;
-                }
-                updated.insert(
-                    old_id,
-                    CachedDisplayTarget {
-                        device_name: live.name.clone(),
-                        rect: new_rect,
-                    },
-                );
-            } else {
-                // 设备已拔除：摘除旧编号，拒绝将顺移复用该编号的其他屏幕映射到此旧编号上。
-                changed = true;
+        self.needs_resync |= live_displays.len() != self.targets.len();
+        let mut primary = None;
+        for (&old_id, cached) in &mut self.targets {
+            let matched = live_displays
+                .iter()
+                .find(|display| display.name.eq_ignore_ascii_case(&cached.device_name))
+                .filter(|display| unique_display(live_displays, display));
+            let rect = matched.map(DesktopRect::from_display);
+            self.needs_resync |=
+                cached.rect != rect || matched.is_none_or(|live| live.id != old_id);
+            cached.rect = rect;
+            if matched.is_some_and(|live| live.is_primary) {
+                primary = Some(old_id);
             }
         }
-        if live_displays.len() != updated.len() {
-            changed = true;
-        }
-        self.targets = updated;
-        if let Some(primary) = self.primary_display_id
-            && !self.targets.contains_key(&primary)
-        {
-            self.primary_display_id = self.targets.keys().copied().min();
-        }
-        if changed {
-            self.needs_resync = true;
-        }
+        self.primary_display_id = primary.or_else(|| {
+            self.targets
+                .iter()
+                .filter_map(|(&id, entry)| entry.rect.map(|_| id))
+                .min()
+        });
     }
 
-    /// 在虚拟桌面总边界不变但单块目标屏自身分辨率/位置改变时，按稳定设备名即时刷新其矩形并触发上层重同步。
+    /// 单屏几何只允许更新在线目标，离线绑定必须经完整的唯一身份核验后才能重新启用。
     pub fn update_target_rect(&mut self, display_id: u16, live_rect: DesktopRect) -> bool {
-        let Some(entry) = self.targets.get_mut(&display_id) else {
+        let Some(rect) = self
+            .targets
+            .get_mut(&display_id)
+            .and_then(|entry| entry.rect.as_mut())
+        else {
             return false;
         };
-        if live_rect.width == 0 || live_rect.height == 0 || entry.rect == live_rect {
+        if live_rect.width == 0 || live_rect.height == 0 || *rect == live_rect {
             return false;
         }
-        entry.rect = live_rect;
+        *rect = live_rect;
         self.needs_resync = true;
         true
     }
@@ -262,9 +250,16 @@ impl DisplayInputTopologyCache {
             .filter(|name| !name.trim().is_empty())
     }
 
-    /// 查询已缓存的指定显示器矩形。
+    /// 已经发生身份冲突的编号无法通过重复探测恢复，避免每次移动反复发起重同步。
+    fn ambiguous(&self, display_id: u16) -> bool {
+        self.published_names
+            .get(&display_id)
+            .is_some_and(Option::is_none)
+    }
+
+    /// 只返回在线矩形，避免调用方将离线身份记录误作有效几何。
     pub fn display_rect(&self, display_id: u16) -> Option<DesktopRect> {
-        self.targets.get(&display_id).map(|entry| entry.rect)
+        self.targets.get(&display_id).and_then(|entry| entry.rect)
     }
 
     /// 返回当前解析出的主显示器编号。
@@ -282,11 +277,11 @@ impl DisplayInputTopologyCache {
         std::mem::replace(&mut self.needs_resync, false)
     }
 
-    /// 构造仅含矩形的只读快照映射（供联合边界检查与兼容旧接口复用）。
+    /// 离线设备仍保留身份，但不能参与联合桌面边界计算。
     pub fn rects_map(&self) -> std::collections::HashMap<u16, DesktopRect> {
         self.targets
             .iter()
-            .map(|(&id, entry)| (id, entry.rect))
+            .filter_map(|(&id, entry)| entry.rect.map(|rect| (id, rect)))
             .collect()
     }
 
@@ -295,32 +290,22 @@ impl DisplayInputTopologyCache {
         cached_topology_matches_virtual_desktop(&self.rects_map(), vdesk)
     }
 
-    /// 面向定位输入解析目标显示器矩形：
-    /// - 仅当 `display_id` 明确存在且对应有效设备时返回 `Some(rect)`（并按 `vdesk` 钳制防越界漂移）；
-    /// - 编号不存在或已被拔除时绝不回退主屏，直接标记 `needs_resync = true` 并返回 `None` 暂停本次定位输入。
+    /// 缓存可能只含在线设备的子集，不能据此推断单屏。矩形越界时等待重新核验，避免裁切改变坐标比例。
     pub fn resolve_input_target(
         &mut self,
         display_id: u16,
         vdesk: VirtualDesktopBounds,
     ) -> Option<DesktopRect> {
-        let Some(entry) = self.targets.get(&display_id) else {
-            self.needs_resync = true;
-            return None;
-        };
-        let rect = entry.rect;
-        if rect.width == 0 || rect.height == 0 {
-            self.needs_resync = true;
+        if self.ambiguous(display_id) {
             return None;
         }
-        let vdesk_rect = DesktopRect {
-            left: vdesk.left,
-            top: vdesk.top,
-            width: vdesk.width,
-            height: vdesk.height,
-        };
-        if self.targets.len() == 1 && !self.matches_virtual_desktop(vdesk) {
+        let Some(rect) = self.display_rect(display_id) else {
             self.needs_resync = true;
-            return Some(vdesk_rect);
+            return None;
+        };
+        if rect.width <= 1 || rect.height <= 1 {
+            self.needs_resync = true;
+            return None;
         }
         let v_left = i64::from(vdesk.left);
         let v_top = i64::from(vdesk.top);
@@ -334,22 +319,20 @@ impl DisplayInputTopologyCache {
             return Some(rect);
         }
         self.needs_resync = true;
-        let clamped_left = r_left.clamp(v_left, v_right);
-        let clamped_top = r_top.clamp(v_top, v_bottom);
-        let clamped_right = r_right.clamp(clamped_left, v_right);
-        let clamped_bottom = r_bottom.clamp(clamped_top, v_bottom);
-        let clamped_w = (clamped_right - clamped_left) as u32;
-        let clamped_h = (clamped_bottom - clamped_top) as u32;
-        if clamped_w == 0 || clamped_h == 0 {
-            return None;
-        }
-        Some(DesktopRect {
-            left: clamped_left as i32,
-            top: clamped_top as i32,
-            width: clamped_w,
-            height: clamped_h,
-        })
+        None
     }
+}
+
+/// 空名、重复名或重复编号均不能用于唯一寻址，禁止依赖枚举顺序选中第一块屏。
+fn unique_display(displays: &[DisplayInfo], target: &DisplayInfo) -> bool {
+    !target.name.trim().is_empty()
+        && displays
+            .iter()
+            .filter(|display| {
+                display.id == target.id || display.name.eq_ignore_ascii_case(&target.name)
+            })
+            .count()
+            == 1
 }
 
 /// 将目标显示器内的归一化绝对坐标（`0..=65535`）精确映射到全虚拟桌面绝对坐标（`0..=65535`），

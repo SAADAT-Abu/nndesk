@@ -207,6 +207,9 @@ impl HostSessionOrchestrator {
                         mode: *mode,
                     },
                 )?;
+                let handle = entry
+                    .display_slots
+                    .ensure_unique_display_id(&handle, &displays_snapshot);
                 state.slot_registry.record_attached(session_id, &handle);
                 entry.record.active_display_id = handle.display_id;
                 recompute_session_negotiation(
@@ -313,6 +316,9 @@ impl HostSessionOrchestrator {
                         mode,
                     },
                 )?;
+                let handle = entry
+                    .display_slots
+                    .ensure_unique_display_id(&handle, &displays_snapshot);
                 state.slot_registry.record_attached(session_id, &handle);
                 entry.record.active_display_id = handle.display_id;
                 recompute_session_negotiation(

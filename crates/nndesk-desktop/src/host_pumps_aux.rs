@@ -39,10 +39,7 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::{
-    host_ext_handlers::WebRtcSessionSlot,
-    shared_peer::{display_infos_to_descriptors, now_unix_us},
-};
+use crate::{host_ext_handlers::WebRtcSessionSlot, shared_peer::now_unix_us};
 
 /// Plane 1（及 WebRTC `nndesk-media`）Datagram 接收泵装配参数包。
 pub(crate) struct DatagramRxArgs {
@@ -463,7 +460,7 @@ pub(crate) struct AbrLoopArgs {
 }
 
 /// 250ms 静止感知 ABR 调节循环与运行期采集分辨率漂移自愈同步：
-/// 按会话追踪已送达的拓扑代际、核对代际与会话有效性防止过期枚举覆写、并在发送失败时自动重试。
+/// 保留漂移设备身份，避免旧帧阻塞拔屏后的输入恢复，拓扑消息发送失败独立重试。
 pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let AbrLoopArgs {
@@ -485,8 +482,7 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
         peer_abr.set_video_target_bitrate_kbps(initial_kbps);
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut last_abr_idr_at: Option<Instant> = None;
-        let mut sync_state =
-            SessionTopologySyncState::new(orchestrator.displays_with_generation().0);
+        let mut sync_state = SessionTopologySyncState::for_startup();
         loop {
             tokio::select! {
                 _ = cancel_abr.cancelled() => break,
@@ -502,37 +498,37 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                         .unwrap_or_else(|p| p.into_inner())
                         .take_topology_resync_requested();
                     let (base_gen, cached_displays) = orchestrator.displays_with_generation();
-                    let captured_drifted = captured_dims.is_some_and(|(cap_id, cap_w, cap_h)| {
+                    let drifted = captured_dims.and_then(|(cap_id, cap_w, cap_h)| {
                         cached_displays
                             .iter()
                             .find(|d| d.id == cap_id)
-                            .is_some_and(|d| is_display_resolution_drifted(d.width, d.height, cap_w, cap_h))
+                            .filter(|d| is_display_resolution_drifted(d.width, d.height, cap_w, cap_h))
+                            .map(|display| (display, cap_w, cap_h))
                     });
                     let now = Instant::now();
                     if sync_state.should_probe_drift(
                         now,
                         Duration::from_secs(1),
                         resync_requested,
-                        captured_drifted,
+                        drifted.is_some(),
                     ) {
                         sync_state.mark_probed(now);
-                        let refreshed = tokio::task::spawn_blocking(|| {
-                            CaptureFactory::enumerate_displays().unwrap_or_default()
+                        // 与显示控制共用注入的枚举依赖，避免验收场景下的漂移探测把模拟拓扑覆写回真实桌面。
+                        let injected = orchestrator.display_enumerator();
+                        let refreshed = tokio::task::spawn_blocking(move || match injected {
+                            Some(enumerate) => enumerate(),
+                            None => CaptureFactory::enumerate_displays().unwrap_or_default(),
                         })
                         .await
                         .unwrap_or_default();
-                        let should_commit = if captured_drifted {
-                            captured_dims.is_some_and(|(cap_id, cap_w, cap_h)| {
-                                refreshed.iter().find(|d| d.id == cap_id).is_some_and(|d| {
-                                    !is_display_resolution_drifted(d.width, d.height, cap_w, cap_h)
-                                })
+                        let descriptors = SessionTopologySyncState::probe_descriptors(&refreshed);
+                        if !cancel_abr.is_cancelled() && drifted.is_none_or(|(previous, cap_w, cap_h)| {
+                            sync_state.accepts_drift_probe(previous, &descriptors, |display| {
+                                !is_display_resolution_drifted(display.width, display.height, cap_w, cap_h)
                             })
-                        } else {
-                            !refreshed.is_empty()
-                        };
-                        if should_commit {
-                            let descriptors = display_infos_to_descriptors(&refreshed);
-                            let _ = orchestrator.try_commit_drifted_displays(
+                        }) {
+                            let _ = sync_state.commit_probe(
+                                &orchestrator,
                                 session_id,
                                 base_gen,
                                 descriptors,
@@ -543,13 +539,13 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                         sync_state.pending_delivery(&orchestrator, session_id)
                     {
                         if need_inj_sync {
-                            injector
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .update_displays(descriptors_to_display_infos(&descriptors));
-                            sync_state.mark_injector_synced(cur_gen);
+                            let mut guard = injector.lock().unwrap_or_else(|p| p.into_inner());
+                            if !cancel_abr.is_cancelled() && orchestrator.session_has_topology(session_id, cur_gen) {
+                                guard.update_displays(descriptors_to_display_infos(&descriptors));
+                                sync_state.mark_injector_synced(cur_gen);
+                            }
                         }
-                        if webrtc_slot
+                        if !cancel_abr.is_cancelled() && orchestrator.session_has_topology(session_id, cur_gen) && webrtc_slot
                             .send_control_prefer_p2p(
                                 &peer_abr,
                                 &ControlMessage::DisplayTopology(descriptors),

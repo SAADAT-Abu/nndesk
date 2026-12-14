@@ -151,6 +151,16 @@ impl VirtualDisplaySlotRegistry {
         }
     }
 
+    /// 判断指定句柄当前是否仍归该会话所有，供定向回收避免误拆已被接管的槽位或屏幕。
+    pub(crate) fn owns(&self, session_id: SessionId, handle: &VirtualDisplayHandle) -> bool {
+        match handle.mode {
+            VirtualDisplayMode::SuperScreenExclusive => self.super_screen_owner == Some(session_id),
+            VirtualDisplayMode::Extend => {
+                self.extend_slot_owners.get(&handle.slot) == Some(&session_id)
+            }
+        }
+    }
+
     /// 释放单个已卸载句柄的归属记录，返回该句柄释放前是否确属本会话所有。
     pub(crate) fn release_detached_handle(
         &mut self,

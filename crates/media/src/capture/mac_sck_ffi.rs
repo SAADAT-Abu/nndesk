@@ -13,12 +13,15 @@ use nndesk_application::{
 };
 use nndesk_domain::{ChromaSubsampling, ColorDepth};
 
-use crate::codec::{
-    mac_vt_ffi::{
-        K_CV_PIXEL_FORMAT_TYPE_420V, K_CV_PIXEL_FORMAT_TYPE_444V,
-        K_CV_PIXEL_FORMAT_TYPE_P010_VIDEO, SendCvPixelBuffer,
+use crate::{
+    capture::display_identity::{is_mac_virtual_display, mac_display_name},
+    codec::{
+        mac_vt_ffi::{
+            K_CV_PIXEL_FORMAT_TYPE_420V, K_CV_PIXEL_FORMAT_TYPE_444V,
+            K_CV_PIXEL_FORMAT_TYPE_P010_VIDEO, SendCvPixelBuffer,
+        },
+        mac_vt_policy::resolve_downscale_dimensions,
     },
-    mac_vt_policy::resolve_downscale_dimensions,
 };
 
 const MAX_MAC_DISPLAYS: usize = 32;
@@ -60,6 +63,8 @@ pub(super) const fn select_sck_pixel_format(chroma: ChromaSubsampling, depth: Co
 #[derive(Clone, Copy)]
 pub(super) struct NativeMacDisplayInfo {
     pub cg_display_id: u32,
+    /// 驱动厂商号：由 C 侧 `CGDisplayVendorNumber` 填入，供采集层精确识别自有虚拟屏。
+    pub vendor_id: u32,
     pub pixel_width: u32,
     pub pixel_height: u32,
     pub logical_x: i32,
@@ -77,6 +82,7 @@ impl Default for NativeMacDisplayInfo {
     fn default() -> Self {
         Self {
             cg_display_id: 0,
+            vendor_id: 0,
             pixel_width: 0,
             pixel_height: 0,
             logical_x: 0,
@@ -316,11 +322,15 @@ pub(super) fn collect_mac_display_bindings() -> Vec<MacDisplayBinding> {
         let name = unsafe { CStr::from_ptr(item.name.as_ptr()) }
             .to_string_lossy()
             .into_owned();
-        let display_name = if name.is_empty() {
+        let system_name = if name.is_empty() {
             format!("macOS Display {}", idx + 1)
         } else {
             name
         };
+        // 虚拟屏只按驱动厂商号判定，名称改用真实 `CGDirectDisplayID` 与驱动句柄令牌对齐；
+        // 物理屏（含普通外接屏）保持原系统名称与物理身份，普通屏呈现不变。
+        let is_virtual = is_mac_virtual_display(item.vendor_id) || item.is_virtual != 0;
+        let display_name = mac_display_name(item.cg_display_id, is_virtual, &system_name);
         let model_name = crate::capture::normalize_monitor_model_name(&display_name);
         let scale_percent = item.scale_percent.max(100);
         bindings.push(MacDisplayBinding {
@@ -334,7 +344,7 @@ pub(super) fn collect_mac_display_bindings() -> Vec<MacDisplayBinding> {
                 x: item.logical_x,
                 y: item.logical_y,
                 is_primary: item.is_primary != 0,
-                is_virtual: item.is_virtual != 0,
+                is_virtual,
                 scale_percent,
                 dpi_scale_percent: scale_percent,
             },

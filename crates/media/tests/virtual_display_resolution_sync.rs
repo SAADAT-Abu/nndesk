@@ -26,8 +26,9 @@ use nndesk_media::{
         VirtualDisplaySettleTracker, is_display_resolution_drifted, resolve_dxgi_output_geometry,
     },
     input::{
-        DesktopRect, VirtualDesktopBounds, cached_topology_matches_virtual_desktop,
-        map_normalized_to_virtual_desktop, resolve_display_rect_aligned,
+        DesktopRect, DisplayInputTopologyCache, VirtualDesktopBounds,
+        cached_topology_matches_virtual_desktop, map_normalized_to_virtual_desktop,
+        resolve_display_rect_aligned,
     },
 };
 
@@ -304,6 +305,404 @@ fn host_media_runner_reports_actual_captured_display_dimensions() {
     runner
         .shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(2)))
         .expect("shutdown HostMediaRunner");
+}
+
+/// 固定每块屏宽度，便于区分目标屏与整个虚拟桌面的坐标范围。
+fn bounds(width: u32) -> VirtualDesktopBounds {
+    VirtualDesktopBounds {
+        left: 0,
+        top: 0,
+        width,
+        height: 1080,
+    }
+}
+
+/// 广播前的更新和失败重试后的重复更新均不能证明旧输入已排空，只有新会话可重新绑定冲突编号。
+#[test]
+fn topology_push_and_retry_cannot_authorize_late_click_on_reused_id() {
+    let primary = make_virtual_display(0, "A", 0, 0, 1920, 1080);
+    let mut cache = DisplayInputTopologyCache::default();
+    cache.update_displays(vec![
+        primary.clone(),
+        make_virtual_display(1, "B", 1920, 0, 1920, 1080),
+        make_virtual_display(2, "C", 3840, 0, 1920, 1080),
+    ]);
+    let shifted = vec![
+        primary.clone(),
+        make_virtual_display(1, "C", 1920, 0, 1920, 1080),
+    ];
+    for _ in 0..2 {
+        cache.update_displays(shifted.clone());
+        assert_eq!(cache.resolve_input_target(1, bounds(3840)), None);
+        assert_eq!(
+            cache.resolve_input_target(0, bounds(3840)),
+            Some(DesktopRect::from_display(&primary))
+        );
+    }
+    let mut reconnected = DisplayInputTopologyCache::default();
+    reconnected.update_displays(shifted);
+    assert_eq!(
+        reconnected
+            .resolve_input_target(1, bounds(3840))
+            .unwrap()
+            .left,
+        1920
+    );
+}
+
+/// 自愈只能核对已知设备，扩屏时 A 的最右像素仍在 A 内，待广播后才允许新编号定位。
+#[test]
+fn extension_does_not_stretch_the_only_cached_monitor() {
+    let primary = make_virtual_display(0, "A", 0, 0, 1920, 1080);
+    let mut cache = DisplayInputTopologyCache::default();
+    cache.update_displays(vec![primary.clone()]);
+    let extended = vec![
+        primary.clone(),
+        make_virtual_display(1, "C", 1920, 0, 1920, 1080),
+    ];
+    cache.reconcile_live_displays(&extended);
+    assert_eq!(
+        resolve_display_rect_aligned(&cache.rects_map(), Some(0), 0, bounds(3840)),
+        DesktopRect::from_display(&primary)
+    );
+    assert_eq!(
+        cache.resolve_input_target(0, bounds(3840)),
+        Some(DesktopRect::from_display(&primary))
+    );
+    assert_eq!(cache.resolve_input_target(1, bounds(3840)), None);
+    cache.update_displays(extended);
+    assert_eq!(
+        cache.resolve_input_target(1, bounds(3840)).unwrap().left,
+        1920
+    );
+}
+
+/// 连续探测与空快照都不能遗忘旧绑定，否则整组拔换后第二次探测就会误点新设备。
+#[test]
+fn empty_intersection_does_not_bootstrap_replacement() {
+    let mut cache = DisplayInputTopologyCache::default();
+    cache.update_displays(vec![make_virtual_display(0, "A", 0, 0, 1920, 1080)]);
+    let replacement = vec![make_virtual_display(0, "C", 0, 0, 1920, 1080)];
+    for _ in 0..2 {
+        cache.reconcile_live_displays(&replacement);
+        assert_eq!(cache.resolve_input_target(0, bounds(1920)), None);
+    }
+    cache.update_displays(Vec::new());
+    cache.update_displays(replacement);
+    assert_eq!(cache.resolve_input_target(0, bounds(1920)), None);
+}
+
+#[cfg(windows)]
+mod pointer {
+    use super::*;
+    use nndesk_application::ports::media::InputInjector;
+    use nndesk_media::input::win_sendinput::{PointerIntent, PointerPlan, WinSendInputInjector};
+
+    /// 实时监视器与仍返回旧矩形的 DXGI 冲突时，不能继续拖动，也不能对每条移动重新枚举。
+    #[test]
+    fn contradicting_live_probe_throttles_stale_dxgi_during_drag() {
+        let now = Instant::now();
+        let old = vec![make_virtual_display(0, "B", 0, 0, 1920, 1080)];
+        let mut injector = WinSendInputInjector::new(old.clone());
+        let press = injector.plan_pointer(0, bounds(1920), now, PointerIntent::Press, || {
+            Ok(old.clone())
+        });
+        assert!(matches!(press, PointerPlan::Target(_)));
+        let mut probes = 0;
+        for _ in 0..4 {
+            let plan = injector.plan_pointer_with_probe(
+                0,
+                bounds(1920),
+                now,
+                PointerIntent::Move,
+                |_, _| false,
+                || {
+                    probes += 1;
+                    Ok(old.clone())
+                },
+            );
+            assert_eq!(plan, PointerPlan::Skip);
+        }
+        assert_eq!(probes, 1);
+        assert!(injector.take_topology_resync_requested());
+    }
+
+    /// 按住 B 拖动时即使联合边界不变，第一条移动也必须识别 B 被替代或与 A 交换位置。
+    #[test]
+    fn first_drag_move_revalidates_the_pressed_device_inside_cooldown() {
+        let now = Instant::now();
+        let initial = vec![
+            make_virtual_display(0, "A", 0, 0, 1920, 1080),
+            make_virtual_display(1, "B", 1920, 0, 1920, 1080),
+        ];
+        let old = DesktopRect::from_display(&initial[1]);
+        for swapped in [false, true] {
+            let mut injector = WinSendInputInjector::new(initial.clone());
+            let press = injector.plan_pointer(1, bounds(3840), now, PointerIntent::Press, || {
+                Ok(initial.clone())
+            });
+            assert_eq!(press, PointerPlan::Target(old));
+            let mut live = initial.clone();
+            if swapped {
+                live[0].x = 1920;
+                live[1].x = 0;
+            } else {
+                live[1].name = "C".into();
+            }
+            let moved = injector.plan_pointer_with_probe(
+                1,
+                bounds(3840),
+                now,
+                PointerIntent::Move,
+                |name, rect| {
+                    live.iter().any(|display| {
+                        display.name == name && DesktopRect::from_display(display) == rect
+                    })
+                },
+                || Ok(live.clone()),
+            );
+            let expected = if swapped {
+                PointerPlan::Target(DesktopRect::from_display(&live[1]))
+            } else {
+                PointerPlan::Skip
+            };
+            assert_eq!(moved, expected);
+            assert!(injector.take_topology_resync_requested());
+            let release = injector.plan_pointer(
+                1,
+                bounds(3840),
+                now,
+                PointerIntent::Release { held: true },
+                || Ok(live),
+            );
+            assert_eq!(
+                release,
+                if swapped {
+                    expected
+                } else {
+                    PointerPlan::ReleaseOnly
+                }
+            );
+        }
+    }
+
+    /// 暂时枚举不到原屏时禁止点击替代设备，原设备恢复后无需等待控制通道广播。
+    #[test]
+    fn original_device_recovers_after_transient_empty_intersection() {
+        let now = Instant::now();
+        let original = make_virtual_display(0, "A", 0, 0, 1920, 1080);
+        let mut injector = WinSendInputInjector::new(vec![original]);
+        let other = make_virtual_display(0, "C", 0, 0, 1920, 1080);
+        let restored = make_virtual_display(0, "a", 0, 0, 1600, 1080);
+        for _ in 0..2 {
+            assert_eq!(
+                injector.plan_pointer(0, bounds(1920), now, PointerIntent::Press, || Ok(vec![
+                    other.clone()
+                ])),
+                PointerPlan::Skip
+            );
+        }
+        assert_eq!(
+            injector.plan_pointer(0, bounds(1600), now, PointerIntent::Press, || Ok(vec![
+                restored.clone()
+            ])),
+            PointerPlan::Target(DesktopRect::from_display(&restored))
+        );
+        InputInjector::update_displays(&mut injector, vec![other]);
+        assert_eq!(
+            injector.plan_pointer(0, bounds(1600), now, PointerIntent::Press, || Ok(vec![
+                restored
+            ])),
+            PointerPlan::Skip
+        );
+    }
+
+    /// 一次完整枚举已经核验全部屏，交替移动不应每条都重扫；失败后整份旧快照失效。
+    #[test]
+    fn alternating_moves_share_only_a_verified_desktop_snapshot() {
+        let now = Instant::now();
+        let screens = vec![
+            make_virtual_display(0, "A", 0, 0, 1920, 1080),
+            make_virtual_display(1, "B", 1920, 0, 1920, 1080),
+        ];
+        let mut injector = WinSendInputInjector::new(screens.clone());
+        let mut probes = 0;
+        for display_id in [0, 1, 0, 1] {
+            let plan = injector.plan_pointer_with_probe(
+                display_id,
+                bounds(3840),
+                now,
+                PointerIntent::Move,
+                |name, rect| {
+                    let current = &screens[usize::from(display_id)];
+                    name == current.name && rect == DesktopRect::from_display(current)
+                },
+                || {
+                    probes += 1;
+                    Ok(screens.clone())
+                },
+            );
+            assert_eq!(
+                plan,
+                PointerPlan::Target(DesktopRect::from_display(&screens[usize::from(display_id)]))
+            );
+        }
+        assert_eq!(probes, 1);
+        assert_eq!(
+            injector.plan_pointer(
+                1,
+                bounds(3840),
+                now,
+                PointerIntent::Press,
+                || Ok(Vec::new())
+            ),
+            PointerPlan::Skip
+        );
+        assert_eq!(
+            injector.plan_pointer(0, bounds(3840), now, PointerIntent::Move, || panic!(
+                "失败冷却期间应拒绝移动"
+            )),
+            PointerPlan::Skip
+        );
+    }
+
+    /// 广播可能与注入器的探测交错，旧快照不能抹掉刚产生的重同步请求或让移动沿用旧边界。
+    #[test]
+    fn extension_during_move_cooldown_requires_fresh_bounds_and_preserves_request() {
+        let now = Instant::now();
+        let primary = make_virtual_display(0, "A", 0, 0, 1920, 1080);
+        let mut injector = WinSendInputInjector::new(vec![primary.clone()]);
+        let target = PointerPlan::Target(DesktopRect::from_display(&primary));
+        assert_eq!(
+            injector.plan_pointer_with_probe(
+                0,
+                bounds(1920),
+                now,
+                PointerIntent::Move,
+                |name, rect| name == "A" && rect == DesktopRect::from_display(&primary),
+                || Ok(vec![primary.clone()])
+            ),
+            target
+        );
+        assert_eq!(
+            injector.plan_pointer(0, bounds(3840), now, PointerIntent::Move, || Ok(vec![
+                primary.clone()
+            ])),
+            PointerPlan::Skip
+        );
+        InputInjector::update_displays(&mut injector, vec![primary.clone()]);
+        assert!(injector.take_topology_resync_requested());
+        let extended = vec![primary, make_virtual_display(1, "C", 1920, 0, 1920, 1080)];
+        assert_eq!(
+            injector.plan_pointer(0, bounds(3840), now, PointerIntent::Press, || Ok(extended)),
+            target
+        );
+    }
+
+    /// 使用生产注入器的派发前决策，验证同边界拔换时点击不借用上一次移动的验证结果。
+    #[test]
+    fn click_rechecks_identity_during_cooldown_and_after_broadcast() {
+        let now = Instant::now();
+        let primary = make_virtual_display(0, "A", 0, 0, 1920, 1080);
+        let initial = vec![
+            primary.clone(),
+            make_virtual_display(1, "B", 1920, 0, 1920, 1080),
+        ];
+        let changed = vec![primary, make_virtual_display(1, "C", 1920, 0, 1920, 1080)];
+        let mut injector = WinSendInputInjector::new(initial.clone());
+        assert_eq!(
+            injector.plan_pointer(1, bounds(3840), now, PointerIntent::Press, || Ok(
+                initial.clone()
+            )),
+            PointerPlan::Target(DesktopRect::from_display(&initial[1]))
+        );
+        assert_eq!(
+            injector.plan_pointer_with_probe(
+                1,
+                bounds(3840),
+                now,
+                PointerIntent::Move,
+                |name, rect| name == "B" && rect == DesktopRect::from_display(&initial[1]),
+                || panic!("实时核验成功的移动不应重新枚举")
+            ),
+            PointerPlan::Target(DesktopRect::from_display(&initial[1]))
+        );
+        assert_eq!(
+            injector.plan_pointer(1, bounds(3840), now, PointerIntent::Press, || Ok(
+                changed.clone()
+            )),
+            PointerPlan::Skip
+        );
+        for _ in 0..2 {
+            InputInjector::update_displays(&mut injector, changed.clone());
+            assert_eq!(
+                injector.plan_pointer(1, bounds(3840), now, PointerIntent::Press, || Ok(
+                    changed.clone()
+                )),
+                PointerPlan::Skip
+            );
+            assert_eq!(
+                injector.plan_pointer(1, bounds(3840), now, PointerIntent::Move, || Ok(
+                    changed.clone()
+                )),
+                PointerPlan::Skip
+            );
+            assert_eq!(
+                injector.plan_pointer(
+                    1,
+                    bounds(3840),
+                    now,
+                    PointerIntent::Release { held: true },
+                    || Ok(changed.clone())
+                ),
+                PointerPlan::ReleaseOnly
+            );
+        }
+    }
+
+    /// 枚举失败后不能再用旧矩形，已按下的键仍需原地释放，下一次有效核验可恢复单屏。
+    #[test]
+    fn failed_enumeration_only_allows_held_release_until_revalidated() {
+        let now = Instant::now();
+        let primary = make_virtual_display(0, "A", 0, 0, 1920, 1080);
+        let mut injector = WinSendInputInjector::new(vec![primary.clone()]);
+        let failed = || Err(AppError::Media("DXGI unavailable".into()));
+        assert_eq!(
+            injector.plan_pointer(0, bounds(3840), now, PointerIntent::Press, failed),
+            PointerPlan::Skip
+        );
+        assert!(injector.take_topology_resync_requested());
+        assert_eq!(
+            injector.plan_pointer(0, bounds(1920), now, PointerIntent::Move, failed),
+            PointerPlan::Skip
+        );
+        assert_eq!(
+            injector.plan_pointer(
+                0,
+                bounds(1920),
+                now,
+                PointerIntent::Release { held: false },
+                failed
+            ),
+            PointerPlan::Skip
+        );
+        assert_eq!(
+            injector.plan_pointer(
+                0,
+                bounds(1920),
+                now,
+                PointerIntent::Release { held: true },
+                failed
+            ),
+            PointerPlan::ReleaseOnly
+        );
+        assert_eq!(
+            injector.plan_pointer(0, bounds(1920), now, PointerIntent::Press, || Ok(vec![
+                primary.clone()
+            ])),
+            PointerPlan::Target(DesktopRect::from_display(&primary))
+        );
+    }
 }
 
 /// 回归验证（评审意见 1）：拔屏后编号复用（A=0,B=1,C=2 拔除 B 后 C 变为 1）与编号消失两种延迟点击：

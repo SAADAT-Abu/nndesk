@@ -57,6 +57,7 @@ impl InputInjector for NoopInjector {
 struct MultiSlotVirtualDisplaySpy {
     next_id: AtomicU16,
     bare_device_tokens: bool,
+    backend_slot: Option<u8>,
     active: Mutex<Vec<VirtualDisplayHandle>>,
     untracked_detached: Mutex<Vec<(u16, String)>>,
     unverifiable_tokens: Mutex<Vec<String>>,
@@ -69,6 +70,7 @@ impl Default for MultiSlotVirtualDisplaySpy {
         Self {
             next_id: AtomicU16::new(100),
             bare_device_tokens: false,
+            backend_slot: None,
             active: Mutex::new(Vec::new()),
             untracked_detached: Mutex::new(Vec::new()),
             unverifiable_tokens: Mutex::new(Vec::new()),
@@ -78,19 +80,20 @@ impl Default for MultiSlotVirtualDisplaySpy {
 }
 
 impl VirtualDisplayPort for MultiSlotVirtualDisplaySpy {
-    /// 覆盖设备名直传和复合令牌两种身份格式，确保断开清理不依赖令牌是否含等号。
+    /// 默认遵循请求槽位，仅在模拟后端改派时覆盖它，使槽位选择与令牌格式可以独立验证。
     fn create_or_activate(
         &self,
         spec: VirtualDisplaySpec,
     ) -> Result<VirtualDisplayHandle, AppError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let slot = self.backend_slot.unwrap_or(spec.slot);
         let device = format!("\\\\.\\DISPLAY{id}");
         let token = if self.bare_device_tokens {
             device
         } else {
-            format!("slot={};device={device}", spec.slot)
+            format!("slot={slot};device={device}")
         };
-        let handle = VirtualDisplayHandle::with_slot_mode(id, spec.slot, spec.mode, token);
+        let handle = VirtualDisplayHandle::with_slot_mode(id, slot, spec.mode, token);
         self.active.lock().expect("lock").push(handle.clone());
         Ok(handle)
     }
@@ -2125,6 +2128,832 @@ async fn disabling_keep_virtual_displays_purges_renumbered_retained_display_by_d
             .any(|d| d.name.eq_ignore_ascii_case(&dev_a))
     );
     assert!(snap.displays.iter().any(|d| d.id == 2 && d.name == dev_b));
+}
+
+/// 越界或超额请求不能提前拆掉独占屏及其订阅，修正请求后应能直接切换到扩展屏。
+#[test]
+fn rejected_extend_slot_keeps_super_screen_until_valid_retry() -> Result<(), AppError> {
+    let port = MultiSlotVirtualDisplaySpy::default();
+    let mut slots = nndesk_application::SessionVirtualDisplaySlots::default();
+    let screen =
+        slots.attach_virtual_display(&port, 1, VirtualDisplaySpec::super_screen(1920, 1080, 60))?;
+    slots.subscribe_display(screen.display_id, StreamProfile::high_refresh_game())?;
+    for (physical_count, slot) in [(5, 0), (1, 3)] {
+        let result = slots.attach_virtual_display(
+            &port,
+            physical_count,
+            VirtualDisplaySpec::extend(slot, 1920, 1080, 60),
+        );
+        assert!(matches!(result, Err(AppError::InvalidState(_))));
+        assert_eq!(slots.active_handles(), std::slice::from_ref(&screen));
+        assert_eq!(*port.active.lock().unwrap(), std::slice::from_ref(&screen));
+        assert!(slots.subscribed_displays().contains_key(&screen.display_id));
+    }
+    let extended = slots.attach_virtual_display(&port, 1, VirtualDisplaySpec::default())?;
+    assert_eq!(slots.active_handles(), std::slice::from_ref(&extended));
+    assert_eq!(*port.active.lock().unwrap(), [extended]);
+    assert!(!slots.subscribed_displays().contains_key(&screen.display_id));
+    Ok(())
+}
+
+/// 后端改派到零号槽时，裸设备令牌不含槽号，第二次自动分配和逐屏卸载都必须以实际槽位为准。
+#[test]
+fn extend_virtual_display_tracks_zero_without_slot_token() -> Result<(), AppError> {
+    let mut port = MultiSlotVirtualDisplaySpy {
+        backend_slot: Some(0),
+        bare_device_tokens: true,
+        ..Default::default()
+    };
+    let mut slots = nndesk_application::SessionVirtualDisplaySlots::default();
+    let first =
+        slots.attach_virtual_display(&port, 1, VirtualDisplaySpec::extend(1, 1920, 1080, 60))?;
+    assert_eq!(first.slot, 0);
+    assert!(!first.token.contains("slot="));
+    port.backend_slot = None;
+    let second = slots.attach_virtual_display(
+        &port,
+        1,
+        VirtualDisplaySpec {
+            slot: nndesk_application::AUTO_VIRTUAL_DISPLAY_SLOT,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(second.slot, 1);
+    assert_eq!(slots.active_handles(), [first.clone(), second.clone()]);
+    assert_eq!(slots.detach_by_display_id(&port, first.display_id)?, first);
+    assert_eq!(slots.active_handles(), std::slice::from_ref(&second));
+    assert_eq!(*port.active.lock().unwrap(), std::slice::from_ref(&second));
+    assert_eq!(
+        slots.detach_by_display_id(&port, second.display_id)?,
+        second
+    );
+    assert!(slots.active_handles().is_empty());
+    assert!(port.active.lock().unwrap().is_empty());
+    Ok(())
+}
+
+/// 后端误报已占用或越界的槽位时，可靠的新设备身份可精确回滚，既不漏屏也不拆除旧设备。
+#[test]
+fn extend_virtual_display_rejects_invalid_backend_slots() -> Result<(), AppError> {
+    for reported in [0, 3] {
+        let mut port = MultiSlotVirtualDisplaySpy::default();
+        let mut slots = nndesk_application::SessionVirtualDisplaySlots::default();
+        let first = slots.attach_virtual_display(&port, 1, VirtualDisplaySpec::default())?;
+        port.backend_slot = Some(reported);
+        let result =
+            slots.attach_virtual_display(&port, 1, VirtualDisplaySpec::extend(1, 1920, 1080, 60));
+        assert!(matches!(
+            (reported, result),
+            (0, Err(AppError::Conflict(_))) | (3, Err(AppError::InvalidState(_)))
+        ));
+        assert_eq!(slots.active_handles(), std::slice::from_ref(&first));
+        assert_eq!(*port.active.lock().unwrap(), [first]);
+    }
+    Ok(())
+}
+
+/// 错误槽号和旧设备身份同时返回时，回滚会误拆原屏，必须只报告冲突。
+#[test]
+fn invalid_slot_with_repeated_identity_never_detaches_original() -> Result<(), AppError> {
+    let port = MultiSlotVirtualDisplaySpy {
+        backend_slot: Some(0),
+        ..Default::default()
+    };
+    let mut slots = nndesk_application::SessionVirtualDisplaySlots::default();
+    let original = slots.attach_virtual_display(&port, 1, VirtualDisplaySpec::default())?;
+    port.next_id.store(original.display_id, Ordering::Relaxed);
+    let result =
+        slots.attach_virtual_display(&port, 1, VirtualDisplaySpec::extend(1, 1920, 1080, 60));
+    assert!(matches!(result, Err(AppError::Conflict(_))));
+    assert!(port.active.lock().unwrap().contains(&original));
+    assert_eq!(slots.active_handles(), [original]);
+    Ok(())
+}
+
+/// 复刻 Windows IddCx 的真实编号行为：句柄临时号恒为 `slot + 1`，设备名则是系统最终枚举出的
+/// `\\.\DISPLAY{N}`；两块物理屏 0、1 会把第一块虚拟屏排到 2，于是第二块的临时号同样落在 2。
+struct WindowsTempSlotPort {
+    plugged: Mutex<Vec<String>>,
+}
+
+impl Default for WindowsTempSlotPort {
+    fn default() -> Self {
+        Self {
+            plugged: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl VirtualDisplayPort for WindowsTempSlotPort {
+    /// 临时编号与设备名分离，正是宿主机只能靠设备身份重绑真实 DXGI 编号的原因。
+    fn create_or_activate(
+        &self,
+        spec: VirtualDisplaySpec,
+    ) -> Result<VirtualDisplayHandle, AppError> {
+        let device = format!("\\\\.\\DISPLAY{}", usize::from(spec.slot) + 2);
+        self.plugged.lock().expect("lock").push(device.clone());
+        Ok(VirtualDisplayHandle::with_slot_mode(
+            u16::from(spec.slot) + 1,
+            spec.slot,
+            spec.mode,
+            format!("slot={};device={device}", spec.slot),
+        ))
+    }
+
+    /// 按稳定设备名卸载，禁止用可能复用的临时编号猜测目标。
+    fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+        let device = handle.device_name().ok_or_else(|| {
+            AppError::NotFound(format!("未找到已激活的虚拟显示器 #{}", handle.display_id))
+        })?;
+        let mut plugged = self.plugged.lock().expect("lock");
+        let before = plugged.len();
+        plugged.retain(|name| !name.eq_ignore_ascii_case(device));
+        (plugged.len() != before)
+            .then_some(())
+            .ok_or_else(|| AppError::NotFound(format!("虚拟显示器 {device} 已离线")))
+    }
+
+    fn restore_all(&self) -> Result<(), AppError> {
+        self.plugged.lock().expect("lock").clear();
+        Ok(())
+    }
+}
+
+/// 建立“双物理屏 0/1 + IddCx 临时编号端口”的真实重排现场，供临时号与重排回归共用。
+async fn idd_temp_session(
+    tag: &str,
+) -> (
+    Arc<HostSessionOrchestrator>,
+    Arc<WindowsTempSlotPort>,
+    nndesk_domain::SessionId,
+) {
+    idd_temp_session_with(
+        tag,
+        vec![physical_display(0, true), physical_display(1, false)],
+    )
+    .await
+}
+
+/// 以给定物理屏建立 IddCx 临时编号现场，便于复现“挂载期间热插拔物理屏”的交错。
+async fn idd_temp_session_with(
+    tag: &str,
+    displays: Vec<DisplayDescriptor>,
+) -> (
+    Arc<HostSessionOrchestrator>,
+    Arc<WindowsTempSlotPort>,
+    nndesk_domain::SessionId,
+) {
+    let port = Arc::new(WindowsTempSlotPort::default());
+    let mut host_caps = CodecCapabilities::baseline();
+    host_caps.supports_virtual_display = true;
+    host_caps.max_width = 3840;
+    host_caps.max_height = 2160;
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: format!("win-idd-{tag}"),
+                host_os: DeviceOs::Windows,
+                capabilities: host_caps,
+                displays,
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(port.clone()),
+        )
+        .expect("host"),
+    );
+    let pin = host
+        .rotate_temporary_pin([3, 1, 4, 1, 5, 9, 2, 6], Utc::now(), 600, false)
+        .expect("pin");
+    let record = connect_test_session(
+        &host,
+        &format!("host_{tag}"),
+        &format!("viewer_{tag}"),
+        pin.code(),
+    )
+    .await;
+    (host, port, record.session_id)
+}
+
+/// 以扩展模式挂载指定槽位的虚拟屏，复刻真实 Windows 驱动“临时号 `slot + 1`”的挂载语义。
+fn attach_extend(
+    host: &HostSessionOrchestrator,
+    session_id: nndesk_domain::SessionId,
+    slot: u8,
+    injector: &mut NoopInjector,
+) -> Result<(), AppError> {
+    host.handle_control_message(
+        session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        injector,
+    )
+}
+
+/// 回归锁死：驱动临时号 `slot + 1` 在双物理屏主机上与已重绑的真实号重复时，会话仍要能定位新屏，
+/// 精确重绑到 3；重绑与退订不得迁移原屏编号及其订阅，卸载第二块也不能误拆第一块。
+/// 同时核对旧 `RequestVirtualDisplay` 与多槽 `AttachVirtualDisplay` 走同一套身份校正。
+#[tokio::test]
+async fn repeated_driver_temp_number_rebinds_only_the_new_screen() -> Result<(), AppError> {
+    let (host, port, sid) = idd_temp_session("idd_temp").await;
+    let mut injector = NoopInjector;
+
+    // 第一块虚拟屏：临时号 1 与物理屏 1 重号，必须换成会话内部占位号，再按设备名重绑到 DXGI 2。
+    host.handle_control_message(
+        sid,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )?;
+    let (base, first) = host
+        .active_display_attachment(sid)
+        .expect("first attachment stays locatable");
+    assert_eq!(first.device_name(), Some("\\\\.\\DISPLAY2"));
+    assert_ne!(first.display_id, 1, "临时号不得冒充在线物理屏 1");
+    let mut live = vec![
+        physical_display(0, true),
+        physical_display(1, false),
+        virtual_display_desc(2, "\\\\.\\DISPLAY2"),
+    ];
+    let committed = host
+        .try_commit_control_displays(sid, base, live.clone(), Some((&first, 2)))
+        .expect("rebind first screen to DXGI 2");
+    assert_eq!(host.active_display_id(sid), Some(2));
+    host.handle_control_message(
+        sid,
+        &ControlMessage::SubscribeDisplay {
+            display_id: 2,
+            profile: StreamProfile::balanced(),
+        },
+        &mut injector,
+    )?;
+    let subscribed = host.subscribed_displays(sid);
+
+    // 第二块虚拟屏：临时号同样为 2，与第一块重绑后的真实号重复。
+    host.handle_control_message(
+        sid,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 1,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )?;
+    let (pending, second) = host
+        .active_display_attachment(sid)
+        .expect("second attachment must not be hidden by a repeated id");
+    assert_eq!(second.device_name(), Some("\\\\.\\DISPLAY3"));
+    assert_ne!(second.display_id, u16::from(second.slot) + 1);
+    assert_ne!(second.display_id, first.display_id);
+    assert!(live.iter().all(|display| display.id != second.display_id));
+
+    // 过期代际与旧句柄都不能改写已提交的编号和订阅。
+    assert_eq!(
+        host.try_commit_control_displays(sid, base, live.clone(), Some((&second, 3))),
+        None
+    );
+    assert_eq!(host.active_display_id(sid), Some(second.display_id));
+    assert_eq!(host.subscribed_displays(sid), subscribed);
+    live.push(virtual_display_desc(3, "\\\\.\\DISPLAY3"));
+    assert_eq!(
+        host.try_commit_control_displays(sid, pending, live.clone(), Some((&first, 2))),
+        None
+    );
+    assert_eq!(
+        host.session_virtual_displays(sid)
+            .iter()
+            .map(|handle| handle.display_id)
+            .collect::<Vec<_>>(),
+        vec![2, second.display_id],
+    );
+    assert_eq!(
+        host.try_commit_control_displays(sid, pending, live.clone(), Some((&second, 3)))
+            .expect("rebind second screen to DXGI 3"),
+        pending.saturating_add(1)
+    );
+    assert_eq!(host.active_display_id(sid), Some(3));
+    assert_eq!(
+        host.session_virtual_displays(sid)
+            .iter()
+            .map(|handle| handle.display_id)
+            .collect::<Vec<_>>(),
+        vec![2, 3],
+    );
+    assert_eq!(host.subscribed_displays(sid), subscribed);
+    assert!(
+        !host
+            .subscribed_displays(sid)
+            .contains_key(&second.display_id)
+    );
+
+    // 卸载第二块只释放它自己的设备与订阅，第一块屏及其订阅保持不动。
+    host.handle_control_message(
+        sid,
+        &ControlMessage::DetachVirtualDisplay { display_id: 3 },
+        &mut injector,
+    )?;
+    assert_eq!(
+        host.session_virtual_displays(sid)
+            .iter()
+            .map(|handle| handle.display_id)
+            .collect::<Vec<_>>(),
+        vec![2],
+    );
+    assert_eq!(*port.plugged.lock().expect("lock"), ["\\\\.\\DISPLAY2"]);
+    assert_eq!(host.subscribed_displays(sid), subscribed);
+    assert_eq!(host.active_display_id(sid), Some(2));
+
+    // 旧兼容入口同样走设备身份校正：临时号 2 再次重复，仍应只重绑到新的 DXGI 3。
+    host.handle_control_message(
+        sid,
+        &ControlMessage::RequestVirtualDisplay {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            make_primary: false,
+        },
+        &mut injector,
+    )?;
+    let (legacy_base, legacy) = host
+        .active_display_attachment(sid)
+        .expect("legacy request stays locatable");
+    assert_eq!(legacy.slot, 1);
+    assert_ne!(legacy.display_id, 2);
+    let legacy_gen = host
+        .try_commit_control_displays(sid, legacy_base, live, Some((&legacy, 3)))
+        .expect("legacy request rebinds to DXGI 3");
+    assert_eq!(host.active_display_id(sid), Some(3));
+    assert_eq!(host.subscribed_displays(sid), subscribed);
+    assert!(legacy_gen > committed);
+    assert_eq!(
+        *port.plugged.lock().expect("lock"),
+        ["\\\\.\\DISPLAY2", "\\\\.\\DISPLAY3"]
+    );
+    Ok(())
+}
+
+/// 回归锁死：真实主机追加虚拟屏会把既有屏整体重排（A: 2 -> 3、新屏 B 占 2）。
+/// 提交必须按完整且唯一的设备身份规划对应关系，并在同一临界区原子迁移，
+/// 保留 A 的订阅并把 B 立为主流；不再因“目标号已被旧句柄占用”把合法重排永久拒掉。
+#[tokio::test]
+async fn renumbered_existing_screen_migrates_atomically_with_new_attachment() -> Result<(), AppError>
+{
+    let (host, _port, sid) = idd_temp_session("renumber").await;
+    let mut injector = NoopInjector;
+
+    // A：slot0 先重绑到 DXGI 2，并订阅该屏作为需要保留的旧订阅。
+    attach_extend(&host, sid, 0, &mut injector)?;
+    let (base, screen_a) = host.active_display_attachment(sid).expect("screen A");
+    let live = vec![
+        physical_display(0, true),
+        physical_display(1, false),
+        virtual_display_desc(2, "\\\\.\\DISPLAY2"),
+    ];
+    let first_commit = host
+        .try_commit_control_displays(sid, base, live, Some((&screen_a, 2)))
+        .expect("rebind A to DXGI 2");
+    host.handle_control_message(
+        sid,
+        &ControlMessage::SubscribeDisplay {
+            display_id: 2,
+            profile: StreamProfile::high_refresh_game(),
+        },
+        &mut injector,
+    )?;
+    let subscribed = host.subscribed_displays(sid);
+
+    // B：slot1 的驱动临时号同样为 2，与 A 已重绑的真实号冲突。
+    attach_extend(&host, sid, 1, &mut injector)?;
+    let (pending, screen_b) = host.active_display_attachment(sid).expect("screen B");
+    assert_ne!(screen_b.display_id, 2, "临时号不得与已重绑的真实号共存");
+
+    // 真实枚举把既有屏整体重排：A 变成 3，B 占 2。
+    let renumbered = vec![
+        physical_display(0, true),
+        physical_display(1, false),
+        virtual_display_desc(3, "\\\\.\\DISPLAY2"),
+        virtual_display_desc(2, "\\\\.\\DISPLAY3"),
+    ];
+    let second_commit = host
+        .try_commit_control_displays(sid, pending, renumbered, Some((&screen_b, 2)))
+        .expect("合法重排必须能按设备身份原子迁移");
+    assert!(second_commit > first_commit, "拓扑代际必须推进");
+
+    let handles = host.session_virtual_displays(sid);
+    let screen_a = handles
+        .iter()
+        .find(|handle| handle.device_name() == Some("\\\\.\\DISPLAY2"))
+        .expect("screen A stays tracked");
+    let screen_b = handles
+        .iter()
+        .find(|handle| handle.device_name() == Some("\\\\.\\DISPLAY3"))
+        .expect("screen B stays tracked");
+    assert_eq!(screen_a.display_id, 3, "A 必须迁到重排后的真实编号 3");
+    assert_eq!(screen_b.display_id, 2, "B 必须准确重绑到 2");
+    assert_eq!(host.active_display_id(sid), Some(2), "B 必须成为当前主流");
+    let migrated = host.subscribed_displays(sid);
+    assert_eq!(
+        migrated.get(&3),
+        subscribed.get(&2),
+        "A 的订阅必须随重排迁移"
+    );
+    assert!(!migrated.contains_key(&2), "旧号不得残留订阅");
+    Ok(())
+}
+
+/// 回归锁死：旧号真冲突（既有句柄无法在枚举中定位却仍占着目标号）时，
+/// 重排提交必须整体拒绝，不得迁一半或改掉订阅，也不得推进拓扑代际。
+#[tokio::test]
+async fn renumbered_commit_rejects_unresolved_old_number_without_partial_write()
+-> Result<(), AppError> {
+    let (host, _port, sid) = idd_temp_session("renumber_conflict").await;
+    let mut injector = NoopInjector;
+    attach_extend(&host, sid, 0, &mut injector)?;
+    let (base, screen_a) = host.active_display_attachment(sid).expect("screen A");
+    let live = vec![
+        physical_display(0, true),
+        physical_display(1, false),
+        virtual_display_desc(2, "\\\\.\\DISPLAY2"),
+    ];
+    host.try_commit_control_displays(sid, base, live, Some((&screen_a, 2)))
+        .expect("rebind A to DXGI 2");
+    host.handle_control_message(
+        sid,
+        &ControlMessage::SubscribeDisplay {
+            display_id: 2,
+            profile: StreamProfile::balanced(),
+        },
+        &mut injector,
+    )?;
+    let subscribed = host.subscribed_displays(sid);
+    let before = host.displays_with_generation();
+
+    attach_extend(&host, sid, 1, &mut injector)?;
+    let (pending, screen_b) = host.active_display_attachment(sid).expect("screen B");
+    // A 的设备 `\\.\DISPLAY2` 从枚举中消失，只能保留旧号 2；B 也映射到 2，规划后仍重复。
+    let conflicting = vec![
+        physical_display(0, true),
+        physical_display(1, false),
+        virtual_display_desc(2, "\\\\.\\DISPLAY3"),
+    ];
+    assert_eq!(
+        host.try_commit_control_displays(sid, pending, conflicting, Some((&screen_b, 2))),
+        None,
+        "旧号真冲突时不得放宽校验"
+    );
+    assert_eq!(
+        host.displays_with_generation(),
+        before,
+        "拒绝时不得推进代际"
+    );
+    assert_eq!(
+        host.active_display_id(sid),
+        Some(screen_b.display_id),
+        "拒绝时不得改动主流"
+    );
+    let handles = host.session_virtual_displays(sid);
+    assert_eq!(handles.len(), 2);
+    assert_eq!(
+        handles
+            .iter()
+            .find(|handle| handle.device_name() == Some("\\\\.\\DISPLAY2"))
+            .map(|handle| handle.display_id),
+        Some(2),
+        "既有屏编号不得被局部迁移"
+    );
+    assert_eq!(host.subscribed_displays(sid), subscribed);
+    Ok(())
+}
+
+/// 回归锁死：枚举抖动时前序虚拟屏离线、另一块屏重排到它的旧号，离线句柄必须让位到保留占位号，
+/// 否则两块句柄共用同一编号，重绑会同时迁移两者、按 id 卸载也无法区分设备；
+/// 设备重新出现时必须按设备名回到真实编号。
+#[tokio::test]
+async fn offline_screen_yields_reused_id_to_renumbered_live_screen() -> Result<(), AppError> {
+    let (host, _port, sid) = idd_temp_session("offline_yield").await;
+    let mut injector = NoopInjector;
+
+    // A: slot0 -> DXGI 2；B: slot1 -> DXGI 3。
+    attach_extend(&host, sid, 0, &mut injector)?;
+    let (base, screen_a) = host.active_display_attachment(sid).expect("screen A");
+    let live = vec![
+        physical_display(0, true),
+        physical_display(1, false),
+        virtual_display_desc(2, "\\\\.\\DISPLAY2"),
+    ];
+    host.try_commit_control_displays(sid, base, live, Some((&screen_a, 2)))
+        .expect("A at DXGI 2");
+    attach_extend(&host, sid, 1, &mut injector)?;
+    let (pending, screen_b) = host.active_display_attachment(sid).expect("screen B");
+    let live = vec![
+        physical_display(0, true),
+        physical_display(1, false),
+        virtual_display_desc(2, "\\\\.\\DISPLAY2"),
+        virtual_display_desc(3, "\\\\.\\DISPLAY3"),
+    ];
+    host.try_commit_control_displays(sid, pending, live, Some((&screen_b, 3)))
+        .expect("B at DXGI 3");
+
+    // A 的设备暂时离线，B 重排到旧号 2：A 必须让位，不能与在线屏共用编号。
+    host.update_displays(vec![
+        physical_display(0, true),
+        physical_display(1, false),
+        virtual_display_desc(2, "\\\\.\\DISPLAY3"),
+    ]);
+    let handles = host.session_virtual_displays(sid);
+    assert_eq!(handles.len(), 2, "离线句柄必须保留以便恢复");
+    let screen_a = handles
+        .iter()
+        .find(|handle| handle.device_name() == Some("\\\\.\\DISPLAY2"))
+        .expect("screen A stays tracked");
+    let screen_b = handles
+        .iter()
+        .find(|handle| handle.device_name() == Some("\\\\.\\DISPLAY3"))
+        .expect("screen B stays tracked");
+    assert_eq!(screen_b.display_id, 2, "在线屏必须拿到重排后的真实号");
+    assert_ne!(screen_a.display_id, 2, "离线句柄不得占用在线屏的真实号");
+    let mut ids: Vec<u16> = handles.iter().map(|handle| handle.display_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), handles.len(), "同一会话内句柄编号必须唯一");
+    assert_eq!(host.active_display_id(sid), Some(2), "在线屏仍是当前主流");
+
+    // 按 id 卸载只能命中在线屏 B，不得误拆离线句柄 A。
+    host.handle_control_message(
+        sid,
+        &ControlMessage::DetachVirtualDisplay { display_id: 2 },
+        &mut injector,
+    )?;
+    let remaining = host.session_virtual_displays(sid);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0].device_name(),
+        Some("\\\\.\\DISPLAY2"),
+        "卸载必须命中在线设备而不是离线句柄"
+    );
+
+    // 设备重新出现时按设备名回到真实编号，占位号自然失效。
+    host.update_displays(vec![
+        physical_display(0, true),
+        physical_display(1, false),
+        virtual_display_desc(4, "\\\\.\\DISPLAY2"),
+    ]);
+    assert_eq!(
+        host.session_virtual_displays(sid)[0].display_id,
+        4,
+        "恢复后必须回到真实编号"
+    );
+    Ok(())
+}
+
+/// 回归锁死：未确认屏的临时号在热插拔重排后可能与已迁移的旧屏同号。
+/// 普通漂移提交必须按身份让位（不能两块屏共号），回滚必须按（槽位 + 模式 + 令牌）定向卸载，
+/// 不得误拆已确认屏、更不得删掉它的订阅或改动主流。
+#[tokio::test]
+async fn unconfirmed_temp_number_cannot_hijack_renumbered_screen() -> Result<(), AppError> {
+    // 从 1 块物理屏开始：A(slot0) 落 DXGI 1，随后 B(slot1) 的临时号 2 当前空闲。
+    let (host, port, sid) =
+        idd_temp_session_with("temp_hijack", vec![physical_display(0, true)]).await;
+    let mut injector = NoopInjector;
+    attach_extend(&host, sid, 0, &mut injector)?;
+    let (base, screen_a) = host.active_display_attachment(sid).expect("screen A");
+    let live = vec![
+        physical_display(0, true),
+        virtual_display_desc(1, "\\\\.\\DISPLAY2"),
+    ];
+    host.try_commit_control_displays(sid, base, live, Some((&screen_a, 1)))
+        .expect("A at DXGI 1");
+    host.handle_control_message(
+        sid,
+        &ControlMessage::SubscribeDisplay {
+            display_id: 1,
+            profile: StreamProfile::high_refresh_game(),
+        },
+        &mut injector,
+    )?;
+    let subscribed = host.subscribed_displays(sid);
+    let screen_a_before = host
+        .displays()
+        .into_iter()
+        .find(|display| display.is_virtual)
+        .expect("A descriptor");
+
+    // B：slot1 临时号 2，此刻确实空闲，因此原样保留 2。
+    let before_b = host.session_virtual_displays(sid);
+    attach_extend(&host, sid, 1, &mut injector)?;
+    let (pending, screen_b) = host.active_display_attachment(sid).expect("screen B");
+    assert_eq!(screen_b.display_id, 2, "空闲临时号应原样保留");
+
+    // 热插入物理屏 P1：驱动重排后普通漂移提交（无 attachment）的关屏快照为 [P0, P1, A@2]，B 尚不可见。
+    // 与其它会话触发提交的效果一致：apply_displays_locked 会对本会话按设备名重算编号。
+    let hot_plugged = vec![
+        physical_display(0, true),
+        physical_display(1, false),
+        virtual_display_desc(2, "\\\\.\\DISPLAY2"),
+    ];
+    let drift_generation = host
+        .try_commit_drifted_displays(sid, pending, hot_plugged)
+        .expect("drift commit with hot-plugged physical screen");
+    let handles = host.session_virtual_displays(sid);
+    let screen_a = handles
+        .iter()
+        .find(|handle| handle.device_name() == Some("\\\\.\\DISPLAY2"))
+        .expect("screen A stays tracked");
+    let screen_b = handles
+        .iter()
+        .find(|handle| handle.device_name() == Some("\\\\.\\DISPLAY3"))
+        .expect("screen B stays tracked");
+    assert_eq!(screen_a.display_id, 2, "A 必须迁到热插拔后的真实编号 2");
+    assert_ne!(
+        screen_b.display_id, 2,
+        "B 的临时号不得与迁移后的 A 同号，否则按编号就会误拆"
+    );
+    assert_eq!(
+        host.subscribed_displays(sid).get(&2),
+        subscribed.get(&1),
+        "A 的订阅必须随重排迁移"
+    );
+    assert_eq!(
+        host.active_display_id(sid),
+        Some(screen_b.display_id),
+        "回滚前 B 仍是当前主流"
+    );
+    assert_eq!(
+        host.displays_with_generation().0,
+        drift_generation,
+        "漂移提交后不应再有其它写入"
+    );
+
+    // 回滚 B：必须按令牌定向卸载，绝不能按编号 2 拆到 A。
+    host.rollback_unconfirmed_attachment(sid, &before_b, Some(&screen_a_before))?;
+    let remaining = host.session_virtual_displays(sid);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0].device_name(),
+        Some("\\\\.\\DISPLAY2"),
+        "不得误拆已确认屏 A"
+    );
+    assert_eq!(remaining[0].display_id, 2);
+    assert_eq!(
+        host.subscribed_displays(sid).get(&2),
+        subscribed.get(&1),
+        "不得删掉 A 的订阅"
+    );
+    assert_eq!(
+        host.active_display_id(sid),
+        Some(2),
+        "主流必须回到 A 的真实编号"
+    );
+    assert_eq!(
+        *port.plugged.lock().expect("lock"),
+        ["\\\\.\\DISPLAY2"],
+        "只卸载本次未确认的 B"
+    );
+    Ok(())
+}
+
+/// 回归锁死：未确认屏的临时号在漂移提交时若正被新热插拔物理屏占用，必须让位，
+/// 否则后续重映射会把该物理屏的主流与订阅一起迁给这个未确认屏。
+#[tokio::test]
+async fn hot_plugged_online_id_is_never_reclaimed_by_unconfirmed_temp_number()
+-> Result<(), AppError> {
+    let (host, _port, sid) =
+        idd_temp_session_with("hotplug_keep", vec![physical_display(0, true)]).await;
+    let mut injector = NoopInjector;
+    // B: slot0 临时号 1，此刻在线拓扑只有 P0@0，因此原样保留 1。
+    attach_extend(&host, sid, 0, &mut injector)?;
+    let (pending, screen_b) = host.active_display_attachment(sid).expect("screen B");
+    assert_eq!(screen_b.display_id, 1);
+
+    // 热插入物理屏 P1 占用编号 1（B 尚未被枚举）：B 必须让位。
+    let hot_plugged = vec![physical_display(0, true), physical_display(1, false)];
+    let generation = host
+        .try_commit_drifted_displays(sid, pending, hot_plugged.clone())
+        .expect("hot-plug drift commit");
+    let screen_b = host
+        .session_virtual_displays(sid)
+        .into_iter()
+        .find(|handle| handle.device_name() == Some("\\\\.\\DISPLAY2"))
+        .expect("screen B stays tracked");
+    assert_ne!(
+        screen_b.display_id, 1,
+        "未确认屏不得占用新热插拔物理屏的编号"
+    );
+
+    // 用户把 P1 设为主流并订阅：订阅键为 1。
+    host.handle_control_message(
+        sid,
+        &ControlMessage::SwitchDisplay { display_id: 1 },
+        &mut injector,
+    )?;
+    host.handle_control_message(
+        sid,
+        &ControlMessage::SubscribeDisplay {
+            display_id: 1,
+            profile: StreamProfile::high_refresh_game(),
+        },
+        &mut injector,
+    )?;
+    let subscribed = host.subscribed_displays(sid);
+    assert!(subscribed.contains_key(&1));
+
+    // B 随后出现在 2：不得迁移 P1 的主流与订阅。
+    let mut with_b = hot_plugged;
+    with_b.push(virtual_display_desc(2, "\\\\.\\DISPLAY2"));
+    host.try_commit_drifted_displays(sid, generation, with_b)
+        .expect("B appears at DXGI 2");
+    let screen_b = host
+        .session_virtual_displays(sid)
+        .into_iter()
+        .find(|handle| handle.device_name() == Some("\\\\.\\DISPLAY2"))
+        .expect("screen B stays tracked");
+    assert_eq!(screen_b.display_id, 2, "B 必须重绑到自己的真实编号");
+    assert_eq!(
+        host.active_display_id(sid),
+        Some(1),
+        "P1 必须保持主流，不得被迁给 B"
+    );
+    assert_eq!(
+        host.subscribed_displays(sid),
+        subscribed,
+        "P1 的订阅不得被迁给 B"
+    );
+    Ok(())
+}
+
+/// 回归锁死：未确认屏超时回滚时，若其临时号已被新热插拔物理屏接管并成为主流，
+/// 回滚只能按令牌拆除自己，不得删掉该物理屏的订阅或把主流切回挂载前的屏。
+#[tokio::test]
+async fn timed_out_unconfirmed_screen_keeps_hot_plugged_main_and_subscription()
+-> Result<(), AppError> {
+    let (host, port, sid) =
+        idd_temp_session_with("hotplug_timeout", vec![physical_display(0, true)]).await;
+    let mut injector = NoopInjector;
+    let before_attach = host.session_virtual_displays(sid);
+    let restore_active = host
+        .displays()
+        .into_iter()
+        .find(|display| display.id == 0)
+        .expect("P0 descriptor");
+    attach_extend(&host, sid, 0, &mut injector)?;
+    let (pending, screen_b) = host.active_display_attachment(sid).expect("screen B");
+    assert_eq!(screen_b.display_id, 1);
+
+    // 热插入 P1@1，B 让位；用户把 P1 设为主流并订阅。
+    let generation = host
+        .try_commit_drifted_displays(
+            sid,
+            pending,
+            vec![physical_display(0, true), physical_display(1, false)],
+        )
+        .expect("hot-plug drift commit");
+    host.handle_control_message(
+        sid,
+        &ControlMessage::SwitchDisplay { display_id: 1 },
+        &mut injector,
+    )?;
+    host.handle_control_message(
+        sid,
+        &ControlMessage::SubscribeDisplay {
+            display_id: 1,
+            profile: StreamProfile::high_refresh_game(),
+        },
+        &mut injector,
+    )?;
+    let subscribed = host.subscribed_displays(sid);
+
+    // B 超时未确认：回滚只拆 B（按令牌），保留 P1 主流与订阅，不切回 P0。
+    host.rollback_unconfirmed_attachment(sid, &before_attach, Some(&restore_active))?;
+    assert!(host.session_virtual_displays(sid).is_empty());
+    assert!(
+        port.plugged.lock().expect("lock").is_empty(),
+        "只卸载本次未确认的 B"
+    );
+    assert_eq!(
+        host.active_display_id(sid),
+        Some(1),
+        "不得把主流切回挂载前的 P0"
+    );
+    assert_eq!(
+        host.subscribed_displays(sid),
+        subscribed,
+        "不得删除 P1 的订阅"
+    );
+    assert!(host.displays_with_generation().0 > generation);
+    Ok(())
 }
 
 /// 回归锁死：当底层因无头主屏占着槽位 0 而将客户端请求的 `slot=0` 顺延分配到 `slot=1` 时，

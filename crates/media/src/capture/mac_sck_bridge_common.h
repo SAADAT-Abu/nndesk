@@ -22,6 +22,8 @@
 
 typedef struct NNDeskMacDisplayInfo {
   uint32_t cg_display_id;
+  /// `CGDisplayVendorNumber`，供采集层按驱动厂商号精确识别 NNDesk 自有虚拟屏。
+  uint32_t vendor_id;
   uint32_t pixel_width;
   uint32_t pixel_height;
   int32_t logical_x;

@@ -3,6 +3,7 @@
 //! @author kongweiguang
 
 pub mod cursor;
+pub mod display_identity;
 pub mod hdr_policy;
 #[cfg(target_os = "linux")]
 pub mod linux_pipewire_dl;

@@ -101,35 +101,80 @@ impl SessionVirtualDisplaySlots {
     ///
     /// 设计意图：在多块扩展虚拟屏中关闭前序虚拟屏时，Windows DXGI/GDI 会对剩余活跃显示器重新从 0 顺序编号；
     /// 按设备名自动校正 `handle.display_id` 与分窗订阅映射，可防止后续关闭剩余虚拟屏时出现编号漂移。
+    ///
+    /// 唯一性约束（根因修复）：编号是重绑、退订与按 id 定位的唯一键。若前序虚拟屏已离线、未确认或已超时，
+    /// 而另一块屏（含新热插拔物理屏、其他会话的屏）占用了它的旧号，在线屏必须保留自己的编号，
+    /// 该句柄则让位到按槽位区分的保留占位号；否则后续重映射会把在线屏的主流与订阅一起迁给这个句柄，
+    /// 回滚也会按同一编号误删订阅。只保留“无设备名句柄的合成屏”与旧式不透明令牌的既有身份契约。
     pub(crate) fn reconcile_display_ids(
         &mut self,
         displays: &[DisplayDescriptor],
     ) -> Vec<(u16, u16)> {
-        let mut remapped: Vec<(u16, u16)> = Vec::new();
-        let find_live_id = |handle: &VirtualDisplayHandle| -> Option<u16> {
-            let dev = handle.device_name()?;
-            displays
-                .iter()
-                .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
-                .map(|d| d.id)
-        };
-        if let Some(super_handle) = self.super_screen.as_mut()
-            && let Some(live_id) = find_live_id(super_handle)
-            && super_handle.display_id != live_id
-        {
-            remapped.push((super_handle.display_id, live_id));
-            super_handle.display_id = live_id;
-        }
-        for handle in self.extend_slots.values_mut() {
-            if let Some(live_id) = find_live_id(handle)
-                && handle.display_id != live_id
+        // (槽位, 旧编号, 枚举中恰一匹配的真实编号, 是否可保留在线合成编号)，
+        // 顺序与后续句柄写入顺序严格一致。
+        let entries: Vec<(u8, u16, Option<u16>, bool)> = self
+            .super_screen
+            .iter()
+            .chain(self.extend_slots.values())
+            .map(|handle| {
+                let target = handle
+                    .device_name()
+                    .and_then(|name| unique_virtual_display_id(displays, name));
+                let keeps_online = owns_synthetic_display_entry(handle, displays);
+                (handle.slot, handle.display_id, target, keeps_online)
+            })
+            .collect();
+        // 全部在线屏编号（含物理屏、其他会话的屏）都必须被保留：未确认/离线句柄的旧号
+        // 若正被某块在线屏占用，它只能让位；否则后一步会把该屏的主流与订阅一起迁给这个句柄。
+        let online_ids: BTreeSet<u16> = displays.iter().map(|display| display.id).collect();
+        let mut claimed: BTreeSet<u16> = BTreeSet::new();
+        // 在线屏优先占用真实编号；同名重名导致同一编号被多块屏认领时，后来者让位。
+        let mut assigned: Vec<Option<u16>> =
+            entries.iter().map(|(_, _, target, _)| *target).collect();
+        for (index, (_, _, target, _)) in entries.iter().enumerate() {
+            if let Some(id) = target
+                && !claimed.insert(*id)
             {
-                remapped.push((handle.display_id, live_id));
-                handle.display_id = live_id;
+                assigned[index] = None;
             }
         }
+        let mut finals: Vec<u16> = Vec::with_capacity(entries.len());
+        for (index, (slot, old, _, keeps_online)) in entries.iter().enumerate() {
+            let final_id = match assigned[index] {
+                Some(id) => id,
+                // 旧号未被其他句柄占用，且（不在线、或属于自身合成描述）时保留；
+                // 否则改取与全部在线编号隔离的保留占位号（无可用候选时保留旧号，不静默丢句柄）。
+                None if !claimed.contains(old) && (!online_ids.contains(old) || *keeps_online) => {
+                    *old
+                }
+                None => reserved_display_id(*slot, |id| {
+                    claimed.contains(&id) || online_ids.contains(&id)
+                })
+                .unwrap_or(*old),
+            };
+            claimed.insert(final_id);
+            finals.push(final_id);
+        }
+        let remapped: Vec<(u16, u16)> = entries
+            .iter()
+            .zip(finals.iter())
+            .filter(|((_, old, _, _), new)| old != *new)
+            .map(|((_, old, _, _), new)| (*old, *new))
+            .collect();
         if remapped.is_empty() {
             return remapped;
+        }
+        // 先按顺序写入句柄，再一次性搬移订阅，支持 A/B 目标号互相占用的重排。
+        let mut cursor = finals.into_iter();
+        if let Some(handle) = self.super_screen.as_mut()
+            && let Some(id) = cursor.next()
+        {
+            handle.display_id = id;
+        }
+        for handle in self.extend_slots.values_mut() {
+            if let Some(id) = cursor.next() {
+                handle.display_id = id;
+            }
         }
         let mut migrated = Vec::new();
         for &(old_id, new_id) in &remapped {
@@ -296,7 +341,9 @@ impl SessionVirtualDisplaySlots {
         self.subscribed_displays.remove(&display_id).is_some()
     }
 
-    /// 按槽位挂载或更新扩展虚拟屏，或互斥切换至独占超级屏。
+    /// 先校验扩展槽位与配额，避免请求被拒时丢失独占屏及其订阅。
+    /// 扩展屏以驱动实际分配的槽位登记，零号槽同样有效，令牌格式不参与选槽。
+    /// 返回槽位异常时拒绝登记，只允许按可核实的新设备身份回滚，不能凭错误槽号拆屏。
     pub fn attach_virtual_display(
         &mut self,
         port: &dyn VirtualDisplayPort,
@@ -319,14 +366,7 @@ impl SessionVirtualDisplaySlots {
                 // 切入独占超级屏前，先按槽位逆序安全卸下所有已挂载的扩展虚拟屏。
                 self.detach_all_extend_slots(port)?;
                 if let Some(prev_super) = self.super_screen.as_ref() {
-                    match port.detach_virtual_display(prev_super) {
-                        Ok(()) | Err(AppError::NotFound(_)) => {
-                            let old_id = prev_super.display_id;
-                            self.subscribed_displays.remove(&old_id);
-                            self.super_screen = None;
-                        }
-                        Err(err) => return Err(err),
-                    }
+                    self.detach_by_display_id(port, prev_super.display_id)?;
                 }
                 let mut handle = port.attach_virtual_display(VirtualDisplaySpec::super_screen(
                     width, height, refresh_hz,
@@ -336,18 +376,6 @@ impl SessionVirtualDisplaySlots {
                 Ok(handle)
             }
             VirtualDisplayMode::Extend => {
-                // 若此前处于独占超级屏模式，先退出超级屏再挂载扩展虚拟屏。
-                if let Some(prev_super) = self.super_screen.as_ref() {
-                    match port.detach_virtual_display(prev_super) {
-                        Ok(()) | Err(AppError::NotFound(_)) => {
-                            let old_id = prev_super.display_id;
-                            self.subscribed_displays.remove(&old_id);
-                            self.super_screen = None;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-
                 let target_slot = self.resolve_extend_slot(requested_slot)?;
                 let replacing_same_slot = self.extend_slots.contains_key(&target_slot);
 
@@ -363,6 +391,9 @@ impl SessionVirtualDisplaySlots {
                         return Err(AppError::InvalidState(format!(
                             "显示器总数已达上限（物理屏 {physical_display_count} 块 + 虚拟屏最多合计 {MAX_TOTAL_DISPLAYS} 块）"
                         )));
+                    }
+                    if let Some(prev_super) = self.super_screen.as_ref() {
+                        self.detach_by_display_id(port, prev_super.display_id)?;
                     }
                 } else if let Some(existing) = self.extend_slots.get(&target_slot) {
                     // 仅更新同一槽位自身的旧句柄，绝不触碰其他槽位的扩展虚拟屏！
@@ -382,23 +413,192 @@ impl SessionVirtualDisplaySlots {
                     height,
                     refresh_hz,
                 ))?;
-                // 若底层因无头主屏或持久化记录占用了 target_slot 而顺延分配到其他槽位，
-                // 保留底层实际分配的槽位号，避免会话槽位表与底层错位导致二次新建撞槽。
-                let actual_slot = if usize::from(handle.slot) < MAX_EXTEND_VIRTUAL_DISPLAYS
-                    && handle.slot != target_slot
-                    && !self.extend_slots.contains_key(&handle.slot)
-                    && (handle.slot > 0 || handle.token.contains("slot=0"))
-                {
-                    handle.slot
+                let invalid = if usize::from(handle.slot) >= MAX_EXTEND_VIRTUAL_DISPLAYS {
+                    Some(AppError::InvalidState(format!(
+                        "驱动返回的扩展虚拟显示器槽位 #{} 越界",
+                        handle.slot
+                    )))
+                } else if self.extend_slots.contains_key(&handle.slot) {
+                    Some(AppError::Conflict(format!(
+                        "驱动返回的扩展虚拟显示器槽位 #{} 已被占用",
+                        handle.slot
+                    )))
                 } else {
-                    target_slot
+                    None
                 };
-                handle.slot = actual_slot;
+                if let Some(error) = invalid {
+                    if self.is_distinct_device(&handle)
+                        && let Err(rollback) = port.detach_virtual_display(&handle)
+                        && !matches!(rollback, AppError::NotFound(_))
+                    {
+                        return Err(AppError::Internal(format!(
+                            "{error}，新屏回滚失败：{rollback}"
+                        )));
+                    }
+                    return Err(error);
+                }
                 handle.mode = VirtualDisplayMode::Extend;
-                self.extend_slots.insert(actual_slot, handle.clone());
+                self.extend_slots.insert(handle.slot, handle.clone());
                 Ok(handle)
             }
         }
+    }
+
+    /// 驱动只按槽位给出临时编号（Windows IddCx 为 `slot + 1`），第二块屏的临时号会与第一块已重绑的真实号，
+    /// 甚至与在线物理屏编号重复。等待真实身份回填期间按槽位改用高位保留号，使重绑与退订只命中本次新屏，
+    /// 既不迁移原屏编号与订阅，也不会因同号让 `active_handles` 无法定位当前主流。
+    /// 占位号只存在于会话内部，真实编号回填后即失效，因此不写入对外拓扑，也不参与跨会话归属。
+    pub(crate) fn ensure_unique_display_id(
+        &mut self,
+        handle: &VirtualDisplayHandle,
+        live: &[DisplayDescriptor],
+    ) -> VirtualDisplayHandle {
+        // 先摘出本次登记的句柄，避免把自身编号当作冲突来源。
+        let stored = match handle.mode {
+            VirtualDisplayMode::SuperScreenExclusive => self.super_screen.take(),
+            VirtualDisplayMode::Extend => self.extend_slots.remove(&handle.slot),
+        };
+        let Some(mut updated) = stored else {
+            return handle.clone();
+        };
+        let taken = |id: u16| {
+            live.iter().any(|display| display.id == id)
+                || self
+                    .super_screen
+                    .iter()
+                    .chain(self.extend_slots.values())
+                    .any(|item| item.display_id == id)
+        };
+        if taken(updated.display_id)
+            && let Some(reserved) = reserved_display_id(updated.slot, taken)
+        {
+            updated.display_id = reserved;
+        }
+        match updated.mode {
+            VirtualDisplayMode::SuperScreenExclusive => self.super_screen = Some(updated.clone()),
+            VirtualDisplayMode::Extend => {
+                self.extend_slots.insert(updated.slot, updated.clone());
+            }
+        }
+        updated
+    }
+
+    /// 为本次拓扑提交规划旧编号到真实编号的完整对应关系，只按稳定设备身份匹配。
+    ///
+    /// 设计原因：真实主机会在追加虚拟屏时把既有屏整体重排（例如 A: 2 -> 3、新屏 B 占用 2）。
+    /// 若提交前只判断“目标编号是否已被其他句柄占用”，合法重排会被永久拒绝；而直接放宽又会让
+    /// 两块屏绑到同一编号。这里先要求每个可定位句柄在枚举中恰有一块同名虚拟屏，再要求规划后的
+    /// 编号两两不同；旧句柄编号本身重合或目标编号仍重复时返回 `None`，由调用方保持拒绝且不产生局部写入。
+    /// 约束：调用方确认计划后才交给 `apply_displays_locked` 在同一临界区完成原子迁移，本方法不修改任何状态。
+    pub(crate) fn plan_display_rebind(
+        &self,
+        displays: &[DisplayDescriptor],
+    ) -> Option<Vec<(u16, u16)>> {
+        let mut plan = Vec::new();
+        for handle in self.super_screen.iter().chain(self.extend_slots.values()) {
+            let target = handle
+                .device_name()
+                .and_then(|name| unique_virtual_display_id(displays, name));
+            plan.push((handle.display_id, target.unwrap_or(handle.display_id)));
+        }
+        let mut olds: Vec<u16> = plan.iter().map(|(old, _)| *old).collect();
+        let mut finals: Vec<u16> = plan.iter().map(|(_, new)| *new).collect();
+        olds.sort_unstable();
+        olds.dedup();
+        finals.sort_unstable();
+        finals.dedup();
+        (olds.len() == plan.len() && finals.len() == plan.len()).then_some(plan)
+    }
+
+    /// 以挂载前后的“槽位 + 工作模式 + 令牌”差集定位本次请求新建的句柄。
+    ///
+    /// 设计原因：驱动临时编号会在重排或重绑后失效，不能用作身份；只有在差集恰为一个句柄时才返回，
+    /// 多个同时新增（并发请求或状态已污染）时由调用方放弃定向回收，交给会话级还原处理。
+    pub(crate) fn newly_attached_handle(
+        before: &[VirtualDisplayHandle],
+        after: &[VirtualDisplayHandle],
+    ) -> Option<VirtualDisplayHandle> {
+        let mut created = after.iter().filter(|handle| {
+            !before.iter().any(|old| {
+                old.slot == handle.slot && old.mode == handle.mode && old.token == handle.token
+            })
+        });
+        let first = created.next()?;
+        created.next().is_none().then(|| first.clone())
+    }
+
+    /// 按槽位、工作模式与令牌定向卸载本次尝试的句柄，绝不依赖可能重排或复用的编号。
+    ///
+    /// 设计原因：驱动临时号会在热插拔重排后与已迁移的旧屏重合；若按编号卸载，可能拆掉另一块屏
+    /// 并删掉它的订阅。这里先按（槽位 + 模式 + 令牌）确认存储句柄仍是本次尝试创建的那一块，
+    /// 再仅移除该句柄与其自身订阅；句柄已被替换或已不在槽位表中时不做任何动作。
+    pub(crate) fn detach_exact(
+        &mut self,
+        port: &dyn VirtualDisplayPort,
+        expected: &VirtualDisplayHandle,
+    ) -> Result<bool, AppError> {
+        let stored = self
+            .super_screen
+            .iter()
+            .chain(self.extend_slots.values())
+            .find(|handle| {
+                handle.slot == expected.slot
+                    && handle.mode == expected.mode
+                    && handle.token == expected.token
+            })
+            .cloned();
+        let Some(stored) = stored else {
+            return Ok(false);
+        };
+        match port.detach_virtual_display(&stored) {
+            Ok(()) | Err(AppError::NotFound(_)) => {
+                match stored.mode {
+                    VirtualDisplayMode::SuperScreenExclusive => {
+                        if self
+                            .super_screen
+                            .as_ref()
+                            .is_some_and(|handle| handle.token == stored.token)
+                        {
+                            self.super_screen = None;
+                        }
+                    }
+                    VirtualDisplayMode::Extend => {
+                        if self
+                            .extend_slots
+                            .get(&stored.slot)
+                            .is_some_and(|handle| handle.token == stored.token)
+                        {
+                            self.extend_slots.remove(&stored.slot);
+                        }
+                    }
+                }
+                self.subscribed_displays.remove(&stored.display_id);
+                Ok(true)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 仅接受明确的系统设备路径，令牌缺失、纯槽号、编号复用或设备重名时都保留现场。
+    fn is_distinct_device(&self, handle: &VirtualDisplayHandle) -> bool {
+        let identity = |item: &VirtualDisplayHandle| {
+            let name = item.device_name()?.to_ascii_lowercase();
+            let (platform, suffix) = if let Some(number) = name.strip_prefix(r"\\.\display") {
+                ("windows", number)
+            } else {
+                let number = name.strip_prefix("cgdisplay:")?;
+                ("macos", number.strip_prefix("virtual:").unwrap_or(number))
+            };
+            let number = suffix.parse::<u32>().ok()?;
+            (number != 0 && number.to_string() == suffix).then_some((platform, number))
+        };
+        let Some(device) = identity(handle) else {
+            return false;
+        };
+        self.extend_slots.values().all(|existing| {
+            existing.display_id != handle.display_id
+                && identity(existing).is_some_and(|known| known != device)
+        })
     }
 
     /// 保留未提供拓扑快照的调用入口，控制路由使用带设备身份校验的卸载路径。
@@ -515,4 +715,45 @@ impl SessionVirtualDisplaySlots {
         }
         Ok(requested_slot)
     }
+}
+
+/// 按槽位派生不会被在线编号占用的保留编号，供“等待身份确认”与“离线让位”共用。
+///
+/// 设计原因：驱动临时编号与重排后的真实编号随时可能变化，会话内必须先有一个永不与真实编号重叠的占位区间，
+/// 重绑、退订与按 id 定位才能始终精确命中单一设备；占位号不进对外拓扑，真实编号回填即失效。
+fn reserved_display_id(slot: u8, taken: impl Fn(u16) -> bool) -> Option<u16> {
+    let slot = u16::from(slot);
+    (0..=MAX_EXTEND_VIRTUAL_DISPLAYS as u16)
+        .map(|offset| u16::MAX.saturating_sub(slot).saturating_sub(offset))
+        .find(|candidate| !taken(*candidate))
+}
+
+/// 宿主合成的无设备名占位屏只以编号表示身份：判断当前句柄能否据此保留在线编号。
+///
+/// 设计原因：物理屏或其他设备名明确的在线屏永远不属于虚拟句柄，若让未确认/离线句柄占用它们的编号，
+/// 后续重映射会把这些屏的主流与订阅一起迁走。但有两类句柄本来就没有稳定设备路径，编号是它唯一的身份载体：
+/// ① 设备名为空的句柄；② 旧式不透明令牌（无 `=`/路径分隔符，如历史持久化句柄与测试替身）。
+/// 只要该编号在线条目是虚拟屏，就承认这是它自己的合成描述（与 `find_display_handle` / `exclusive_snapshot` 的旧契约一致）；
+/// 生产驱动的 `slot=…;device=…` 令牌始终带稳定路径，因此永远靠设备名认身、对任何在线编号让位。
+fn owns_synthetic_display_entry(
+    handle: &VirtualDisplayHandle,
+    displays: &[DisplayDescriptor],
+) -> bool {
+    let id = handle.display_id;
+    let Some(online) = displays.iter().find(|display| display.id == id) else {
+        return false;
+    };
+    online.is_virtual && (handle.device_name().is_none() || is_opaque_display_token(&handle.token))
+}
+
+/// 枚举中恰有一块虚拟屏使用该稳定设备名时才承认其真实编号；缺失或重名都视为身份无法确定。
+///
+/// 设计原因：重绑、卸载与重排判断都必须先确认身份，这里是唯一的判定入口，
+/// 避免各处自行“取第一个同名”而把重名屏当成同一设备。
+fn unique_virtual_display_id(displays: &[DisplayDescriptor], device_name: &str) -> Option<u16> {
+    let mut matches = displays
+        .iter()
+        .filter(|display| display.is_virtual && display.name.eq_ignore_ascii_case(device_name));
+    let id = matches.next()?.id;
+    matches.next().is_none().then_some(id)
 }

@@ -23,16 +23,23 @@ use crate::{
     executor::ShutdownDeadline,
     host::{
         auth::HostAuthVerifier,
-        control_router::recompute_session_negotiation,
+        control_router::{recompute_session_negotiation, reconcile_restored_displays},
         display_slots::SessionVirtualDisplaySlots,
         incoming_handshake::pin_params_for_policy,
         slot_ownership::{VirtualDisplaySlotRegistry, extract_physical_displays},
     },
     ports::{
-        media::{VirtualDisplayHandle, VirtualDisplayPort},
+        media::{DisplayInfo, VirtualDisplayHandle, VirtualDisplayPort},
         transport::PeerTransport,
     },
 };
+
+/// 宿主显示器枚举依赖。
+///
+/// 设计原因：真实 DXGI/SCK 枚举只能在桌面宿主执行，而无桌面验收测试与无头场景需要一套与虚拟屏端口
+/// 自洽的可见设备快照，才能在同一个控制闭环里验证“创建设备后系统真实可见”后的编号重绑。
+/// 约束：仅由组合根注入，必须返回与句柄令牌设备名一致的稳定编号，不得按临时号猜测身份。
+pub type DisplayEnumerator = Arc<dyn Fn() -> Vec<DisplayInfo> + Send + Sync>;
 
 /// 远程协助鉴权方式门控策略：严格约束入站连接允许使用的交互式认证方式。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -159,6 +166,7 @@ pub struct HostSessionOrchestrator {
     pub(crate) state: Mutex<HostInternalState>,
     pub(crate) verifier: Arc<dyn HostAuthVerifier>,
     pub(crate) virtual_display_port: Option<Arc<dyn VirtualDisplayPort>>,
+    pub(crate) display_enumerator: Option<DisplayEnumerator>,
 }
 
 impl HostSessionOrchestrator {
@@ -197,7 +205,19 @@ impl HostSessionOrchestrator {
             }),
             verifier,
             virtual_display_port,
+            display_enumerator: None,
         })
+    }
+
+    /// 组合根注入宿主显示器枚举依赖，使无桌面验收与真实 DXGI 枚举复用同一套显示控制闭环。
+    pub fn with_display_enumerator(mut self, enumerate: DisplayEnumerator) -> Self {
+        self.display_enumerator = Some(enumerate);
+        self
+    }
+
+    /// 返回注入的显示器枚举依赖；生产组合根未注入时由调用方回退到系统枚举。
+    pub fn display_enumerator(&self) -> Option<DisplayEnumerator> {
+        self.display_enumerator.clone()
     }
 
     /// 组合根注入实时检查，避免把启动时未锁屏误当成永久授权。
@@ -418,19 +438,14 @@ impl HostSessionOrchestrator {
     /// 异步分辨率漂移枚举完成后的条件提交：
     /// 仅当 `session_id` 仍有效且当前 `topology_generation == expected_generation` 时才提交并推进代际；
     /// 若异步枚举期间用户关闭虚拟屏或发生其他拓扑变更导致代际已推进，直接拒绝过期快照返回 `None`。
+    /// 与直接控制共用快照校验，短暂重复编号不得污染设备绑定历史。
     pub fn try_commit_drifted_displays(
         &self,
         session_id: SessionId,
         expected_generation: u64,
         displays: Vec<DisplayDescriptor>,
     ) -> Option<u64> {
-        let mut guard = self.state.lock().expect("host state mutex poisoned");
-        if guard.topology_generation != expected_generation
-            || !guard.sessions.contains_key(&session_id)
-        {
-            return None;
-        }
-        Some(Self::apply_displays_locked(&mut guard, displays))
+        self.try_commit_control_displays(session_id, expected_generation, displays, None)
     }
 
     /// 锁内原子刷新缓存拓扑、对齐全部活跃/暂存虚拟屏编号、重算活跃会话协商参数并递增拓扑代际。
@@ -476,7 +491,216 @@ impl HostSessionOrchestrator {
         guard.bump_topology_generation()
     }
 
-    /// 驱动临时编号切换到真实编号时同步迁移主流和订阅，副屏重绑不改变当前主流。
+    /// 读取本次挂载完成后的原始句柄与代际，避免将两次独立读取拼成不同版本的状态。
+    pub fn active_display_attachment(
+        &self,
+        session_id: SessionId,
+    ) -> Option<(u64, VirtualDisplayHandle)> {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        let entry = guard.sessions.get(&session_id)?;
+        let mut handles = entry
+            .display_slots
+            .active_handles()
+            .into_iter()
+            .filter(|handle| handle.display_id == entry.record.active_display_id);
+        let handle = handles.next()?;
+        handles
+            .next()
+            .is_none()
+            .then_some((guard.topology_generation, handle))
+    }
+
+    /// 周期广播只同步整份拓扑，不因用户在同一拓扑上手动切屏而失效。
+    pub fn session_has_topology(&self, session_id: SessionId, generation: u64) -> bool {
+        self.control_target_current(session_id, generation, None)
+    }
+
+    /// 手动切屏不推进拓扑代际，异步挂载和关屏还须在同一锁内核对主流目标，避免切回旧屏。
+    pub fn control_target_current(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+        target: Option<u16>,
+    ) -> bool {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        guard.topology_generation == generation
+            && guard
+                .sessions
+                .get(&session_id)
+                .is_some_and(|entry| target.is_none_or(|id| entry.record.active_display_id == id))
+    }
+
+    /// 关屏时槽位可能随拓扑提交重新编号，必须从同一代际的会话记录读取真实主流目标。
+    pub fn control_switch_target(&self, session_id: SessionId, generation: u64) -> Option<u16> {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        let active = guard.sessions.get(&session_id)?.record.active_display_id;
+        (guard.topology_generation == generation
+            && guard
+                .config
+                .displays
+                .iter()
+                .any(|display| display.id == active))
+        .then_some(active)
+    }
+
+    /// 枚举期间可能已关屏或换主屏。全部前置条件与重绑、拓扑提交在同一临界区完成，拒绝时不产生局部写入。
+    ///
+    /// 重排处理：真实主机在追加虚拟屏时会把既有屏整体重排（A: 2 -> 3、新屏 B 占 2），
+    /// 因此这里不再按“目标编号是否已被其他句柄占用”拒绝，而是要求按完整且唯一的设备身份
+    /// 先规划出全部句柄的目标编号，再由 `apply_displays_locked` 在同一临界区原子迁移；
+    /// 身份缺失/重名、旧编号本身重合或重排后仍重复时计划不成立，保持拒绝，不放宽校验。
+    pub fn try_commit_control_displays(
+        &self,
+        session_id: SessionId,
+        expected_generation: u64,
+        displays: Vec<DisplayDescriptor>,
+        attachment: Option<(&VirtualDisplayHandle, u16)>,
+    ) -> Option<u64> {
+        if displays.is_empty()
+            || displays.iter().enumerate().any(|(index, display)| {
+                display.name.trim().is_empty()
+                    || display.width == 0
+                    || display.height == 0
+                    || displays[..index].iter().any(|other| {
+                        other.id == display.id || other.name.eq_ignore_ascii_case(&display.name)
+                    })
+            })
+        {
+            return None;
+        }
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        if guard.topology_generation != expected_generation {
+            return None;
+        }
+        let entry = guard.sessions.get_mut(&session_id)?;
+        if let Some((handle, target)) = attachment {
+            let handles = entry.display_slots.active_handles();
+            let selected = displays.iter().find(|display| display.id == target)?;
+            if entry.record.active_display_id != handle.display_id
+                || !handles.contains(handle)
+                || !selected.is_virtual
+                || handle
+                    .device_name()
+                    .is_some_and(|name| !name.eq_ignore_ascii_case(&selected.name))
+            {
+                return None;
+            }
+            let plan = entry.display_slots.plan_display_rebind(&displays)?;
+            let planned = plan
+                .iter()
+                .find(|(old, _)| *old == handle.display_id)
+                .map(|(_, new)| *new)?;
+            if planned != target {
+                return None;
+            }
+        }
+        Some(Self::apply_displays_locked(&mut guard, displays))
+    }
+
+    /// 在同一次临界区内读取会话主流身份与已登记句柄，供挂载尝试建立失败回滚基线。
+    ///
+    /// 设计原因：主流编号可能被后续热插拔屏复用，只记编号会在失败回滚时切到另一块屏；
+    /// 基线必须同时携带设备身份，回滚才能按设备名交还原屏。
+    pub fn display_attach_baseline(
+        &self,
+        session_id: SessionId,
+    ) -> Option<(Option<DisplayDescriptor>, Vec<VirtualDisplayHandle>)> {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        let entry = guard.sessions.get(&session_id)?;
+        let active = guard
+            .config
+            .displays
+            .iter()
+            .find(|display| display.id == entry.record.active_display_id)
+            .cloned();
+        Some((active, entry.display_slots.active_handles()))
+    }
+
+    /// 定向回收本次未被系统确认的虚拟屏挂载，并把会话主流交还挂载前的屏幕。
+    ///
+    /// 设计原因：驱动已建屏但枚举始终看不到目标时，临时号会作为会话主流长期留在槽位表中，
+    /// 客户端重试会不断占用新槽位。回收范围严格限定为“挂载前快照之外新增且尚未进入拓扑”的唯一句柄，
+    /// 并按槽位、工作模式与令牌定位，不用可能重排或复用的编号猜设备；已确认设备（编号可能已被重排）、
+    /// 被同槽新请求替换的句柄、归属已转移的槽位与其他会话的屏幕一律保留。
+    /// 驱动卸载失败时保留句柄作为还原/断线清理的重试依据，并先把主流交还原屏，避免拖垮会话。
+    /// 交还主流按设备身份（名称）核对，旧编号被热插拔屏复用时不会切到另一块屏；
+    /// 回收成功会推进拓扑代际，使已发出的在途枚举快照失效，无法把刚回收的屏重新广播。
+    /// 调用方必须已持有该会话的异步显示操作锁，使“新增句柄差集”仍能准确代表本次请求。
+    pub fn rollback_unconfirmed_attachment(
+        &self,
+        session_id: SessionId,
+        before: &[VirtualDisplayHandle],
+        restore_active: Option<&DisplayDescriptor>,
+    ) -> Result<(), AppError> {
+        let _vdd_guard = self
+            .virtual_display_op_lock
+            .lock()
+            .expect("virtual display op mutex poisoned");
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let displays = guard.config.displays.clone();
+        let host_caps = guard.config.capabilities.clone();
+        let Some(current) = guard.sessions.get(&session_id).and_then(|entry| {
+            SessionVirtualDisplaySlots::newly_attached_handle(
+                before,
+                &entry.display_slots.active_handles(),
+            )
+        }) else {
+            return Ok(());
+        };
+        // 身份不确定（无设备名）时不回收：无法证明该屏未被确认，交由还原/断线清理按令牌处理。
+        let Some(device) = current.device_name() else {
+            return Ok(());
+        };
+        // 已确认：同一设备的在线虚拟屏已在拓扑中，即使编号被重排也属于已确认设备，不能拆除。
+        let confirmed = displays
+            .iter()
+            .any(|display| display.is_virtual && device.eq_ignore_ascii_case(&display.name));
+        if confirmed || !guard.slot_registry.owns(session_id, &current) {
+            return Ok(());
+        }
+        let detached_id = current.display_id;
+        let detached = match guard.sessions.get_mut(&session_id) {
+            Some(entry) => match self.virtual_display_port.as_deref() {
+                // 按（槽位 + 模式 + 令牌）定向卸载：即使临时号已与别的屏重号，也只拆本次尝试创建的那一块。
+                Some(port) => entry.display_slots.detach_exact(port, &current),
+                None => Err(AppError::InvalidState(
+                    "当前主机未启用虚拟显示器能力".to_owned(),
+                )),
+            },
+            None => return Ok(()),
+        };
+        let removed = matches!(&detached, Ok(true));
+        if removed {
+            guard
+                .slot_registry
+                .release_detached_handle(session_id, &current);
+            // 拆除成功立即推进代际：即使后续主流收敛失败，已发出的在途枚举快照也不能再把该屏广播回来。
+            guard.bump_topology_generation();
+        }
+        let Some(entry) = guard.sessions.get_mut(&session_id) else {
+            return Ok(());
+        };
+        // 主流只在仍指向本次未确认屏时交还；按设备名核对，避免旧编号被热插拔屏复用时切到另一块屏。
+        if entry.record.active_display_id == detached_id
+            && let Some(previous) = restore_active.and_then(|expected| {
+                (!expected.name.trim().is_empty())
+                    .then_some(expected)
+                    .and_then(|expected| {
+                        displays
+                            .iter()
+                            .find(|display| display.name.eq_ignore_ascii_case(&expected.name))
+                            .map(|display| display.id)
+                    })
+            })
+        {
+            entry.record.active_display_id = previous;
+        }
+        let detached_ids: Vec<u16> = removed.then_some(detached_id).into_iter().collect();
+        reconcile_restored_displays(entry, &detached_ids, &host_caps, &displays)?;
+        detached.map(|_| ())
+    }
+
+    /// 独立重绑也要使并发枚举的旧代际失效，避免后续快照覆盖主流编号。
     pub fn rebind_virtual_display_id(
         &self,
         session_id: SessionId,
@@ -490,6 +714,19 @@ impl HostSessionOrchestrator {
         let Some(entry) = guard.sessions.get_mut(&session_id) else {
             return false;
         };
+        if !Self::rebind_locked(entry, old_display_id, new_display_id) {
+            return false;
+        }
+        guard.bump_topology_generation();
+        true
+    }
+
+    /// 重绑与拓扑提交共享已有锁，避免中途释放锁暴露不一致的订阅与主流编号。
+    fn rebind_locked(
+        entry: &mut ActiveHostSession,
+        old_display_id: u16,
+        new_display_id: u16,
+    ) -> bool {
         let rebound = entry
             .display_slots
             .rebind_display_id(old_display_id, new_display_id);
@@ -736,5 +973,55 @@ impl HostSessionOrchestrator {
         };
         restore_all_res?;
         Ok(())
+    }
+}
+
+/// 一次虚拟屏挂载尝试的确认状态。
+///
+/// 设计原因：控制闭环里“本次挂载是否已被系统确认”与“这次拓扑是否送达”是两件事：
+/// `apply_runner_and_broadcast_topology` 的失败同时覆盖“从未提交”和“已提交但切屏/发送失败”。
+/// 若回滚只看最新拓扑，另一会话随后提交一份缺该屏的快照，已确认设备就会彼误拆。
+/// 因此把确认事实记在尝试对象里：一旦提交成功就永久确认，后续快照缺失也不再回滚；
+/// 未确认的尝试才按挂载前快照定向回收，失败也不会被包装成成功。
+#[derive(Clone, Debug, Default)]
+pub struct PendingDisplayAttach {
+    before: Vec<VirtualDisplayHandle>,
+    restore_active: Option<DisplayDescriptor>,
+    confirmed: bool,
+}
+
+impl PendingDisplayAttach {
+    /// 在同一次临界区内读取挂载前主流身份与已登记句柄，建立本次尝试的基线。
+    pub fn begin(host: &HostSessionOrchestrator, session_id: SessionId) -> Self {
+        let (restore_active, before) = host
+            .display_attach_baseline(session_id)
+            .unwrap_or((None, Vec::new()));
+        Self {
+            before,
+            restore_active,
+            confirmed: false,
+        }
+    }
+
+    /// 记录一次拓扑提交结果：提交成功即确认身份，后续送达失败不得再回滚。
+    pub fn observe_commit(&mut self, committed: bool) {
+        self.confirmed |= committed;
+    }
+
+    /// 本次挂载是否已被系统确认（已确认设备即使暂时从快照消失也不再可回滚）。
+    pub fn is_confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    /// 仅对未确认的尝试执行定向回收；已确认或无可回收句柄时不做任何动作（不推进代际）。
+    pub fn rollback(
+        &self,
+        host: &HostSessionOrchestrator,
+        session_id: SessionId,
+    ) -> Result<(), AppError> {
+        if self.confirmed {
+            return Ok(());
+        }
+        host.rollback_unconfirmed_attachment(session_id, &self.before, self.restore_active.as_ref())
     }
 }

@@ -39,7 +39,7 @@ pub(crate) fn spawn_list_display_modes_op(ctx: Arc<ControlContext>, display_id: 
     });
 }
 
-/// 提交物理屏分辨率或 DPI 缩放变更后的脏标记、取消回滚校验、测试覆盖补丁与最新拓扑广播。
+/// 模式变更完成后固定枚举基线，避免异步查询期间的关屏被旧快照覆盖。
 async fn commit_physical_display_mutation<F>(
     ctx: &ControlContext,
     display_id: u16,
@@ -60,13 +60,14 @@ async fn commit_physical_display_mutation<F>(
         .await;
         return;
     }
+    let base_gen = ctx.orchestrator.displays_with_generation().0;
     let mut refreshed = enumerate_displays_or_override(ctx).await;
     if ctx.deps.displays_override.is_some()
         && let Some(item) = refreshed.iter_mut().find(|d| d.id == display_id)
     {
         patch_override(item);
     }
-    switch_runner_and_broadcast_topology(ctx, None, refreshed, ack_kind).await;
+    switch_runner_and_broadcast_topology(ctx, base_gen, refreshed, ack_kind).await;
 }
 
 /// 异步派发 `SetDisplayMode`：遇物理屏上限（`physical_display_mode_mismatch`）时自动无感回退独占超级屏；
