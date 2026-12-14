@@ -391,16 +391,18 @@ pub async fn spawn_session_pumps(
     }
 
     if !video_free {
-        tasks.push(subordinate::spawn_abr_loop_task(
-            Arc::clone(&peer),
-            webrtc_slot.clone(),
-            subordinate_runners.clone(),
-            Arc::clone(&media_runner),
+        tasks.push(subordinate::spawn_abr_loop_task(subordinate::AbrLoopArgs {
+            peer_abr: Arc::clone(&peer),
+            webrtc_slot: webrtc_slot.clone(),
+            streams: subordinate_runners.clone(),
+            runner_abr: Arc::clone(&media_runner),
             abr,
-            Arc::clone(&active_enc_cfg),
-            (Arc::clone(&deps.orchestrator), Arc::clone(&injector)),
-            session_cancel.clone(),
-        ));
+            cfg_abr: Arc::clone(&active_enc_cfg),
+            session_id: record.session_id,
+            orchestrator: Arc::clone(&deps.orchestrator),
+            injector: Arc::clone(&injector),
+            cancel_abr: session_cancel.clone(),
+        }));
     }
     if interactive {
         if let Some(clipboard) = deps.clipboard.clone()

@@ -13,7 +13,9 @@ mod running;
 #[path = "session_pumps_subordinate.rs"]
 pub(crate) mod subordinate;
 
-use media::{TopologyDriftSync, spawn_abr_task, spawn_audio_tx_task, spawn_cursor_shape_tx_task};
+use media::{
+    AbrTaskArgs, TopologyDriftSync, spawn_abr_task, spawn_audio_tx_task, spawn_cursor_shape_tx_task,
+};
 pub use media::{build_negotiated_abr_controller, build_negotiated_stream_profile};
 pub(crate) use media::{
     spawn_runner_bridges, start_host_media_runner, start_host_media_runner_with_meta,
@@ -405,20 +407,21 @@ pub async fn spawn_session_pumps(
     }
 
     if !video_free {
-        tasks.push(spawn_abr_task(
-            Arc::clone(&peer),
-            webrtc_slot.clone(),
-            subordinate_runners.clone(),
-            Arc::clone(&media_runner),
-            Arc::clone(&abr),
-            Arc::clone(&active_enc_cfg),
-            TopologyDriftSync {
+        tasks.push(spawn_abr_task(AbrTaskArgs {
+            peer: Arc::clone(&peer),
+            webrtc_slot: webrtc_slot.clone(),
+            streams: subordinate_runners.clone(),
+            media_runner: Arc::clone(&media_runner),
+            abr: Arc::clone(&abr),
+            active_enc_cfg: Arc::clone(&active_enc_cfg),
+            drift_sync: TopologyDriftSync {
+                session_id: record.session_id,
                 orchestrator: Arc::clone(&deps.orchestrator),
                 injector: Arc::clone(&injector),
                 allow_live_enumerate: deps.displays_override.is_none(),
             },
-            session_cancel.clone(),
-        ));
+            cancel: session_cancel.clone(),
+        }));
 
         if deps.enable_audio_capture {
             tasks.push(spawn_audio_tx_task(

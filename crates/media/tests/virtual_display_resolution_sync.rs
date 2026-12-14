@@ -305,3 +305,134 @@ fn host_media_runner_reports_actual_captured_display_dimensions() {
         .shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(2)))
         .expect("shutdown HostMediaRunner");
 }
+
+/// 回归验证（评审意见 1）：拔屏后编号复用（A=0,B=1,C=2 拔除 B 后 C 变为 1）与编号消失两种延迟点击：
+/// 必须按稳定设备名核对，无法确认时暂停定位输入（返回 `None`）并触发重同步，绝不误点 C 或回退主屏 A。
+#[test]
+fn display_input_cache_blocks_delayed_click_on_reused_or_removed_display_id() {
+    use nndesk_media::input::DisplayInputTopologyCache;
+
+    let mut cache = DisplayInputTopologyCache::default();
+    let initial = vec![
+        DisplayInfo {
+            id: 0,
+            name: r"\\.\DISPLAY1".to_owned(),
+            model_name: Some("A".to_owned()),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            x: 0,
+            y: 0,
+            is_primary: true,
+            is_virtual: false,
+            scale_percent: 100,
+            dpi_scale_percent: 100,
+        },
+        make_virtual_display(1, r"\\.\DISPLAY2", 1920, 0, 1920, 1080),
+        make_virtual_display(2, r"\\.\DISPLAY3", 3840, 0, 1920, 1080),
+    ];
+    cache.update_displays(initial);
+
+    // 移除 B 后，系统重枚举：A=0，C 顺移复用编号 1
+    let after_unplug = vec![
+        DisplayInfo {
+            id: 0,
+            name: r"\\.\DISPLAY1".to_owned(),
+            model_name: Some("A".to_owned()),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            x: 0,
+            y: 0,
+            is_primary: true,
+            is_virtual: false,
+            scale_percent: 100,
+            dpi_scale_percent: 100,
+        },
+        make_virtual_display(1, r"\\.\DISPLAY3", 1920, 0, 1920, 1080),
+    ];
+    cache.reconcile_live_displays(&after_unplug);
+    assert!(cache.needs_resync(), "拔屏顺移后必须置位 needs_resync");
+
+    let live_vdesk = VirtualDesktopBounds {
+        left: 0,
+        top: 0,
+        width: 3840,
+        height: 1080,
+    };
+    // 1. 编号复用场景：延迟到达的原 B 点击（display_id = 1）必须被暂停，绝不能落到复用编号 1 的 C 上
+    assert_eq!(
+        cache.resolve_input_target(1, live_vdesk),
+        None,
+        "已拔除屏幕 B 的旧编号 1 绝不能被顺移后的 C 顶替"
+    );
+    // 2. 原 C（客户端旧编号 2）按稳定设备名仍映射到 C 最新位置 (1920, 0, 1920, 1080)
+    assert_eq!(
+        cache.resolve_input_target(2, live_vdesk),
+        Some(DesktopRect {
+            left: 1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        })
+    );
+    // 3. 编号完全消失/未知场景（display_id = 9）：绝不回退主屏 A，暂停输入并要求重同步
+    assert!(cache.take_needs_resync());
+    assert_eq!(cache.resolve_input_target(9, live_vdesk), None);
+    assert!(cache.needs_resync());
+}
+
+/// 回归验证（评审意见 3）：桌面总边界不变场景（左主屏 2560x1440，右副屏顶边对齐从 1920x1080 变为 1920x720，
+/// 虚拟桌面总边界仍为 4480x1440）下，单屏模式刷新后分窗控制副屏必须按新高度 720 精准定位。
+#[test]
+fn display_input_cache_updates_sub_display_height_when_virtual_desktop_bounds_unchanged() {
+    use nndesk_media::input::DisplayInputTopologyCache;
+
+    let mut cache = DisplayInputTopologyCache::default();
+    cache.update_displays(vec![
+        DisplayInfo {
+            id: 0,
+            name: r"\\.\DISPLAY1".to_owned(),
+            model_name: Some("Primary".to_owned()),
+            width: 2560,
+            height: 1440,
+            refresh_hz: 60,
+            x: 0,
+            y: 0,
+            is_primary: true,
+            is_virtual: false,
+            scale_percent: 100,
+            dpi_scale_percent: 100,
+        },
+        make_virtual_display(1, r"\\.\DISPLAY2", 2560, 0, 1920, 1080),
+    ]);
+
+    let unchanged_vdesk = VirtualDesktopBounds {
+        left: 0,
+        top: 0,
+        width: 4480,
+        height: 1440,
+    };
+    assert!(cache.matches_virtual_desktop(unchanged_vdesk));
+
+    // 右侧副屏高度从 1080 变为 720，总边界 4480x1440 不变；通过单屏实时模式刷新更新副屏矩形
+    let updated_rect = DesktopRect {
+        left: 2560,
+        top: 0,
+        width: 1920,
+        height: 720,
+    };
+    assert!(cache.update_target_rect(1, updated_rect));
+    assert!(cache.needs_resync());
+    assert!(cache.matches_virtual_desktop(unchanged_vdesk));
+
+    let resolved = cache
+        .resolve_input_target(1, unchanged_vdesk)
+        .expect("sub-display rect");
+    assert_eq!(resolved, updated_rect);
+    let (vx, vy) = map_normalized_to_virtual_desktop(resolved, unchanged_vdesk, u16::MAX, u16::MAX);
+    // 副屏右下角应映射到全局虚拟桌面 y = 719 / 1439 ≈ 32745（而非旧高度 1079 对应的 ~49139）
+    let expected_vy = ((719.0 / 1439.0) * f64::from(u16::MAX)).round() as i32;
+    assert_eq!(vx, i32::from(u16::MAX));
+    assert!((vy - expected_vy).abs() <= 1);
+}

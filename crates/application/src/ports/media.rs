@@ -466,6 +466,11 @@ pub trait InputInjector: Send {
     /// 热更新被控端显示器拓扑（切屏、DPI 变更、虚拟显示器激活或物理恢复后同步坐标映射基准）。
     fn update_displays(&mut self, _displays: Vec<DisplayInfo>) {}
 
+    /// 消费并重置输入注入器在定位核验期间发出的「拓扑需要重新同步」标志（默认 `false`）。
+    fn take_topology_resync_requested(&mut self) -> bool {
+        false
+    }
+
     /// 强制释放所有可能卡住的修饰键（Shift/Ctrl/Alt/Win）。
     fn release_all_modifiers(&mut self) -> Result<(), AppError>;
 }

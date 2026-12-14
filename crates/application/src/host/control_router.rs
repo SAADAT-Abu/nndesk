@@ -266,6 +266,7 @@ impl HostSessionOrchestrator {
                     &state.last_physical_displays,
                     &[*display_id],
                 );
+                state.topology_generation = state.topology_generation.saturating_add(1);
                 let updated_displays = &state.config.displays;
                 if entry.record.active_display_id == *display_id {
                     select_fallback_display(entry, updated_displays)?;
@@ -394,6 +395,9 @@ impl HostSessionOrchestrator {
                         &state.last_physical_displays,
                         &detached_ids,
                     );
+                    if !detached_ids.is_empty() {
+                        state.topology_generation = state.topology_generation.saturating_add(1);
+                    }
                     reconcile_restored_displays(
                         entry,
                         &detached_ids,

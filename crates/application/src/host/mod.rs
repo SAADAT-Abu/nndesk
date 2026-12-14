@@ -9,6 +9,7 @@ pub mod host_orchestrator;
 mod incoming_handshake;
 mod slot_ownership;
 pub mod standalone_app;
+mod topology_sync;
 
 pub use auth::{
     ColorFormatArbitration, DefaultHostAuthVerifier, HostAuthVerifier, apply_software_codec_clamp,
@@ -19,3 +20,4 @@ pub use display_slots::{AUTO_VIRTUAL_DISPLAY_SLOT, SessionVirtualDisplaySlots};
 pub use host_orchestrator::{
     AssistAuthMode, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
 };
+pub use topology_sync::SessionTopologySyncState;

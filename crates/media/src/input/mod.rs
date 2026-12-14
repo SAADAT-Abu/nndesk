@@ -149,6 +149,209 @@ pub fn resolve_display_rect_aligned(
     }
 }
 
+/// 单个已缓存显示器的稳定设备名与桌面几何，用于按稳定设备身份核对延迟到达的定位输入。
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CachedDisplayTarget {
+    device_name: String,
+    rect: DesktopRect,
+}
+
+/// 面向定位输入的安全显示器拓扑缓存：
+/// - 权威更新（`update_displays`）由编排器同步最新 `DisplayTopology` 时写入，建立 `display_id -> (device_name, rect)` 映射；
+/// - 自愈核对（`reconcile_live_displays`）严格按稳定 `device_name` 原地更新既有 `display_id` 的矩形，
+///   被拔除的屏幕立即摘除且绝不让顺移复用该编号的其他屏幕顶替，同时置位 `needs_resync` 通知上层重新广播拓扑；
+/// - 单屏尺寸刷新（`update_target_rect`）可在虚拟桌面总边界不变（如副屏高度缩小）时即时校正该屏坐标；
+/// - `resolve_input_target` 在编号缺失或对应设备已消失时返回 `None` 并置位 `needs_resync`，暂停本次定位输入绝不回退主屏。
+#[derive(Clone, Debug, Default)]
+pub struct DisplayInputTopologyCache {
+    targets: std::collections::HashMap<u16, CachedDisplayTarget>,
+    primary_display_id: Option<u16>,
+    needs_resync: bool,
+}
+
+impl DisplayInputTopologyCache {
+    /// 按权威 `DisplayTopology` 快照整体刷新缓存并清除待同步标志。
+    pub fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
+        self.targets.clear();
+        self.primary_display_id = None;
+        for info in displays {
+            if info.is_primary {
+                self.primary_display_id = Some(info.id);
+            }
+            self.targets.insert(
+                info.id,
+                CachedDisplayTarget {
+                    device_name: info.name.clone(),
+                    rect: DesktopRect::from_display(&info),
+                },
+            );
+        }
+        if self.primary_display_id.is_none() {
+            self.primary_display_id = self.targets.keys().copied().min();
+        }
+        self.needs_resync = false;
+    }
+
+    /// 注入器内部自愈刷新：在控制端尚未收到新版 `DisplayTopology` 前，严格按稳定设备名核对已有 `display_id`：
+    /// - 同设备仍在线：保留客户端已知的 `old_id` 并更新其最新矩形；若新枚举编号发生变化则置位 `needs_resync`；
+    /// - 同设备已消失：立即摘除 `old_id` 且绝不让其他顺移屏幕复用该编号，同时置位 `needs_resync`。
+    pub fn reconcile_live_displays(&mut self, live_displays: &[DisplayInfo]) {
+        if self.targets.is_empty() {
+            self.update_displays(live_displays.to_vec());
+            return;
+        }
+        let mut updated = std::collections::HashMap::with_capacity(self.targets.len());
+        let mut changed = false;
+        for (&old_id, cached) in &self.targets {
+            let matched = if !cached.device_name.trim().is_empty() {
+                live_displays
+                    .iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(&cached.device_name))
+            } else {
+                None
+            };
+            if let Some(live) = matched {
+                let new_rect = DesktopRect::from_display(live);
+                if new_rect != cached.rect || live.id != old_id {
+                    changed = true;
+                }
+                updated.insert(
+                    old_id,
+                    CachedDisplayTarget {
+                        device_name: live.name.clone(),
+                        rect: new_rect,
+                    },
+                );
+            } else {
+                // 设备已拔除：摘除旧编号，拒绝将顺移复用该编号的其他屏幕映射到此旧编号上。
+                changed = true;
+            }
+        }
+        if live_displays.len() != updated.len() {
+            changed = true;
+        }
+        self.targets = updated;
+        if let Some(primary) = self.primary_display_id
+            && !self.targets.contains_key(&primary)
+        {
+            self.primary_display_id = self.targets.keys().copied().min();
+        }
+        if changed {
+            self.needs_resync = true;
+        }
+    }
+
+    /// 在虚拟桌面总边界不变但单块目标屏自身分辨率/位置改变时，按稳定设备名即时刷新其矩形并触发上层重同步。
+    pub fn update_target_rect(&mut self, display_id: u16, live_rect: DesktopRect) -> bool {
+        let Some(entry) = self.targets.get_mut(&display_id) else {
+            return false;
+        };
+        if live_rect.width == 0 || live_rect.height == 0 || entry.rect == live_rect {
+            return false;
+        }
+        entry.rect = live_rect;
+        self.needs_resync = true;
+        true
+    }
+
+    /// 查询指定 `display_id` 对应的稳定设备名（供单屏快速 `EnumDisplaySettingsExW` 核验使用）。
+    pub fn device_name(&self, display_id: u16) -> Option<&str> {
+        self.targets
+            .get(&display_id)
+            .map(|entry| entry.device_name.as_str())
+            .filter(|name| !name.trim().is_empty())
+    }
+
+    /// 查询已缓存的指定显示器矩形。
+    pub fn display_rect(&self, display_id: u16) -> Option<DesktopRect> {
+        self.targets.get(&display_id).map(|entry| entry.rect)
+    }
+
+    /// 返回当前解析出的主显示器编号。
+    pub fn primary_display_id(&self) -> Option<u16> {
+        self.primary_display_id
+    }
+
+    /// 返回当前是否已标记需要由上层重新枚举并广播最新 `DisplayTopology`。
+    pub fn needs_resync(&self) -> bool {
+        self.needs_resync
+    }
+
+    /// 消费并重置 `needs_resync` 标志。
+    pub fn take_needs_resync(&mut self) -> bool {
+        std::mem::replace(&mut self.needs_resync, false)
+    }
+
+    /// 构造仅含矩形的只读快照映射（供联合边界检查与兼容旧接口复用）。
+    pub fn rects_map(&self) -> std::collections::HashMap<u16, DesktopRect> {
+        self.targets
+            .iter()
+            .map(|(&id, entry)| (id, entry.rect))
+            .collect()
+    }
+
+    /// 判断当前缓存联合边界是否与实时虚拟桌面一致。
+    pub fn matches_virtual_desktop(&self, vdesk: VirtualDesktopBounds) -> bool {
+        cached_topology_matches_virtual_desktop(&self.rects_map(), vdesk)
+    }
+
+    /// 面向定位输入解析目标显示器矩形：
+    /// - 仅当 `display_id` 明确存在且对应有效设备时返回 `Some(rect)`（并按 `vdesk` 钳制防越界漂移）；
+    /// - 编号不存在或已被拔除时绝不回退主屏，直接标记 `needs_resync = true` 并返回 `None` 暂停本次定位输入。
+    pub fn resolve_input_target(
+        &mut self,
+        display_id: u16,
+        vdesk: VirtualDesktopBounds,
+    ) -> Option<DesktopRect> {
+        let Some(entry) = self.targets.get(&display_id) else {
+            self.needs_resync = true;
+            return None;
+        };
+        let rect = entry.rect;
+        if rect.width == 0 || rect.height == 0 {
+            self.needs_resync = true;
+            return None;
+        }
+        let vdesk_rect = DesktopRect {
+            left: vdesk.left,
+            top: vdesk.top,
+            width: vdesk.width,
+            height: vdesk.height,
+        };
+        if self.targets.len() == 1 && !self.matches_virtual_desktop(vdesk) {
+            self.needs_resync = true;
+            return Some(vdesk_rect);
+        }
+        let v_left = i64::from(vdesk.left);
+        let v_top = i64::from(vdesk.top);
+        let v_right = v_left + i64::from(vdesk.width);
+        let v_bottom = v_top + i64::from(vdesk.height);
+        let r_left = i64::from(rect.left);
+        let r_top = i64::from(rect.top);
+        let r_right = r_left + i64::from(rect.width);
+        let r_bottom = r_top + i64::from(rect.height);
+        if r_left >= v_left && r_top >= v_top && r_right <= v_right && r_bottom <= v_bottom {
+            return Some(rect);
+        }
+        self.needs_resync = true;
+        let clamped_left = r_left.clamp(v_left, v_right);
+        let clamped_top = r_top.clamp(v_top, v_bottom);
+        let clamped_right = r_right.clamp(clamped_left, v_right);
+        let clamped_bottom = r_bottom.clamp(clamped_top, v_bottom);
+        let clamped_w = (clamped_right - clamped_left) as u32;
+        let clamped_h = (clamped_bottom - clamped_top) as u32;
+        if clamped_w == 0 || clamped_h == 0 {
+            return None;
+        }
+        Some(DesktopRect {
+            left: clamped_left as i32,
+            top: clamped_top as i32,
+            width: clamped_w,
+            height: clamped_h,
+        })
+    }
+}
+
 /// 将目标显示器内的归一化绝对坐标（`0..=65535`）精确映射到全虚拟桌面绝对坐标（`0..=65535`），
 /// 彻底兼容任意多屏排列（包含位于主屏左侧或上方的负坐标显示器）。
 pub fn map_normalized_to_virtual_desktop(

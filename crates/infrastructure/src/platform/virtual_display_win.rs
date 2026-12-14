@@ -365,6 +365,8 @@ pub(crate) fn apply_in_memory_display_mode(
         if let Some(ev) = wait_event {
             // SAFETY: 内核事件永不触发，最多等待 `ms` 毫秒供驱动模式表完成异步刷新。
             let _ = unsafe { WaitForSingleObject(ev, ms) };
+        } else {
+            std::thread::sleep(Duration::from_millis(u64::from(ms)));
         }
     };
 

@@ -17,19 +17,23 @@ use std::{
 
 use crossbeam_channel::Receiver;
 use nndesk_application::{
-    AppError, ControlMessage, HostSessionOrchestrator, SystemControlKind,
+    AppError, ControlMessage, HostSessionOrchestrator, SessionTopologySyncState, SystemControlKind,
     ports::{
-        media::{AudioFrame, AudioPlayer, CursorInfo, EncodedFrame, EncoderConfig, InputInjector},
+        media::{
+            AudioFrame, AudioPlayer, CursorInfo, DisplayInfo, EncodedFrame, EncoderConfig,
+            InputInjector,
+        },
         system::ClipboardPort,
         transport::PeerTransport,
     },
 };
-use nndesk_domain::AccessMode;
+use nndesk_domain::{AccessMode, SessionId};
 use nndesk_media::{
     CaptureFactory, HostMediaRunner, STREAM_AUDIO_SAMPLE_RATE,
     capture::is_display_resolution_drifted,
 };
 use nndesk_protocol::DatagramPacket;
+use nndesk_protocol::DisplayDescriptor;
 use nndesk_transport::{AbrController, IrohPeerTransport};
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -423,21 +427,57 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
 ///
 /// 设计约束：启动瞬间及每次码率决策落地后，同步调用 `IrohPeerTransport::set_video_target_bitrate_kbps`，
 /// 使传输层发送槽位按真实目标码率动态放宽大体积 4K IDR 传输预算，避免低码率链路下 IDR 被过早判定超时而重置。
-/// 250ms 静止感知 ABR 调节循环与运行期采集分辨率漂移自愈同步：检测真实采集尺寸偏离已广播拓扑时自动刷新。
-pub(crate) fn spawn_abr_loop_task(
-    peer_abr: Arc<IrohPeerTransport>,
-    webrtc_slot: WebRtcSessionSlot,
-    streams: super::SubordinateDisplayMap,
-    runner_abr: Arc<Mutex<Option<HostMediaRunner>>>,
-    abr: Arc<Mutex<AbrController>>,
-    cfg_abr: Arc<Mutex<EncoderConfig>>,
-    drift_sync: (
-        Arc<HostSessionOrchestrator>,
-        Arc<Mutex<Box<dyn InputInjector>>>,
-    ),
-    cancel_abr: CancellationToken,
-) -> JoinHandle<()> {
+/// 将协议层 `DisplayDescriptor` 还原为注入器所需的 `DisplayInfo` 快照，供多会话同步输入边界。
+fn descriptors_to_display_infos(descriptors: &[DisplayDescriptor]) -> Vec<DisplayInfo> {
+    descriptors
+        .iter()
+        .map(|d| DisplayInfo {
+            id: d.id,
+            name: d.name.clone(),
+            model_name: d.model_name.clone(),
+            width: d.width,
+            height: d.height,
+            refresh_hz: d.refresh_hz,
+            x: d.x,
+            y: d.y,
+            is_primary: d.is_primary,
+            is_virtual: d.is_virtual,
+            scale_percent: d.scale_percent,
+            dpi_scale_percent: d.dpi_scale_percent,
+        })
+        .collect()
+}
+
+/// 桌面内嵌被控端 250ms ABR 循环与运行期拓扑漂移同步参数包。
+pub(crate) struct AbrLoopArgs {
+    pub peer_abr: Arc<IrohPeerTransport>,
+    pub webrtc_slot: WebRtcSessionSlot,
+    pub streams: super::SubordinateDisplayMap,
+    pub runner_abr: Arc<Mutex<Option<HostMediaRunner>>>,
+    pub abr: Arc<Mutex<AbrController>>,
+    pub cfg_abr: Arc<Mutex<EncoderConfig>>,
+    pub session_id: SessionId,
+    pub orchestrator: Arc<HostSessionOrchestrator>,
+    pub injector: Arc<Mutex<Box<dyn InputInjector>>>,
+    pub cancel_abr: CancellationToken,
+}
+
+/// 250ms 静止感知 ABR 调节循环与运行期采集分辨率漂移自愈同步：
+/// 按会话追踪已送达的拓扑代际、核对代际与会话有效性防止过期枚举覆写、并在发送失败时自动重试。
+pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let AbrLoopArgs {
+            peer_abr,
+            webrtc_slot,
+            streams,
+            runner_abr,
+            abr,
+            cfg_abr,
+            session_id,
+            orchestrator,
+            injector,
+            cancel_abr,
+        } = args;
         let initial_kbps = cfg_abr
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -445,7 +485,8 @@ pub(crate) fn spawn_abr_loop_task(
         peer_abr.set_video_target_bitrate_kbps(initial_kbps);
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut last_abr_idr_at: Option<Instant> = None;
-        let mut last_drift_probe_at: Option<Instant> = None;
+        let mut sync_state =
+            SessionTopologySyncState::new(orchestrator.displays_with_generation().0);
         loop {
             tokio::select! {
                 _ = cancel_abr.cancelled() => break,
@@ -456,32 +497,67 @@ pub(crate) fn spawn_abr_loop_task(
                         .unwrap_or_else(|p| p.into_inner())
                         .as_ref()
                         .and_then(HostMediaRunner::captured_display_dimensions);
-                    if let Some((cap_id, cap_w, cap_h)) = captured_dims
-                        && last_drift_probe_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-                        && drift_sync
-                            .0
-                            .displays()
+                    let resync_requested = injector
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take_topology_resync_requested();
+                    let (base_gen, cached_displays) = orchestrator.displays_with_generation();
+                    let captured_drifted = captured_dims.is_some_and(|(cap_id, cap_w, cap_h)| {
+                        cached_displays
                             .iter()
                             .find(|d| d.id == cap_id)
                             .is_some_and(|d| is_display_resolution_drifted(d.width, d.height, cap_w, cap_h))
-                    {
-                        last_drift_probe_at = Some(Instant::now());
+                    });
+                    let now = Instant::now();
+                    if sync_state.should_probe_drift(
+                        now,
+                        Duration::from_secs(1),
+                        resync_requested,
+                        captured_drifted,
+                    ) {
+                        sync_state.mark_probed(now);
                         let refreshed = tokio::task::spawn_blocking(|| {
                             CaptureFactory::enumerate_displays().unwrap_or_default()
                         })
                         .await
                         .unwrap_or_default();
-                        if refreshed
-                            .iter()
-                            .find(|d| d.id == cap_id)
-                            .is_some_and(|d| !is_display_resolution_drifted(d.width, d.height, cap_w, cap_h))
-                        {
-                            drift_sync.1.lock().unwrap_or_else(|p| p.into_inner()).update_displays(refreshed.clone());
+                        let should_commit = if captured_drifted {
+                            captured_dims.is_some_and(|(cap_id, cap_w, cap_h)| {
+                                refreshed.iter().find(|d| d.id == cap_id).is_some_and(|d| {
+                                    !is_display_resolution_drifted(d.width, d.height, cap_w, cap_h)
+                                })
+                            })
+                        } else {
+                            !refreshed.is_empty()
+                        };
+                        if should_commit {
                             let descriptors = display_infos_to_descriptors(&refreshed);
-                            drift_sync.0.update_displays(descriptors.clone());
-                            let _ = webrtc_slot
-                                .send_control_prefer_p2p(&peer_abr, &ControlMessage::DisplayTopology(descriptors))
-                                .await;
+                            let _ = orchestrator.try_commit_drifted_displays(
+                                session_id,
+                                base_gen,
+                                descriptors,
+                            );
+                        }
+                    }
+                    if let Some((cur_gen, need_inj_sync, descriptors)) =
+                        sync_state.pending_delivery(&orchestrator, session_id)
+                    {
+                        if need_inj_sync {
+                            injector
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .update_displays(descriptors_to_display_infos(&descriptors));
+                            sync_state.mark_injector_synced(cur_gen);
+                        }
+                        if webrtc_slot
+                            .send_control_prefer_p2p(
+                                &peer_abr,
+                                &ControlMessage::DisplayTopology(descriptors),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            sync_state.mark_delivered(cur_gen);
                         }
                     }
                     let (sample, activity) = webrtc_slot.sample_abr_inputs(&peer_abr, is_keepalive);
