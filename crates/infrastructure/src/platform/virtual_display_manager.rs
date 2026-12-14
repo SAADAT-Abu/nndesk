@@ -309,21 +309,29 @@ impl SystemVirtualDisplayPort {
         owner: VirtualDisplayOwnerKind,
     ) -> Result<VirtualDisplayHandle, AppError> {
         validate_virtual_display_spec(spec)?;
-        let _mount = self
+        let mount = self
             .mount_lock
             .lock()
             .map_err(|_| InfraError::VirtualDisplay {
                 reason: "虚拟显示器挂载锁已中毒".to_owned(),
             })?;
+        self.attach_slot_with_owner_locked(&mount, slot, spec, mode, owner)
+    }
+
+    /// 已持有 `mount_lock` 时执行合并恢复状态、防覆写校验、驱动插屏与状态落盘，消除选槽与挂载间的 TOCTOU 竞态。
+    fn attach_slot_with_owner_locked(
+        &self,
+        _mount: &std::sync::MutexGuard<'_, ()>,
+        slot: u8,
+        spec: VirtualDisplaySpec,
+        mode: VirtualDisplayMountMode,
+        owner: VirtualDisplayOwnerKind,
+    ) -> Result<VirtualDisplayHandle, AppError> {
         self.merge_persisted()?;
         let live_snapshot = self.backend.capture_topology_snapshot()?;
         let (virt_count, claimed, need_base) = {
             let g = self.lock_state()?;
-            if g.active_handles
-                .iter()
-                .any(|handle| VirtualDisplayRuntimeState::effective_slot(handle) == slot)
-                || g.active_idd_slots.iter().any(|entry| entry.slot == slot)
-            {
+            if g.is_slot_occupied(slot) {
                 return Err(AppError::Conflict(format!(
                     "虚拟屏槽位 {slot} 已被占用，请选择其他槽位"
                 )));
@@ -466,19 +474,24 @@ impl SystemVirtualDisplayPort {
 }
 
 impl VirtualDisplayPort for SystemVirtualDisplayPort {
-    /// 手动请求先合并恢复记录再选空槽，避免默认槽与已持久化的内部屏冲突。
+    /// 手动请求在 `mount_lock` 临界区内先合并恢复记录再按统一占槽口径（活跃句柄 + 底层 IddCx 槽位）选空槽，
+    /// 避免默认槽 0 与已持久化的底层槽位记录或并发挂载的无头主屏发生冲突。
     fn create_or_activate(
         &self,
         mut spec: VirtualDisplaySpec,
     ) -> Result<VirtualDisplayHandle, AppError> {
+        validate_virtual_display_spec(spec)?;
+        let mount = self
+            .mount_lock
+            .lock()
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "虚拟显示器挂载锁已中毒".to_owned(),
+            })?;
         self.merge_persisted()?;
         let slot = {
             let g = self.lock_state()?;
             let free = usize::from(spec.slot) < MAX_EXTENDED_VIRTUAL_DISPLAYS
-                && !g
-                    .active_handles
-                    .iter()
-                    .any(|h| VirtualDisplayRuntimeState::effective_slot(h) == spec.slot);
+                && !g.is_slot_occupied(spec.slot);
             if free { spec.slot } else { g.next_free_slot()? }
         };
         let mode = if spec.make_primary || spec.mode == VirtualDisplayMode::SuperScreenExclusive {
@@ -487,7 +500,13 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
             VirtualDisplayMountMode::Extended
         };
         spec.slot = slot;
-        self.attach_slot_with_owner(slot, spec, mode, VirtualDisplayOwnerKind::UserManual)
+        self.attach_slot_with_owner_locked(
+            &mount,
+            slot,
+            spec,
+            mode,
+            VirtualDisplayOwnerKind::UserManual,
+        )
     }
 
     /// 受管和孤儿入口都在选定目标时核验实时占用，保留无引用时的回收与防窥初始化失败回滚路径。

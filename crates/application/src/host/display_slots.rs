@@ -382,9 +382,20 @@ impl SessionVirtualDisplaySlots {
                     height,
                     refresh_hz,
                 ))?;
-                handle.slot = target_slot;
+                // 若底层因无头主屏或持久化记录占用了 target_slot 而顺延分配到其他槽位，
+                // 保留底层实际分配的槽位号，避免会话槽位表与底层错位导致二次新建撞槽。
+                let actual_slot = if usize::from(handle.slot) < MAX_EXTEND_VIRTUAL_DISPLAYS
+                    && handle.slot != target_slot
+                    && !self.extend_slots.contains_key(&handle.slot)
+                    && (handle.slot > 0 || handle.token.contains("slot=0"))
+                {
+                    handle.slot
+                } else {
+                    target_slot
+                };
+                handle.slot = actual_slot;
                 handle.mode = VirtualDisplayMode::Extend;
-                self.extend_slots.insert(target_slot, handle.clone());
+                self.extend_slots.insert(actual_slot, handle.clone());
                 Ok(handle)
             }
         }

@@ -1230,3 +1230,41 @@ fn system_virtual_display_port_detaches_untracked_virtual_display_by_device_name
     assert!(port.active_handles()?.is_empty());
     Ok(())
 }
+
+/// 回归锁死 `create_or_activate` 统一按 `active_handles + active_idd_slots` 判空并在 `mount_lock` 内原子选槽：
+/// 当持久化状态中仅剩 `active_idd_slots[slot=0]`（`active_handles` 为空）时，
+/// 请求默认槽 0 不得再因选槽漏判 `active_idd_slots` 而报「虚拟屏槽位 0 已被占用」，必须自动顺延到槽位 1。
+#[test]
+fn create_or_activate_skips_slot_occupied_only_in_persisted_idd_slots() -> TestResult {
+    let dir = std::env::temp_dir().join(format!(
+        "nndesk-vdd-slot0-idd-only-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let state_path = dir.join("virtual_display_state.json");
+    let seeded = serde_json::json!({
+        "schema_version": 1,
+        "active_handles": [],
+        "active_idd_slots": [
+            {
+                "slot": 0,
+                "protocol": "MttVdd",
+                "driver_index": 0,
+                "device_name": "\\\\.\\DISPLAY2",
+                "mode": "HeadlessPrimary"
+            }
+        ]
+    });
+    std::fs::write(&state_path, serde_json::to_vec(&seeded)?)?;
+
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port = SystemVirtualDisplayPort::with_backend_and_state_file(backend, state_path.clone());
+    let attached = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+    assert_eq!(
+        attached.slot, 1,
+        "槽位 0 被持久化 active_idd_slots 占用时必须顺延分配到槽位 1，绝不报 Conflict"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

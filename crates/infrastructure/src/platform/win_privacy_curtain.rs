@@ -401,11 +401,9 @@ pub(crate) fn acquire_privacy_takeover_on_port(
         if g.baseline_ccd_snapshot.is_none() {
             g.baseline_ccd_snapshot = live_ccd;
         }
-        let free = (0..(MAX_EXTENDED_VIRTUAL_DISPLAYS as u8)).rev().find(|&c| {
-            !g.active_handles
-                .iter()
-                .any(|h| VirtualDisplayRuntimeState::effective_slot(h) == c)
-        });
+        let free = (0..(MAX_EXTENDED_VIRTUAL_DISPLAYS as u8))
+            .rev()
+            .find(|&c| !g.is_slot_occupied(c));
         (
             free,
             g.active_handles.first().cloned(),
