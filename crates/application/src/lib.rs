@@ -21,8 +21,9 @@ pub use executor::{ApplicationTaskExecutor, ShutdownDeadline, TaskHandle, TokioT
 pub use host::{
     AUTO_VIRTUAL_DISPLAY_SLOT, AssistAuthMode, ColorFormatArbitration, DefaultHostAuthVerifier,
     HostAuthVerifier, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
-    SessionVirtualDisplaySlots, apply_software_codec_clamp, negotiate_stream_for_display,
-    negotiate_stream_parameters, resolve_color_and_hdr_exclusivity, resolve_h264_profile_hint,
+    SessionTopologySyncState, SessionVirtualDisplaySlots, apply_software_codec_clamp,
+    negotiate_stream_for_display, negotiate_stream_parameters, resolve_color_and_hdr_exclusivity,
+    resolve_h264_profile_hint,
 };
 pub use nndesk_domain::{
     AiPromptRole, AudioDeviceBrief, DOMESTIC_STUN_HOSTS, DiagHealthLevel, LinkDiagReport,

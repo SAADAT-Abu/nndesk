@@ -426,6 +426,9 @@ impl HostSessionOrchestrator {
                 &last_physical,
                 &detached_ids,
             );
+            if !detached_ids.is_empty() {
+                guard.bump_topology_generation();
+            }
             let state = &mut *guard;
             match policy {
                 RestorePolicy::Reconnect(id) if let Some(owner) = state.sessions.get_mut(&id) => {

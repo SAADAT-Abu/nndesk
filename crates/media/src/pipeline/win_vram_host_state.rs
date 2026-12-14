@@ -291,6 +291,7 @@ impl VramLoopState {
                         warn!("VRAM 采集切换显示器 #{display_id} 失败：{err}");
                     } else {
                         self.captured_dimensions = None;
+                        self.counters.clear_captured_dimensions();
                         self.clear_still_cache();
                         self.cursor_tracker.reset();
                         self.arm_idr_reencode();

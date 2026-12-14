@@ -5,7 +5,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use nndesk_application::{ControlMessage, SystemControlKind, ports::media::DisplayInfo};
-use nndesk_media::CaptureFactory;
+use nndesk_media::{CaptureFactory, capture::VirtualDisplaySettleTracker};
 
 use crate::{
     host_control::{ControlRxContext, send_system_control_ack},
@@ -14,8 +14,9 @@ use crate::{
 
 const VIRTUAL_DISPLAY_POLL_STEP: Duration = Duration::from_millis(100);
 const VIRTUAL_DISPLAY_POLL_MAX_STEPS: usize = 15;
+const VIRTUAL_DISPLAY_SETTLE_STREAK: usize = 2;
 
-/// 轮询 DXGI 显示器列表等待新挂载的虚拟显示器就绪并解析其真实 `display_id`。
+/// 轮询 DXGI 显示器列表等待新挂载的虚拟显示器几何模式落稳（连续 2 轮尺寸/坐标一致）并解析其真实 `display_id`。
 pub(super) async fn poll_dxgi_virtual_display(
     prev_names: &HashSet<String>,
     expected_device_name: Option<&str>,
@@ -24,19 +25,23 @@ pub(super) async fn poll_dxgi_virtual_display(
     target_h: u32,
 ) -> (u16, Vec<DisplayInfo>) {
     let mut latest = Vec::new();
+    let mut settle = VirtualDisplaySettleTracker::new(VIRTUAL_DISPLAY_SETTLE_STREAK);
     for step in 0..VIRTUAL_DISPLAY_POLL_MAX_STEPS {
         if step > 0 {
             tokio::time::sleep(VIRTUAL_DISPLAY_POLL_STEP).await;
         }
         latest = enumerate_displays_blocking().await;
-        if let Some(found) = find_activated_virtual_display(
+        let found = find_activated_virtual_display(
             &latest,
             prev_names,
             expected_device_name,
             target_w,
             target_h,
-        ) {
-            return (found.id, latest);
+        );
+        if settle.observe(found)
+            && let Some(settled) = found
+        {
+            return (settled.id, latest);
         }
     }
     // 轮询超时时仅允许命中预期设备名或本次新出现的虚拟屏，绝不回退到 `prev_names` 中已有的其他虚拟屏导致串槽。

@@ -197,11 +197,15 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                     .access_lost_events
                     .fetch_add(1, Ordering::Relaxed);
                 state.captured_dimensions = None;
+                state.counters.clear_captured_dimensions();
                 state.clear_still_cache();
                 state.arm_idr_reencode();
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(GpuCaptureOutcome::Frame(frame)) => {
+                state
+                    .counters
+                    .set_captured_dimensions(frame.display_id, frame.width, frame.height);
                 if track_captured_dimensions(
                     &mut state.captured_dimensions,
                     &mut state.last_pipeline_shape,

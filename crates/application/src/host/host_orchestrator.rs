@@ -113,6 +113,7 @@ pub(crate) struct HostInternalState {
     pub temporary_pin: Option<TemporaryPin>,
     pub unattended_secret: Option<Vec<u8>>,
     pub config: HostSessionConfig,
+    pub topology_generation: u64,
     pub last_physical_displays: Vec<DisplayDescriptor>,
     pub slot_registry: VirtualDisplaySlotRegistry,
     pub keep_virtual_displays_on_disconnect: bool,
@@ -124,6 +125,12 @@ pub(crate) struct HostInternalState {
 }
 
 impl HostInternalState {
+    /// 递增全局显示器拓扑代际，供多会话拓扑送达追踪与异步枚举过期快照拦截使用。
+    pub(crate) fn bump_topology_generation(&mut self) -> u64 {
+        self.topology_generation = self.topology_generation.saturating_add(1);
+        self.topology_generation
+    }
+
     /// 保留最近的单应用物理编号供主动踢出定位；普通断线本身不撤权。
     pub(crate) fn remove_session(&mut self, session_id: SessionId) -> Option<ActiveHostSession> {
         let session = self.sessions.remove(&session_id)?;
@@ -178,6 +185,7 @@ impl HostSessionOrchestrator {
                 temporary_pin: None,
                 unattended_secret: None,
                 config,
+                topology_generation: 1,
                 last_physical_displays,
                 slot_registry: VirtualDisplaySlotRegistry::new(),
                 keep_virtual_displays_on_disconnect: false,
@@ -386,13 +394,55 @@ impl HostSessionOrchestrator {
             .clone()
     }
 
-    /// 按稳定设备名原子迁移槽位、订阅与主流编号，避免旧编号被其他屏幕复用后串流。
+    /// 按稳定设备名原子迁移槽位、订阅与主流编号，避免旧编号被其他屏幕复用后串流，并同步重算活跃屏的 `StreamNegotiation` 分辨率。
     pub fn update_displays(&self, displays: Vec<DisplayDescriptor>) {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
+        Self::apply_displays_locked(&mut guard, displays);
+    }
+
+    /// 返回当前全局显示器拓扑快照及其单调递增代际，供多会话同步与过期枚举校验使用。
+    pub fn displays_with_generation(&self) -> (u64, Vec<DisplayDescriptor>) {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        (guard.topology_generation, guard.config.displays.clone())
+    }
+
+    /// 判断指定会话当前是否仍处于活跃会话表中。
+    pub fn is_session_active(&self, session_id: SessionId) -> bool {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .sessions
+            .contains_key(&session_id)
+    }
+
+    /// 异步分辨率漂移枚举完成后的条件提交：
+    /// 仅当 `session_id` 仍有效且当前 `topology_generation == expected_generation` 时才提交并推进代际；
+    /// 若异步枚举期间用户关闭虚拟屏或发生其他拓扑变更导致代际已推进，直接拒绝过期快照返回 `None`。
+    pub fn try_commit_drifted_displays(
+        &self,
+        session_id: SessionId,
+        expected_generation: u64,
+        displays: Vec<DisplayDescriptor>,
+    ) -> Option<u64> {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        if guard.topology_generation != expected_generation
+            || !guard.sessions.contains_key(&session_id)
+        {
+            return None;
+        }
+        Some(Self::apply_displays_locked(&mut guard, displays))
+    }
+
+    /// 锁内原子刷新缓存拓扑、对齐全部活跃/暂存虚拟屏编号、重算活跃会话协商参数并递增拓扑代际。
+    fn apply_displays_locked(
+        guard: &mut HostInternalState,
+        displays: Vec<DisplayDescriptor>,
+    ) -> u64 {
         let physical = extract_physical_displays(&displays);
         if !physical.is_empty() {
             guard.last_physical_displays = physical;
         }
+        let host_caps = guard.config.capabilities.clone();
         for entry in guard.sessions.values_mut() {
             let remapped = entry.display_slots.reconcile_display_ids(&displays);
             if !remapped.is_empty() {
@@ -404,6 +454,12 @@ impl HostSessionOrchestrator {
                 {
                     entry.record.remap_active_display(new_active);
                 }
+            }
+            if displays
+                .iter()
+                .any(|d| d.id == entry.record.active_display_id)
+            {
+                recompute_session_negotiation(entry, None, &host_caps, &displays, None);
             }
         }
         // 同步按稳定设备名对齐暂存的常驻虚拟屏句柄编号，防止重编号后旧 ID 被其他虚拟屏复用导致误清。
@@ -417,6 +473,7 @@ impl HostSessionOrchestrator {
             }
         }
         guard.config.displays = displays;
+        guard.bump_topology_generation()
     }
 
     /// 驱动临时编号切换到真实编号时同步迁移主流和订阅，副屏重绑不改变当前主流。
@@ -648,6 +705,7 @@ impl HostSessionOrchestrator {
             } else {
                 guard.config.displays.retain(|d| !d.is_virtual);
             }
+            guard.bump_topology_generation();
             guard.sessions.drain().map(|(_, value)| value).collect()
         };
 

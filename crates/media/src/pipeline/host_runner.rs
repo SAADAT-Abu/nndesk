@@ -195,6 +195,11 @@ impl HostMediaRunner {
             .map_err(|err| AppError::Media(format!("下发切屏指令失败：{err}")))
     }
 
+    /// 返回当前管线最近真实采集帧的 `(display_id, width, height)`，供宿主机检测显示分辨率静默漂移。
+    pub fn captured_display_dimensions(&self) -> Option<(u16, u32, u32)> {
+        self.counters.captured_dimensions()
+    }
+
     /// 返回当前管线统计快照。
     pub fn stats(&self) -> HostMediaStats {
         self.counters.snapshot()
@@ -417,6 +422,7 @@ impl HostLoopState {
                     } else {
                         self.active_display_id = display_id;
                         self.captured_dimensions = None;
+                        self.counters.clear_captured_dimensions();
                         self.clear_still_frame();
                         self.pending_idr_reencode = true;
                         self.idr_reencode_non_keyframe_attempts = 0;
@@ -477,12 +483,16 @@ fn run_host_loop(ctx: HostLoopContext) {
                     .access_lost_events
                     .fetch_add(1, Ordering::Relaxed);
                 state.captured_dimensions = None;
+                state.counters.clear_captured_dimensions();
                 state.clear_still_frame();
                 state.pending_idr_reencode = true;
                 state.encoder.request_keyframe();
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(CaptureOutcome::Frame(mut frame)) => {
+                state
+                    .counters
+                    .set_captured_dimensions(frame.display_id, frame.width, frame.height);
                 if track_captured_dimensions(
                     &mut state.captured_dimensions,
                     &mut state.last_pipeline_shape,

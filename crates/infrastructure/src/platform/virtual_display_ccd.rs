@@ -60,15 +60,16 @@ pub(crate) fn activate_windows_virtual_adapter(
     if !adapter.active {
         let _ = attach_path_in_memory_ccd(&adapter.device_name);
     }
-    apply_in_memory_display_mode(&adapter.device_name, width, height, refresh_hz)?;
+    let (actual_width, _) =
+        apply_in_memory_display_mode(&adapter.device_name, width, height, refresh_hz)?;
 
     match mount_mode {
         VirtualDisplayMountMode::Extended => Ok(()),
         VirtualDisplayMountMode::HeadlessPrimary => {
-            promote_virtual_to_primary_ccd(&adapter.device_name, width, snapshot, false, &[])
+            promote_virtual_to_primary_ccd(&adapter.device_name, actual_width, snapshot, false, &[])
         }
         VirtualDisplayMountMode::SuperScreenExclusive => {
-            promote_virtual_to_primary_ccd(&adapter.device_name, width, snapshot, true, &[])
+            promote_virtual_to_primary_ccd(&adapter.device_name, actual_width, snapshot, true, &[])
         }
     }
 }

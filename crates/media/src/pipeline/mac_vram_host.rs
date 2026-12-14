@@ -401,6 +401,7 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                         warn!("macOS 零拷贝切屏 #{display_id} 失败：{err}");
                     } else {
                         st.captured_dimensions = None;
+                        ctx.counters.clear_captured_dimensions();
                         st.still_cache = None;
                         st.still_pacing.on_reset();
                         ctx.counters.in_keepalive.store(false, Ordering::Release);
@@ -432,6 +433,7 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                     .access_lost_events
                     .fetch_add(1, Ordering::Relaxed);
                 st.captured_dimensions = None;
+                ctx.counters.clear_captured_dimensions();
                 st.still_cache = None;
                 st.still_pacing.on_reset();
                 ctx.counters.in_keepalive.store(false, Ordering::Release);
@@ -440,6 +442,8 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(MacZeroCopyOutcome::Frame(frame)) => {
+                ctx.counters
+                    .set_captured_dimensions(frame.display_id, frame.width, frame.height);
                 if track_captured_dimensions(
                     &mut st.captured_dimensions,
                     &mut st.last_shape,

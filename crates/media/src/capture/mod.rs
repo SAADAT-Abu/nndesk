@@ -185,6 +185,87 @@ pub fn compute_display_scale_percent(physical_width: u32, logical_width: u32) ->
     normalize_display_scale_percent(raw)
 }
 
+/// 交叉核验 DXGI `DesktopCoordinates` 与 GDI `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)` 几何尺寸，
+/// 返回最终权威 `(x, y, width, height)`。
+///
+/// 根因修复与约束：
+/// - Windows DPI 缩放（`>= 100%`）只可能使非 DPI 感知进程的逻辑 `DesktopCoordinates` 小于或等于 `DEVMODEW` 物理尺寸，
+///   绝不可能使 `DesktopCoordinates` 大于 `DEVMODEW`；
+/// - 因此一旦出现 `dxgi_w == 0 || dxgi_h == 0 || dxgi_w > dm_w || dxgi_h > dm_h`（例如 MttVDD 虚拟屏切换瞬间
+///   DXGI 仍残留 `3456x2234` 而 GDI 实际已回落为 `1920x1080`），必须立即采用 `DEVMODEW` 的真实当前模式。
+pub const fn resolve_dxgi_output_geometry(
+    dxgi_rect: (i32, i32, u32, u32),
+    devmode_rect: Option<(i32, i32, u32, u32)>,
+) -> (i32, i32, u32, u32) {
+    if let Some((dm_x, dm_y, dm_w, dm_h)) = devmode_rect
+        && dm_w > 0
+        && dm_h > 0
+        && (dxgi_rect.2 == 0 || dxgi_rect.3 == 0 || dxgi_rect.2 > dm_w || dxgi_rect.3 > dm_h)
+    {
+        return (dm_x, dm_y, dm_w, dm_h);
+    }
+    dxgi_rect
+}
+
+/// 判定某块显示器的已广播拓扑尺寸与媒体管线实际采集帧尺寸是否发生漂移（忽略奇偶像素 1px 对齐差异）。
+pub const fn is_display_resolution_drifted(
+    cached_w: u32,
+    cached_h: u32,
+    captured_w: u32,
+    captured_h: u32,
+) -> bool {
+    if cached_w == 0 || cached_h == 0 || captured_w == 0 || captured_h == 0 {
+        return false;
+    }
+    (cached_w & !1) != (captured_w & !1) || (cached_h & !1) != (captured_h & !1)
+}
+
+/// 虚拟显示器轮询几何稳定追踪器：要求连续 `required_streak` 次观测到同一非零几何签名
+/// `(id, name, x, y, width, height, refresh_hz)` 后才判定模式已落稳，吸收 MttVDD `RELOAD_DRIVER`
+/// 或 Windows 模式回退期间的瞬态假分辨率（如 `3456x2234` 闪回 `1920x1080`）。
+#[derive(Clone, Debug)]
+pub struct VirtualDisplaySettleTracker {
+    required_streak: usize,
+    last_signature: Option<(u16, String, i32, i32, u32, u32, u16)>,
+    streak: usize,
+}
+
+impl VirtualDisplaySettleTracker {
+    /// 构造指定连续稳定次数阈值的虚拟屏轮询追踪器（至少为 1）。
+    pub fn new(required_streak: usize) -> Self {
+        Self {
+            required_streak: required_streak.max(1),
+            last_signature: None,
+            streak: 0,
+        }
+    }
+
+    /// 喂入本轮命中的虚拟屏快照；仅当几何尺寸有效且连续稳定达到阈值时返回 `true`。
+    pub fn observe(&mut self, found: Option<&DisplayInfo>) -> bool {
+        let Some(info) = found.filter(|d| d.width > 0 && d.height > 0) else {
+            self.last_signature = None;
+            self.streak = 0;
+            return false;
+        };
+        let sig = (
+            info.id,
+            info.name.to_ascii_lowercase(),
+            info.x,
+            info.y,
+            info.width,
+            info.height,
+            info.refresh_hz,
+        );
+        if self.last_signature.as_ref() == Some(&sig) {
+            self.streak = self.streak.saturating_add(1);
+        } else {
+            self.last_signature = Some(sig);
+            self.streak = 1;
+        }
+        self.streak >= self.required_streak
+    }
+}
+
 /// 屏幕采集后端策略枚举。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CaptureBackendKind {

@@ -839,3 +839,234 @@ async fn app_requires_full_control_and_never_routes_desktop_actions() {
     assert!(host.subscribed_displays(record.session_id).is_empty());
     assert!(vdd.active_specs().is_empty());
 }
+
+/// 回归验证（Bug #1）：`AttachVirtualDisplay(3456x2234)` 后若真实 OS 拓扑回落为 `1920x1080`，
+/// `HostSessionOrchestrator::update_displays` 必须同步重算活跃会话的 `negotiated` 宽高为 `1920x1080`。
+#[tokio::test]
+async fn update_displays_recomputes_session_negotiation_after_virtual_display_mode_fallback() {
+    let vdd = SpyVirtualDisplayPort::new();
+    let host = build_host(Arc::clone(&vdd));
+    let mut hi_res_caps = CodecCapabilities::baseline();
+    hi_res_caps.max_width = 4096;
+    hi_res_caps.max_height = 2560;
+    host.update_host_capabilities(hi_res_caps.clone());
+
+    let pin = host
+        .rotate_temporary_pin([9, 8, 7, 6, 5, 4, 3, 2], Utc::now(), 600, false)
+        .expect("pin");
+    let viewer_id = endpoint_id("viewer_retina_mac");
+    let host_id = endpoint_id("win_server_2025");
+    let (v_t, h_t) = MemoryPeerTransport::pair(viewer_id.clone(), host_id.clone());
+    let (_v, res) = connect_pair_with_host_transport(
+        &host,
+        viewer_id,
+        host_id,
+        Box::new(v_t),
+        Box::new(h_t),
+        pin.code(),
+        hi_res_caps,
+    )
+    .await;
+    let rec = res.expect("session connected");
+
+    let mut injector = NoopInjector;
+    host.handle_control_message(
+        rec.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 3456,
+            height: 2234,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("attach virtual display");
+
+    let before = host
+        .active_sessions()
+        .into_iter()
+        .find(|s| s.session_id == rec.session_id)
+        .expect("session exists");
+    let active_vdisp_id = before.active_display_id;
+    assert_eq!(
+        (before.negotiated.width, before.negotiated.height),
+        (3456, 2234)
+    );
+
+    let mut settled_displays = host.displays();
+    settled_displays.push(DisplayDescriptor {
+        id: active_vdisp_id,
+        name: format!(r"\\.\DISPLAY{}", active_vdisp_id + 1),
+        model_name: Some("Virtual Display Driver".to_owned()),
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        x: 1920,
+        y: 0,
+        is_primary: false,
+        is_virtual: true,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    });
+    host.update_displays(settled_displays);
+
+    let after = host
+        .active_sessions()
+        .into_iter()
+        .find(|s| s.session_id == rec.session_id)
+        .expect("session exists");
+    assert_eq!(after.active_display_id, active_vdisp_id);
+    assert_eq!(
+        (after.negotiated.width, after.negotiated.height),
+        (1920, 1080)
+    );
+}
+
+/// 回归验证（评审意见 2）：
+/// 1. 双会话并发时，会话 A 触发漂移提交新代际并送达后，会话 B 仍能感知新代际并同步注入器与控制端，绝不漏更新；
+/// 2. 首次发送失败时，不推进 `last_delivered_generation`，下个 tick 自动重试直至发送成功；
+/// 3. 异步枚举期间用户关闭虚拟屏推进代际后，旧快照条件提交必须被原子拒绝，绝不将已删除屏幕写回。
+#[tokio::test]
+async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_snapshot_after_detach()
+ {
+    use nndesk_application::SessionTopologySyncState;
+
+    let vdd = SpyVirtualDisplayPort::new();
+    let host = build_host(Arc::clone(&vdd));
+    let pin = host
+        .rotate_temporary_pin([5, 6, 7, 8, 1, 2, 3, 4], Utc::now(), 600, false)
+        .expect("pin");
+
+    // 建立双会话：A（FullControl 桌面会话）与 B（ViewOnly 并发桌面会话）
+    let (rec_a, _) = handshake(
+        &host,
+        endpoint_id("peer_sync_a"),
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        None,
+    )
+    .await
+    .expect("session A connected");
+    let (rec_b, _) = handshake(
+        &host,
+        endpoint_id("peer_sync_b"),
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::ViewOnly,
+        None,
+    )
+    .await
+    .expect("session B connected");
+
+    let mut injector = NoopInjector;
+    host.handle_control_message(
+        rec_a.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 3456,
+            height: 2234,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("attach virtual display");
+    let vdisp_handle = host
+        .session_virtual_displays(rec_a.session_id)
+        .pop()
+        .expect("vdisp handle");
+    let vdisp_id = vdisp_handle.display_id;
+    let vdisp_name = vdisp_handle
+        .device_name()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!(r"\\.\DISPLAY{}", vdisp_id + 1));
+    let mut initial_with_vdisp = host.displays();
+    initial_with_vdisp.push(DisplayDescriptor {
+        id: vdisp_id,
+        name: vdisp_name.clone(),
+        model_name: Some("Virtual Display Driver".to_owned()),
+        width: 3456,
+        height: 2234,
+        refresh_hz: 60,
+        x: 1920,
+        y: 0,
+        is_primary: false,
+        is_virtual: true,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    });
+    host.update_displays(initial_with_vdisp.clone());
+
+    let (gen_before_drift, _) = host.displays_with_generation();
+    let mut sync_a = SessionTopologySyncState::new(gen_before_drift);
+    let mut sync_b = SessionTopologySyncState::new(gen_before_drift);
+
+    // 1. 会话 A 检测到分辨率回落为 1920x1080 并条件提交新代际
+    let mut settled = initial_with_vdisp.clone();
+    settled.last_mut().expect("vdisp").width = 1920;
+    settled.last_mut().expect("vdisp").height = 1080;
+    let new_gen = host
+        .try_commit_drifted_displays(rec_a.session_id, gen_before_drift, settled.clone())
+        .expect("commit drifted displays");
+    assert!(new_gen > gen_before_drift);
+
+    // 会话 A 同步注入器并成功送达
+    let (a_gen, a_need_inj, _) = sync_a
+        .pending_delivery(&host, rec_a.session_id)
+        .expect("A pending");
+    assert_eq!(a_gen, new_gen);
+    assert!(a_need_inj);
+    sync_a.mark_injector_synced(a_gen);
+    sync_a.mark_delivered(a_gen);
+    assert!(sync_a.pending_delivery(&host, rec_a.session_id).is_none());
+
+    // 2. 会话 B 不得因 A 已更新全局列表而跳过刷新；且首次发送失败后下次 tick 必须继续重试
+    let (b_gen_1, b_need_inj_1, b_displays_1) = sync_b
+        .pending_delivery(&host, rec_b.session_id)
+        .expect("B must also receive update");
+    assert_eq!(b_gen_1, new_gen);
+    assert!(b_need_inj_1);
+    assert_eq!(b_displays_1.last().expect("vdisp").width, 1920);
+    sync_b.mark_injector_synced(b_gen_1);
+    // 模拟首次发送 DisplayTopology 失败：不调用 mark_delivered
+    assert_eq!(sync_b.last_delivered_generation(), gen_before_drift);
+
+    // 下个 tick 重试：注入器无需重复同步，但控制消息仍待重试送达
+    let (b_gen_2, b_need_inj_2, _) = sync_b
+        .pending_delivery(&host, rec_b.session_id)
+        .expect("B must retry after failed send");
+    assert_eq!(b_gen_2, new_gen);
+    assert!(!b_need_inj_2);
+    sync_b.mark_delivered(b_gen_2);
+    assert!(sync_b.pending_delivery(&host, rec_b.session_id).is_none());
+
+    // 3. 异步枚举期间用户关闭虚拟屏：代际推进，旧枚举快照（仍含已删除虚拟屏）必须被原子拒绝
+    let (gen_before_enum, stale_snapshot_with_vdisp) = host.displays_with_generation();
+    host.handle_control_message(
+        rec_a.session_id,
+        &ControlMessage::DetachVirtualDisplay {
+            display_id: vdisp_id,
+        },
+        &mut injector,
+    )
+    .expect("detach virtual display during async enum");
+    assert!(
+        !host.displays().iter().any(|d| d.id == vdisp_id),
+        "关闭后虚拟屏应已从拓扑移除"
+    );
+    assert_eq!(
+        host.try_commit_drifted_displays(
+            rec_a.session_id,
+            gen_before_enum,
+            stale_snapshot_with_vdisp
+        ),
+        None,
+        "枚举期间代际已推进，过期快照绝不能写回已删除的虚拟屏"
+    );
+    assert!(
+        !host.displays().iter().any(|d| d.id == vdisp_id),
+        "拒绝过期快照后已删除的虚拟屏仍保持不存在"
+    );
+}
