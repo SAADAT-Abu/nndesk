@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 struct FakeHeadlessHostBackend {
     create_calls: AtomicUsize,
     destroy_calls: AtomicUsize,
+    fail_create: AtomicBool,
     active_handles: Mutex<Vec<VirtualDisplayHandle>>,
 }
 
@@ -48,6 +49,11 @@ impl VirtualDisplayDriverBackend for FakeHeadlessHostBackend {
         spec: VirtualDisplaySpec,
     ) -> Result<VirtualDisplayHandle, InfraError> {
         let n = self.create_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_create.load(Ordering::SeqCst) {
+            return Err(InfraError::VirtualDisplay {
+                reason: "模拟无头虚拟屏挂载失败".to_owned(),
+            });
+        }
         let handle = VirtualDisplayHandle::with_slot_mode(
             n as u16,
             spec.slot,
@@ -252,6 +258,35 @@ async fn headless_guard_cancels_reclaim_on_reenable_and_handles_concurrent_relea
     tokio::time::sleep(Duration::from_millis(140)).await;
     assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 2);
     assert!(port.active_handles().expect("handles").is_empty());
+}
+
+/// 回归锁死：无头虚拟屏挂载失败必须向调用方如实传播错误，且不得登记会话引用导致后续误回收。
+#[tokio::test]
+async fn headless_guard_propagates_mount_failure_without_holding_session_ref() {
+    let backend = Arc::new(FakeHeadlessHostBackend::default());
+    backend.fail_create.store(true, Ordering::SeqCst);
+    let port = Arc::new(SystemVirtualDisplayPort::with_backend(backend.clone()));
+    let guard = HeadlessDisplayGuard::with_reclaim_grace(Some(port), Duration::ZERO);
+    let session = SessionId::new();
+
+    let err = guard
+        .ensure_display_after_auth(session, 1920, 1080, 60, false)
+        .await
+        .expect_err("挂载失败必须向上传播而非静默返回 false");
+    assert!(
+        err.to_string().contains("模拟无头虚拟屏挂载失败"),
+        "错误应保留底层可读诊断: {err}"
+    );
+    assert_eq!(guard.held_session_count(), 0);
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 0);
+
+    guard.release_session_and_schedule_reclaim(session, CancellationToken::new(), || 0);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        backend.destroy_calls.load(Ordering::SeqCst),
+        0,
+        "未成功挂载的会话不得在释放时误触发卸载"
+    );
 }
 
 /// 用回收任务持有的探针析构作为完成信号，避免仅凭调度成功误判旧代际已真正卸屏。

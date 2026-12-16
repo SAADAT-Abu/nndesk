@@ -23,7 +23,7 @@ use nndesk_application::{
     ports::media::{CursorInfo, EncodedFrame, ScreenCapturer},
 };
 use tokio::sync::watch;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::{
     capture::{win_dxgi::DxgiScreenCapturer, win_dxgi_gpu::GpuCaptureOutcome},
@@ -36,7 +36,8 @@ use crate::{
     pipeline::{
         HighResTimerGuard, elevate_current_thread_priority,
         host_runner::{
-            HostMediaConfig, HostMediaRunner, HostPipelineCommand, sleep_for_frame_pacing,
+            HostLoopContext, HostMediaConfig, HostMediaRunner, HostPipelineCommand,
+            is_degradable_dxgi_capture_failure, run_host_loop, sleep_for_frame_pacing,
             target_frame_interval, track_captured_dimensions,
         },
         still_keepalive::{SharedHostCounters, StillPacingTracker},
@@ -84,6 +85,8 @@ fn spawn_vram_runner(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let pending_idr = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
+    let capture_backend_label = Arc::new(Mutex::new(Some("DXGI")));
+    let capture_backend_label_for_thread = Arc::clone(&capture_backend_label);
     let (fatal_exit_tx, fatal_exit_rx) = watch::channel(None::<String>);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), AppError>>(1);
     let stop_for_thread = Arc::clone(&stop_flag);
@@ -122,6 +125,7 @@ fn spawn_vram_runner(
                 stop_flag: stop_for_thread,
                 pending_idr: pending_idr_for_thread,
                 counters: counters_for_thread,
+                capture_backend_label: capture_backend_label_for_thread,
                 fatal_exit: fatal_exit_tx,
             });
         })
@@ -143,7 +147,7 @@ fn spawn_vram_runner(
             stop_flag,
             pending_idr,
             counters,
-            capture_backend_label: Arc::new(Mutex::new(Some("DXGI"))),
+            capture_backend_label,
             fatal_exit_rx,
             join_handle,
         },
@@ -160,7 +164,53 @@ struct VramHostLoopContext {
     stop_flag: Arc<AtomicBool>,
     pending_idr: Arc<AtomicBool>,
     counters: Arc<SharedHostCounters>,
+    capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     fatal_exit: watch::Sender<Option<String>>,
+}
+
+/// VRAM 采集遇到可降级 DXGI/D3D11 失败时透明重建为 CPU GDI 采集，不终止会话；
+/// 仅当错误不可降级或 GDI 不可用时才写入面向用户的致命退出原因，原始错误只进入 tracing。
+fn try_degrade_vram_capture_failure<T>(
+    err: &AppError,
+    display_id: u16,
+    capture_backend_label: &Mutex<Option<&'static str>>,
+    fatal_exit: &watch::Sender<Option<String>>,
+    build_gdi: impl FnOnce(u16) -> Result<T, AppError>,
+) -> Option<T> {
+    if !is_degradable_dxgi_capture_failure(err) {
+        error!(display_id, error = %err, "VRAM 零拷贝采集发生不可降级错误，终止媒体线程");
+        let _ = fatal_exit.send(Some(
+            "被控端显存采集发生不可恢复错误，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动状态"
+                .to_owned(),
+        ));
+        return None;
+    }
+    match build_gdi(display_id) {
+        Ok(capturer) => {
+            *capture_backend_label
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some("GDI");
+            warn!(
+                display_id,
+                error = %err,
+                "VRAM 零拷贝 DXGI 采集失败，已透明降级为 CPU GDI 采集并保持会话在线"
+            );
+            Some(capturer)
+        }
+        Err(gdi_err) => {
+            error!(
+                display_id,
+                error = %err,
+                fallback_error = %gdi_err,
+                "VRAM 零拷贝采集降级 GDI 失败，终止媒体线程"
+            );
+            let _ = fatal_exit.send(Some(
+                "被控端显存采集发生不可恢复错误，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动状态"
+                    .to_owned(),
+            ));
+            None
+        }
+    }
 }
 
 /// Windows VRAM 零拷贝被控端主循环：串接 4 槽环形纹理采集、背压抑制、静帧保活与硬编输出。
@@ -278,11 +328,42 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
             }
             Err(err) => {
                 state.clear_still_cache();
-                let reason = format!("VRAM 零拷贝 DXGI 采集发生不可恢复错误，终止媒体线程：{err}");
-                error!("{reason}");
-                let _ = ctx.fatal_exit.send(Some(reason));
-                break;
+                let display_id = state.capturer.selected_display_info().id;
+                let pool = FrameBufferPool::new(4, crate::frame_pool::DEFAULT_FRAME_POOL_MAX_BYTES);
+                let gdi = try_degrade_vram_capture_failure(
+                    &err,
+                    display_id,
+                    &ctx.capture_backend_label,
+                    &ctx.fatal_exit,
+                    |id| crate::capture::win_gdi::WinGdiScreenCapturer::new(Some(id), pool.clone()),
+                );
+                let Some(gdi) = gdi else {
+                    break;
+                };
+                let mut fallback_config = ctx.config;
+                fallback_config.initial_display_id = display_id;
+                fallback_config.initial_frame_seq = state.frame_seq.max(1);
+                let fallback_ctx = HostLoopContext {
+                    capturer: Box::new(gdi),
+                    encoder: Box::new(state.encoder),
+                    config: fallback_config,
+                    recycle_pool: Some(pool),
+                    cmd_rx: ctx.cmd_rx,
+                    encoded_tx: state.encoded_tx,
+                    cursor_tx: ctx.cursor_tx,
+                    stop_flag: ctx.stop_flag,
+                    pending_idr: ctx.pending_idr,
+                    counters: state.counters,
+                    capture_backend_label: ctx.capture_backend_label,
+                    fatal_exit: ctx.fatal_exit,
+                };
+                run_host_loop(fallback_ctx);
+                return;
             }
         }
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "../../tests/suites/vram_host_fallback.rs"]
+mod vram_host_fallback_tests;

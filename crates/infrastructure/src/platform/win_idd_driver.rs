@@ -185,36 +185,26 @@ pub fn validate_virtual_slot_quota(
 
 /// 底层 IddCx 驱动 I/O 传输抽象。
 pub trait IddDriverTransport: Send + Sync {
-    /// 传输器是否支持完整 MttVDD 池事务（含独占锁下的 CCD 分离）；
-    /// 支持时由池在验证锁与防黑屏守卫后统一执行分离，调用方不得提前重复分离。
-    fn supports_mtt_pool_transactions(&self) -> bool {
-        false
-    }
-
-    /// 附加单块 MttVDD 虚拟屏的可选完整事务入口：真实 Windows 传输在此完成 XML/PnP 事务、
-    /// 零闪屏复用、有界等待与 CCD 激活；测试替身不实现时回落到 `mtt_set_display_count`。
+    /// 附加单块 MttVDD 虚拟屏的唯一完整事务入口：完成 XML/PnP 事务、零闪屏复用、
+    /// 有界等待与 CCD 激活；池事务是 MttVDD 数量与配置变更的单一真值源。
     fn mtt_attach_display(
         &self,
-        _slot: u8,
-        _count: u8,
-        _gpu: Option<&HardwareEncodeGpuBinding>,
-        _requested_mode: Option<(u32, u32, u16)>,
-        _mode: VirtualDisplayMountMode,
-        _tracked_outputs: &[String],
-    ) -> Option<Result<crate::platform::mtt_vdd_pool::MttVddCountOutcome, MttVddOpError>> {
-        None
-    }
+        slot: u8,
+        count: u8,
+        gpu: Option<&HardwareEncodeGpuBinding>,
+        requested_mode: Option<(u32, u32, u16)>,
+        mode: VirtualDisplayMountMode,
+        tracked_outputs: &[String],
+    ) -> Result<crate::platform::mtt_vdd_pool::MttVddCountOutcome, MttVddOpError>;
 
-    /// 分离单块 MttVDD 虚拟屏的可选完整事务入口（`remaining_count` 可为 0 触发空闲停用）。
+    /// 分离单块 MttVDD 虚拟屏的唯一完整事务入口（`remaining_count` 可为 0 触发空闲停用）。
     fn mtt_release_display(
         &self,
-        _remaining_count: u8,
-        _gpu: Option<&HardwareEncodeGpuBinding>,
-        _tracked_outputs: &[String],
-        _target_device: Option<&str>,
-    ) -> Option<Result<crate::platform::mtt_vdd_pool::MttVddCountOutcome, MttVddOpError>> {
-        None
-    }
+        remaining_count: u8,
+        gpu: Option<&HardwareEncodeGpuBinding>,
+        tracked_outputs: &[String],
+        target_device: Option<&str>,
+    ) -> Result<crate::platform::mtt_vdd_pool::MttVddCountOutcome, MttVddOpError>;
 
     /// 取出最近一次事务产生的 `\.\DISPLAY#` 重排重绑映射，供控制器与端口句柄同步。
     fn take_mtt_rebindings(&self) -> Result<Vec<(String, String)>, MttVddOpError> {
@@ -240,14 +230,6 @@ pub trait IddDriverTransport: Send + Sync {
 
     /// 探测被控端主硬件编码独显及其 LUID。
     fn probe_encode_gpu(&self) -> Option<HardwareEncodeGpuBinding>;
-
-    /// 通过 MttVDD 同步设置活跃虚拟屏总数并绑定目标 GPU。
-    fn mtt_set_display_count(
-        &self,
-        count: u8,
-        gpu: Option<&HardwareEncodeGpuBinding>,
-        requested_mode: Option<(u32, u32, u16)>,
-    ) -> Result<(), MttVddOpError>;
 
     /// 通过 Parsec VDD `VDD_IOCTL_ADD` 新增一块虚拟屏并返回 0-based `driver_index`。
     fn parsec_add_display(&self) -> Result<u16, VirtualDisplayDiagnostic>;
@@ -486,15 +468,12 @@ impl IddDriverController {
             })
     }
 
-    /// 查询指定槽位/设备是否由真实 MttVDD 池事务接管 CCD 分离（避免调用方重复分离）。
+    /// 查询指定槽位/设备是否由 MttVDD 池事务接管 CCD 分离（避免调用方重复分离）。
     pub fn mtt_pool_owns_ccd_detach(
         &self,
         slot: Option<u8>,
         device_name: &str,
     ) -> Result<bool, InfraError> {
-        if !self.transport.supports_mtt_pool_transactions() {
-            return Ok(false);
-        }
         let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
             reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
         })?;
@@ -536,7 +515,7 @@ impl IddDriverController {
             MttVddOpError::RollbackPending(reason) => VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverFailed,
                 message: reason,
-                user_action_hint: "回滚未完成但恢复记录已保留，请重启服务或重试自愈".to_owned(),
+                user_action_hint: "请重启 NNDesk 服务后重试".to_owned(),
             },
             MttVddOpError::PipeUnavailable(reason) => VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverNotInstalled,
@@ -624,7 +603,7 @@ impl IddDriverController {
                     let Some(target_mtt_count) = target_mtt_count else {
                         continue;
                     };
-                    let outcome = if let Some(result) = self.transport.mtt_attach_display(
+                    match self.transport.mtt_attach_display(
                         slot,
                         target_mtt_count,
                         encode_gpu.as_ref(),
@@ -632,25 +611,12 @@ impl IddDriverController {
                         mode,
                         &tracked_outputs,
                     ) {
-                        result.map(Some)
-                    } else {
-                        self.transport
-                            .mtt_set_display_count(
-                                target_mtt_count,
-                                encode_gpu.as_ref(),
-                                Some((width, height, refresh_hz)),
-                            )
-                            .map(|()| None)
-                    };
-                    match outcome {
                         Ok(outcome) => {
                             let mut rebindings = self
                                 .transport
                                 .take_mtt_rebindings()
                                 .map_err(Self::mtt_error_diag)?;
-                            if let Some(ref done) = outcome {
-                                merge_rebinding_pairs(&mut rebindings, done.rebound.clone());
-                            }
+                            merge_rebinding_pairs(&mut rebindings, outcome.rebound.clone());
                             let idx = u16::from(slot);
                             let mut guard = self.lock_state_diag()?;
                             apply_device_rebindings(&mut guard, &rebindings);
@@ -663,7 +629,7 @@ impl IddDriverController {
                                 device_name: String::new(),
                                 mode,
                             });
-                            return Ok((IddDriverProtocol::MttVdd, idx, outcome));
+                            return Ok((IddDriverProtocol::MttVdd, idx, Some(outcome)));
                         }
                         Err(MttVddOpError::PipeUnavailable(reason)) => {
                             mtt_unavailable.get_or_insert(reason);
@@ -1154,11 +1120,6 @@ impl IddDriverController {
             .map_err(MttVddOpError::into_infra_error)
     }
 
-    /// 查询传输器是否支持完整 MttVDD 池事务（含独占锁下 CCD 分离）。
-    pub fn supports_mtt_pool_transactions(&self) -> bool {
-        self.transport.supports_mtt_pool_transactions()
-    }
-
     /// 孤儿屏路径无权清除冷启动保护，枚举缺失或存在未知在线屏时禁止归零。
     /// 写入成功后记录已覆盖范围，供随后同一批恢复记录的批量清理避免重复下发。
     /// GPU 探测放在锁外，之后与插屏共用同一临界区核验绑定并写入，保护探测期间新挂载的屏。
@@ -1219,18 +1180,11 @@ impl IddDriverController {
         tracked_outputs: &[String],
         target_device: Option<&str>,
     ) -> Result<Vec<(String, String)>, InfraError> {
-        let outcome = if let Some(result) =
-            self.transport
-                .mtt_release_display(remaining_count, gpu, tracked_outputs, target_device)
-        {
-            Some(result.map_err(MttVddOpError::into_infra_error)?)
-        } else {
-            self.transport
-                .mtt_set_display_count(remaining_count, gpu, None)
-                .map_err(MttVddOpError::into_infra_error)?;
-            None
-        };
-        let mut rebindings = outcome.map(|done| done.rebound).unwrap_or_default();
+        let outcome = self
+            .transport
+            .mtt_release_display(remaining_count, gpu, tracked_outputs, target_device)
+            .map_err(MttVddOpError::into_infra_error)?;
+        let mut rebindings = outcome.rebound;
         merge_rebinding_pairs(
             &mut rebindings,
             self.transport

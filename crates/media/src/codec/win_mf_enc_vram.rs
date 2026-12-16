@@ -96,6 +96,58 @@ impl VramEncoderBackend {
     }
 }
 
+/// 显存零拷贝编码后端统一实现 CPU 帧编码入口，使 VRAM 运行期降级 GDI 采集后可直接复用同一硬件编码会话。
+impl VideoEncoder for VramEncoderBackend {
+    /// 转发底层 MF/NVENC 编码标准，供降级后的通用管线完整派发编码包。
+    fn kind(&self) -> VideoCodecKind {
+        match self {
+            Self::Mf(e) => VideoEncoder::kind(e.as_ref()),
+            Self::NativeNvenc(e) => VideoEncoder::kind(e.as_ref()),
+        }
+    }
+
+    /// 两种显存编码后端均运行于硬件编码器。
+    fn is_hardware(&self) -> bool {
+        true
+    }
+
+    /// 将热重配委托给底层硬件编码会话，保持降级前后码率/分辨率参数一致。
+    fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
+        match self {
+            Self::Mf(e) => VideoEncoder::reconfigure(e.as_mut(), cfg),
+            Self::NativeNvenc(e) => VideoEncoder::reconfigure(e.as_mut(), cfg),
+        }
+    }
+
+    /// 同步 H.264 档次提示到当前底层编码器。
+    fn set_h264_profile_hint(&mut self, hint: H264ProfileHint) {
+        match self {
+            Self::Mf(e) => VideoEncoder::set_h264_profile_hint(e.as_mut(), hint),
+            Self::NativeNvenc(e) => VideoEncoder::set_h264_profile_hint(e.as_mut(), hint),
+        }
+    }
+
+    /// 转发关键帧请求，保证 GDI 降级后的首帧携带完整参数集。
+    fn request_keyframe(&mut self) {
+        match self {
+            Self::Mf(e) => VideoEncoder::request_keyframe(e.as_mut()),
+            Self::NativeNvenc(e) => VideoEncoder::request_keyframe(e.as_mut()),
+        }
+    }
+
+    /// 经底层 CPU 输入路径编码 GDI 采集帧，使降级无需重建硬件编码器或关闭会话。
+    fn encode(
+        &mut self,
+        frame: &CapturedFrame,
+        out: &mut Vec<u8>,
+    ) -> Result<EncodedPacketMeta, AppError> {
+        match self {
+            Self::Mf(e) => VideoEncoder::encode(e.as_mut(), frame, out),
+            Self::NativeNvenc(e) => VideoEncoder::encode(e.as_mut(), frame, out),
+        }
+    }
+}
+
 impl MfHardwareEncoder {
     /// 直接接收 GPU `ID3D11Texture2D`（BGRA8 / NV12 / P010）执行纯 VRAM 零 CPU 拷贝编码；
     /// 采集分辨率变化（如 1080P -> 2K / 4K）时自动按 4K 硬件上限平滑热重建编码器（复用同一 D3D11Device）。

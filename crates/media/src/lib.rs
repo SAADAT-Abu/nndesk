@@ -74,7 +74,8 @@ pub use capture::{
 #[cfg(all(feature = "desktop", windows))]
 pub use capture::{
     win_dxgi::{
-        should_defer_dxgi_startup_recovery, should_defer_dxgi_startup_recovery_for_hresult,
+        select_dxgi_output_index, should_defer_dxgi_startup_recovery,
+        should_defer_dxgi_startup_recovery_for_hresult,
     },
     win_dxgi_gpu::{
         D3d11CaptureDeviceTier, GPU_COPY_TEXTURE_RING_SLOTS, GpuCaptureOutcome, GpuCapturedFrame,

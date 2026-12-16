@@ -261,8 +261,10 @@ async fn fatal_host_media_exit_sends_readable_session_closing_and_reclaims()
     fatal.store(true, Ordering::Release);
     let reason = wait_for_session_closing(&transport, Duration::from_secs(5)).await?;
     assert!(
-        reason.contains("不可恢复") && reason.contains("模拟不可恢复采集错误"),
-        "SessionClosing 必须携带可读致命采集原因: {reason}"
+        reason.contains("不可恢复")
+            && reason.contains("请重新连接")
+            && !reason.contains("模拟不可恢复采集错误"),
+        "SessionClosing 必须携带面向用户的友好原因且不泄漏原始内部错误: {reason}"
     );
 
     let reclaim_deadline = Instant::now() + Duration::from_secs(5);

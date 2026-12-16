@@ -22,11 +22,11 @@ use nndesk_infrastructure::{
     DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot,
     DriverHealthProbeInputs, DriverSetupAction, HOST_SETUP_STEAM_AUDIO_ARG, HOST_SETUP_VDD_ARG,
     HardwareEncodeGpuBinding, IddDriverController, IddDriverProtocol, IddDriverTransport,
-    InfraError, MTT_VDD_OFFICIAL_URL, MttVddOpError, OnlineIddInterfaces, PairedVirtualMicRoute,
-    PluggedIddSlot, ResolutionDpiMemory, SUDO_VDA_INTERFACE_GUID_U128, SystemVirtualDisplayPort,
-    VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth, VirtualAudioFamily, VirtualDisplayDiagKind,
-    VirtualDisplayDiagnostic, VirtualDisplayDriverBackend, VirtualDisplayDriverHealth,
-    VirtualDisplayMountMode, build_mtt_pipe_commands, encode_amyuni_plug_packet,
+    InfraError, MTT_VDD_OFFICIAL_URL, MttVddCountOutcome, MttVddOpError, OnlineIddInterfaces,
+    PairedVirtualMicRoute, PluggedIddSlot, ResolutionDpiMemory, SUDO_VDA_INTERFACE_GUID_U128,
+    SystemVirtualDisplayPort, VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth, VirtualAudioFamily,
+    VirtualDisplayDiagKind, VirtualDisplayDiagnostic, VirtualDisplayDriverBackend,
+    VirtualDisplayDriverHealth, VirtualDisplayMountMode, encode_amyuni_plug_packet,
     encode_parsec_remove_buffer, find_bundled_vdd_dir_near, find_oem_inf_in_pnputil_enum,
     find_steam_audio_driver_infs_in, find_steam_audio_driver_infs_in_roots, is_valid_inf_filename,
     is_valid_oem_inf_name, parse_inf_catalog_filename, parse_inf_root_hardware_id,
@@ -262,6 +262,27 @@ impl MockIddTransport {
     fn events(&self) -> Vec<String> {
         self.events.lock().map(|g| g.clone()).unwrap_or_default()
     }
+
+    /// 统一模拟 MttVDD 池事务的可用性/提权错误与事件记法，供 attach/release 共用。
+    fn record_mtt_count(
+        &self,
+        count: u8,
+        gpu: Option<&HardwareEncodeGpuBinding>,
+    ) -> Result<(), MttVddOpError> {
+        match *self.mtt_mode.lock().unwrap() {
+            MockDriverBehavior::Unavailable => {
+                Err(MttVddOpError::PipeUnavailable("no mtt pipe".to_owned()))
+            }
+            MockDriverBehavior::ElevationDenied => {
+                Err(MttVddOpError::ElevationRequired("access denied".to_owned()))
+            }
+            MockDriverBehavior::Available => {
+                let gpu_tag = gpu.map(|g| g.friendly_name.as_str()).unwrap_or("none");
+                self.push_event(format!("mtt:count={count}:gpu={gpu_tag}"));
+                Ok(())
+            }
+        }
+    }
 }
 
 impl IddDriverTransport for MockIddTransport {
@@ -275,26 +296,40 @@ impl IddDriverTransport for MockIddTransport {
         self.gpu.clone()
     }
 
-    fn mtt_set_display_count(
+    fn mtt_attach_display(
         &self,
+        _slot: u8,
         count: u8,
         gpu: Option<&HardwareEncodeGpuBinding>,
         _requested_mode: Option<(u32, u32, u16)>,
-    ) -> Result<(), MttVddOpError> {
-        let mode = *self.mtt_mode.lock().unwrap();
-        match mode {
-            MockDriverBehavior::Unavailable => {
-                Err(MttVddOpError::PipeUnavailable("no mtt pipe".to_owned()))
-            }
-            MockDriverBehavior::ElevationDenied => {
-                Err(MttVddOpError::ElevationRequired("access denied".to_owned()))
-            }
-            MockDriverBehavior::Available => {
-                let gpu_tag = gpu.map(|g| g.friendly_name.as_str()).unwrap_or("none");
-                self.push_event(format!("mtt:count={count}:gpu={gpu_tag}"));
-                Ok(())
-            }
-        }
+        _mode: VirtualDisplayMountMode,
+        _tracked_outputs: &[String],
+    ) -> Result<MttVddCountOutcome, MttVddOpError> {
+        self.record_mtt_count(count, gpu)?;
+        Ok(MttVddCountOutcome {
+            applied_count: count,
+            activated_device: None,
+            reused: false,
+            rebound: Vec::new(),
+            outputs: Vec::new(),
+        })
+    }
+
+    fn mtt_release_display(
+        &self,
+        remaining_count: u8,
+        gpu: Option<&HardwareEncodeGpuBinding>,
+        _tracked_outputs: &[String],
+        _target_device: Option<&str>,
+    ) -> Result<MttVddCountOutcome, MttVddOpError> {
+        self.record_mtt_count(remaining_count, gpu)?;
+        Ok(MttVddCountOutcome {
+            applied_count: remaining_count,
+            activated_device: None,
+            reused: false,
+            rebound: Vec::new(),
+            outputs: Vec::new(),
+        })
     }
 
     fn parsec_add_display(&self) -> Result<u16, VirtualDisplayDiagnostic> {
@@ -2417,21 +2452,6 @@ DriverVer = 12/03/2026,26.12.3.103
         None
     );
 
-    let rtx = HardwareEncodeGpuBinding {
-        friendly_name: "NVIDIA GeForce RTX 5080".to_owned(),
-        luid_high: 0,
-        luid_low: 0x89d7,
-        dedicated_vram_bytes: 16 * 1024 * 1024 * 1024,
-    };
-    // 经核实 MttVDD 26.12.3 的 RELOAD_DRIVER 恒为空操作，协议编码不再携带伪重载指令，
-    // 屏数与配置变更统一通过 PnP 启停事务完成。
-    assert_eq!(
-        build_mtt_pipe_commands(2, Some(&rtx)),
-        vec![
-            "SETGPU \"NVIDIA GeForce RTX 5080\"".to_owned(),
-            "SETDISPLAYCOUNT 2".to_owned(),
-        ]
-    );
     Ok(())
 }
 
@@ -2740,13 +2760,14 @@ fn persisted_cleanup_preserves_live_retry_until_slot_is_released() -> TestResult
     Ok(())
 }
 
-/// 用 CCD 回调精确模拟重试窗口中的槽位复用，旧请求不可删除刚替换的设备。
+/// 用外部 CCD 回调精确模拟重试窗口中的槽位复用（非 MttVDD 仍由外部完成显示分离），
+/// 旧请求不可删除刚替换的设备。
 #[test]
 fn retry_rechecks_slot_binding_after_ccd() -> TestResult {
     use nndesk_infrastructure::platform::virtual_display::execute_windows_virtual_display_destroy;
 
     let transport = Arc::new(MockIddTransport::default());
-    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    *transport.parsec_mode.lock().unwrap() = MockDriverBehavior::Available;
     let ctrl = IddDriverController::with_transport(transport.clone());
     ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
         .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
@@ -2755,9 +2776,9 @@ fn retry_rechecks_slot_binding_after_ccd() -> TestResult {
             .expect("bind")
     );
     let handle = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
-    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
+    *transport.parsec_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
     assert!(execute_windows_virtual_display_destroy(&handle, None, &ctrl, |_| Ok(())).is_err());
-    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    *transport.parsec_mode.lock().unwrap() = MockDriverBehavior::Available;
     let before = transport.events();
     let result = execute_windows_virtual_display_destroy(&handle, None, &ctrl, |_| {
         assert!(
@@ -2849,60 +2870,79 @@ fn missing_device_cannot_bypass_ccd_before_driver_write() -> TestResult {
     Ok(())
 }
 
-/// CCD 查询失败时不能凭报错文案决定是否拔屏，只有分离成功后才能尝试写驱动并报告部分失败。
+/// 非 MttVDD 路径的外部 CCD 查询失败必须原样上报且零驱动写入；
+/// 分离成功后驱动拒绝须给出可读部分失败；MttVDD 由池事务内部完成分离，不再调用外部 CCD 回调。
 #[test]
 fn ccd_query_failure_blocks_driver_updates_until_detach_succeeds() -> TestResult {
     use nndesk_infrastructure::platform::virtual_display::execute_windows_virtual_display_destroy;
 
     let transport = Arc::new(MockIddTransport::default());
-    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
     let ctrl = IddDriverController::with_transport(transport.clone());
     let untracked = VirtualDisplayHandle::new(1, r"device=\\.\DISPLAY2");
-    let protocol = Some((IddDriverProtocol::MttVdd, 0));
     let query_failure = |_: &str| {
         Err(InfraError::VirtualDisplay {
             reason: "QueryDisplayConfig failed".to_owned(),
         })
     };
-    let err = execute_windows_virtual_display_destroy(&untracked, protocol, &ctrl, query_failure)
-        .expect_err("查询失败必须原样上报");
+    let err = execute_windows_virtual_display_destroy(
+        &untracked,
+        Some((IddDriverProtocol::ParsecVdd, 0)),
+        &ctrl,
+        query_failure,
+    )
+    .expect_err("查询失败必须原样上报");
     assert!(err.to_string().contains("QueryDisplayConfig failed"));
     assert!(transport.events().is_empty());
 
-    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
-    let partial = execute_windows_virtual_display_destroy(&untracked, protocol, &ctrl, |_| Ok(()))
-        .expect_err("分离成功但驱动拒绝必须明确提示");
-    assert!(partial.to_string().contains("已分离显示路径"));
-    assert!(partial.to_string().contains("access denied"));
-
-    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    *transport.parsec_mode.lock().unwrap() = MockDriverBehavior::Available;
     ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
         .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
-    let before = transport.events();
+    assert!(
+        ctrl.bind_slot_device_name(0, r"\\.\DISPLAY2")
+            .expect("bind")
+    );
+    *transport.parsec_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
     let tracked = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
-    execute_windows_virtual_display_destroy(&tracked, None, &ctrl, query_failure)
-        .expect_err("受管槽位查询失败必须保留原状");
-    assert_eq!(transport.events(), before);
-    assert_eq!(
-        ctrl.active_slots_and_heartbeat()
+    let partial = execute_windows_virtual_display_destroy(&tracked, None, &ctrl, |_| Ok(()))
+        .expect_err("分离成功但驱动拒绝必须明确提示");
+    assert!(partial.to_string().contains("已分离显示路径"));
+    assert!(partial.to_string().contains("parsec remove denied"));
+
+    // MttVDD 池事务自管 CCD 分离：外部回调不得被调用，直接完成驱动释放。
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    ctrl.plug_in_slot(1, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    let mtt_handle = VirtualDisplayHandle::new(1, r"slot=1;device=\\.\DISPLAY4");
+    let mut external_ccd_called = false;
+    execute_windows_virtual_display_destroy(&mtt_handle, None, &ctrl, |_| {
+        external_ccd_called = true;
+        Ok(())
+    })?;
+    assert!(
+        !external_ccd_called,
+        "MttVDD 池事务接管分离时不得重复调用外部 CCD"
+    );
+    assert!(
+        !ctrl
+            .active_slots_and_heartbeat()
             .expect("active slots")
             .0
-            .len(),
-        1
+            .iter()
+            .any(|slot| slot.slot == 1)
     );
     Ok(())
 }
 
-/// 回归锁死唯一活跃屏保护性拒绝防黑屏：
-/// 无论目标虚拟屏是未登记孤儿 MttVDD（无 `slot=`）还是已登记受管槽位（有 `slot=`），
-/// 一旦 CCD 明确返回「拒绝分离唯一活跃显示器」，必须立即中止并保证底层驱动写入次数为 0，原槽位状态完整保留。
+/// 回归锁死非 MttVDD 外部 CCD 路径的保护性拒绝防黑屏：
+/// 无论目标虚拟屏是未登记孤儿还是有 `slot=` 的受管槽位，
+/// 一旦 CCD 明确返回「拒绝分离唯一活跃显示器」，必须立即中止并保证底层驱动写入次数为 0。
 #[test]
 fn protective_sole_display_ccd_rejection_blocks_driver_writes_for_tracked_and_untracked()
 -> TestResult {
     use nndesk_infrastructure::platform::virtual_display::execute_windows_virtual_display_destroy;
 
     let transport = Arc::new(MockIddTransport::default());
-    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    *transport.parsec_mode.lock().unwrap() = MockDriverBehavior::Available;
     let ctrl = IddDriverController::with_transport(transport.clone());
 
     let ccd_reject = |dev: &str| {
@@ -2911,12 +2951,11 @@ fn protective_sole_display_ccd_rejection_blocks_driver_writes_for_tracked_and_un
         })
     };
 
-    // 1. 未登记孤儿 MttVDD 为唯一活跃屏（other_same_protocol_adapters = 0）：
-    //    CCD 保护性拒绝后必须阻止写入 MttVDD count=0，驱动写入次数严格为 0。
+    // 1. 未登记孤儿 Parsec 屏：CCD 保护性拒绝后不得触发任何驱动写入。
     let untracked_handle = VirtualDisplayHandle::new(1, r"device=\\.\DISPLAY2");
     let err_untracked = execute_windows_virtual_display_destroy(
         &untracked_handle,
-        Some((IddDriverProtocol::MttVdd, 0)),
+        Some((IddDriverProtocol::ParsecVdd, 0)),
         &ctrl,
         ccd_reject,
     )
@@ -2924,11 +2963,10 @@ fn protective_sole_display_ccd_rejection_blocks_driver_writes_for_tracked_and_un
     assert!(err_untracked.to_string().contains("拒绝分离唯一活跃显示器"));
     assert!(
         transport.events().is_empty(),
-        "拒绝分离唯一活跃孤儿屏时驱动写入次数必须为 0，不得写 count=0 导致黑屏"
+        "拒绝分离唯一活跃孤儿屏时驱动写入次数必须为 0"
     );
 
-    // 2. 已登记受管 MttVDD（slot=0）为唯一活跃屏：
-    //    CCD 保护性拒绝后同样不得调用 unplug_slot 写入 count=0，且已登记槽位必须保留。
+    // 2. 已登记受管 Parsec 槽位：CCD 保护性拒绝后同样不得写驱动，且已登记槽位必须保留。
     ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
         .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
     let events_after_plug = transport.events().len();

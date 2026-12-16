@@ -229,19 +229,17 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
     } else if inputs.online_interfaces.mtt_vdd_pipe_access_denied {
         VirtualDisplayDriverHealth::PermissionRestricted {
             driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
-            detail: "MttVDD 控制管道拒绝访问，请以管理员身份修复驱动权限".to_owned(),
+            detail: "虚拟显示器驱动拒绝访问，请以管理员身份运行并修复驱动权限".to_owned(),
         }
     } else if mtt_online && !inputs.mtt_config_dir_writable {
         VirtualDisplayDriverHealth::PermissionRestricted {
             driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
-            detail: format!(
-                "{MTT_VDD_CONFIG_DIR} 目录当前不可写或配置无效，请修复驱动目录权限与配置"
-            ),
+            detail: format!("{MTT_VDD_CONFIG_DIR} 目录不可写，请修复目录权限后重试"),
         }
     } else if inputs.online_interfaces.mtt_vdd_pnp_query_failed {
         VirtualDisplayDriverHealth::PermissionRestricted {
             driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
-            detail: "查询 MttVDD PnP 设备状态失败，请检查系统权限或设备管理器".to_owned(),
+            detail: "虚拟显示器驱动状态查询失败，请检查系统权限或设备管理器".to_owned(),
         }
     } else {
         VirtualDisplayDriverHealth::NotInstalled
@@ -268,23 +266,21 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
             id: "mtt_vdd".to_owned(),
             display_name: "Virtual Display Driver (MttVDD)".to_owned(),
             ready: false,
-            detail: Some("控制管道拒绝访问，需修复驱动权限".to_owned()),
+            detail: Some("驱动拒绝访问，请以管理员身份修复权限".to_owned()),
         });
     } else if mtt_online && !inputs.mtt_config_dir_writable {
         push_display(DetectedVirtualDisplayDriver {
             id: "mtt_vdd".to_owned(),
             display_name: "Virtual Display Driver (MttVDD)".to_owned(),
             ready: false,
-            detail: Some(format!(
-                "{MTT_VDD_CONFIG_DIR} 目录不可写或配置无效，需修复驱动权限"
-            )),
+            detail: Some(format!("{MTT_VDD_CONFIG_DIR} 目录不可写，请修复目录权限")),
         });
     } else if inputs.online_interfaces.mtt_vdd_pnp_query_failed {
         push_display(DetectedVirtualDisplayDriver {
             id: "mtt_vdd".to_owned(),
             display_name: "Virtual Display Driver (MttVDD)".to_owned(),
             ready: false,
-            detail: Some("PnP 设备状态查询失败，需检查系统权限或设备管理器".to_owned()),
+            detail: Some("驱动状态查询失败，请检查系统权限或设备管理器".to_owned()),
         });
     }
     if inputs.online_interfaces.parsec_vdd_online {

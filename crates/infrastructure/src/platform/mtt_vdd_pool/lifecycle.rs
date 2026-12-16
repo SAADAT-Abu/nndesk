@@ -259,13 +259,14 @@ impl MttVddPool {
                 }
                 Err(err) => return Err(tx.abort(err)),
             }
+            // 恢复日志必须先于任何 CCD 分离落盘：分离中途或后续 PnP 失败时才能据此回滚已拆屏幕。
+            if let Err(err) = self.save_recovery_journal(&snapshot) {
+                return Err(tx.abort(err));
+            }
             if let Some(device) = target_device
                 && let Err(err) = self.ccd.detach(device)
             {
-                return Err(tx.abort(err));
-            }
-            if let Err(err) = self.save_recovery_journal(&snapshot) {
-                return Err(tx.abort(err));
+                return Err(self.fail_and_rollback(tx, &snapshot, err));
             }
             if let Err(err) = self.write_target_xml(0, gpu, None) {
                 return Err(self.fail_and_rollback(tx, &snapshot, err));
@@ -290,6 +291,7 @@ impl MttVddPool {
         }
 
         snapshot.reason = format!("调整 MttVDD 屏数至 {remaining_count} 失败，需恢复原配置");
+        let mut detach_target: Option<&str> = None;
         if let Some(device) = target_device {
             let target_active = current_pnp == MttVddPnpState::Enabled
                 && match self.enumerate_mtt_outputs() {
@@ -302,13 +304,17 @@ impl MttVddPool {
                 if let Err(err) = self.ensure_target_not_last_display(device) {
                     return Err(tx.abort(err));
                 }
-                if let Err(err) = self.ccd.detach(device) {
-                    return Err(tx.abort(err));
-                }
+                detach_target = Some(device);
             }
         }
+        // 与末屏路径一致：先落盘恢复日志，再触碰任何 CCD 分离，失败时据此还原已分离输出。
         if let Err(err) = self.save_recovery_journal(&snapshot) {
             return Err(tx.abort(err));
+        }
+        if let Some(device) = detach_target
+            && let Err(err) = self.ccd.detach(device)
+        {
+            return Err(self.fail_and_rollback(tx, &snapshot, err));
         }
         let previous_xml = snapshot.previous_xml.clone();
         let new_xml = match self.write_target_xml(remaining_count, gpu, None) {
@@ -402,19 +408,22 @@ impl MttVddPool {
             }
             Err(err) => return Err(tx.abort(err)),
         }
-        let active_outputs: Vec<String> = self
-            .enumerate_mtt_outputs()?
-            .into_iter()
-            .filter(|adapter| adapter.active && !adapter.mirroring_driver)
-            .map(|adapter| adapter.device_name)
-            .collect();
-        for device in active_outputs {
-            if let Err(err) = self.ccd.detach(&device) {
-                return Err(tx.abort(err));
-            }
-        }
+        let active_outputs: Vec<String> = match self.enumerate_mtt_outputs() {
+            Ok(outputs) => outputs
+                .into_iter()
+                .filter(|adapter| adapter.active && !adapter.mirroring_driver)
+                .map(|adapter| adapter.device_name)
+                .collect(),
+            Err(err) => return Err(tx.abort(err)),
+        };
+        // 循环分离前先写恢复日志：中途任一 detach 失败都能完整回滚已分离输出的状态。
         if let Err(err) = self.save_recovery_journal(&snapshot) {
             return Err(tx.abort(err));
+        }
+        for device in active_outputs {
+            if let Err(err) = self.ccd.detach(&device) {
+                return Err(self.fail_and_rollback(tx, &snapshot, err));
+            }
         }
         if let Err(err) = self.write_target_xml(0, None, None) {
             return Err(self.fail_and_rollback(tx, &snapshot, err));

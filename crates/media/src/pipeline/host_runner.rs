@@ -287,19 +287,31 @@ impl Drop for HostMediaRunner {
     }
 }
 
-struct HostLoopContext {
-    capturer: Box<dyn ScreenCapturer>,
-    encoder: Box<dyn VideoEncoder>,
-    config: HostMediaConfig,
-    recycle_pool: Option<FrameBufferPool>,
-    cmd_rx: Receiver<HostPipelineCommand>,
-    encoded_tx: Sender<EncodedFrame>,
-    cursor_tx: Sender<CursorInfo>,
-    stop_flag: Arc<AtomicBool>,
-    pending_idr: Arc<AtomicBool>,
-    counters: Arc<SharedHostCounters>,
-    capture_backend_label: Arc<Mutex<Option<&'static str>>>,
-    fatal_exit: watch::Sender<Option<String>>,
+pub(crate) struct HostLoopContext {
+    pub(crate) capturer: Box<dyn ScreenCapturer>,
+    pub(crate) encoder: Box<dyn VideoEncoder>,
+    pub(crate) config: HostMediaConfig,
+    pub(crate) recycle_pool: Option<FrameBufferPool>,
+    pub(crate) cmd_rx: Receiver<HostPipelineCommand>,
+    pub(crate) encoded_tx: Sender<EncodedFrame>,
+    pub(crate) cursor_tx: Sender<CursorInfo>,
+    pub(crate) stop_flag: Arc<AtomicBool>,
+    pub(crate) pending_idr: Arc<AtomicBool>,
+    pub(crate) counters: Arc<SharedHostCounters>,
+    pub(crate) capture_backend_label: Arc<Mutex<Option<&'static str>>>,
+    pub(crate) fatal_exit: watch::Sender<Option<String>>,
+}
+
+/// 判定 Windows 采集错误是否属于可透明降级为 GDI 的确定性 DXGI/D3D11 失败；
+/// 瞬态锁屏/安全桌面访问错误与不存在显示器绝不放行降级，避免掩盖权限与配置根因。
+#[cfg(windows)]
+pub(crate) fn is_degradable_dxgi_capture_failure(err: &AppError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    let is_dxgi_failure = crate::capture::is_dxgi_capture_unsupported_error(err)
+        || lower.contains("dxgi")
+        || lower.contains("d3d11")
+        || lower.contains("duplicateoutput");
+    is_dxgi_failure && crate::capture::should_fallback_windows_dxgi_to_gdi(err)
 }
 
 struct HostLoopState {
@@ -464,12 +476,7 @@ impl HostLoopState {
         if self.capturer.backend_label() == Some("GDI") {
             return false;
         }
-        let lower = err.to_string().to_ascii_lowercase();
-        let is_dxgi_failure = crate::capture::is_dxgi_capture_unsupported_error(err)
-            || lower.contains("dxgi")
-            || lower.contains("d3d11")
-            || lower.contains("duplicateoutput");
-        if !is_dxgi_failure || !crate::capture::should_fallback_windows_dxgi_to_gdi(err) {
+        if !is_degradable_dxgi_capture_failure(err) {
             return false;
         }
         let pool = self.recycle_pool.clone().unwrap_or_else(|| {
@@ -547,7 +554,7 @@ impl HostLoopState {
     }
 }
 
-fn run_host_loop(ctx: HostLoopContext) {
+pub(crate) fn run_host_loop(ctx: HostLoopContext) {
     let mut state = HostLoopState {
         capturer: ctx.capturer,
         encoder: ctx.encoder,
@@ -648,9 +655,11 @@ fn run_host_loop(ctx: HostLoopContext) {
                 if state.recover_capture_failure_to_gdi(&err) {
                     continue;
                 }
-                let reason = format!("被控端采集发生不可恢复错误，终止媒体线程：{err}");
-                error!("{reason}");
-                let _ = ctx.fatal_exit.send(Some(reason));
+                error!(error = %err, "被控端屏幕采集发生不可恢复错误，终止媒体线程");
+                let _ = ctx.fatal_exit.send(Some(
+                    "被控端屏幕采集发生不可恢复错误，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动或系统显示状态"
+                        .to_owned(),
+                ));
                 break;
             }
         }

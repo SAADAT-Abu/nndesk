@@ -379,7 +379,7 @@ fn has_connectable_idd_interface() -> bool {
 ///
 /// 设计铁律：严禁传入注册表持久化标志，保证临时远控分辨率仅驻留内存，绝不污染 Windows 注册表；
 /// MttVDD 的配置热重载已统一改为 PnP 启停事务并在调用前等待新适配器就绪，因此这里不再需要
-/// 猜测旧版 `RELOAD_DRIVER` 异步重载窗口的延时重试，仅做一次有界模式表等待后切换并回读校准。
+/// 猜测驱动异步重载窗口的延时重试，仅做一次有界模式表等待后切换并回读校准。
 #[cfg(windows)]
 pub(crate) fn apply_in_memory_display_mode(
     device_name: &str,

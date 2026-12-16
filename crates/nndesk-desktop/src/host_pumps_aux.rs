@@ -483,6 +483,8 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut last_abr_idr_at: Option<Instant> = None;
         let mut sync_state = SessionTopologySyncState::for_startup();
+        let mut last_active_display = orchestrator.active_display_id(session_id);
+        let mut pending_display_switch: Option<u16> = None;
         loop {
             tokio::select! {
                 _ = cancel_abr.cancelled() => break,
@@ -559,6 +561,35 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                             .is_ok()
                         {
                             sync_state.mark_delivered(cur_gen);
+                        }
+                    }
+                    // 拓扑提交或 PnP 重启可能重排活跃屏编号：立即通知媒体线程切屏并请求 IDR，
+                    // 避免继续采集旧编号或错位显示器；命令通道繁忙时保留待发目标下轮重试。
+                    let current_active = orchestrator.active_display_id(session_id);
+                    if current_active != last_active_display {
+                        last_active_display = current_active;
+                        if let Some(new_active) = current_active {
+                            pending_display_switch = Some(new_active);
+                        }
+                    }
+                    if let Some(target_display) = pending_display_switch {
+                        let runner_guard = runner_abr
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if let Some(runner) = runner_guard.as_ref() {
+                            match runner.switch_display(target_display) {
+                                Ok(()) => {
+                                    runner.request_idr();
+                                    pending_display_switch = None;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        session_id = %session_id,
+                                        display_id = target_display,
+                                        "被控端活跃屏重排后下发切屏失败，下轮重试：{err}"
+                                    );
+                                }
+                            }
                         }
                     }
                     if is_deferred_recovery {

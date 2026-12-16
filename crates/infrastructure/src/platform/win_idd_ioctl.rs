@@ -86,12 +86,7 @@ impl WindowsIddDriverTransport {
 }
 
 impl IddDriverTransport for WindowsIddDriverTransport {
-    /// 真实 Windows 传输支持完整 MttVDD 池事务与池内 CCD 分离。
-    fn supports_mtt_pool_transactions(&self) -> bool {
-        true
-    }
-
-    /// 优先走完整 MttVDD 池事务（XML/PnP/等待/CCD 激活/回滚闭环）。
+    /// 完整 MttVDD 池事务（XML/PnP/等待/CCD 激活/回滚闭环）。
     fn mtt_attach_display(
         &self,
         _slot: u8,
@@ -100,35 +95,31 @@ impl IddDriverTransport for WindowsIddDriverTransport {
         requested_mode: Option<(u32, u32, u16)>,
         mode: VirtualDisplayMountMode,
         tracked_outputs: &[String],
-    ) -> Option<Result<MttVddCountOutcome, MttVddOpError>> {
+    ) -> Result<MttVddCountOutcome, MttVddOpError> {
         let result =
             self.mtt_pool
                 .attach_display(count, gpu, requested_mode, mode, tracked_outputs);
-        if let Ok(ref outcome) = result
-            && let Err(err) = self.record_rebindings(outcome.rebound.clone())
-        {
-            return Some(Err(err));
+        if let Ok(ref outcome) = result {
+            self.record_rebindings(outcome.rebound.clone())?;
         }
-        Some(result)
+        result
     }
 
-    /// 释放路径同样走完整 MttVDD 池事务（未屏归零/防黑屏/回滚闭环）。
+    /// 释放路径同样走完整 MttVDD 池事务（末屏归零/防黑屏/回滚闭环）。
     fn mtt_release_display(
         &self,
         remaining_count: u8,
         gpu: Option<&HardwareEncodeGpuBinding>,
         tracked_outputs: &[String],
         target_device: Option<&str>,
-    ) -> Option<Result<MttVddCountOutcome, MttVddOpError>> {
+    ) -> Result<MttVddCountOutcome, MttVddOpError> {
         let result =
             self.mtt_pool
                 .detach_display(remaining_count, gpu, tracked_outputs, target_device);
-        if let Ok(ref outcome) = result
-            && let Err(err) = self.record_rebindings(outcome.rebound.clone())
-        {
-            return Some(Err(err));
+        if let Ok(ref outcome) = result {
+            self.record_rebindings(outcome.rebound.clone())?;
         }
-        Some(result)
+        result
     }
 
     /// 取出并清空重排映射，确保控制器与端口句柄只消费一次；队列锁中毒显式报错。
@@ -156,28 +147,6 @@ impl IddDriverTransport for WindowsIddDriverTransport {
 
     fn probe_encode_gpu(&self) -> Option<HardwareEncodeGpuBinding> {
         probe_primary_hardware_encode_gpu()
-    }
-
-    /// 兼容旧接口：直接按目标屏数触发完整池事务，绝不静默忽略 XML/PnP 错误。
-    fn mtt_set_display_count(
-        &self,
-        count: u8,
-        gpu: Option<&HardwareEncodeGpuBinding>,
-        requested_mode: Option<(u32, u32, u16)>,
-    ) -> Result<(), MttVddOpError> {
-        let outcome = if count == 0 {
-            self.mtt_pool.detach_display(0, gpu, &[], None)?
-        } else {
-            self.mtt_pool.attach_display(
-                count,
-                gpu,
-                requested_mode,
-                VirtualDisplayMountMode::Extended,
-                &[],
-            )?
-        };
-        self.record_rebindings(outcome.rebound)?;
-        Ok(())
     }
 
     fn parsec_add_display(&self) -> Result<u16, VirtualDisplayDiagnostic> {

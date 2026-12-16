@@ -50,6 +50,7 @@ use crate::{
             duplicate_output_prefer_v5, readback_desktop_via_staging,
             upload_bgra_frame_to_d3d11_texture,
         },
+        win_dxgi_enum::utf16_null_terminated,
         win_dxgi_enum::{collect_output_bindings, now_unix_micros},
         win_dxgi_gpu::{
             DxgiMetadataExtractor, GpuCaptureOutcome, GpuCapturedFrame, GpuCopyTextureCache,
@@ -145,6 +146,50 @@ pub const fn should_defer_dxgi_startup_recovery_for_hresult(
         Some(code) => is_transient_dxgi_capture_hresult(code),
         None => true,
     }
+}
+
+/// 按统一身份优先级解析目标输出索引：
+/// 1. 已记录的 `output_device_name` 存在时只按名称解析，名称失效即失败，确保 `ACCESS_LOST`/PnP 后锁定同一输出；
+/// 2. 尚未记录名称时使用显式 `display_id`；
+/// 3. 仅当没有显式 `display_id`（初始化默认主屏）时才选择主输出或首个输出。
+///
+/// 明确的陈旧 `display_id` 同样不回落主屏/首屏，避免静默串采另一块显示器。
+fn select_output_index_by_identity<T>(
+    items: &[T],
+    name_of: impl Fn(&T) -> &str,
+    id_of: impl Fn(&T) -> u16,
+    is_primary_of: impl Fn(&T) -> bool,
+    stored_device_name: Option<&str>,
+    explicit_display_id: Option<u16>,
+) -> Option<usize> {
+    if let Some(stored) = stored_device_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return items
+            .iter()
+            .position(|item| name_of(item).eq_ignore_ascii_case(stored));
+    }
+    if let Some(display_id) = explicit_display_id {
+        return items.iter().position(|item| id_of(item) == display_id);
+    }
+    items
+        .iter()
+        .position(is_primary_of)
+        .or_else(|| (!items.is_empty()).then_some(0))
+}
+
+/// 纯函数：按输出设备名优先、显式编号次之的规则定位 DXGI 显示器索引，供单元测试锁死身份匹配。
+pub fn select_dxgi_output_index(
+    displays: &[DisplayInfo],
+    stored_device_name: Option<&str>,
+    explicit_display_id: Option<u16>,
+) -> Option<usize> {
+    select_output_index_by_identity(
+        displays,
+        |display| display.name.as_str(),
+        |display| display.id,
+        |display| display.is_primary,
+        stored_device_name,
+        explicit_display_id,
+    )
 }
 
 /// Windows DXGI Desktop Duplication 屏幕采集器。
@@ -295,20 +340,23 @@ impl DxgiScreenCapturer {
                 recoverable: true,
             });
         }
-        let target =
-            match display_id {
-                Some(id) => bindings.iter().find(|b| b.info.id == id).ok_or_else(|| {
-                    DuplicationInitError {
-                        error: AppError::NotFound(format!("未找到 DXGI 显示器 #{id}")),
-                        hresult: None,
-                        recoverable: false,
-                    }
-                })?,
-                None => bindings
-                    .iter()
-                    .find(|b| b.info.is_primary)
-                    .unwrap_or(&bindings[0]),
-            };
+        let target_index = select_output_index_by_identity(
+            &bindings,
+            |binding| binding.info.name.as_str(),
+            |binding| binding.info.id,
+            |binding| binding.info.is_primary,
+            None,
+            display_id,
+        )
+        .ok_or_else(|| DuplicationInitError {
+            error: AppError::NotFound(format!(
+                "未找到 DXGI 显示器 #{}",
+                display_id.unwrap_or_default()
+            )),
+            hresult: None,
+            recoverable: false,
+        })?;
+        let target = &bindings[target_index];
         let target_id = target.info.id;
         let mut capturer = Self {
             pool,
@@ -474,11 +522,15 @@ impl DxgiScreenCapturer {
         self.cross_adapter_bridge.reset();
         self.duplication = None;
         self.output = None;
-        self.output_device_name = [0; 32];
         self.context = None;
         self.device = None;
         self.uses_shared_device = false;
         self.has_presented_initial_frame = false;
+    }
+
+    /// 显式切换目标显示器前清空旧输出名身份，确保后续初始化优先采用调用方给定 `display_id`。
+    fn clear_output_identity(&mut self) {
+        self.output_device_name = [0; 32];
     }
 
     /// 按目标 `display_id` 重新创建或复用共享 D3D11 设备与 `IDXGIOutputDuplication`（优先 `DuplicateOutput1`）。
@@ -492,19 +544,32 @@ impl DxgiScreenCapturer {
         &mut self,
         display_id: u16,
     ) -> Result<(), DuplicationInitError> {
+        let stored_device_name = (self.output_device_name[0] != 0)
+            .then(|| utf16_null_terminated(&self.output_device_name));
         self.reset_duplication();
         let active_desktop = sync_current_thread_to_input_desktop();
         let bindings = collect_output_bindings().map_err(DuplicationInitError::from)?;
-        let binding = bindings
-            .iter()
-            .find(|b| b.info.id == display_id)
-            .or_else(|| bindings.iter().find(|b| b.info.is_primary))
-            .or_else(|| bindings.first())
-            .ok_or_else(|| DuplicationInitError {
+        if bindings.is_empty() {
+            return Err(DuplicationInitError {
                 error: AppError::Media("无可用活跃 DXGI 显示输出".to_owned()),
                 hresult: None,
                 recoverable: true,
-            })?;
+            });
+        }
+        let binding_index = select_output_index_by_identity(
+            &bindings,
+            |binding| binding.info.name.as_str(),
+            |binding| binding.info.id,
+            |binding| binding.info.is_primary,
+            stored_device_name.as_deref(),
+            Some(display_id),
+        )
+        .ok_or_else(|| DuplicationInitError {
+            error: AppError::NotFound(format!("未找到 DXGI 显示器 #{display_id}")),
+            hresult: None,
+            recoverable: false,
+        })?;
+        let binding = &bindings[binding_index];
 
         // SAFETY: 标准 Win32 DXGI 工厂枚举与 D3D11 设备初始化，全部返回值显式校验。
         unsafe {
@@ -851,6 +916,7 @@ impl ScreenCapturer for DxgiScreenCapturer {
     }
 
     fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
+        self.clear_output_identity();
         self.init_duplication_for(display_id)
     }
 

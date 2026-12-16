@@ -1,7 +1,7 @@
 //! Windows MttVDD `Root\MttVDD` PnP 设备节点控制端口（SetupAPI 严格硬件 ID 匹配 + 真实 devnode 状态 + 属性页启停）。
 //!
 //! 根因设计：
-//! - MttVDD 26.12.3 的 `RELOAD_DRIVER` 管道指令是确定的空操作，且 `<count>0</count>` 在设备启用时
+//! - MttVDD 26.12.3 的旧版管道重载指令是确定的空操作，且 `<count>0</count>` 在设备启用时
 //!   会被驱动钳制为 1；真正可靠的重载路径是 `DIF_PROPERTYCHANGE` 对 `Root\MttVDD` 执行
 //!   `DICS_DISABLE` / `DICS_ENABLE`，让设备重新走 `FinishInit` 读取 `vdd_settings.xml`；
 //! - 设备匹配只接受 `SPDRP_HARDWAREID` 中与 `Root\MttVDD` 大小写不敏感精确相等的项，

@@ -2234,13 +2234,25 @@ fn invalid_slot_with_repeated_identity_never_detaches_original() -> Result<(), A
 /// `\\.\DISPLAY{N}`；两块物理屏 0、1 会把第一块虚拟屏排到 2，于是第二块的临时号同样落在 2。
 struct WindowsTempSlotPort {
     plugged: Mutex<Vec<String>>,
+    rebindings: Mutex<Vec<(String, String)>>,
 }
 
 impl Default for WindowsTempSlotPort {
     fn default() -> Self {
         Self {
             plugged: Mutex::new(Vec::new()),
+            rebindings: Mutex::new(Vec::new()),
         }
+    }
+}
+
+impl WindowsTempSlotPort {
+    /// 登记下一次 PnP 重启产生的旧/新输出设备名映射，供端口在被消费时返回给编排器。
+    fn queue_rebinding(&self, old: &str, new: &str) {
+        self.rebindings
+            .lock()
+            .expect("lock")
+            .push((old.to_owned(), new.to_owned()));
     }
 }
 
@@ -2276,6 +2288,11 @@ impl VirtualDisplayPort for WindowsTempSlotPort {
     fn restore_all(&self) -> Result<(), AppError> {
         self.plugged.lock().expect("lock").clear();
         Ok(())
+    }
+
+    /// 模拟端口在 PnP 重启后一次性交出待消费的设备名重排映射。
+    fn take_device_rebindings(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.rebindings.lock().expect("lock"))
     }
 }
 
@@ -2334,6 +2351,83 @@ async fn idd_temp_session_with(
     )
     .await;
     (host, port, record.session_id)
+}
+
+/// 回归锁死：PnP 重启产生 `\\.\DISPLAY#` 重排映射时，编排器必须在拓扑对齐前
+/// 先更新已存句柄/订阅身份，再按新设备名重绑真实 display_id，并通过控制与漂移两条提交路径都生效。
+#[tokio::test]
+async fn pnp_rebindings_update_handle_identity_before_display_reconcile() -> Result<(), AppError> {
+    let (host, port, sid) = idd_temp_session("pnp_rebind").await;
+    let mut injector = NoopInjector;
+    host.handle_control_message(
+        sid,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )?;
+    let (base, first) = host
+        .active_display_attachment(sid)
+        .expect("first attachment");
+    let initial = vec![
+        physical_display(0, true),
+        physical_display(1, false),
+        virtual_display_desc(2, "\\\\.\\DISPLAY2"),
+    ];
+    let generation = host
+        .try_commit_control_displays(sid, base, initial, Some((&first, 2)))
+        .expect("bind first screen at DXGI 2");
+    assert_eq!(host.active_display_id(sid), Some(2));
+
+    // 控制提交路径：PnP 重启后旧 DISPLAY2 变为 DISPLAY3，且新枚举编号从 2 重排到 1。
+    port.queue_rebinding("\\\\.\\DISPLAY2", "\\\\.\\DISPLAY3");
+    host.try_commit_control_displays(
+        sid,
+        generation,
+        vec![
+            physical_display(0, true),
+            virtual_display_desc(1, "\\\\.\\DISPLAY3"),
+        ],
+        None,
+    )
+    .expect("control commit after PnP rebind");
+    let handle = host
+        .session_virtual_displays(sid)
+        .into_iter()
+        .next()
+        .expect("rebound handle");
+    assert_eq!(handle.device_name(), Some("\\\\.\\DISPLAY3"));
+    assert_eq!(handle.display_id, 1, "句柄必须按重绑后设备名认领新编号");
+    assert_eq!(host.active_display_id(sid), Some(1));
+
+    // 漂移提交路径：链式重排 DISPLAY3 -> DISPLAY5 -> DISPLAY6 一次折叠并更新活跃屏。
+    let generation = host.displays_with_generation().0;
+    port.queue_rebinding("\\\\.\\DISPLAY3", "\\\\.\\DISPLAY4");
+    port.queue_rebinding("\\\\.\\DISPLAY4", "\\\\.\\DISPLAY5");
+    let generation = host
+        .try_commit_drifted_displays(
+            sid,
+            generation,
+            vec![
+                physical_display(0, true),
+                virtual_display_desc(3, "\\\\.\\DISPLAY5"),
+            ],
+        )
+        .expect("drift commit after chained PnP rebind");
+    assert_eq!(generation, host.displays_with_generation().0);
+    let handle = host
+        .session_virtual_displays(sid)
+        .into_iter()
+        .next()
+        .expect("rebound handle");
+    assert_eq!(handle.device_name(), Some("\\\\.\\DISPLAY5"));
+    assert_eq!(handle.display_id, 3);
+    assert_eq!(host.active_display_id(sid), Some(3));
+    Ok(())
 }
 
 /// 以扩展模式挂载指定槽位的虚拟屏，复刻真实 Windows 驱动“临时号 `slot + 1`”的挂载语义。

@@ -222,8 +222,8 @@ pub const fn is_display_resolution_drifted(
 }
 
 /// 虚拟显示器轮询几何稳定追踪器：要求连续 `required_streak` 次观测到同一非零几何签名
-/// `(id, name, x, y, width, height, refresh_hz)` 后才判定模式已落稳，吸收 MttVDD `RELOAD_DRIVER`
-/// 或 Windows 模式回退期间的瞬态假分辨率（如 `3456x2234` 闪回 `1920x1080`）。
+/// `(id, name, x, y, width, height, refresh_hz)` 后才判定模式已落稳，吸收 MttVDD 驱动
+/// 重载/模式切换或 Windows 模式回退期间的瞬态假分辨率（如 `3456x2234` 闪回 `1920x1080`）。
 #[derive(Clone, Debug)]
 pub struct VirtualDisplaySettleTracker {
     required_streak: usize,
