@@ -65,6 +65,10 @@ mod topbar_tabs;
 pub mod uipi_elevation_model;
 pub mod video_canvas;
 
+pub use actions::{
+    RECONNECT_UI_GUARD_TIMEOUT, RECONNECT_UI_TIMEOUT_MESSAGE, apply_reconnect_bridge_feedback,
+    should_finish_reconnect_guard,
+};
 pub use actions_controls::close_blocking_popovers_for_mini_mode;
 pub use actions_display::find_next_available_virtual_slot;
 pub use control_center::{
@@ -97,11 +101,14 @@ pub use overlays::{
     FailedCardPresentation, UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY,
     WAITING_FIRST_FRAME_CALM_COPY, WAITING_FIRST_FRAME_COPY, WAITING_FIRST_FRAME_DELAYED_AFTER,
     WAITING_FIRST_FRAME_DISCONNECT_REASON, WAITING_FIRST_FRAME_GUIDANCE, WAITING_RECONNECT_LABEL,
-    WAITING_REFRESH_COOLDOWN, WAITING_REQUEST_ELEVATION_PENDING_LABEL, WAITING_REQUEST_FRAME_LABEL,
-    WaitingFrameOverlayModel, WaitingFrameRecoveryAction, WaitingFrameStage,
-    build_failed_card_copy_text, build_failed_card_presentation, classify_failed_card_guidance,
+    WAITING_RECONNECT_PENDING_LABEL, WAITING_REFRESH_COOLDOWN,
+    WAITING_REQUEST_ELEVATION_PENDING_LABEL, WAITING_REQUEST_FRAME_LABEL,
+    WAITING_REQUEST_FRAME_PENDING_LABEL, WaitingFrameOverlayModel, WaitingFrameRecoveryAction,
+    WaitingFrameStage, WaitingOverlayKeyAction, build_failed_card_copy_text,
+    build_failed_card_presentation, classify_failed_card_guidance,
     dispatch_waiting_frame_recovery_action, format_offered_files_bar_title,
-    should_reset_waiting_refresh_cooldown, should_show_waiting_frame_elevation_button,
+    resolve_waiting_overlay_key_action, should_reset_waiting_refresh_cooldown,
+    should_show_waiting_frame_elevation_button,
 };
 pub use render::resolve_escape_disconnect_reason;
 pub use security_popover::{SecurityStatusLevel, SecurityStatusSummary, resolve_security_status};
@@ -219,6 +226,8 @@ pub struct RemoteSessionView {
     pub(crate) dismissed_file_offer_id: Option<u64>,
     pub(crate) saving_offered_files: bool,
     pub(crate) reconnect_in_flight: bool,
+    pub(crate) reconnect_attempt_id: u64,
+    pub(crate) reconnect_guard_timer: Option<Task<()>>,
     pub(crate) waiting_frame_started_at: Option<Instant>,
     pub(crate) waiting_frame_delayed: bool,
     pub(crate) waiting_frame_timer: Option<Task<()>>,
@@ -481,6 +490,8 @@ impl RemoteSessionView {
             dismissed_file_offer_id: None,
             saving_offered_files: false,
             reconnect_in_flight: false,
+            reconnect_attempt_id: 0,
+            reconnect_guard_timer: None,
             waiting_frame_started_at: None,
             waiting_frame_delayed: false,
             waiting_frame_timer: None,

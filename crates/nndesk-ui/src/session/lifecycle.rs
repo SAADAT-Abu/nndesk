@@ -28,7 +28,7 @@ use crate::{
             SYSTEM_CONTROL_ACK_TIMEOUT, SessionFeature, evaluate_custom_cursor_render,
             evaluate_feature_capability, sync_input_bridge_from_snapshot_with_overlay,
         },
-        capture_policy::clear_all_session_overlays,
+        capture_policy::{CanvasCaptureInput, clear_all_session_overlays, resolve_canvas_capture},
         control_center_quality::BitrateChoice,
         display_resolution_model::{
             DisplayResolutionMode, commit_resolution_transition, rollback_resolution_transition,
@@ -66,6 +66,7 @@ impl RemoteSessionView {
             Ok(image) => {
                 // 首帧到达立即取消 8s 延迟引导定时器并重置刷新在途态，避免首帧后残留任务或遮罩。
                 self.clear_waiting_frame_overlay_state();
+                self.restore_capture_after_waiting_overlay_hidden();
                 cx.notify();
                 Some(image)
             }
@@ -83,7 +84,20 @@ impl RemoteSessionView {
             return;
         }
         self.clear_waiting_frame_overlay_state();
+        self.restore_capture_after_waiting_overlay_hidden();
         cx.notify();
+    }
+
+    /// 首帧到达撤除等待覆盖层后立即按统一捕获策略恢复键盘捕获态，
+    /// 不等待下一轮 240ms 快照轮询，避免首帧已出画但输入仍被短暂隔离。
+    fn restore_capture_after_waiting_overlay_hidden(&mut self) {
+        let should_capture = resolve_canvas_capture(CanvasCaptureInput::new(
+            self.capture_system_combos,
+            self.snapshot.phase == SessionPhase::Streaming,
+            self.snapshot.access_mode == AccessMode::FullControl,
+            self.has_blocking_overlay(),
+        ));
+        self.input_bridge.set_capturing(should_capture);
     }
 
     /// 消费来自 Plane 0 的 `CursorShapeUpdate`（RGBA32 + 热点），更新 0ms 本地硬件光标叠加层。
@@ -226,6 +240,18 @@ impl RemoteSessionView {
     ///   杜绝 240ms 空闲轮询持续触发 GPUI Metal/DX12 重绘；仅在离开推流、进入终态或换代时清理全屏交互。
     pub fn apply_snapshot(&mut self, next: ViewerSessionSnapshot, cx: &mut Context<Self>) {
         let mut ui_changed = false;
+        let reconnect_error = {
+            let bridge_error = self.bridge.take_reconnect_error();
+            let error = super::actions::apply_reconnect_bridge_feedback(
+                &mut self.reconnect_in_flight,
+                bridge_error,
+            );
+            if error.is_some() {
+                self.reconnect_guard_timer = None;
+                ui_changed = true;
+            }
+            error
+        };
         let gen_changed = next.generation != self.snapshot.generation;
         let previous_phase = self.snapshot.phase;
         let next_phase = next.phase;
@@ -319,6 +345,7 @@ impl RemoteSessionView {
         }
         if (next.phase != self.snapshot.phase || gen_changed) && self.reconnect_in_flight {
             self.reconnect_in_flight = false;
+            self.reconnect_guard_timer = None;
             ui_changed = true;
         }
         let path_banner = if next.phase == SessionPhase::Streaming && !gen_changed {
@@ -442,7 +469,9 @@ impl RemoteSessionView {
         } else if ui_changed {
             cx.notify();
         }
-        if let Some(error) = relay_error {
+        if let Some(error) = reconnect_error {
+            self.show_error_banner(error, cx);
+        } else if let Some(error) = relay_error {
             self.show_error_banner(error, cx);
         } else if let Some(note) = path_banner {
             self.show_banner_with_tone(BannerTone::Info, note, cx);
@@ -460,9 +489,12 @@ impl RemoteSessionView {
             && self.snapshot.access_mode == AccessMode::FullControl
     }
 
-    /// 返回当前画布是否存在遮挡型本地菜单或确认弹窗。
+    /// 返回当前画布是否存在遮挡型本地菜单、确认弹窗或等待首帧覆盖层。
     pub(crate) fn has_blocking_overlay(&self) -> bool {
-        self.control_center.open || self.active_topbar_popover.is_some() || self.has_modal_dialog()
+        self.control_center.open
+            || self.active_topbar_popover.is_some()
+            || self.has_modal_dialog()
+            || self.is_waiting_first_frame_overlay_visible()
     }
 
     /// 返回当前是否打开了模态对话框（危险电源确认框或端口映射弹窗），用于严格隔离非 `Esc` 本地快捷键。

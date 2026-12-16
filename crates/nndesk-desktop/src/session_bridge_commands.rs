@@ -9,8 +9,8 @@ use std::{
 };
 
 use nndesk_application::{
-    ControlMessage, DisplayModeDescriptor, IdrReason, ReliableInputEvent, RemotePowerAction,
-    ShutdownDeadline, ports::media::VirtualDisplaySpec,
+    AppError, ControlMessage, DisplayModeDescriptor, IdrReason, ReliableInputEvent,
+    RemotePowerAction, ShutdownDeadline, ports::media::VirtualDisplaySpec,
 };
 use nndesk_domain::{LinkDiagReport, PeerNetEnvSnapshot, PrivacyScreenMode, StreamProfile};
 use nndesk_ui::{
@@ -23,6 +23,22 @@ use uuid::Uuid;
 
 use super::{DesktopSessionBridge, ReliableInputQueueItem, os_state::HIDDEN_CURSOR_OWNERS};
 use crate::runtime::WindowCommand;
+
+/// 将手动重连失败转换为面向用户的可读中文原因，避免把内部状态前缀或中继预检提示包成嵌套技术错误。
+fn format_manual_reconnect_failure(err: &AppError) -> String {
+    match err {
+        AppError::InvalidState(message) if message.contains("中继") => message.clone(),
+        AppError::Transport(message)
+            if matches!(
+                message.as_str(),
+                "用户取消连接" | "用户取消重连" | "会话已关闭"
+            ) =>
+        {
+            message.clone()
+        }
+        other => format!("重新连接失败：{other}"),
+    }
+}
 
 impl SessionCommandBridge for DesktopSessionBridge {
     /// 将重试交给实际活跃会话，桥层不缓存轮次。
@@ -322,8 +338,12 @@ impl SessionCommandBridge for DesktopSessionBridge {
         Ok(())
     }
 
+    /// 触发一次有界手动重连；早期失败（阶段/代次尚未推进）必须写入一次性错误槽并立即唤醒 UI，
+    /// 避免等待覆盖层/失败卡片上的「重新连接」按钮永久停留在加载态。
     fn reconnect(&self) -> Result<(), String> {
         let session = Arc::clone(&self.session);
+        let reconnect_error = Arc::clone(&self.reconnect_error);
+        *reconnect_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.session.runtime.spawn(async move {
             let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(25));
             if let Err(err) = session
@@ -331,9 +351,19 @@ impl SessionCommandBridge for DesktopSessionBridge {
                 .await
             {
                 warn!("主控端手动重连失败：{err}");
+                *reconnect_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(format_manual_reconnect_failure(&err));
+                session.notify_all_session_windows();
             }
         });
         Ok(())
+    }
+
+    fn take_reconnect_error(&self) -> Option<String> {
+        self.reconnect_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
 
     fn disconnect(&self, reason: &str) -> Result<(), String> {

@@ -20,8 +20,12 @@ use super::{
     SESSION_HEIGHT, SESSION_MIN_HEIGHT, SESSION_MIN_WIDTH, SESSION_WIDTH, WindowRegistry,
 };
 use crate::{
-    runtime::DesktopRuntime, session_bridge::DesktopSessionBridge,
-    viewer_session::LiveViewerSession, win_window_ops::SessionWindowTarget,
+    runtime::DesktopRuntime,
+    session_bridge::DesktopSessionBridge,
+    viewer_session::{
+        LiveViewerSession, SNAPSHOT_POLL_INTERVAL_MS, should_sync_snapshot_before_frame,
+    },
+    win_window_ops::SessionWindowTarget,
 };
 
 /// 激活已有独立文件传输窗口；若尚未打开则按 `1040×680`（最小 `860×540`）居中创建新原生窗口。
@@ -256,7 +260,7 @@ pub(super) fn open_remote_session_window(
         };
         cx.spawn(async move |app| {
             let mut last_snapshot_at = std::time::Instant::now()
-                .checked_sub(Duration::from_millis(240))
+                .checked_sub(Duration::from_millis(SNAPSHOT_POLL_INTERVAL_MS))
                 .unwrap_or_else(std::time::Instant::now);
             let mut last_seen_cursor_seq = 0u64;
             let mut last_seen_ack_seq = session_for_pump.latest_system_control_ack_seq();
@@ -280,14 +284,18 @@ pub(super) fn open_remote_session_window(
                 let latest_ack_seq = session_for_pump.latest_system_control_ack_seq();
                 let has_pending_acks = latest_ack_seq > last_seen_ack_seq;
                 let force_refresh = session_for_pump.take_force_ui_refresh();
-                let should_sync_snapshot =
-                    force_refresh || last_snapshot_at.elapsed() >= Duration::from_millis(240);
+                // 任何新解码帧到达都必须先同步最新快照（阶段/代次），绝不因 240ms 窗口跳过同步。
+                let should_sync_snapshot = should_sync_snapshot_before_frame(
+                    force_refresh,
+                    latest_frame.is_some(),
+                    last_snapshot_at.elapsed().as_millis() as u64,
+                );
                 if latest_frame.is_none()
                     && pending_cursor.is_none()
                     && !has_pending_acks
                     && !should_sync_snapshot
                 {
-                    let wait_for = Duration::from_millis(240)
+                    let wait_for = Duration::from_millis(SNAPSHOT_POLL_INTERVAL_MS)
                         .saturating_sub(last_snapshot_at.elapsed())
                         .clamp(Duration::from_millis(16), Duration::from_millis(120));
                     tokio::select! {

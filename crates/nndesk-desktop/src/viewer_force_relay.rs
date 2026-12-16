@@ -166,6 +166,8 @@ impl LiveViewerSession {
                 format!("切换安全中转失败：{err}"),
             ));
         }
+        // 无论成功或失败均立即唤醒会话窗口刷新开关状态与错误横幅，不依赖 240ms 轮询延迟。
+        self.notify_all_session_windows();
         result
     }
 }

@@ -180,6 +180,38 @@ async fn first_frame_idr_retry_is_periodic_and_stops_on_first_decoded_frame() {
     }
 }
 
+/// 回归测试：手动重连在强制中继不可用等早期失败（阶段/代次尚未推进）时必须把错误透传到桥接错误槽，
+/// 供 UI 清除「重新连接」加载态并展示可读错误，绝不永久停留在转圈状态。
+#[tokio::test]
+async fn manual_reconnect_early_failure_surfaces_error_through_bridge() {
+    use nndesk_ui::SessionCommandBridge as _;
+
+    let session = make_termination_test_session();
+    session.force_relay.store(true, Ordering::Release);
+    let bridge = crate::session_bridge::DesktopSessionBridge::new(Arc::clone(&session));
+    bridge.reconnect().expect("manual reconnect dispatch");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(error) = bridge.take_reconnect_error() {
+            assert!(
+                error.contains(crate::viewer_force_relay::FORCE_RELAY_UNAVAILABLE_REASON),
+                "早期重连失败必须回传可读中继不可用原因: {error}"
+            );
+            assert!(
+                bridge.take_reconnect_error().is_none(),
+                "错误槽必须一次性消费，避免后续轮询重复弹错"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "早期重连失败必须及时唤醒 UI 并回传错误"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// 回归测试：视频接收事件正常返回不触发终止，意外 EOF 与传输错误必须归类为可上报原因而非静默 None。
 #[test]
 fn video_stream_termination_reason_surfaces_unexpected_eof_and_transport_errors() {
@@ -191,11 +223,12 @@ fn video_stream_termination_reason_surfaces_unexpected_eof_and_transport_errors(
     );
     let eof_reason = video_stream_termination_reason(&Ok::<Option<VideoRecvEvent>, AppError>(None))
         .expect("EOF must not be collapsed into silent success");
-    assert!(eof_reason.contains("EOF"));
+    assert_eq!(eof_reason, "远端已停止发送画面，连接已中断");
     let err_reason = video_stream_termination_reason(&Err::<Option<VideoRecvEvent>, AppError>(
         AppError::Transport("video transport closed".to_owned()),
     ))
     .expect("transport error must surface a reason");
+    assert!(err_reason.starts_with("接收远端画面失败："));
     assert!(err_reason.contains("video transport closed"));
 }
 
@@ -307,10 +340,7 @@ async fn unexpected_video_eof_notifies_orchestrator_and_surfaces_failure_reason(
     let failed = session.snapshot();
     assert_eq!(failed.phase, nndesk_domain::SessionPhase::Failed);
     assert!(
-        failed
-            .last_error
-            .as_deref()
-            .is_some_and(|e| e.contains("EOF")),
+        failed.last_error.as_deref() == Some("远端已停止发送画面，连接已中断"),
         "unexpected video EOF must surface readable last_error: {:?}",
         failed.last_error
     );
@@ -338,7 +368,7 @@ async fn unexpected_video_eof_notifies_orchestrator_and_surfaces_failure_reason(
         still
             .last_error
             .as_deref()
-            .is_some_and(|e| e.contains("EOF") && !e.contains("后到控制流原因")),
+            .is_some_and(|e| e == "远端已停止发送画面，连接已中断" && !e.contains("后到控制流原因")),
         "first failure reason must be preserved: {:?}",
         still.last_error
     );
@@ -488,7 +518,7 @@ async fn control_closing_reason_takes_priority_over_concurrent_video_eof() {
         "控制流显式关闭原因应优先于视频 EOF: {last_error}"
     );
     assert!(
-        !last_error.contains("EOF"),
-        "控制流原因胜出时不得混入泛化视频 EOF: {last_error}"
+        !last_error.contains("远端已停止发送画面"),
+        "控制流原因胜出时不得混入泛化视频断开原因: {last_error}"
     );
 }

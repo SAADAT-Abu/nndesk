@@ -5,6 +5,8 @@
 //!
 //! @author kongweiguang
 
+use std::time::Duration;
+
 use gpui_kit::{Context, KeyDownEvent, Window};
 use nndesk_application::RemotePowerAction;
 use nndesk_domain::AccessMode;
@@ -17,6 +19,31 @@ use crate::session::{
     input_bridge::LocalShortcutAction,
     video_canvas::ScaleMode,
 };
+
+/// 手动重连 UI 保险丝超时：略大于桥接侧 25s 有界重连截止时间，兜底保证按钮绝不永久转圈。
+pub const RECONNECT_UI_GUARD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 手动重连 UI 保险丝超时后向用户展示的恢复提示文案。
+pub const RECONNECT_UI_TIMEOUT_MESSAGE: &str = "重新连接超时，请检查网络后重试";
+
+/// 消费桥接侧异步重连失败反馈：收到错误时必须清除在途标记，并返回待展示给用户的错误文案。
+pub fn apply_reconnect_bridge_feedback(
+    reconnect_in_flight: &mut bool,
+    bridge_error: Option<String>,
+) -> Option<String> {
+    let error = bridge_error?;
+    *reconnect_in_flight = false;
+    Some(error)
+}
+
+/// 判定重连 UI 保险丝定时器是否应结束当前在途态：仅同一尝试且仍在途时生效，避免旧任务误清新重连。
+pub const fn should_finish_reconnect_guard(
+    attempt_matches: bool,
+    generation_matches: bool,
+    in_flight: bool,
+) -> bool {
+    attempt_matches && generation_matches && in_flight
+}
 
 impl RemoteSessionView {
     /// 切换控制中心弹出菜单开关并同步通知全屏悬浮栏保活、本地光标显隐与底层 OS 钩子状态。
@@ -146,17 +173,39 @@ impl RemoteSessionView {
         self.toggle_topbar_popover(TopbarPopover::NetworkStats, window, cx);
     }
 
-    /// 从失败/中断覆盖层触发单次防重入重连请求。
+    /// 从失败/中断覆盖层触发单次防重入重连请求，并挂载带尝试序号与代次守卫的有界 UI 保险丝。
     pub(crate) fn trigger_reconnect_from_overlay(&mut self, cx: &mut Context<Self>) {
         if self.reconnect_in_flight {
             return;
         }
         self.reconnect_in_flight = true;
+        self.reconnect_attempt_id = self.reconnect_attempt_id.wrapping_add(1);
+        let attempt_id = self.reconnect_attempt_id;
+        self.reconnect_guard_timer = None;
         cx.notify();
         if let Err(err) = self.bridge.reconnect() {
             self.reconnect_in_flight = false;
             self.show_error_banner(err, cx);
+            return;
         }
+        let generation = self.snapshot.generation;
+        self.reconnect_guard_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(RECONNECT_UI_GUARD_TIMEOUT)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if !should_finish_reconnect_guard(
+                    view.reconnect_attempt_id == attempt_id,
+                    view.snapshot.generation == generation,
+                    view.reconnect_in_flight,
+                ) {
+                    return;
+                }
+                view.reconnect_in_flight = false;
+                view.reconnect_guard_timer = None;
+                view.show_error_banner(RECONNECT_UI_TIMEOUT_MESSAGE, cx);
+            });
+        }));
     }
 
     /// 鼠标与快捷键共享同一原生请求入口；合并在途请求，由窗口确认后的渲染帧统一切换布局。
@@ -404,8 +453,10 @@ impl RemoteSessionView {
 
     /// 原子触发断开会话并可选执行断开前自动锁屏，同时彻底释放顶栏弹层、OS 键鼠钩子与本地光标隐藏状态。
     pub(crate) fn disconnect_session(&mut self, _reason: &str, cx: &mut Context<Self>) {
-        // 主动断开立即取消等待首帧定时器，避免会话关闭后旧任务仍尝试唤醒视图。
+        // 主动断开立即取消等待首帧定时器与重连保险丝，避免会话关闭后旧任务仍尝试唤醒视图。
         self.clear_waiting_frame_overlay_state();
+        self.reconnect_in_flight = false;
+        self.reconnect_guard_timer = None;
         self.close_topbar_popovers();
         self.local_pointer_canvas = None;
         self.sync_local_cursor_visibility();

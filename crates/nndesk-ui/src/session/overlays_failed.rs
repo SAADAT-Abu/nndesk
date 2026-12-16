@@ -316,7 +316,7 @@ pub(super) fn render_failed_card(
                                         .small()
                                         .disabled(retrying)
                                         .label(if retrying {
-                                            "正在重试…"
+                                            "正在重新连接…"
                                         } else {
                                             "重试连接"
                                         })
