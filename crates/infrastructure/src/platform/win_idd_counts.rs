@@ -39,6 +39,25 @@ pub(super) fn unsafe_count() -> VirtualDisplayDiagnostic {
 }
 
 impl ControllerInner {
+    /// 收集本进程需要保护的 MttVDD 输出名（按槽位顺序去重，可排除正在移除的槽位）。
+    pub(super) fn tracked_mtt_outputs(&self, excluding_slot: Option<u8>) -> Vec<String> {
+        let mut names = Vec::new();
+        for entry in self.active_slots.iter().chain(self.protected_mtt.iter()) {
+            if entry.protocol != IddDriverProtocol::MttVdd || Some(entry.slot) == excluding_slot {
+                continue;
+            }
+            let name = entry.device_name.trim();
+            if !name.is_empty()
+                && !names
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names
+    }
+
     /// 新增屏要求冷启动记录全部在线（`Matched`）才按记录数递增；离线记录已确认不占在线名额，
     /// 因此卸载只按上次核对到的在线旧屏数递减，既不被 `Missing` 永久阻塞，也不会把仍在线设备算少。
     pub(super) fn mtt_count_after(&self, removing: Option<u8>) -> Option<u8> {

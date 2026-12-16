@@ -119,7 +119,9 @@ pub(crate) fn detach_windows_virtual_adapter(device_name: &str) -> Result<(), In
         .iter()
         .any(|entry| entry.active && !entry.device_name.eq_ignore_ascii_case(device_name));
     if !has_other_active {
-        return Err(ccd_err(format!("拒绝分离唯一活跃显示器 {device_name}")));
+        return Err(InfraError::WouldBlackout {
+            reason: format!("拒绝分离唯一活跃显示器 {device_name}"),
+        });
     }
 
     let (mut paths, mut modes) = query_ccd_buffers(QDC_ONLY_ACTIVE_PATHS)?;

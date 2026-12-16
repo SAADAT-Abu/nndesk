@@ -12,13 +12,16 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{error::InfraError, storage::atomic::atomic_write_file};
+use crate::error::InfraError;
 
 /// MttVDD（MikeTheTech / VirtualDrivers）实时控制命名管道路径（Windows NPFS 大小写不敏感）。
 pub const MTT_VDD_PIPE_PATH: &str = r"\\.\pipe\MttVirtualDisplayPipe";
 
 /// MttVDD 默认持久化 XML 配置文件路径。
 pub const MTT_VDD_DEFAULT_XML_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
+
+/// 托管配置必须保证存在并置于 `<resolutions>` 首位的兜底分辨率（`1920x1080@60Hz`）。
+pub const MTT_VDD_DEFAULT_RESOLUTION: (u32, u32, u16) = (1920, 1080, 60);
 
 /// 被控端主硬件编码 GPU 绑定元数据，供 `vdd_settings.xml` 与 `SETGPU` 锁定同一独显 LUID。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -40,28 +43,60 @@ impl HardwareEncodeGpuBinding {
     }
 }
 
-/// MttVDD 管道或配置文件交互错误细分，供上层映射结构化 UI 引导。
+/// MttVDD 驱动生命周期与配置文件交互的结构化错误分类。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MttVddOpError {
-    /// 当前桌面进程缺少访问驱动管道或配置目录的管理员/服务权限（`ERROR_ACCESS_DENIED`）。
+    /// 其它进程持有 MttVDD 共享占用锁或正在执行驱动事务，当前操作不得抢占。
+    Busy(String),
+    /// 关闭 MttVDD 会使宿主机失去唯一活跃显示输出（无头防黑屏保护）。
+    WouldBlackout(String),
+    /// 当前进程缺少访问 PnP 设备或配置目录的管理员/服务权限（`ERROR_ACCESS_DENIED`）。
     ElevationRequired(String),
-    /// MttVDD 驱动管道未就绪或未安装。
+    /// 历史命名管道路径或 MttVDD 驱动节点不可用（未安装/缺失，可作为回退到其它驱动的信号）。
     PipeUnavailable(String),
-    /// 管道读写或 XML 落盘 I/O 失败。
+    /// SetupAPI 枚举、PnP 启停或设备节点状态异常。
+    PnpFailed(String),
+    /// 等待 PnP 设备上线或操作系统枚举显示适配器超时。
+    Timeout(String),
+    /// 失败后回滚原 XML/PnP 状态也失败，恢复记录已保留等待后续自愈。
+    RollbackPending(String),
+    /// XML 校验、原子落盘或设备枚举 I/O 失败。
     IoFailure(String),
 }
 
+impl std::fmt::Display for MttVddOpError {
+    /// 提供稳定可读诊断文本，便于上层日志与错误链拼接。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy(reason)
+            | Self::WouldBlackout(reason)
+            | Self::ElevationRequired(reason)
+            | Self::PipeUnavailable(reason)
+            | Self::PnpFailed(reason)
+            | Self::Timeout(reason)
+            | Self::RollbackPending(reason)
+            | Self::IoFailure(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for MttVddOpError {}
+
 impl MttVddOpError {
-    /// 转换为基础设施层统一错误类型，保留权限不足语义以便 UI 弹出提权/服务启动引导。
+    /// 转换为基础设施层统一错误类型，保留并发占用/黑屏保护/权限不足语义供上层区分处理。
     pub fn into_infra_error(self) -> InfraError {
         match self {
+            Self::Busy(reason) => InfraError::Conflict { reason },
+            Self::WouldBlackout(reason) => InfraError::WouldBlackout { reason },
             Self::ElevationRequired(reason) => InfraError::PermissionDenied {
                 action: "virtual_display_idd",
                 reason,
             },
-            Self::PipeUnavailable(reason) | Self::IoFailure(reason) => {
-                InfraError::VirtualDisplay { reason }
-            }
+            Self::PipeUnavailable(reason)
+            | Self::PnpFailed(reason)
+            | Self::Timeout(reason)
+            | Self::RollbackPending(reason)
+            | Self::IoFailure(reason) => InfraError::VirtualDisplay { reason },
         }
     }
 }
@@ -241,49 +276,56 @@ pub fn render_mtt_vdd_settings_xml(
     )
 }
 
-/// 将生成的 `vdd_settings.xml` 原子写入指定路径；若权限被拒（非管理员写 `C:\VirtualDisplayDriver`），返回 `ElevationRequired`。
+/// 将 `vdd_settings.xml` 安全原子写入指定路径：
+/// - 既有模板只补丁唯一 `count` 并把 `1920x1080@60Hz` 置顶，保留注释/GPU/EDID/自定义设置；
+/// - 文件不存在才按目标 GPU 与请求模式生成新配置；
+/// - 权限被拒返回 `ElevationRequired`，畸形 XML/重解析点/超限一律显式拒绝且不破坏原文件。
 pub fn write_mtt_vdd_settings_xml(
     xml_path: &Path,
     monitor_count: u8,
     gpu: Option<&HardwareEncodeGpuBinding>,
     requested_mode: Option<(u32, u32, u16)>,
 ) -> Result<(), MttVddOpError> {
-    let xml = render_mtt_vdd_settings_xml(monitor_count, gpu, requested_mode);
-    atomic_write_file(xml_path, xml.as_bytes()).map_err(|err| match err {
-        InfraError::StorageIo { ref source, .. }
-            if source.kind() == std::io::ErrorKind::PermissionDenied
-                || source.raw_os_error() == Some(5) =>
-        {
-            MttVddOpError::ElevationRequired(format!(
-                "写入 MttVDD 配置文件 {} 被拒绝访问（ERROR_ACCESS_DENIED）：请以管理员权限运行或启动 NNDesk 系统服务",
-                xml_path.display()
-            ))
+    let prepared = (|| -> Result<String, InfraError> {
+        match crate::platform::win_mtt_settings::read_mtt_vdd_settings_xml(xml_path)? {
+            Some(existing) => {
+                crate::platform::win_mtt_settings::patch_mtt_vdd_settings_xml_with_mode(
+                    &existing,
+                    monitor_count,
+                    requested_mode,
+                )
+            }
+            None => {
+                let rendered = render_mtt_vdd_settings_xml(monitor_count, gpu, requested_mode);
+                crate::platform::win_mtt_settings::patch_mtt_vdd_settings_xml_with_mode(
+                    &rendered,
+                    monitor_count,
+                    requested_mode,
+                )
+            }
         }
-        other => MttVddOpError::IoFailure(format!(
-            "写入 MttVDD 配置文件 {} 失败：{other}",
-            xml_path.display()
-        )),
-    })
+    })()
+    .map_err(|err| crate::platform::win_mtt_settings::map_mtt_settings_io_error(xml_path, err))?;
+    crate::platform::win_mtt_settings::atomic_write_mtt_vdd_settings_xml(xml_path, &prepared)
 }
 
-/// 构造发往 `\\.\pipe\MttVirtualDisplayPipe` 的标准控制命令序列（对齐 `MttVDD 26.12.3` `Driver.cpp` 协议）。
+/// 构造发往 `\\.\pipe\MttVirtualDisplayPipe` 的兼容控制命令序列。
 ///
-/// 协议约束（源自 `VirtualDrivers/Virtual-Display-Driver@26.12.3` `Driver.cpp`）：
-/// - `SETGPU "<friendly_name>"`：驱动对 `buffer + 7` 执行 `substr(1, size - 2)` 剥离首尾双引号；
-/// - `SETDISPLAYCOUNT <count>`：驱动以 `swscanf_s(buffer + 15, L"%d", ...)` 解析屏幕数量；
-/// - `RELOAD_DRIVER`：触发 `ReloadDriver(hPipe)` 重新读取 `vdd_settings.xml` 并热重载显示适配器。
+/// 经核实 MttVDD 26.12.3 的 `ReloadDriver(HANDLE hPipe)` 会对管道句柄调用
+/// `WdfObjectGet_IndirectDeviceContextWrapper(hPipe)` 必为无效对象，`RELOAD_DRIVER` 是确定的空操作；
+/// 同时驱动会把 `<count>0</count>` 钳制为 1。因此运行期数量与配置变更统一由 PnP 启停事务
+/// 完成，这里仅保留驱动确认支持的单条 `SETGPU` / `SETDISPLAYCOUNT` 协议编码，不再发送伪重载指令。
 pub fn build_mtt_pipe_commands(
     monitor_count: u8,
     gpu: Option<&HardwareEncodeGpuBinding>,
 ) -> Vec<String> {
-    let mut cmds = Vec::with_capacity(3);
+    let mut cmds = Vec::with_capacity(2);
     if let Some(binding) = gpu
         && !binding.friendly_name.is_empty()
     {
         cmds.push(format!("SETGPU \"{}\"", binding.friendly_name));
     }
     cmds.push(format!("SETDISPLAYCOUNT {monitor_count}"));
-    cmds.push("RELOAD_DRIVER".to_owned());
     cmds
 }
 

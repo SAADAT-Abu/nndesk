@@ -117,7 +117,12 @@ fn cold_mtt_survives_rollback_and_normal_detach() -> TestResult {
     assert!(transport.events().is_empty());
     ctrl.observe_idd_slots(&persisted, &live)?;
     ctrl.observe_idd_slots(&persisted, &live)?;
-    assert!(ctrl.active_slots_and_heartbeat().0.is_empty());
+    assert!(
+        ctrl.active_slots_and_heartbeat()
+            .expect("active slots")
+            .0
+            .is_empty()
+    );
     for bound in [false, true] {
         let mode = VirtualDisplayMountMode::Extended;
         let (protocol, index) = ctrl
@@ -127,9 +132,12 @@ fn cold_mtt_survives_rollback_and_normal_detach() -> TestResult {
             ctrl.finish_plug(1, protocol, index, mode, Ok(r"\\.\DISPLAY9".to_owned()))?;
             let mut stale = persisted.clone();
             stale[0].slot = 1;
-            let before = ctrl.active_slots_and_heartbeat();
+            let before = ctrl.active_slots_and_heartbeat().expect("active slots");
             assert!(ctrl.observe_idd_slots(&stale, &live).is_err());
-            assert_eq!(ctrl.active_slots_and_heartbeat(), before);
+            assert_eq!(
+                ctrl.active_slots_and_heartbeat().expect("active slots"),
+                before
+            );
             ctrl.unplug_slot(1)?;
         } else {
             let timeout = InfraError::VirtualDisplay {
@@ -140,7 +148,12 @@ fn cold_mtt_survives_rollback_and_normal_detach() -> TestResult {
                 .unwrap_err();
             assert!(error.to_string().contains("到达超时"));
         }
-        assert!(ctrl.active_slots_and_heartbeat().0.is_empty());
+        assert!(
+            ctrl.active_slots_and_heartbeat()
+                .expect("active slots")
+                .0
+                .is_empty()
+        );
     }
     ctrl.unplug_untracked_protocol(IddDriverProtocol::MttVdd, 0)?;
     ctrl.unplug_persisted_slots(&persisted)?;
@@ -424,7 +437,7 @@ fn idd_controller_handles_mtt_parsec_100ms_heartbeat_amyuni_and_elevation_diag()
         .map_err(|d| d.message)?;
     assert_eq!(proto, IddDriverProtocol::ParsecVdd);
     assert_eq!(idx, 2);
-    assert!(ctrl.active_slots_and_heartbeat().1);
+    assert!(ctrl.active_slots_and_heartbeat().expect("active slots").1);
 
     let hb_deadline = std::time::Instant::now() + Duration::from_secs(2);
     while transport.parsec_keepalive_ticks.load(Ordering::SeqCst) < 2
@@ -439,7 +452,7 @@ fn idd_controller_handles_mtt_parsec_100ms_heartbeat_amyuni_and_elevation_diag()
     );
 
     ctrl.unplug_slot(0)?;
-    assert!(!ctrl.active_slots_and_heartbeat().1);
+    assert!(!ctrl.active_slots_and_heartbeat().expect("active slots").1);
     let ticks_after_stop = transport.parsec_keepalive_ticks.load(Ordering::SeqCst);
     assert_eq!(
         transport.parsec_keepalive_ticks.load(Ordering::SeqCst),
@@ -587,7 +600,11 @@ impl VirtualDisplayDriverBackend for QuotaMockBackend {
             if !self.hide_bindings.load(Ordering::SeqCst) {
                 let binding_active = !self.binding_inactive.load(Ordering::SeqCst);
                 let binding_virtual = !self.binding_physical.load(Ordering::SeqCst);
-                for binding in controller.active_slots_and_heartbeat().0 {
+                for binding in controller
+                    .active_slots_and_heartbeat()
+                    .expect("active slots")
+                    .0
+                {
                     devices.push((binding.device_name, binding_virtual, binding_active));
                 }
             }
@@ -705,6 +722,7 @@ impl VirtualDisplayDriverBackend for QuotaMockBackend {
             let controller_binding = self.controller.as_ref().is_some_and(|controller| {
                 controller
                     .active_slots_and_heartbeat()
+                    .expect("active slots")
                     .0
                     .iter()
                     .any(|binding| binding.device_name.eq_ignore_ascii_case(device))
@@ -888,6 +906,7 @@ fn missing_old_mtt_can_drain_owned_screen_after_external_leaves() -> TestResult 
             .as_ref()
             .unwrap()
             .active_slots_and_heartbeat()
+            .expect("active slots")
             .0
             .is_empty()
     );
@@ -908,7 +927,14 @@ fn cold_mtt_count_reaches_controller_through_port() -> TestResult {
     let controller = backend.controller.as_ref().unwrap();
     let new = port.create_or_activate(VirtualDisplaySpec::default())?;
     assert_eq!(new.slot, 1);
-    assert_eq!(controller.active_slots_and_heartbeat().0.len(), 1);
+    assert_eq!(
+        controller
+            .active_slots_and_heartbeat()
+            .expect("active slots")
+            .0
+            .len(),
+        1
+    );
     let original = std::fs::read(&path)?;
     backend.extra_mtt.store(2, Ordering::SeqCst);
     assert!(matches!(
@@ -922,7 +948,13 @@ fn cold_mtt_count_reaches_controller_through_port() -> TestResult {
     assert_eq!(std::fs::read(&path)?, original);
     backend.extra_mtt.store(0, Ordering::SeqCst);
     port.restore_physical_topology(&new)?;
-    assert!(controller.active_slots_and_heartbeat().0.is_empty());
+    assert!(
+        controller
+            .active_slots_and_heartbeat()
+            .expect("active slots")
+            .0
+            .is_empty()
+    );
     assert!(path.exists());
     let before = std::fs::read(&path)?;
     backend.extra_mtt.store(1, Ordering::SeqCst);
@@ -1792,12 +1824,19 @@ fn recovered_parsec_requires_full_restore_but_in_process_detach_works() -> TestR
     assert!(
         controller
             .active_slots_and_heartbeat()
+            .expect("active slots")
             .0
             .iter()
             .all(|binding| binding.protocol == IddDriverProtocol::ParsecVdd)
     );
     port.restore_physical_topology(&mounted)?;
-    assert!(controller.active_slots_and_heartbeat().0.is_empty());
+    assert!(
+        controller
+            .active_slots_and_heartbeat()
+            .expect("active slots")
+            .0
+            .is_empty()
+    );
     assert!(transport.events().contains(&"parsec:remove:2".to_owned()));
     Ok(())
 }
@@ -1812,7 +1851,14 @@ fn restore_all_ignores_stale_recovered_records_after_external_rewrite() -> TestR
         let local = port.create_or_activate(VirtualDisplaySpec::default())?;
         assert_eq!(local.slot, 1);
         let controller = backend.controller.as_ref().unwrap();
-        assert_eq!(controller.active_slots_and_heartbeat().0.len(), 1);
+        assert_eq!(
+            controller
+                .active_slots_and_heartbeat()
+                .expect("active slots")
+                .0
+                .len(),
+            1
+        );
         if remove_file {
             std::fs::remove_file(&path)?;
         } else {
@@ -1828,7 +1874,14 @@ fn restore_all_ignores_stale_recovered_records_after_external_rewrite() -> TestR
         assert_eq!(transport.events(), events);
         assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
         assert_eq!(port.active_handles()?, std::slice::from_ref(&local));
-        assert_eq!(controller.active_slots_and_heartbeat().0.len(), 1);
+        assert_eq!(
+            controller
+                .active_slots_and_heartbeat()
+                .expect("active slots")
+                .0
+                .len(),
+            1
+        );
         assert_eq!(std::fs::read(&path).ok(), before);
 
         backend.old_offline.store(true, Ordering::SeqCst);
@@ -2074,10 +2127,17 @@ fn idd_controller_binds_slot_device_name_and_exposes_sudo_vda_guid() -> TestResu
         .plug_in_slot(1, 2560, 1440, 120, VirtualDisplayMountMode::Extended)
         .map_err(|d| d.message)?;
     assert_eq!(proto, IddDriverProtocol::MttVdd);
-    assert!(ctrl.bind_slot_device_name(1, "\\\\.\\DISPLAY5"));
-    assert!(!ctrl.bind_slot_device_name(2, "\\\\.\\DISPLAY6"));
+    assert!(
+        ctrl.bind_slot_device_name(1, "\\\\.\\DISPLAY5")
+            .expect("bind")
+    );
+    assert!(
+        !ctrl
+            .bind_slot_device_name(2, "\\\\.\\DISPLAY6")
+            .expect("bind")
+    );
 
-    let (slots, _) = ctrl.active_slots_and_heartbeat();
+    let (slots, _) = ctrl.active_slots_and_heartbeat().expect("active slots");
     assert_eq!(slots.len(), 1);
     assert_eq!(slots[0].slot, 1);
     assert_eq!(slots[0].device_name, "\\\\.\\DISPLAY5");
@@ -2363,12 +2423,13 @@ DriverVer = 12/03/2026,26.12.3.103
         luid_low: 0x89d7,
         dedicated_vram_bytes: 16 * 1024 * 1024 * 1024,
     };
+    // 经核实 MttVDD 26.12.3 的 RELOAD_DRIVER 恒为空操作，协议编码不再携带伪重载指令，
+    // 屏数与配置变更统一通过 PnP 启停事务完成。
     assert_eq!(
         build_mtt_pipe_commands(2, Some(&rtx)),
         vec![
             "SETGPU \"NVIDIA GeForce RTX 5080\"".to_owned(),
             "SETDISPLAYCOUNT 2".to_owned(),
-            "RELOAD_DRIVER".to_owned(),
         ]
     );
     Ok(())
@@ -2580,12 +2641,18 @@ fn untracked_cleanup_preserves_mtt_slot_added_during_gpu_probe() -> TestResult {
     probing.recv_timeout(Duration::from_secs(5))?;
     ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
         .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
-    assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY9"));
-    let live = ctrl.active_slots_and_heartbeat();
+    assert!(
+        ctrl.bind_slot_device_name(0, r"\\.\DISPLAY9")
+            .expect("bind")
+    );
+    let live = ctrl.active_slots_and_heartbeat().expect("active slots");
     resume.send(())?;
     worker.join().expect("孤儿屏清理线程异常退出")?;
     assert_eq!(transport.events(), vec!["mtt:count=1:gpu=none"]);
-    assert_eq!(ctrl.active_slots_and_heartbeat(), live);
+    assert_eq!(
+        ctrl.active_slots_and_heartbeat().expect("active slots"),
+        live
+    );
     ctrl.unplug_slot(0)?;
     assert_eq!(transport.events().last().unwrap(), "mtt:count=0:gpu=none");
     Ok(())
@@ -2605,12 +2672,18 @@ fn tracked_retry_must_write_to_driver() -> TestResult {
         let ctrl = IddDriverController::with_transport(transport.clone());
         ctrl.plug_in_slot(1, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
             .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
-        assert!(ctrl.bind_slot_device_name(1, r"\\.\DISPLAY9"));
-        let before = ctrl.active_slots_and_heartbeat();
+        assert!(
+            ctrl.bind_slot_device_name(1, r"\\.\DISPLAY9")
+                .expect("bind")
+        );
+        let before = ctrl.active_slots_and_heartbeat().expect("active slots");
         assert_eq!(before.1, parsec);
         *mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
         assert!(ctrl.unplug_slot(1).is_err());
-        assert_eq!(ctrl.active_slots_and_heartbeat(), before);
+        assert_eq!(
+            ctrl.active_slots_and_heartbeat().expect("active slots"),
+            before
+        );
         *mode.lock().unwrap() = MockDriverBehavior::Available;
         ctrl.unplug_slot(1)?;
         ctrl.unplug_slot(1)?;
@@ -2622,7 +2695,10 @@ fn tracked_retry_must_write_to_driver() -> TestResult {
             "mtt:count=0:gpu=none"
         };
         assert_eq!(events[1], expected);
-        assert_eq!(ctrl.active_slots_and_heartbeat(), (Vec::new(), false));
+        assert_eq!(
+            ctrl.active_slots_and_heartbeat().expect("active slots"),
+            (Vec::new(), false)
+        );
     }
     Ok(())
 }
@@ -2635,8 +2711,11 @@ fn persisted_cleanup_preserves_live_retry_until_slot_is_released() -> TestResult
     let ctrl = IddDriverController::with_transport(transport.clone());
     ctrl.plug_in_slot(1, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
         .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
-    assert!(ctrl.bind_slot_device_name(1, r"\\.\DISPLAY9"));
-    let live = ctrl.active_slots_and_heartbeat();
+    assert!(
+        ctrl.bind_slot_device_name(1, r"\\.\DISPLAY9")
+            .expect("bind")
+    );
+    let live = ctrl.active_slots_and_heartbeat().expect("active slots");
     let persisted = [PluggedIddSlot {
         slot: 0,
         protocol: IddDriverProtocol::MttVdd,
@@ -2649,7 +2728,10 @@ fn persisted_cleanup_preserves_live_retry_until_slot_is_released() -> TestResult
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
     let before = transport.events();
     let result = ctrl.unplug_persisted_slots(&persisted);
-    assert_eq!(ctrl.active_slots_and_heartbeat(), live);
+    assert_eq!(
+        ctrl.active_slots_and_heartbeat().expect("active slots"),
+        live
+    );
     assert_eq!(transport.events(), before);
     assert!(result.is_err());
     ctrl.unplug_slot(1)?;
@@ -2668,20 +2750,26 @@ fn retry_rechecks_slot_binding_after_ccd() -> TestResult {
     let ctrl = IddDriverController::with_transport(transport.clone());
     ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
         .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
-    assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY2"));
+    assert!(
+        ctrl.bind_slot_device_name(0, r"\\.\DISPLAY2")
+            .expect("bind")
+    );
     let handle = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
     assert!(execute_windows_virtual_display_destroy(&handle, None, &ctrl, |_| Ok(())).is_err());
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
     let before = transport.events();
     let result = execute_windows_virtual_display_destroy(&handle, None, &ctrl, |_| {
-        assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY3"));
+        assert!(
+            ctrl.bind_slot_device_name(0, r"\\.\DISPLAY3")
+                .expect("bind")
+        );
         Ok(())
     });
     assert_eq!(transport.events(), before);
     assert!(result.is_err());
     assert_eq!(
-        ctrl.active_slots_and_heartbeat().0[0].device_name,
+        ctrl.active_slots_and_heartbeat().expect("active slots").0[0].device_name,
         r"\\.\DISPLAY3"
     );
     Ok(())
@@ -2697,7 +2785,10 @@ fn stale_device_cannot_unplug_rebound_driver_slot() -> TestResult {
     let ctrl = IddDriverController::with_transport(transport.clone());
     ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
         .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
-    assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY3"));
+    assert!(
+        ctrl.bind_slot_device_name(0, r"\\.\DISPLAY3")
+            .expect("bind")
+    );
     let before = transport.events();
     let stale = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
     let mut ccd_called = false;
@@ -2708,10 +2799,21 @@ fn stale_device_cannot_unplug_rebound_driver_slot() -> TestResult {
     assert!(!ccd_called);
     assert_eq!(transport.events(), before);
     assert!(result.is_err());
-    assert_eq!(ctrl.active_slots_and_heartbeat().0.len(), 1);
+    assert_eq!(
+        ctrl.active_slots_and_heartbeat()
+            .expect("active slots")
+            .0
+            .len(),
+        1
+    );
     let current = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\display3");
     execute_windows_virtual_display_destroy(&current, None, &ctrl, |_| Ok(()))?;
-    assert!(ctrl.active_slots_and_heartbeat().0.is_empty());
+    assert!(
+        ctrl.active_slots_and_heartbeat()
+            .expect("active slots")
+            .0
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -2729,10 +2831,21 @@ fn missing_device_cannot_bypass_ccd_before_driver_write() -> TestResult {
     let incomplete = VirtualDisplayHandle::new(1, "slot=0;device=");
     assert!(execute_windows_virtual_display_destroy(&incomplete, None, &ctrl, |_| Ok(())).is_err());
     assert_eq!(transport.events(), before);
-    assert_eq!(ctrl.active_slots_and_heartbeat().0.len(), 1);
+    assert_eq!(
+        ctrl.active_slots_and_heartbeat()
+            .expect("active slots")
+            .0
+            .len(),
+        1
+    );
     let complete = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
     execute_windows_virtual_display_destroy(&complete, None, &ctrl, |_| Ok(()))?;
-    assert!(ctrl.active_slots_and_heartbeat().0.is_empty());
+    assert!(
+        ctrl.active_slots_and_heartbeat()
+            .expect("active slots")
+            .0
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -2770,7 +2883,13 @@ fn ccd_query_failure_blocks_driver_updates_until_detach_succeeds() -> TestResult
     execute_windows_virtual_display_destroy(&tracked, None, &ctrl, query_failure)
         .expect_err("受管槽位查询失败必须保留原状");
     assert_eq!(transport.events(), before);
-    assert_eq!(ctrl.active_slots_and_heartbeat().0.len(), 1);
+    assert_eq!(
+        ctrl.active_slots_and_heartbeat()
+            .expect("active slots")
+            .0
+            .len(),
+        1
+    );
     Ok(())
 }
 
@@ -2824,7 +2943,10 @@ fn protective_sole_display_ccd_rejection_blocks_driver_writes_for_tracked_and_un
         "拒绝分离唯一活跃受管屏时驱动写入次数必须为 0"
     );
     assert_eq!(
-        ctrl.active_slots_and_heartbeat().0.len(),
+        ctrl.active_slots_and_heartbeat()
+            .expect("active slots")
+            .0
+            .len(),
         1,
         "拒绝分离后原受管槽位状态必须完整保留"
     );

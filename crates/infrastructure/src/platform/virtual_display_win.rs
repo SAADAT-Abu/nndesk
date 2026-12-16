@@ -49,6 +49,11 @@ pub struct OnlineIddInterfaces {
     pub parsec_vdd_online: bool,
     /// Amyuni `usbmmidd_v2` PnP 设备接口是否在线。
     pub amyuni_vdd_online: bool,
+    /// `Root\MttVDD` 已安装（含被空闲停用）且配置目录可写/配置有效，可随时通过 PnP 事务唤醒；
+    /// 管道明确拒绝访问时 MUST 为假，避免掩盖权限受限状态。
+    pub mtt_vdd_pnp_ready: bool,
+    /// 查询 `Root\MttVDD` PnP 状态失败（错误已记录警告日志，不再静默当作 Missing）。
+    pub mtt_vdd_pnp_query_failed: bool,
 }
 
 impl OnlineIddInterfaces {
@@ -60,6 +65,7 @@ impl OnlineIddInterfaces {
     ///   仅当其已作为可用 GDI 显示适配器出现时由 `rank_usable_virtual_adapters` 承接，防止空壳误报 `Ready` 后点击超级屏报错。
     pub const fn has_any_connectable(&self) -> bool {
         (self.mtt_vdd_pipe_online && !self.mtt_vdd_pipe_access_denied)
+            || (self.mtt_vdd_pnp_ready && !self.mtt_vdd_pipe_access_denied)
             || self.parsec_vdd_online
             || self.amyuni_vdd_online
     }
@@ -69,7 +75,8 @@ impl OnlineIddInterfaces {
     /// 与 `has_any_connectable()` 保持严格一致：仅返回当前确实可主动握手的驱动标签，
     /// 排除无 IOCTL 握手的 `sudo_vda_online` 及权限被拒的 MttVDD 管道。
     pub const fn primary_driver_label(&self) -> Option<&'static str> {
-        if self.mtt_vdd_pipe_online && !self.mtt_vdd_pipe_access_denied {
+        if (self.mtt_vdd_pipe_online || self.mtt_vdd_pnp_ready) && !self.mtt_vdd_pipe_access_denied
+        {
             Some("Virtual Display Driver (MttVDD)")
         } else if self.parsec_vdd_online {
             Some("Parsec Virtual Display Adapter")
@@ -320,12 +327,37 @@ pub fn probe_online_idd_interfaces() -> OnlineIddInterfaces {
         rc == 0 && len > 1
     };
 
+    let (mtt_vdd_pnp_ready, mtt_vdd_pnp_query_failed) = {
+        use crate::platform::{
+            win_idd_mtt::MTT_VDD_DEFAULT_XML_PATH,
+            win_mtt_pnp::{
+                MTT_VDD_HARDWARE_ID, MttVddPnpPort, MttVddPnpState, WindowsMttVddPnpPort,
+            },
+        };
+        match WindowsMttVddPnpPort.query_state(MTT_VDD_HARDWARE_ID) {
+            Ok(state) => {
+                let ready = !mtt_vdd_pipe_access_denied
+                    && matches!(state, MttVddPnpState::Disabled | MttVddPnpState::Enabled)
+                    && crate::platform::win_mtt_settings::mtt_vdd_config_is_ready(
+                        std::path::Path::new(MTT_VDD_DEFAULT_XML_PATH),
+                    );
+                (ready, false)
+            }
+            Err(err) => {
+                tracing::warn!(%err, "查询 Root\\MttVDD PnP 设备状态失败");
+                (false, true)
+            }
+        }
+    };
+
     OnlineIddInterfaces {
         mtt_vdd_pipe_online,
         mtt_vdd_pipe_access_denied,
         sudo_vda_online: has_pnp_interface(SUDO_VDA_INTERFACE_GUID_U128),
         parsec_vdd_online: has_pnp_interface(PARSEC_VDD_ADAPTER_GUID_U128),
         amyuni_vdd_online: has_pnp_interface(AMYUNI_USBMMIDD_GUID_U128),
+        mtt_vdd_pnp_ready,
+        mtt_vdd_pnp_query_failed,
     }
 }
 
@@ -346,8 +378,8 @@ fn has_connectable_idd_interface() -> bool {
 /// 并回读 `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)` 返回 Windows 实际生效的 `(width, height)`。
 ///
 /// 设计铁律：严禁传入注册表持久化标志，保证临时远控分辨率仅驻留内存，绝不污染 Windows 注册表；
-/// 切模式前有界等待 MttVDD 热重载将目标 `(width, height)` 刷新进 `EnumDisplaySettingsExW`（最多 500ms），
-/// 切完后若被异步重载冲回默认分辨率则短等待重试一次，并始终回读真实生效尺寸防止拓扑与输入注入器失步。
+/// MttVDD 的配置热重载已统一改为 PnP 启停事务并在调用前等待新适配器就绪，因此这里不再需要
+/// 猜测旧版 `RELOAD_DRIVER` 异步重载窗口的延时重试，仅做一次有界模式表等待后切换并回读校准。
 #[cfg(windows)]
 pub(crate) fn apply_in_memory_display_mode(
     device_name: &str,
@@ -434,20 +466,10 @@ pub(crate) fn apply_in_memory_display_mode(
 
     let res = (|| -> Result<(u32, u32), InfraError> {
         apply_once()?;
-        let mut applied = read_current_display_mode(device_name)
+        let applied = read_current_display_mode(device_name)
             .filter(|&(_, _, w, h, _, _)| w > 0 && h > 0)
             .map(|(_, _, w, h, _, _)| (w, h))
             .unwrap_or((chosen.width, chosen.height));
-        // 若刚切完被 MttVDD 异步 RELOAD_DRIVER 冲回默认模式（如 1920x1080），短等待后重试一次切模式并回读真实尺寸。
-        if applied != (chosen.width, chosen.height) {
-            wait_ms(80);
-            if apply_once().is_ok() {
-                applied = read_current_display_mode(device_name)
-                    .filter(|&(_, _, w, h, _, _)| w > 0 && h > 0)
-                    .map(|(_, _, w, h, _, _)| (w, h))
-                    .unwrap_or(applied);
-            }
-        }
         Ok(applied)
     })();
 

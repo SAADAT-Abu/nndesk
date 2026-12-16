@@ -2,20 +2,18 @@
 //!
 //! @author kongweiguang
 
-use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 #[cfg(windows)]
 use crate::platform::win_idd_driver::{AMYUNI_USBMMIDD_GUID_U128, PARSEC_VDD_ADAPTER_GUID_U128};
 use crate::platform::{
+    mtt_vdd_pool::{MttVddCountOutcome, MttVddIdleOutcome, MttVddPool, MttVddPoolConfig},
     win_idd_driver::{
         AMYUNI_IOCTL_PLUG, IddDriverTransport, PARSEC_VDD_IOCTL_ADD, PARSEC_VDD_IOCTL_REMOVE,
         PARSEC_VDD_IOCTL_UPDATE, VirtualDisplayDiagKind, VirtualDisplayDiagnostic,
+        VirtualDisplayMountMode,
     },
-    win_idd_mtt::{
-        HardwareEncodeGpuBinding, MTT_VDD_DEFAULT_XML_PATH, MTT_VDD_PIPE_PATH, MttVddOpError,
-        build_mtt_pipe_commands, probe_primary_hardware_encode_gpu, send_mtt_pipe_commands,
-        write_mtt_vdd_settings_xml,
-    },
+    win_idd_mtt::{HardwareEncodeGpuBinding, MttVddOpError, probe_primary_hardware_encode_gpu},
 };
 
 /// 构造 Amyuni `usbmmidd_v2` IOCTL `0x00234004` 的单字节插拔报文：高半字节 `0x10` 为插屏，`0x00` 为拔屏。
@@ -35,8 +33,8 @@ pub fn encode_parsec_remove_buffer(driver_index: u16) -> [u8; 32] {
 
 /// 基于真实 Win32 `cfgmgr32` 设备接口枚举、`CreateFileW` 与 `DeviceIoControl` 的生产传输实现。
 pub struct WindowsIddDriverTransport {
-    mtt_pipe_path: String,
-    mtt_xml_path: PathBuf,
+    mtt_pool: Arc<MttVddPool>,
+    pending_rebindings: Mutex<Vec<(String, String)>>,
 }
 
 impl Default for WindowsIddDriverTransport {
@@ -46,31 +44,140 @@ impl Default for WindowsIddDriverTransport {
 }
 
 impl WindowsIddDriverTransport {
-    /// 以标准生产管道与配置路径构造 Windows IddCx 驱动传输器。
+    /// 以标准生产配置路径与真实 SetupAPI/CCD 端口构造 Windows IddCx 驱动传输器。
     pub fn new() -> Self {
         Self {
-            mtt_pipe_path: MTT_VDD_PIPE_PATH.to_owned(),
-            mtt_xml_path: PathBuf::from(MTT_VDD_DEFAULT_XML_PATH),
+            mtt_pool: Arc::new(MttVddPool::new(
+                MttVddPoolConfig::default(),
+                Arc::new(crate::platform::win_mtt_pnp::WindowsMttVddPnpPort),
+                Arc::new(crate::platform::mtt_vdd_pool::SystemMttVddDisplayEnumerator),
+                Arc::new(crate::platform::mtt_vdd_pool::SystemMttVddCcdPort),
+            )),
+            pending_rebindings: Mutex::new(Vec::new()),
         }
+    }
+
+    /// 注入自定义 MttVDD 生命周期池（生产装配与集成测试共用）。
+    pub fn with_mtt_pool(mtt_pool: Arc<MttVddPool>) -> Self {
+        Self {
+            mtt_pool,
+            pending_rebindings: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 记录最近事务产生的设备名重排映射；锁中毒显式报错。
+    fn record_rebindings(
+        &self,
+        mut rebindings: Vec<(String, String)>,
+    ) -> Result<(), MttVddOpError> {
+        let mut guard = self
+            .pending_rebindings
+            .lock()
+            .map_err(|_| MttVddOpError::IoFailure("MttVDD 待回填设备名队列锁已中毒".to_owned()))?;
+        for pair in rebindings.drain(..) {
+            if !guard.iter().any(|existing| {
+                existing.0.eq_ignore_ascii_case(&pair.0) && existing.1.eq_ignore_ascii_case(&pair.1)
+            }) {
+                guard.push(pair);
+            }
+        }
+        Ok(())
     }
 }
 
 impl IddDriverTransport for WindowsIddDriverTransport {
+    /// 真实 Windows 传输支持完整 MttVDD 池事务与池内 CCD 分离。
+    fn supports_mtt_pool_transactions(&self) -> bool {
+        true
+    }
+
+    /// 优先走完整 MttVDD 池事务（XML/PnP/等待/CCD 激活/回滚闭环）。
+    fn mtt_attach_display(
+        &self,
+        _slot: u8,
+        count: u8,
+        gpu: Option<&HardwareEncodeGpuBinding>,
+        requested_mode: Option<(u32, u32, u16)>,
+        mode: VirtualDisplayMountMode,
+        tracked_outputs: &[String],
+    ) -> Option<Result<MttVddCountOutcome, MttVddOpError>> {
+        let result =
+            self.mtt_pool
+                .attach_display(count, gpu, requested_mode, mode, tracked_outputs);
+        if let Ok(ref outcome) = result
+            && let Err(err) = self.record_rebindings(outcome.rebound.clone())
+        {
+            return Some(Err(err));
+        }
+        Some(result)
+    }
+
+    /// 释放路径同样走完整 MttVDD 池事务（未屏归零/防黑屏/回滚闭环）。
+    fn mtt_release_display(
+        &self,
+        remaining_count: u8,
+        gpu: Option<&HardwareEncodeGpuBinding>,
+        tracked_outputs: &[String],
+        target_device: Option<&str>,
+    ) -> Option<Result<MttVddCountOutcome, MttVddOpError>> {
+        let result =
+            self.mtt_pool
+                .detach_display(remaining_count, gpu, tracked_outputs, target_device);
+        if let Ok(ref outcome) = result
+            && let Err(err) = self.record_rebindings(outcome.rebound.clone())
+        {
+            return Some(Err(err));
+        }
+        Some(result)
+    }
+
+    /// 取出并清空重排映射，确保控制器与端口句柄只消费一次；队列锁中毒显式报错。
+    fn take_mtt_rebindings(&self) -> Result<Vec<(String, String)>, MttVddOpError> {
+        self.pending_rebindings
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .map_err(|_| MttVddOpError::IoFailure("MttVDD 待回填设备名队列锁已中毒".to_owned()))
+    }
+
+    /// 空闲回收：独占锁下写 count=0 并停用 PnP；无头唯一显示保持 count=1 存活。
+    fn mtt_reclaim_idle(&self) -> Result<MttVddIdleOutcome, MttVddOpError> {
+        self.mtt_pool.reclaim_idle()
+    }
+
+    /// 跨进程活动占用探测，供启动自愈在触碰显示/XML/PnP 前先行判断。
+    fn mtt_other_process_active(&self) -> Result<bool, MttVddOpError> {
+        self.mtt_pool.other_process_active()
+    }
+
+    /// 启动自愈时尝试恢复崩溃/回滚失败遗留的 MttVDD 事务恢复日志。
+    fn mtt_recover_pending(&self) -> Result<bool, MttVddOpError> {
+        self.mtt_pool.recover_pending()
+    }
+
     fn probe_encode_gpu(&self) -> Option<HardwareEncodeGpuBinding> {
         probe_primary_hardware_encode_gpu()
     }
 
+    /// 兼容旧接口：直接按目标屏数触发完整池事务，绝不静默忽略 XML/PnP 错误。
     fn mtt_set_display_count(
         &self,
         count: u8,
         gpu: Option<&HardwareEncodeGpuBinding>,
         requested_mode: Option<(u32, u32, u16)>,
     ) -> Result<(), MttVddOpError> {
-        if self.mtt_xml_path.parent().is_some_and(|dir| dir.exists()) {
-            let _ = write_mtt_vdd_settings_xml(&self.mtt_xml_path, count, gpu, requested_mode);
-        }
-        let cmds = build_mtt_pipe_commands(count, gpu);
-        send_mtt_pipe_commands(&self.mtt_pipe_path, &cmds)
+        let outcome = if count == 0 {
+            self.mtt_pool.detach_display(0, gpu, &[], None)?
+        } else {
+            self.mtt_pool.attach_display(
+                count,
+                gpu,
+                requested_mode,
+                VirtualDisplayMountMode::Extended,
+                &[],
+            )?
+        };
+        self.record_rebindings(outcome.rebound)?;
+        Ok(())
     }
 
     fn parsec_add_display(&self) -> Result<u16, VirtualDisplayDiagnostic> {

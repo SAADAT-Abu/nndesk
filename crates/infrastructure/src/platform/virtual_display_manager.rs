@@ -53,6 +53,71 @@ fn same_device_name(left: &str, right: &str) -> bool {
         || cg_virtual_device(left).is_some_and(|id| cg_virtual_device(right) == Some(id))
 }
 
+/// 将 PnP 重启后的 `\.\DISPLAY#` 输出名重排映射同步到端口活跃句柄、槽位记录与防窥借用记录。
+fn apply_handle_device_rebindings(
+    state: &mut VirtualDisplayRuntimeState,
+    rebindings: &[(String, String)],
+) {
+    if rebindings.is_empty() {
+        return;
+    }
+    for (old, new) in rebindings {
+        if old.eq_ignore_ascii_case(new) {
+            continue;
+        }
+        for handle in &mut state.active_handles {
+            if let Some(device) = device_name_from_token(&handle.token)
+                && device.eq_ignore_ascii_case(old)
+            {
+                handle.token = match slot_from_token(&handle.token) {
+                    Some(slot) => format!("slot={slot};device={new}"),
+                    None => new.clone(),
+                };
+            }
+        }
+        for record in &mut state.active_idd_slots {
+            if record.device_name.eq_ignore_ascii_case(old) {
+                record.device_name = new.clone();
+            }
+        }
+        for device in &mut state.privacy_reused_devices {
+            if device.eq_ignore_ascii_case(old) {
+                *device = new.clone();
+            }
+        }
+    }
+}
+
+/// 单屏恢复内部错误：保留类型化防黑屏拒绝，供无头空闲回收识别为预期保留。
+enum RestorePhysicalError {
+    WouldBlackout(String),
+    App(AppError),
+}
+
+impl RestorePhysicalError {
+    fn into_app_error(self) -> AppError {
+        match self {
+            Self::WouldBlackout(reason) => AppError::Conflict(reason),
+            Self::App(err) => err,
+        }
+    }
+}
+
+impl From<AppError> for RestorePhysicalError {
+    fn from(err: AppError) -> Self {
+        Self::App(err)
+    }
+}
+
+impl From<InfraError> for RestorePhysicalError {
+    fn from(err: InfraError) -> Self {
+        match err {
+            InfraError::WouldBlackout { reason } => Self::WouldBlackout(reason),
+            other => Self::App(other.into()),
+        }
+    }
+}
+
 /// 实现 `VirtualDisplayPort` 的多槽位虚拟屏与超级屏拓扑安全管理器。
 #[derive(Clone)]
 pub struct SystemVirtualDisplayPort {
@@ -159,6 +224,21 @@ impl SystemVirtualDisplayPort {
 
     /// 进程冷启动自检入口：防重入幂等还原强杀遗留看门狗状态、虚拟屏槽位、物理屏 DPI 缩放及活动窗口账本。
     pub fn startup_self_heal(&self) -> Result<(), AppError> {
+        // 跨进程占用锁必须在任何拆屏/XML/PnP 操作之前检查：其它进程仍持有 MttVDD 活跃屏时
+        // 保留其显示与持久化恢复记录，绝不把本地空表误当系统空闲。
+        let has_live = {
+            let state = self.lock_state()?;
+            !state.active_handles.is_empty() || !state.active_idd_slots.is_empty()
+        };
+        if !has_live && self.backend.mtt_reclamation_busy()? {
+            return Err(AppError::from(InfraError::Conflict {
+                reason: "MttVDD 正被其它进程占用，已跳过快启动还原并保留现有显示与恢复记录"
+                    .to_owned(),
+            }));
+        }
+        if !has_live {
+            let _ = self.backend.recover_pending_mtt_transaction()?;
+        }
         let Some(root) = self.state_path.as_deref().and_then(std::path::Path::parent) else {
             return self.restore_all();
         };
@@ -182,6 +262,39 @@ impl SystemVirtualDisplayPort {
                 action: "recover_physical_display_dpi",
                 reason: dpi.failures.join("；"),
             }));
+        }
+        Ok(())
+    }
+
+    /// 仅面向服务的交互式 Worker 冷启动：先按跨进程锁判定空闲，再恢复遗留槽位，
+    /// 无任何 MttVDD 记录时回收空闲驱动（有物理屏则停用，无头唯一显示保持 count=1）。
+    pub fn service_worker_startup_self_heal(&self) -> Result<(), AppError> {
+        let has_live = {
+            let state = self.lock_state()?;
+            !state.active_handles.is_empty() || !state.active_idd_slots.is_empty()
+        };
+        if !has_live && self.backend.mtt_reclamation_busy()? {
+            return Err(AppError::from(InfraError::Conflict {
+                reason: "MttVDD 正被其它进程占用，已跳过快启动回收并保留现有显示与恢复记录"
+                    .to_owned(),
+            }));
+        }
+        if has_live {
+            return Ok(());
+        }
+        let persisted = self
+            .state_path
+            .as_deref()
+            .map(load_persisted_state)
+            .transpose();
+        self.startup_self_heal()?;
+        let tracked_mtt = persisted?.flatten().is_some_and(|disk| {
+            disk.active_idd_slots
+                .iter()
+                .any(|slot| slot.protocol == IddDriverProtocol::MttVdd)
+        });
+        if !tracked_mtt {
+            self.backend.reset_idle_managed_mtt()?;
         }
         Ok(())
     }
@@ -265,8 +378,13 @@ impl SystemVirtualDisplayPort {
                 .then(|| g.find_handle_by_owner(VirtualDisplayOwnerKind::HeadlessPrimary))
                 .flatten()
         };
-        target.map_or(Ok(false), |h| {
-            self.restore_physical_topology(&h).map(|()| true)
+        target.map_or(Ok(false), |h| match restore_physical_topology_impl(self, &h) {
+            Ok(()) => Ok(true),
+            Err(RestorePhysicalError::WouldBlackout(reason)) => {
+                tracing::debug!(epoch, %reason, "无头主虚拟屏是唯一活跃显示，空闲回收按防黑屏保护保留");
+                Ok(false)
+            }
+            Err(RestorePhysicalError::App(err)) => Err(err),
         })
     }
 
@@ -368,6 +486,7 @@ impl SystemVirtualDisplayPort {
         let (mut handle, maybe_idd) = self
             .backend
             .create_virtual_display_in_slot(slot, spec, mode, &claimed)?;
+        let rebindings = self.backend.take_device_rebindings()?;
         handle.slot = slot;
         handle.mode = if qmode == VirtualDisplayMountMode::SuperScreenExclusive {
             VirtualDisplayMode::SuperScreenExclusive
@@ -376,6 +495,7 @@ impl SystemVirtualDisplayPort {
         };
         {
             let mut g = self.lock_state()?;
+            apply_handle_device_rebindings(&mut g, &rebindings);
             if need_base && g.baseline_snapshot.is_none() {
                 (g.baseline_snapshot, g.baseline_ccd_snapshot) = (Some(live_snapshot), live_ccd);
             }
@@ -525,91 +645,9 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
         )
     }
 
-    /// 等防窥选定借用屏并完成接管后再核验占用，恢复物理拓扑时仍保留其他 IDD 记录的屏幕。
+    /// 单屏恢复对外保持统一 `AppError` 语义；无头回收内部走类型化实现以识别 WouldBlackout。
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
-        let _mount = self.lock_mount()?;
-        self.merge_persisted()?;
-        let (matched, restore, records, conflict, recovered) = {
-            let g = self.lock_state()?;
-            let found = g
-                .active_handles
-                .iter()
-                .find(|item| !handle.token.trim().is_empty() && item.token == handle.token)
-                .cloned();
-            if let Some(target) = &found {
-                let slot = VirtualDisplayRuntimeState::effective_slot(target);
-                let owner = g.slot_owners.get(&slot);
-                if owner == Some(&VirtualDisplayOwnerKind::HeadlessPrimary)
-                    && g.headless_session_refs > 0
-                {
-                    return Err(AppError::InvalidState(
-                        "无头会话正在使用此屏，最后一个会话断开后将自动回收".to_owned(),
-                    ));
-                }
-                if g.privacy_reused_slot == Some(slot)
-                    || (owner == Some(&VirtualDisplayOwnerKind::PrivacyTakeover)
-                        && g.privacy_takeover_refs > 0)
-                {
-                    return Err(AppError::InvalidState(
-                        "防窥模式正在使用此屏，请先退出防窥模式".to_owned(),
-                    ));
-                }
-            }
-            let restore = match (&found, &g.baseline_snapshot) {
-                (Some(target), Some(base)) if g.active_handles.len() == 1 => Some((
-                    base.clone(),
-                    g.baseline_ccd_snapshot.clone(),
-                    g.claimed_devices(Some(VirtualDisplayRuntimeState::effective_slot(target))),
-                )),
-                _ => None,
-            };
-            let recovered = found
-                .as_ref()
-                .and_then(|target| g.recovered_idd_record(target));
-            (
-                found,
-                restore,
-                g.active_idd_slots.clone(),
-                g.conflicting_slot_device(),
-                recovered,
-            )
-        };
-        let Some(target) = matched else {
-            let device = handle.device_name().ok_or_else(|| {
-                AppError::InvalidState("虚拟屏令牌缺少设备身份，请刷新显示器列表后重试".to_owned())
-            })?;
-            self.require_online_virtual_device(device)?;
-            return Err(AppError::InvalidState(format!(
-                "设备 {device} 仍在线，但句柄已失效，请刷新显示器列表后重试"
-            )));
-        };
-        // 句柄与恢复记录对不上时，后续拆屏/删记录会拆错设备，必须在任何破坏性操作前拒绝。
-        if let Some(slot) = conflict {
-            return Err(AppError::InvalidState(format!(
-                "虚拟屏槽位 {slot} 的设备记录冲突，已停止操作并保留恢复记录，请刷新显示器列表后重试"
-            )));
-        }
-        // 恢复的 Parsec/Amyuni 屏无法确认旧索引归属，逐个拔除会误伤复用槽位，只能交给全量恢复。
-        if let Some(record) = &recovered
-            && recovered_index_unconfirmed(record)
-        {
-            return Err(unconfirmed_recovered_index_error(&record.device_name));
-        }
-        // CCD 分离、拓扑恢复和全局屏数写入都会真正改动硬件，必须先按实时拓扑复核全部 MttVDD 归属；
-        // 普通单屏卸载的失败必须零副作用，不能借机点亮或改写物理拓扑。
-        verify_idd_recovery_without_relight(self, &records)?;
-        if let Some((base, ccd, preserved)) = restore {
-            self.backend
-                .restore_topology_preserving_virtuals(&base, ccd.as_ref(), &preserved)?;
-        }
-        let slot = VirtualDisplayRuntimeState::effective_slot(&target);
-        self.backend.destroy_virtual_display(&target)?;
-        if let Some(record) = recovered {
-            self.backend.release_protected_idd_slot(&record)?;
-        }
-        self.lock_state()?.remove_slot_records(&target, slot);
-        self.sync_persisted()?;
-        Ok(())
+        restore_physical_topology_impl(self, handle).map_err(RestorePhysicalError::into_app_error)
     }
 
     /// 受管屏统一走句柄保护检查，避免孤儿卸载绕过占用约束或将会话编号作为 macOS 托管键。
@@ -667,4 +705,105 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
         let _mount = self.lock_mount()?;
         drain_all_virtual_displays_on_port(self)
     }
+}
+
+/// 等防窥选定借用屏并完成接管后再核验占用，恢复物理拓扑时仍保留其他 IDD 记录的屏幕。
+fn restore_physical_topology_impl(
+    port: &SystemVirtualDisplayPort,
+    handle: &VirtualDisplayHandle,
+) -> Result<(), RestorePhysicalError> {
+    let _mount = port.lock_mount()?;
+    port.merge_persisted()?;
+    let (matched, restore, records, conflict, recovered) = {
+        let g = port.lock_state()?;
+        let found = g
+            .active_handles
+            .iter()
+            .find(|item| !handle.token.trim().is_empty() && item.token == handle.token)
+            .cloned();
+        if let Some(target) = &found {
+            let slot = VirtualDisplayRuntimeState::effective_slot(target);
+            let owner = g.slot_owners.get(&slot);
+            if owner == Some(&VirtualDisplayOwnerKind::HeadlessPrimary)
+                && g.headless_session_refs > 0
+            {
+                return Err(AppError::InvalidState(
+                    "无头会话正在使用此屏，最后一个会话断开后将自动回收".to_owned(),
+                )
+                .into());
+            }
+            if g.privacy_reused_slot == Some(slot)
+                || (owner == Some(&VirtualDisplayOwnerKind::PrivacyTakeover)
+                    && g.privacy_takeover_refs > 0)
+            {
+                return Err(AppError::InvalidState(
+                    "防窥模式正在使用此屏，请先退出防窥模式".to_owned(),
+                )
+                .into());
+            }
+        }
+        let restore = match (&found, &g.baseline_snapshot) {
+            (Some(target), Some(base)) if g.active_handles.len() == 1 => Some((
+                base.clone(),
+                g.baseline_ccd_snapshot.clone(),
+                g.claimed_devices(Some(VirtualDisplayRuntimeState::effective_slot(target))),
+            )),
+            _ => None,
+        };
+        let recovered = found
+            .as_ref()
+            .and_then(|target| g.recovered_idd_record(target));
+        (
+            found,
+            restore,
+            g.active_idd_slots.clone(),
+            g.conflicting_slot_device(),
+            recovered,
+        )
+    };
+    let Some(target) = matched else {
+        let device = handle.device_name().ok_or_else(|| {
+            AppError::InvalidState("虚拟屏令牌缺少设备身份，请刷新显示器列表后重试".to_owned())
+        })?;
+        port.require_online_virtual_device(device)?;
+        return Err(AppError::InvalidState(format!(
+            "设备 {device} 仍在线，但句柄已失效，请刷新显示器列表后重试"
+        ))
+        .into());
+    };
+    // 句柄与恢复记录对不上时，后续拆屏/删记录会拆错设备，必须在任何破坏性操作前拒绝。
+    if let Some(slot) = conflict {
+        return Err(AppError::InvalidState(format!(
+            "虚拟屏槽位 {slot} 的设备记录冲突，已停止操作并保留恢复记录，请刷新显示器列表后重试"
+        ))
+        .into());
+    }
+    // 恢复的 Parsec/Amyuni 屏无法确认旧索引归属，逐个拔除会误伤复用槽位，只能交给全量恢复。
+    if let Some(record) = &recovered
+        && recovered_index_unconfirmed(record)
+    {
+        return Err(unconfirmed_recovered_index_error(&record.device_name).into());
+    }
+    // CCD 分离、拓扑恢复和全局屏数写入都会真正改动硬件，必须先按实时拓扑复核全部 MttVDD 归属；
+    // 普通单屏卸载的失败必须零副作用，不能借机点亮或改写物理拓扑。
+    verify_idd_recovery_without_relight(port, &records)?;
+    if let Some((base, ccd, preserved)) = restore {
+        port.backend
+            .restore_topology_preserving_virtuals(&base, ccd.as_ref(), &preserved)?;
+    }
+    let slot = VirtualDisplayRuntimeState::effective_slot(&target);
+    port.backend.destroy_virtual_display(&target)?;
+    let rebindings = port.backend.take_device_rebindings()?;
+    if let Some(record) = recovered {
+        port.backend.release_protected_idd_slot(&record)?;
+    }
+    let rebindings_after_protected = port.backend.take_device_rebindings()?;
+    {
+        let mut gate = port.lock_state()?;
+        gate.remove_slot_records(&target, slot);
+        apply_handle_device_rebindings(&mut gate, &rebindings);
+        apply_handle_device_rebindings(&mut gate, &rebindings_after_protected);
+    }
+    port.sync_persisted()?;
+    Ok(())
 }

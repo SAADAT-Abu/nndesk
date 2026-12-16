@@ -244,6 +244,32 @@ pub trait VirtualDisplayDriverBackend: Send + Sync {
 
     /// 设置用户首选虚拟显示器驱动标识（`None` 或 `"auto"` 表示自动选择，默认无操作）。
     fn set_preferred_driver(&self, _preferred: Option<String>) {}
+
+    /// 探测其它进程是否持有 MttVDD 跨进程占用锁（启动自愈必须先于任何拆屏/XML/PnP 操作检查）。
+    fn mtt_reclamation_busy(&self) -> Result<bool, InfraError> {
+        Ok(false)
+    }
+
+    /// 启动自愈时尝试恢复上次失败/崩溃遗留的 MttVDD 事务恢复日志。
+    fn recover_pending_mtt_transaction(&self) -> Result<bool, InfraError> {
+        Ok(false)
+    }
+
+    /// 仅无任何托管槽位时回收空闲 MttVDD（有物理输出时停用，无头时保留 count=1）。
+    fn reset_idle_managed_mtt(&self) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    /// 取出最近一次 PnP 重启产生的旧 `\.\DISPLAY#` 到新名称映射，供端口同步句柄/记录；状态锁中毒显式报错。
+    fn take_device_rebindings(&self) -> Result<Vec<(String, String)>, InfraError> {
+        Ok(Vec::new())
+    }
+}
+
+/// 判断显示适配器设备 ID 是否严格属于 `Root\MttVDD` 硬件 ID（支持实例后缀，拒绝 `Root\MttVDD2` 等近似名）。
+pub fn is_mtt_vdd_adapter_device_id(device_id: &str) -> bool {
+    let lower = device_id.trim().to_ascii_lowercase();
+    lower == r"root\mttvdd" || lower.starts_with(r"root\mttvdd\")
 }
 
 /// 组装携带槽位号、显示模式与设备令牌的 `VirtualDisplayHandle`。
@@ -450,67 +476,51 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
             }
         }
 
-        let plugged_diag = match self.idd_controller.plug_in_slot(slot, w, h, hz, mode) {
-            Ok((protocol, driver_index)) => {
-                let activated = wait_for_plugged_virtual_adapter(
-                    claimed_devices,
-                    Some(protocol.stable_id()),
-                    IDD_ARRIVAL_TIMEOUT,
-                )
-                .and_then(|adapter| {
-                    try_activate(&adapter, &self.capture_topology_snapshot()?)?;
-                    Ok(adapter.device_name)
-                });
-                let record = self.idd_controller.finish_plug(
-                    slot,
-                    protocol,
-                    driver_index,
-                    mode,
-                    activated,
-                )?;
-                return Ok((idd_slot_handle(&record), Some(record)));
-            }
-            Err(diag) => Some(diag),
-        };
-
-        let adapters = self.enumerate_adapters()?;
-        let usable: Vec<_> = rank_usable_virtual_adapters_with_preference(
-            &adapters,
-            is_windows_virtual_adapter_usable,
-            preferred_driver.as_deref(),
-        )
-        .into_iter()
-        .filter(|(_, item)| is_unclaimed(&item.device_name))
-        .collect();
-        if usable.is_empty() {
-            if let Some(diag) = plugged_diag {
+        let (protocol, driver_index, plugged_outcome) = match self
+            .idd_controller
+            .plug_in_slot_with_outcome(slot, w, h, hz, mode)
+        {
+            Ok(done) => done,
+            Err(diag) => {
+                if should_fallback_after_plug_diagnostic(diag.kind) {
+                    return plug_in_fallback_or_error(
+                        self,
+                        slot,
+                        spec,
+                        mode,
+                        claimed_devices,
+                        preferred_driver,
+                        Some(diag),
+                    );
+                }
                 return Err(diag.into_infra_error());
             }
-            return Err(InfraError::VirtualDisplay {
-                reason: format!(
-                    "未找到可用签名 IddCx 驱动（{}x{}@{}Hz）",
-                    spec.width, spec.height, spec.refresh_hz
-                ),
-            });
+        };
+        if let Some(outcome) = plugged_outcome
+            && let Some(activated_device) = outcome.activated_device
+        {
+            let record = self.idd_controller.finish_plug(
+                slot,
+                protocol,
+                driver_index,
+                mode,
+                Ok(activated_device),
+            )?;
+            return Ok((idd_slot_handle(&record), Some(record)));
         }
-
-        let snapshot = self.capture_topology_snapshot()?;
-        let mut errors = Vec::new();
-        for (idx, adapter) in usable {
-            match try_activate(&adapter, &snapshot) {
-                Ok(()) => {
-                    let id = u16::try_from(idx.saturating_add(1)).unwrap_or(1);
-                    return Ok((
-                        make_slot_handle(id, slot, domain_mode, &adapter.device_name),
-                        None,
-                    ));
-                }
-                Err(err) => errors.push(format!("{}: {err}", adapter.device_name)),
-            }
-        }
-        Err(InfraError::VirtualDisplay {
-            reason: format!("所有候选虚拟显示器激活失败：{}", errors.join("；")),
-        })
+        let activated = wait_for_plugged_virtual_adapter(
+            claimed_devices,
+            Some(protocol.stable_id()),
+            IDD_ARRIVAL_TIMEOUT,
+        )
+        .and_then(|adapter| {
+            try_activate(&adapter, &self.capture_topology_snapshot()?)?;
+            Ok(adapter.device_name)
+        });
+        let record =
+            self.idd_controller
+                .finish_plug(slot, protocol, driver_index, mode, activated)?;
+        Ok((idd_slot_handle(&record), Some(record)))
     }
 
     /// 分离 Windows 虚拟显示路径并通知 IddCx 控制器拔除对应槽位；
@@ -546,6 +556,22 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
     fn set_preferred_driver(&self, preferred: Option<String>) {
         self.idd_controller.set_preferred_driver(preferred);
     }
+    /// 真实 MttVDD 跨进程占用探测。
+    fn mtt_reclamation_busy(&self) -> Result<bool, InfraError> {
+        self.idd_controller.mtt_other_process_active()
+    }
+    /// 启动自愈时恢复遗留 MttVDD 事务日志。
+    fn recover_pending_mtt_transaction(&self) -> Result<bool, InfraError> {
+        self.idd_controller.recover_pending_mtt_transaction()
+    }
+    /// 空闲回收无记录的托管 MttVDD。
+    fn reset_idle_managed_mtt(&self) -> Result<(), InfraError> {
+        self.idd_controller.reset_idle_managed_mtt()
+    }
+    /// 消费控制器收集的设备名重排映射以同步端口句柄。
+    fn take_device_rebindings(&self) -> Result<Vec<(String, String)>, InfraError> {
+        self.idd_controller.take_device_rebindings()
+    }
 }
 
 /// 分离前核对驱动绑定，分离后按原快照复核，防止 CCD 等待期间复用的槽位被旧请求拔除。
@@ -564,7 +590,7 @@ where
             reason: "缺少显示设备名，无法核验显示路径，已停止卸载".to_owned(),
         })?;
     let slot = slot_from_token(&handle.token);
-    let (bindings, _) = idd_controller.active_slots_and_heartbeat();
+    let (bindings, _) = idd_controller.active_slots_and_heartbeat()?;
     if bindings.iter().any(|entry| {
         !entry.device_name.is_empty()
             && (Some(entry.slot) == slot) != entry.device_name.eq_ignore_ascii_case(device_name)
@@ -573,18 +599,111 @@ where
             reason: "虚拟屏槽位绑定已变化，请刷新显示器列表后重试".to_owned(),
         });
     }
-    detach_adapter(device_name)?;
+    // 真实 MttVDD 池事务会先验证独占租约与防黑屏守卫，再在内部执行唯一一次 CCD 分离。
+    let pool_owns_ccd_detach = idd_controller.mtt_pool_owns_ccd_detach(slot, device_name)?;
+    let untracked_mtt_pool_owns = slot.is_none()
+        && untracked_protocol.is_some_and(|(protocol, other_same_protocol_adapters)| {
+            protocol == IddDriverProtocol::MttVdd && other_same_protocol_adapters == 0
+        })
+        && idd_controller.supports_mtt_pool_transactions();
+    let pool_handles_ccd = pool_owns_ccd_detach || untracked_mtt_pool_owns;
+    if !pool_handles_ccd {
+        detach_adapter(device_name)?;
+    }
     let result = if let Some(slot) = slot {
         idd_controller.unplug_slot_if(slot, |entry| bindings.contains(entry))
     } else if let Some((protocol, other_same_protocol_adapters)) = untracked_protocol {
-        idd_controller.unplug_untracked_protocol(protocol, other_same_protocol_adapters)
+        if untracked_mtt_pool_owns {
+            idd_controller.unplug_untracked_protocol_with_device(
+                protocol,
+                other_same_protocol_adapters,
+                Some(device_name),
+            )
+        } else {
+            idd_controller.unplug_untracked_protocol(protocol, other_same_protocol_adapters)
+        }
     } else {
         Ok(())
     };
-    result.map_err(|driver_err| InfraError::VirtualDisplay {
-        reason: format!(
-            "已分离显示路径，但同步更新底层虚拟屏驱动失败（重启后可能复现）：{driver_err}"
-        ),
+    match result {
+        Ok(()) => Ok(()),
+        Err(InfraError::WouldBlackout { reason }) => Err(InfraError::WouldBlackout { reason }),
+        Err(err @ (InfraError::Conflict { .. } | InfraError::PermissionDenied { .. }))
+            if pool_handles_ccd =>
+        {
+            Err(err)
+        }
+        Err(driver_err) => {
+            let reason = if pool_handles_ccd {
+                format!(
+                    "MttVDD 显示分离/同步事务失败，驱动状态未确认（恢复记录已保留）：{driver_err}"
+                )
+            } else {
+                format!(
+                    "已分离显示路径，但同步更新底层虚拟屏驱动失败（重启后可能复现）：{driver_err}"
+                )
+            };
+            Err(InfraError::VirtualDisplay { reason })
+        }
+    }
+}
+
+/// 插屏握手失败或无完整事务结果时的回退路径：尝试激活已存在的可用虚拟适配器。
+fn plug_in_fallback_or_error(
+    backend: &WindowsDisplayBackend,
+    slot: u8,
+    spec: VirtualDisplaySpec,
+    mode: VirtualDisplayMountMode,
+    claimed_devices: &[String],
+    preferred_driver: Option<String>,
+    plugged_diag: Option<VirtualDisplayDiagnostic>,
+) -> Result<(VirtualDisplayHandle, Option<PluggedIddSlot>), InfraError> {
+    let domain_mode = if mode == VirtualDisplayMountMode::SuperScreenExclusive {
+        VirtualDisplayMode::SuperScreenExclusive
+    } else {
+        VirtualDisplayMode::Extend
+    };
+    let is_unclaimed = |dev: &str| !claimed_devices.iter().any(|c| c.eq_ignore_ascii_case(dev));
+    let try_activate = |a: &DisplayAdapterInfo, snap: &DisplayTopologySnapshot| {
+        activate_windows_virtual_adapter(a, snap, spec.width, spec.height, spec.refresh_hz, mode)
+    };
+    let adapters = backend.enumerate_adapters()?;
+    let usable: Vec<_> = rank_usable_virtual_adapters_with_preference(
+        &adapters,
+        is_windows_virtual_adapter_usable,
+        preferred_driver.as_deref(),
+    )
+    .into_iter()
+    .filter(|(_, item)| is_unclaimed(&item.device_name))
+    .collect();
+    if usable.is_empty() {
+        if let Some(diag) = plugged_diag {
+            return Err(diag.into_infra_error());
+        }
+        return Err(InfraError::VirtualDisplay {
+            reason: format!(
+                "未找到可用签名 IddCx 驱动（{}x{}@{}Hz）",
+                spec.width, spec.height, spec.refresh_hz
+            ),
+        });
+    }
+
+    let snapshot = backend.capture_topology_snapshot()?;
+    let mut errors = Vec::new();
+    for (idx, adapter) in usable {
+        match try_activate(&adapter, &snapshot) {
+            Ok(()) => {
+                let id = u16::try_from(idx.saturating_add(1)).unwrap_or(1);
+                return Ok((
+                    make_slot_handle(id, slot, domain_mode, &adapter.device_name),
+                    None,
+                ));
+            }
+            Err(err) => errors.push(format!("{}: {err}", adapter.device_name)),
+        }
+    }
+    Err(InfraError::VirtualDisplay {
+        reason: format!("所有候选虚拟显示器激活失败：{}", errors.join("；")),
     })
 }
 
