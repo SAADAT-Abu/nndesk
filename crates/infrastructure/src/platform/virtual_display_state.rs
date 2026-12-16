@@ -390,6 +390,15 @@ fn verify_idd_recovery_impl(
 pub(crate) fn drain_all_virtual_displays_on_port(
     port: &SystemVirtualDisplayPort,
 ) -> Result<(), AppError> {
+    let has_live = {
+        let state = port.lock_state()?;
+        !state.active_handles.is_empty() || !state.active_idd_slots.is_empty()
+    };
+    if !has_live && port.backend().mtt_reclamation_busy()? {
+        return Err(AppError::from(state_err(
+            "MttVDD 正被其它进程占用，已保留现有显示与恢复记录",
+        )));
+    }
     port.merge_persisted()
         .map_err(|error| recovery_error(port, error.into(), None))?;
     let (mut handles, idd_slots, in_proc_slots, baseline, ccd_base, conflict) = {

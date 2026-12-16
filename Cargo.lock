@@ -5967,6 +5967,7 @@ dependencies = [
  "nndesk-domain",
  "portable-pty",
  "reqwest",
+ "roxmltree 0.20.0",
  "rusqlite",
  "rustls",
  "semver",

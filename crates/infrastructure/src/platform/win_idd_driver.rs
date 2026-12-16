@@ -3,7 +3,7 @@
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -104,6 +104,15 @@ pub enum VirtualDisplayDiagKind {
     SlotLimitExceeded,
     DriverHandshakeTimeout,
     DisplayModeRejected,
+    DriverBusy,
+    WouldBlackout,
+    /// 驱动已存在但事务失败（PnP/I/O/回滚未完成），必须直接向上抛出，绝不降级抢占其它驱动。
+    DriverFailed,
+}
+
+/// 仅当诊断明确表示驱动缺失/不可用时才允许回退探测已挂载的第三方虚拟适配器。
+pub const fn should_fallback_after_plug_diagnostic(kind: VirtualDisplayDiagKind) -> bool {
+    matches!(kind, VirtualDisplayDiagKind::DriverNotInstalled)
 }
 
 /// 面向应用层与 UI 引导弹窗的结构化诊断详情。
@@ -126,6 +135,9 @@ impl VirtualDisplayDiagnostic {
             VirtualDisplayDiagKind::SlotLimitExceeded => {
                 InfraError::invalid_input("virtual_display.slot", full)
             }
+            VirtualDisplayDiagKind::DriverBusy => InfraError::Conflict { reason: full },
+            VirtualDisplayDiagKind::WouldBlackout => InfraError::WouldBlackout { reason: full },
+            VirtualDisplayDiagKind::DriverFailed => InfraError::VirtualDisplay { reason: full },
             _ => InfraError::VirtualDisplay { reason: full },
         }
     }
@@ -173,6 +185,59 @@ pub fn validate_virtual_slot_quota(
 
 /// 底层 IddCx 驱动 I/O 传输抽象。
 pub trait IddDriverTransport: Send + Sync {
+    /// 传输器是否支持完整 MttVDD 池事务（含独占锁下的 CCD 分离）；
+    /// 支持时由池在验证锁与防黑屏守卫后统一执行分离，调用方不得提前重复分离。
+    fn supports_mtt_pool_transactions(&self) -> bool {
+        false
+    }
+
+    /// 附加单块 MttVDD 虚拟屏的可选完整事务入口：真实 Windows 传输在此完成 XML/PnP 事务、
+    /// 零闪屏复用、有界等待与 CCD 激活；测试替身不实现时回落到 `mtt_set_display_count`。
+    fn mtt_attach_display(
+        &self,
+        _slot: u8,
+        _count: u8,
+        _gpu: Option<&HardwareEncodeGpuBinding>,
+        _requested_mode: Option<(u32, u32, u16)>,
+        _mode: VirtualDisplayMountMode,
+        _tracked_outputs: &[String],
+    ) -> Option<Result<crate::platform::mtt_vdd_pool::MttVddCountOutcome, MttVddOpError>> {
+        None
+    }
+
+    /// 分离单块 MttVDD 虚拟屏的可选完整事务入口（`remaining_count` 可为 0 触发空闲停用）。
+    fn mtt_release_display(
+        &self,
+        _remaining_count: u8,
+        _gpu: Option<&HardwareEncodeGpuBinding>,
+        _tracked_outputs: &[String],
+        _target_device: Option<&str>,
+    ) -> Option<Result<crate::platform::mtt_vdd_pool::MttVddCountOutcome, MttVddOpError>> {
+        None
+    }
+
+    /// 取出最近一次事务产生的 `\.\DISPLAY#` 重排重绑映射，供控制器与端口句柄同步。
+    fn take_mtt_rebindings(&self) -> Result<Vec<(String, String)>, MttVddOpError> {
+        Ok(Vec::new())
+    }
+
+    /// 服务空闲回收无记录的托管 MttVDD，默认无操作。
+    fn mtt_reclaim_idle(
+        &self,
+    ) -> Result<crate::platform::mtt_vdd_pool::MttVddIdleOutcome, MttVddOpError> {
+        Ok(crate::platform::mtt_vdd_pool::MttVddIdleOutcome::AlreadyIdle)
+    }
+
+    /// 探测其它进程是否持有 MttVDD 跨进程活跃占用锁。
+    fn mtt_other_process_active(&self) -> Result<bool, MttVddOpError> {
+        Ok(false)
+    }
+
+    /// 启动自愈前尝试恢复上次失败/崩溃遗留的 MttVDD 事务恢复日志。
+    fn mtt_recover_pending(&self) -> Result<bool, MttVddOpError> {
+        Ok(false)
+    }
+
     /// 探测被控端主硬件编码独显及其 LUID。
     fn probe_encode_gpu(&self) -> Option<HardwareEncodeGpuBinding>;
 
@@ -263,10 +328,78 @@ pub struct PluggedIddSlot {
     pub mode: VirtualDisplayMountMode,
 }
 
+/// 合并单条设备名重排映射：链式更新已有目标并折叠旧映射，保证不遗留过时目标。
+fn merge_rebinding_pair(list: &mut Vec<(String, String)>, old: &str, new: &str) {
+    if old.eq_ignore_ascii_case(new) {
+        return;
+    }
+    for (_, target) in list.iter_mut() {
+        if target.eq_ignore_ascii_case(old) {
+            *target = new.to_owned();
+        }
+    }
+    if let Some((_, target)) = list
+        .iter_mut()
+        .find(|(source, _)| source.eq_ignore_ascii_case(old))
+    {
+        *target = new.to_owned();
+    } else {
+        list.push((old.to_owned(), new.to_owned()));
+    }
+    list.retain(|(source, target)| !source.eq_ignore_ascii_case(target));
+}
+
+/// 批量合并重排映射并保持链式去重。
+fn merge_rebinding_pairs(
+    list: &mut Vec<(String, String)>,
+    pairs: impl IntoIterator<Item = (String, String)>,
+) {
+    for (old, new) in pairs {
+        merge_rebinding_pair(list, &old, &new);
+    }
+}
+
+/// 将 PnP 重启后旧的 `\.\DISPLAY#` 输出名重排映射同步到控制器台账与待回填队列。
+fn apply_device_rebindings(inner: &mut ControllerInner, rebindings: &[(String, String)]) {
+    if rebindings.is_empty() {
+        return;
+    }
+    for (old, new) in rebindings {
+        if old.eq_ignore_ascii_case(new) {
+            continue;
+        }
+        for entry in inner
+            .active_slots
+            .iter_mut()
+            .chain(inner.protected_mtt.iter_mut())
+        {
+            if entry.protocol == IddDriverProtocol::MttVdd
+                && !entry.device_name.is_empty()
+                && entry.device_name.eq_ignore_ascii_case(old)
+            {
+                entry.device_name = new.clone();
+            }
+        }
+        if let Some(covered) = inner.mtt_zero_covered.as_mut() {
+            for entry in covered.iter_mut() {
+                if entry.protocol == IddDriverProtocol::MttVdd
+                    && entry.device_name.eq_ignore_ascii_case(old)
+                {
+                    entry.device_name = new.clone();
+                }
+            }
+        }
+        merge_rebinding_pair(&mut inner.device_rebindings, old, new);
+    }
+}
+
 /// 生产级 IddCx 多驱动插拔屏协调器。
 pub struct IddDriverController {
     transport: Arc<dyn IddDriverTransport>,
     state: Mutex<ControllerInner>,
+    /// 串行化控制器的写操作（跨 transport/CCD I/O），但状态互斥锁始终在 I/O 前释放，
+    /// 保证 `active_slots_and_heartbeat` 等查询与 SetupAPI/PnP 长等待互不阻塞。
+    mutation_gate: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -278,6 +411,8 @@ struct ControllerInner {
     mtt_live_protected: Vec<u8>,
     /// 最近一次归零已覆盖的旧屏集合，批量清记录时用于跳过重复的全局写入。
     mtt_zero_covered: Option<Vec<PluggedIddSlot>>,
+    /// 最近一次 PnP 重启后旧输出名到新输出名的映射，等待端口句柄同步消费。
+    device_rebindings: Vec<(String, String)>,
     parsec_keepalive: Option<ParsecKeepaliveHandle>,
     preferred_driver: Option<String>,
 }
@@ -299,6 +434,7 @@ impl IddDriverController {
         Self {
             transport,
             state: Mutex::new(ControllerInner::default()),
+            mutation_gate: Mutex::new(()),
         }
     }
 
@@ -320,6 +456,104 @@ impl IddDriverController {
             .and_then(|guard| guard.preferred_driver.clone())
     }
 
+    /// 获取控制器状态互斥锁；锁中毒时返回明确诊断错误（不可伪装成驱动缺失触发回退）。
+    fn lock_state_diag(&self) -> Result<MutexGuard<'_, ControllerInner>, VirtualDisplayDiagnostic> {
+        self.state.lock().map_err(|_| VirtualDisplayDiagnostic {
+            kind: VirtualDisplayDiagKind::DriverFailed,
+            message: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            user_action_hint: "请重启被控端服务后重试".to_owned(),
+        })
+    }
+
+    /// 获取控制器写操作闸门（不持有状态锁，允许查询在 PnP/CCD 长等待期间正常返回）。
+    fn lock_mutation_gate(&self) -> Result<MutexGuard<'_, ()>, VirtualDisplayDiagnostic> {
+        self.mutation_gate
+            .lock()
+            .map_err(|_| VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverFailed,
+                message: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+                user_action_hint: "请重启被控端服务后重试".to_owned(),
+            })
+    }
+
+    /// 取出并清空最近一次 PnP 重启产生的旧输出名重排映射，供端口同步持久化句柄。
+    pub fn take_device_rebindings(&self) -> Result<Vec<(String, String)>, InfraError> {
+        self.state
+            .lock()
+            .map(|mut guard| std::mem::take(&mut guard.device_rebindings))
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            })
+    }
+
+    /// 查询指定槽位/设备是否由真实 MttVDD 池事务接管 CCD 分离（避免调用方重复分离）。
+    pub fn mtt_pool_owns_ccd_detach(
+        &self,
+        slot: Option<u8>,
+        device_name: &str,
+    ) -> Result<bool, InfraError> {
+        if !self.transport.supports_mtt_pool_transactions() {
+            return Ok(false);
+        }
+        let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+        })?;
+        Ok(guard
+            .active_slots
+            .iter()
+            .chain(guard.protected_mtt.iter())
+            .any(|entry| {
+                entry.protocol == IddDriverProtocol::MttVdd
+                    && (entry.device_name.is_empty()
+                        || entry.device_name.eq_ignore_ascii_case(device_name))
+                    && slot.is_none_or(|slot| entry.slot == slot)
+            }))
+    }
+
+    /// 把 MttVdd 结构化错误转换为统一诊断，保留并发占用/防黑屏/提权/超时语义。
+    fn mtt_error_diag(err: MttVddOpError) -> VirtualDisplayDiagnostic {
+        match err {
+            MttVddOpError::ElevationRequired(reason) => VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::ElevationRequired,
+                message: reason,
+                user_action_hint: "请以管理员提权运行或启动 NNDesk Windows 系统服务".to_owned(),
+            },
+            MttVddOpError::Busy(reason) => VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverBusy,
+                message: reason,
+                user_action_hint: "其它进程正在使用虚拟显示器，请稍后重试".to_owned(),
+            },
+            MttVddOpError::WouldBlackout(reason) => VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::WouldBlackout,
+                message: reason,
+                user_action_hint: "当前为唯一活跃显示器，已保留以防止黑屏".to_owned(),
+            },
+            MttVddOpError::Timeout(reason) => VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
+                message: reason,
+                user_action_hint: "请检查 MttVDD 设备状态后重试".to_owned(),
+            },
+            MttVddOpError::RollbackPending(reason) => VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverFailed,
+                message: reason,
+                user_action_hint: "回滚未完成但恢复记录已保留，请重启服务或重试自愈".to_owned(),
+            },
+            MttVddOpError::PipeUnavailable(reason) => VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverNotInstalled,
+                message: reason,
+                user_action_hint: "请安装 WHQL 签名开源 Virtual-Display-Driver (MttVDD) 后重试"
+                    .to_owned(),
+            },
+            MttVddOpError::PnpFailed(reason) | MttVddOpError::IoFailure(reason) => {
+                VirtualDisplayDiagnostic {
+                    kind: VirtualDisplayDiagKind::DriverFailed,
+                    message: reason,
+                    user_action_hint: "请检查 WHQL 签名 MttVDD 驱动与配置目录权限".to_owned(),
+                }
+            }
+        }
+    }
+
     /// 首选协议优先；MttVDD 全局计数无法确认时只跳过该协议，逐屏协议仍按原顺序尝试。
     pub fn plug_in_slot(
         &self,
@@ -329,50 +563,97 @@ impl IddDriverController {
         refresh_hz: u16,
         mode: VirtualDisplayMountMode,
     ) -> Result<(IddDriverProtocol, u16), VirtualDisplayDiagnostic> {
-        let mut guard = self.state.lock().map_err(|_| VirtualDisplayDiagnostic {
-            kind: VirtualDisplayDiagKind::DriverNotInstalled,
-            message: "IddCx 驱动控制器状态锁已中毒".to_owned(),
-            user_action_hint: "请重启被控端服务后重试".to_owned(),
-        })?;
-        if let Some(existing) = guard.active_slots.iter().find(|item| item.slot == slot) {
-            return Ok((existing.protocol, existing.driver_index));
-        }
+        self.plug_in_slot_with_outcome(slot, width, height, refresh_hz, mode)
+            .map(|(protocol, index, _)| (protocol, index))
+    }
 
-        if guard.protected_mtt.iter().any(|entry| entry.slot == slot) {
-            return Err(counts::unsafe_count());
-        }
-        let target_mtt_count = guard.mtt_count_after(None);
+    /// 完整插屏入口：返回真实 MttVDD 传输已完成的事务结果（含激活设备与重排映射），
+    /// 测试替身未实现完整事务时返回 `None` 并保持原有 USB/IOCTL 握手语义。
+    pub fn plug_in_slot_with_outcome(
+        &self,
+        slot: u8,
+        width: u32,
+        height: u32,
+        refresh_hz: u16,
+        mode: VirtualDisplayMountMode,
+    ) -> Result<
+        (
+            IddDriverProtocol,
+            u16,
+            Option<crate::platform::mtt_vdd_pool::MttVddCountOutcome>,
+        ),
+        VirtualDisplayDiagnostic,
+    > {
+        // GPU 探测不属于状态临界区，放在闸门之前避免阻塞查询。
         let encode_gpu = self.transport.probe_encode_gpu();
+        let _gate = self.lock_mutation_gate()?;
+        let protocol_order = {
+            let guard = self.lock_state_diag()?;
+            if let Some(existing) = guard.active_slots.iter().find(|item| item.slot == slot) {
+                return Ok((existing.protocol, existing.driver_index, None));
+            }
+            if guard.protected_mtt.iter().any(|entry| entry.slot == slot) {
+                return Err(counts::unsafe_count());
+            }
+            let mut order = vec![
+                IddDriverProtocol::MttVdd,
+                IddDriverProtocol::ParsecVdd,
+                IddDriverProtocol::AmyuniUsbmmiddV2,
+            ];
+            if let Some(preferred) = guard
+                .preferred_driver
+                .as_deref()
+                .and_then(IddDriverProtocol::from_selector)
+                && let Some(pos) = order.iter().position(|p| *p == preferred)
+            {
+                let chosen = order.remove(pos);
+                order.insert(0, chosen);
+            }
+            order
+        };
         let mut elevation_denied: Option<String> = None;
-
-        let mut protocol_order = vec![
-            IddDriverProtocol::MttVdd,
-            IddDriverProtocol::ParsecVdd,
-            IddDriverProtocol::AmyuniUsbmmiddV2,
-        ];
-        if let Some(preferred) = guard
-            .preferred_driver
-            .as_deref()
-            .and_then(IddDriverProtocol::from_selector)
-            && let Some(pos) = protocol_order.iter().position(|p| *p == preferred)
-        {
-            let chosen = protocol_order.remove(pos);
-            protocol_order.insert(0, chosen);
-        }
+        let mut mtt_unavailable: Option<String> = None;
 
         for protocol in protocol_order {
             match protocol {
                 IddDriverProtocol::MttVdd => {
+                    let (target_mtt_count, tracked_outputs) = {
+                        let guard = self.lock_state_diag()?;
+                        (guard.mtt_count_after(None), guard.tracked_mtt_outputs(None))
+                    };
                     let Some(target_mtt_count) = target_mtt_count else {
                         continue;
                     };
-                    match self.transport.mtt_set_display_count(
+                    let outcome = if let Some(result) = self.transport.mtt_attach_display(
+                        slot,
                         target_mtt_count,
                         encode_gpu.as_ref(),
                         Some((width, height, refresh_hz)),
+                        mode,
+                        &tracked_outputs,
                     ) {
-                        Ok(()) => {
+                        result.map(Some)
+                    } else {
+                        self.transport
+                            .mtt_set_display_count(
+                                target_mtt_count,
+                                encode_gpu.as_ref(),
+                                Some((width, height, refresh_hz)),
+                            )
+                            .map(|()| None)
+                    };
+                    match outcome {
+                        Ok(outcome) => {
+                            let mut rebindings = self
+                                .transport
+                                .take_mtt_rebindings()
+                                .map_err(Self::mtt_error_diag)?;
+                            if let Some(ref done) = outcome {
+                                merge_rebinding_pairs(&mut rebindings, done.rebound.clone());
+                            }
                             let idx = u16::from(slot);
+                            let mut guard = self.lock_state_diag()?;
+                            apply_device_rebindings(&mut guard, &rebindings);
                             // 屏数重新非零，之前那次归零已不再覆盖当前驱动状态。
                             guard.mtt_zero_covered = None;
                             guard.active_slots.push(PluggedIddSlot {
@@ -382,31 +663,49 @@ impl IddDriverController {
                                 device_name: String::new(),
                                 mode,
                             });
-                            return Ok((IddDriverProtocol::MttVdd, idx));
+                            return Ok((IddDriverProtocol::MttVdd, idx, outcome));
                         }
-                        Err(MttVddOpError::ElevationRequired(reason)) => {
-                            elevation_denied.get_or_insert(reason);
+                        Err(MttVddOpError::PipeUnavailable(reason)) => {
+                            mtt_unavailable.get_or_insert(reason);
                         }
-                        Err(_) => {}
+                        Err(err) => {
+                            // Busy/WouldBlackout/RollbackPending/ElevationRequired/Timeout/PnpFailed/IoFailure
+                            // 必须直接终止当前插屏，禁止降级去抢占其它虚拟屏驱动。
+                            return Err(Self::mtt_error_diag(err));
+                        }
                     }
                 }
                 IddDriverProtocol::ParsecVdd => match self.transport.parsec_add_display() {
                     Ok(driver_index) => {
-                        if guard.parsec_keepalive.is_none() {
+                        let need_heartbeat = self.lock_state_diag()?.parsec_keepalive.is_none();
+                        let spawned = if need_heartbeat {
                             match ParsecKeepaliveHandle::spawn(Arc::clone(&self.transport)) {
-                                Ok(hb) => guard.parsec_keepalive = Some(hb),
+                                Ok(hb) => Some(hb),
                                 Err(err) => {
-                                    let _ = self.transport.parsec_remove_display(driver_index);
+                                    let remove = self
+                                        .transport
+                                        .parsec_remove_display(driver_index)
+                                        .err()
+                                        .map(|remove_err| {
+                                            format!("；回滚移除失败：{}", remove_err.message)
+                                        })
+                                        .unwrap_or_default();
                                     return Err(VirtualDisplayDiagnostic {
                                         kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
                                         message: format!(
-                                            "Parsec VDD 100ms 保活线程启动失败：{err}"
+                                            "Parsec VDD 100ms 保活线程启动失败：{err}{remove}"
                                         ),
                                         user_action_hint:
                                             "请检查系统线程资源或改用 WHQL MttVDD 驱动".to_owned(),
                                     });
                                 }
                             }
+                        } else {
+                            None
+                        };
+                        let mut guard = self.lock_state_diag()?;
+                        if let Some(hb) = spawned {
+                            guard.parsec_keepalive = Some(hb);
                         }
                         guard.active_slots.push(PluggedIddSlot {
                             slot,
@@ -415,7 +714,7 @@ impl IddDriverController {
                             device_name: String::new(),
                             mode,
                         });
-                        return Ok((IddDriverProtocol::ParsecVdd, driver_index));
+                        return Ok((IddDriverProtocol::ParsecVdd, driver_index, None));
                     }
                     Err(diag) if diag.kind == VirtualDisplayDiagKind::ElevationRequired => {
                         elevation_denied.get_or_insert(diag.message);
@@ -426,6 +725,7 @@ impl IddDriverController {
                     match self.transport.amyuni_set_slot(slot, true) {
                         Ok(()) => {
                             let idx = u16::from(slot);
+                            let mut guard = self.lock_state_diag()?;
                             guard.active_slots.push(PluggedIddSlot {
                                 slot,
                                 protocol: IddDriverProtocol::AmyuniUsbmmiddV2,
@@ -433,7 +733,7 @@ impl IddDriverController {
                                 device_name: String::new(),
                                 mode,
                             });
-                            return Ok((IddDriverProtocol::AmyuniUsbmmiddV2, idx));
+                            return Ok((IddDriverProtocol::AmyuniUsbmmiddV2, idx, None));
                         }
                         Err(diag) if diag.kind == VirtualDisplayDiagKind::ElevationRequired => {
                             elevation_denied.get_or_insert(diag.message);
@@ -445,7 +745,7 @@ impl IddDriverController {
             }
         }
 
-        if target_mtt_count.is_none() {
+        if self.lock_state_diag()?.mtt_count_after(None).is_none() {
             return Err(counts::unsafe_count());
         }
         if let Some(reason) = elevation_denied {
@@ -453,6 +753,14 @@ impl IddDriverController {
                 kind: VirtualDisplayDiagKind::ElevationRequired,
                 message: reason,
                 user_action_hint: "请以管理员提权运行或启动 NNDesk Windows 系统服务".to_owned(),
+            });
+        }
+        if let Some(reason) = mtt_unavailable {
+            return Err(VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverNotInstalled,
+                message: reason,
+                user_action_hint: "请安装 WHQL 签名开源 Virtual-Display-Driver (MttVDD) 后重试"
+                    .to_owned(),
             });
         }
         Err(VirtualDisplayDiagnostic {
@@ -516,43 +824,69 @@ impl IddDriverController {
         if record.protocol != IddDriverProtocol::MttVdd {
             return Ok(());
         }
+        let _gate = self
+            .mutation_gate
+            .lock()
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+            })?;
+        let (remaining, tracked_outputs) = {
+            let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            })?;
+            if guard
+                .active_slots
+                .iter()
+                .any(|entry| entry.slot == record.slot)
+            {
+                return Ok(());
+            }
+            if !guard
+                .protected_mtt
+                .iter()
+                .any(|entry| counts::same_mtt(entry, record))
+            {
+                return Ok(());
+            }
+            if guard.mtt_inventory == counts::MttInventory::Unidentified {
+                return Err(counts::unsafe_count().into_infra_error());
+            }
+            let was_live = guard.mtt_live_protected.contains(&record.slot);
+            let owned = guard
+                .active_slots
+                .iter()
+                .filter(|entry| entry.protocol == IddDriverProtocol::MttVdd)
+                .count();
+            let live_after = guard
+                .mtt_live_protected
+                .len()
+                .saturating_sub(usize::from(was_live));
+            let remaining = live_after + owned;
+            if remaining > MAX_EXTENDED_VIRTUAL_DISPLAYS {
+                return Err(counts::unsafe_count().into_infra_error());
+            }
+            (
+                remaining as u8,
+                guard.tracked_mtt_outputs(Some(record.slot)),
+            )
+        };
+        let rebindings = self.unplug_driver_entry(
+            record,
+            remaining,
+            &tracked_outputs,
+            Some(record.device_name.as_str()),
+        )?;
         let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
             reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
         })?;
-        if guard
-            .active_slots
-            .iter()
-            .any(|entry| entry.slot == record.slot)
-        {
-            return Ok(());
-        }
-        let Some(pos) = guard
+        if let Some(pos) = guard
             .protected_mtt
             .iter()
             .position(|entry| counts::same_mtt(entry, record))
-        else {
-            return Ok(());
-        };
-        if guard.mtt_inventory == counts::MttInventory::Unidentified {
-            return Err(counts::unsafe_count().into_infra_error());
+        {
+            guard.protected_mtt.remove(pos);
         }
-        let was_live = guard.mtt_live_protected.contains(&record.slot);
-        let owned = guard
-            .active_slots
-            .iter()
-            .filter(|entry| entry.protocol == IddDriverProtocol::MttVdd)
-            .count();
-        let live_after = guard
-            .mtt_live_protected
-            .len()
-            .saturating_sub(usize::from(was_live));
-        let remaining = live_after + owned;
-        if remaining > MAX_EXTENDED_VIRTUAL_DISPLAYS {
-            return Err(counts::unsafe_count().into_infra_error());
-        }
-        let remaining = remaining as u8;
-        self.unplug_driver_entry(record, remaining)?;
-        guard.protected_mtt.remove(pos);
+        apply_device_rebindings(&mut guard, &rebindings);
         guard.mtt_live_protected.retain(|slot| *slot != record.slot);
         guard.mtt_zero_covered = if remaining == 0 {
             Some(guard.protected_mtt.clone())
@@ -569,39 +903,70 @@ impl IddDriverController {
         slot: u8,
         still_bound: impl FnOnce(&PluggedIddSlot) -> bool,
     ) -> Result<(), InfraError> {
-        let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
-        })?;
-        let Some(pos) = guard.active_slots.iter().position(|item| item.slot == slot) else {
-            return Ok(());
+        let _gate = self
+            .mutation_gate
+            .lock()
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+            })?;
+        let (entry, remaining_mtt, tracked_outputs) = {
+            let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            })?;
+            let Some(entry) = guard.active_slots.iter().find(|item| item.slot == slot) else {
+                return Ok(());
+            };
+            if !still_bound(entry) {
+                return Err(InfraError::VirtualDisplay {
+                    reason: "虚拟屏槽位已重新绑定，已保留新设备，请刷新显示器列表".to_owned(),
+                });
+            }
+            let is_mtt = entry.protocol == IddDriverProtocol::MttVdd;
+            let remaining_mtt = if is_mtt {
+                guard
+                    .mtt_count_after(Some(slot))
+                    .ok_or_else(|| counts::unsafe_count().into_infra_error())?
+            } else {
+                0
+            };
+            let tracked = if is_mtt {
+                guard.tracked_mtt_outputs(Some(slot))
+            } else {
+                Vec::new()
+            };
+            (entry.clone(), remaining_mtt, tracked)
         };
-        if !still_bound(&guard.active_slots[pos]) {
-            return Err(InfraError::VirtualDisplay {
-                reason: "虚拟屏槽位已重新绑定，已保留新设备，请刷新显示器列表".to_owned(),
-            });
-        }
-        let is_mtt = guard.active_slots[pos].protocol == IddDriverProtocol::MttVdd;
-        let remaining_mtt = if is_mtt {
-            guard
-                .mtt_count_after(Some(slot))
-                .ok_or_else(|| counts::unsafe_count().into_infra_error())?
-        } else {
-            0
+        let target_device = (entry.protocol == IddDriverProtocol::MttVdd
+            && !entry.device_name.trim().is_empty())
+        .then_some(entry.device_name.as_str());
+        let rebindings =
+            self.unplug_driver_entry(&entry, remaining_mtt, &tracked_outputs, target_device)?;
+        let heartbeat_to_stop = {
+            let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            })?;
+            let Some(pos) = guard.active_slots.iter().position(|item| item.slot == slot) else {
+                return Err(InfraError::Conflict {
+                    reason: "虚拟屏槽位已在驱动事务期间被移除，请刷新显示器列表".to_owned(),
+                });
+            };
+            guard.active_slots.remove(pos);
+            apply_device_rebindings(&mut guard, &rebindings);
+            if entry.protocol == IddDriverProtocol::MttVdd && remaining_mtt == 0 {
+                // 归零同时释放了离线旧屏的驱动占用，记下已覆盖的集合供随后的批量清记录去重。
+                guard.mtt_zero_covered = Some(guard.protected_mtt.clone());
+            }
+            let has_remaining_parsec = guard
+                .active_slots
+                .iter()
+                .any(|s| s.protocol == IddDriverProtocol::ParsecVdd);
+            if !has_remaining_parsec {
+                guard.parsec_keepalive.take()
+            } else {
+                None
+            }
         };
-        self.unplug_driver_entry(&guard.active_slots[pos], remaining_mtt)?;
-        if is_mtt && remaining_mtt == 0 {
-            // 归零同时释放了离线旧屏的驱动占用，记下已覆盖的集合供随后的批量清记录去重。
-            guard.mtt_zero_covered = Some(guard.protected_mtt.clone());
-        }
-        guard.active_slots.remove(pos);
-        let has_remaining_parsec = guard
-            .active_slots
-            .iter()
-            .any(|s| s.protocol == IddDriverProtocol::ParsecVdd);
-        if !has_remaining_parsec && let Some(heartbeat) = guard.parsec_keepalive.take() {
-            drop(guard);
-            drop(heartbeat);
-        }
+        drop(heartbeat_to_stop);
         Ok(())
     }
 
@@ -611,59 +976,91 @@ impl IddDriverController {
         if slots.is_empty() {
             return Ok(());
         }
-        let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
-        })?;
-        if !guard.active_slots.is_empty() {
-            return Err(InfraError::VirtualDisplay {
-                reason: "仍有受管虚拟屏，已暂停批量清理，请在释放后重试".to_owned(),
-            });
-        }
-        if slots
-            .iter()
-            .any(|item| item.protocol == IddDriverProtocol::MttVdd)
-            && (guard.mtt_inventory == counts::MttInventory::Unidentified
-                || !guard
-                    .protected_mtt
-                    .iter()
-                    .all(|old| slots.iter().any(|item| counts::same_mtt(old, item))))
+        let _gate = self
+            .mutation_gate
+            .lock()
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+            })?;
         {
-            return Err(counts::unsafe_count().into_infra_error());
+            let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            })?;
+            if !guard.active_slots.is_empty() {
+                return Err(InfraError::VirtualDisplay {
+                    reason: "仍有受管虚拟屏，已暂停批量清理，请在释放后重试".to_owned(),
+                });
+            }
+            if slots
+                .iter()
+                .any(|item| item.protocol == IddDriverProtocol::MttVdd)
+                && (guard.mtt_inventory == counts::MttInventory::Unidentified
+                    || !guard
+                        .protected_mtt
+                        .iter()
+                        .all(|old| slots.iter().any(|item| counts::same_mtt(old, item))))
+            {
+                return Err(counts::unsafe_count().into_infra_error());
+            }
         }
         let mut errors = Vec::new();
         let mut mtt_done = false;
         for item in slots {
             if item.protocol == IddDriverProtocol::MttVdd {
-                if !mtt_done {
-                    mtt_done = true;
-                    // 同一批屏已由单屏卸载写到 0 时不再重复下发，否则清完记录还须补一次真实归零。
-                    let already_clear = guard.mtt_zero_covered.as_ref().is_some_and(|covered| {
+                if mtt_done {
+                    continue;
+                }
+                mtt_done = true;
+                // 同一批屏已由单屏卸载写到 0 时不再重复下发，否则清完记录还须补一次真实归零。
+                let already_clear = {
+                    let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+                        reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                    })?;
+                    guard.mtt_zero_covered.as_ref().is_some_and(|covered| {
                         slots
                             .iter()
                             .filter(|item| item.protocol == IddDriverProtocol::MttVdd)
                             .all(|item| covered.iter().any(|done| counts::same_mtt(done, item)))
-                    });
-                    if already_clear {
-                        guard.protected_mtt.clear();
-                        guard.mtt_inventory = counts::MttInventory::Matched;
-                        guard.mtt_live_protected.clear();
-                        guard.mtt_zero_covered = Some(Vec::new());
-                    } else if let Err(err) = self.unplug_driver_entry(item, 0) {
-                        errors.push(err.to_string());
-                    } else {
-                        guard.mtt_zero_covered = Some(
-                            slots
-                                .iter()
-                                .filter(|item| item.protocol == IddDriverProtocol::MttVdd)
-                                .cloned()
-                                .collect(),
-                        );
-                        guard.protected_mtt.clear();
-                        guard.mtt_inventory = counts::MttInventory::Matched;
-                        guard.mtt_live_protected.clear();
+                    })
+                };
+                if already_clear {
+                    let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+                        reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                    })?;
+                    guard.protected_mtt.clear();
+                    guard.mtt_inventory = counts::MttInventory::Matched;
+                    guard.mtt_live_protected.clear();
+                    guard.mtt_zero_covered = Some(Vec::new());
+                } else {
+                    let tracked_outputs = self
+                        .state
+                        .lock()
+                        .map_err(|_| InfraError::VirtualDisplay {
+                            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                        })?
+                        .tracked_mtt_outputs(None);
+                    match self.unplug_driver_entry(item, 0, &tracked_outputs, None) {
+                        Ok(rebindings) => {
+                            let mut guard =
+                                self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+                                    reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                                })?;
+                            apply_device_rebindings(&mut guard, &rebindings);
+                            guard.mtt_zero_covered = Some(
+                                slots
+                                    .iter()
+                                    .filter(|item| item.protocol == IddDriverProtocol::MttVdd)
+                                    .cloned()
+                                    .collect(),
+                            );
+                            guard.protected_mtt.clear();
+                            guard.mtt_inventory = counts::MttInventory::Matched;
+                            guard.mtt_live_protected.clear();
+                        }
+                        Err(err) => errors.push(err.to_string()),
                     }
                 }
-            } else if let Err(err) = self.unplug_driver_entry(item, 0) {
+            } else if let Err(err) = self.unplug_driver_entry(item, 0, &[], None) {
                 errors.push(err.to_string());
             }
         }
@@ -683,23 +1080,83 @@ impl IddDriverController {
     ///
     /// 设计原因：插屏握手瞬间操作系统尚未分配 GDI 设备名，原实现将槽位 `device_name` 滞空；
     /// 激活成功后立即回填，保证控制器内存态与 `virtual_display_state.json` 持久化状态单一数据源一致。
-    pub fn bind_slot_device_name(&self, slot: u8, device_name: impl Into<String>) -> bool {
+    pub fn bind_slot_device_name(
+        &self,
+        slot: u8,
+        device_name: impl Into<String>,
+    ) -> Result<bool, InfraError> {
         let name = device_name.into();
-        if let Ok(mut guard) = self.state.lock()
-            && let Some(entry) = guard.active_slots.iter_mut().find(|item| item.slot == slot)
-        {
+        let _gate = self
+            .mutation_gate
+            .lock()
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+            })?;
+        let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+        })?;
+        if let Some(entry) = guard.active_slots.iter_mut().find(|item| item.slot == slot) {
             entry.device_name = name;
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
-    /// 返回当前活跃的驱动槽位列表与 Parsec 心跳运行状态。
-    pub fn active_slots_and_heartbeat(&self) -> (Vec<PluggedIddSlot>, bool) {
+    /// 返回当前活跃的驱动槽位列表与 Parsec 心跳运行状态；状态锁中毒显式报错。
+    pub fn active_slots_and_heartbeat(&self) -> Result<(Vec<PluggedIddSlot>, bool), InfraError> {
         self.state
             .lock()
             .map(|g| (g.active_slots.clone(), g.parsec_keepalive.is_some()))
-            .unwrap_or_default()
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            })
+    }
+
+    /// 查询其它进程是否持有 MttVDD 跨进程活跃占用锁。
+    pub fn mtt_other_process_active(&self) -> Result<bool, InfraError> {
+        self.transport
+            .mtt_other_process_active()
+            .map_err(MttVddOpError::into_infra_error)
+    }
+
+    /// 启动自愈时尝试恢复上次失败/崩溃遗留的 MttVDD 事务日志。
+    pub fn recover_pending_mtt_transaction(&self) -> Result<bool, InfraError> {
+        let _gate = self
+            .mutation_gate
+            .lock()
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+            })?;
+        self.transport
+            .mtt_recover_pending()
+            .map_err(MttVddOpError::into_infra_error)
+    }
+
+    /// 仅在无任何进程内绑定或保护记录时回收空闲的托管 MttVDD；保留无头唯一显示。
+    pub fn reset_idle_managed_mtt(&self) -> Result<(), InfraError> {
+        let _gate = self
+            .mutation_gate
+            .lock()
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+            })?;
+        {
+            let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            })?;
+            if !guard.active_slots.is_empty() || !guard.protected_mtt.is_empty() {
+                return Ok(());
+            }
+        }
+        self.transport
+            .mtt_reclaim_idle()
+            .map(|_| ())
+            .map_err(MttVddOpError::into_infra_error)
+    }
+
+    /// 查询传输器是否支持完整 MttVDD 池事务（含独占锁下 CCD 分离）。
+    pub fn supports_mtt_pool_transactions(&self) -> bool {
+        self.transport.supports_mtt_pool_transactions()
     }
 
     /// 孤儿屏路径无权清除冷启动保护，枚举缺失或存在未知在线屏时禁止归零。
@@ -710,54 +1167,113 @@ impl IddDriverController {
         protocol: IddDriverProtocol,
         other_same_protocol_adapters: usize,
     ) -> Result<(), InfraError> {
+        self.unplug_untracked_protocol_with_device(protocol, other_same_protocol_adapters, None)
+    }
+
+    /// 孤儿屏卸载的完整入口：真实 MttVDD 池事务可携带目标设备名，由池在独占锁与防黑屏守卫后
+    /// 统一执行唯一一次 CCD 分离。
+    pub fn unplug_untracked_protocol_with_device(
+        &self,
+        protocol: IddDriverProtocol,
+        other_same_protocol_adapters: usize,
+        target_device: Option<&str>,
+    ) -> Result<(), InfraError> {
         if protocol != IddDriverProtocol::MttVdd || other_same_protocol_adapters > 0 {
             return Ok(());
         }
         let gpu = self.transport.probe_encode_gpu();
+        let _gate = self
+            .mutation_gate
+            .lock()
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+            })?;
+        {
+            let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            })?;
+            if guard.mtt_inventory != counts::MttInventory::Matched
+                || !guard.protected_mtt.is_empty()
+                || guard
+                    .active_slots
+                    .iter()
+                    .any(|entry| entry.protocol == protocol)
+            {
+                return Ok(());
+            }
+        }
+        let rebindings = self.transport_release_mtt(0, gpu.as_ref(), &[], target_device)?;
         let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
             reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
         })?;
-        if guard.mtt_inventory != counts::MttInventory::Matched
-            || !guard.protected_mtt.is_empty()
-            || guard
-                .active_slots
-                .iter()
-                .any(|entry| entry.protocol == protocol)
-        {
-            return Ok(());
-        }
-        self.transport
-            .mtt_set_display_count(0, gpu.as_ref(), None)
-            .map_err(MttVddOpError::into_infra_error)?;
+        apply_device_rebindings(&mut guard, &rebindings);
         guard.mtt_zero_covered = Some(guard.protected_mtt.clone());
         Ok(())
     }
 
+    /// 发送 MttVDD 释放事务并收集 PnP 重启重排映射；调用方不得持有状态互斥锁。
+    fn transport_release_mtt(
+        &self,
+        remaining_count: u8,
+        gpu: Option<&HardwareEncodeGpuBinding>,
+        tracked_outputs: &[String],
+        target_device: Option<&str>,
+    ) -> Result<Vec<(String, String)>, InfraError> {
+        let outcome = if let Some(result) =
+            self.transport
+                .mtt_release_display(remaining_count, gpu, tracked_outputs, target_device)
+        {
+            Some(result.map_err(MttVddOpError::into_infra_error)?)
+        } else {
+            self.transport
+                .mtt_set_display_count(remaining_count, gpu, None)
+                .map_err(MttVddOpError::into_infra_error)?;
+            None
+        };
+        let mut rebindings = outcome.map(|done| done.rebound).unwrap_or_default();
+        merge_rebinding_pairs(
+            &mut rebindings,
+            self.transport
+                .take_mtt_rebindings()
+                .map_err(MttVddOpError::into_infra_error)?,
+        );
+        Ok(rebindings)
+    }
+
+    /// 执行单槽卸载的底层协议调用；调用方持有操作闸门但不持有状态互斥锁。
     fn unplug_driver_entry(
         &self,
         entry: &PluggedIddSlot,
         remaining_mtt: u8,
-    ) -> Result<(), InfraError> {
+        tracked_outputs: &[String],
+        target_device: Option<&str>,
+    ) -> Result<Vec<(String, String)>, InfraError> {
         match entry.protocol {
             IddDriverProtocol::MttVdd => {
                 let gpu = self.transport.probe_encode_gpu();
-                self.transport
-                    .mtt_set_display_count(remaining_mtt, gpu.as_ref(), None)
-                    .map_err(MttVddOpError::into_infra_error)
+                self.transport_release_mtt(
+                    remaining_mtt,
+                    gpu.as_ref(),
+                    tracked_outputs,
+                    target_device,
+                )
             }
-            IddDriverProtocol::ParsecVdd => self
-                .transport
-                .parsec_remove_display(entry.driver_index)
-                .map_err(VirtualDisplayDiagnostic::into_infra_error),
-            IddDriverProtocol::AmyuniUsbmmiddV2 => self
-                .transport
-                .amyuni_set_slot(entry.slot, false)
-                .map_err(VirtualDisplayDiagnostic::into_infra_error),
-            IddDriverProtocol::PreAttachedIdd => Ok(()),
+            IddDriverProtocol::ParsecVdd => {
+                self.transport
+                    .parsec_remove_display(entry.driver_index)
+                    .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+                Ok(Vec::new())
+            }
+            IddDriverProtocol::AmyuniUsbmmiddV2 => {
+                self.transport
+                    .amyuni_set_slot(entry.slot, false)
+                    .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+                Ok(Vec::new())
+            }
+            IddDriverProtocol::PreAttachedIdd => Ok(Vec::new()),
         }
     }
 }
-
 impl Drop for IddDriverController {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.state.lock()

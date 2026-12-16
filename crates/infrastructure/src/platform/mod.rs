@@ -91,6 +91,8 @@ pub mod win_display_mode;
 pub mod win_dpi_awareness;
 #[cfg(feature = "desktop")]
 pub use win_dpi_awareness::enable_per_monitor_dpi_awareness;
+#[cfg(feature = "desktop")]
+pub mod mtt_vdd_pool;
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_driver_pnp;
 #[cfg(feature = "desktop")]
@@ -105,6 +107,12 @@ pub mod win_idd_driver;
 pub(crate) mod win_idd_ioctl;
 #[cfg(feature = "desktop")]
 pub mod win_idd_mtt;
+#[cfg(feature = "desktop")]
+pub mod win_mtt_pnp;
+#[cfg(feature = "desktop")]
+pub mod win_mtt_settings;
+#[cfg(feature = "desktop")]
+mod win_mtt_xml;
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_policy_config_com;
 #[cfg(feature = "desktop")]
@@ -184,6 +192,8 @@ pub use mac_window_fit::{
     MAC_AX_MESSAGING_TIMEOUT_SECS, MacWindowFitBackend, decode_mac_window_id, encode_mac_window_id,
 };
 #[cfg(feature = "desktop")]
+pub use mtt_vdd_pool::*;
+#[cfg(feature = "desktop")]
 pub use pty_buffer::{
     ConhostFilterOutcome, ConhostHandshakeFilter, PTY_REATTACH_REDRAW_DELAY,
     PTY_REPLAY_RING_CAPACITY_BYTES, PtyReplayRingBuffer, ResolvedShellSpec, Utf8ChunkAccumulator,
@@ -247,6 +257,10 @@ pub use win_host_ipc::{
 pub use win_idd_driver::*;
 #[cfg(feature = "desktop")]
 pub use win_idd_mtt::*;
+#[cfg(feature = "desktop")]
+pub use win_mtt_pnp::*;
+#[cfg(feature = "desktop")]
+pub use win_mtt_settings::*;
 #[cfg(feature = "desktop")]
 pub use win_power::*;
 #[cfg(feature = "desktop")]

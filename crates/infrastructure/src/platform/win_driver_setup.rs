@@ -197,9 +197,12 @@ pub struct DriverHealthProbeInputs {
 /// - 虚拟音频：存在严格成对虚拟声卡即报告 `Ready`；否则仅当本机存在含 `SteamStreamingMicrophone.inf` 的 Steam WHQL 驱动时报告 `SteamDriverAvailable`；
 ///   其余情况报告 `NotConfigured` 并附带安全 HTTPS `VB_CABLE_OFFICIAL_URL`。
 pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthReport {
-    let mtt_ready = inputs.online_interfaces.mtt_vdd_pipe_online
-        && !inputs.online_interfaces.mtt_vdd_pipe_access_denied
-        && inputs.mtt_config_dir_writable;
+    let mtt_pipe_ready = inputs.online_interfaces.mtt_vdd_pipe_online
+        && !inputs.online_interfaces.mtt_vdd_pipe_access_denied;
+    let mtt_pnp_ready = inputs.online_interfaces.mtt_vdd_pnp_ready
+        && !inputs.online_interfaces.mtt_vdd_pipe_access_denied;
+    let mtt_online = mtt_pipe_ready || mtt_pnp_ready;
+    let mtt_ready = mtt_online && inputs.mtt_config_dir_writable;
     let other_connectable_label = if inputs.online_interfaces.parsec_vdd_online {
         Some("Parsec Virtual Display Adapter")
     } else if inputs.online_interfaces.amyuni_vdd_online {
@@ -228,10 +231,17 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
             driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
             detail: "MttVDD 控制管道拒绝访问，请以管理员身份修复驱动权限".to_owned(),
         }
-    } else if inputs.online_interfaces.mtt_vdd_pipe_online && !inputs.mtt_config_dir_writable {
+    } else if mtt_online && !inputs.mtt_config_dir_writable {
         VirtualDisplayDriverHealth::PermissionRestricted {
             driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
-            detail: format!("{MTT_VDD_CONFIG_DIR} 目录当前不可写，请修复驱动目录权限"),
+            detail: format!(
+                "{MTT_VDD_CONFIG_DIR} 目录当前不可写或配置无效，请修复驱动目录权限与配置"
+            ),
+        }
+    } else if inputs.online_interfaces.mtt_vdd_pnp_query_failed {
+        VirtualDisplayDriverHealth::PermissionRestricted {
+            driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
+            detail: "查询 MttVDD PnP 设备状态失败，请检查系统权限或设备管理器".to_owned(),
         }
     } else {
         VirtualDisplayDriverHealth::NotInstalled
@@ -260,12 +270,21 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
             ready: false,
             detail: Some("控制管道拒绝访问，需修复驱动权限".to_owned()),
         });
-    } else if inputs.online_interfaces.mtt_vdd_pipe_online && !inputs.mtt_config_dir_writable {
+    } else if mtt_online && !inputs.mtt_config_dir_writable {
         push_display(DetectedVirtualDisplayDriver {
             id: "mtt_vdd".to_owned(),
             display_name: "Virtual Display Driver (MttVDD)".to_owned(),
             ready: false,
-            detail: Some(format!("{MTT_VDD_CONFIG_DIR} 目录不可写，需修复驱动权限")),
+            detail: Some(format!(
+                "{MTT_VDD_CONFIG_DIR} 目录不可写或配置无效，需修复驱动权限"
+            )),
+        });
+    } else if inputs.online_interfaces.mtt_vdd_pnp_query_failed {
+        push_display(DetectedVirtualDisplayDriver {
+            id: "mtt_vdd".to_owned(),
+            display_name: "Virtual Display Driver (MttVDD)".to_owned(),
+            ready: false,
+            detail: Some("PnP 设备状态查询失败，需检查系统权限或设备管理器".to_owned()),
         });
     }
     if inputs.online_interfaces.parsec_vdd_online {
@@ -496,6 +515,21 @@ pub fn find_inf_files_in_dir(dir: &Path) -> Vec<PathBuf> {
     infs
 }
 
+/// 纯函数：判断安装完成后是否应把刚注册的 `Root\MttVDD` 停用为空闲态。
+///
+/// 仅在宿主机存在其它活跃物理或非 MttVDD 显示输出时返回 `true`；无头机器保留 MttVDD 启用态
+/// 以防黑屏。绝不根据友好名称判定，只依赖严格硬件 ID 与虚拟驱动分类。
+pub fn should_disable_idle_mtt_for_setup(
+    adapters: &[crate::platform::virtual_display::DisplayAdapterInfo],
+) -> bool {
+    adapters.iter().any(|adapter| {
+        adapter.active
+            && !adapter.mirroring_driver
+            && adapter.detected_virtual_driver.is_none()
+            && !crate::platform::virtual_display::is_mtt_vdd_adapter_device_id(&adapter.device_id)
+    })
+}
+
 /// 纯函数：在给定可执行文件目录 `exe_dir` 下查找随包虚拟屏驱动目录 `{exe_dir}/drivers/vdd`（仅当内含 `.inf` 时返回 `Some`）。
 pub fn find_bundled_vdd_dir_near(exe_dir: &Path) -> Option<PathBuf> {
     let candidate = exe_dir.join("drivers").join("vdd");
@@ -701,10 +735,14 @@ pub fn probe_driver_health() -> DriverHealthReport {
             .unwrap_or_default();
         let usable_display_driver_name =
             usable_display_drivers.first().map(|(_, name)| name.clone());
-        let mtt_config_dir_writable = if online_interfaces.mtt_vdd_pipe_online
-            && !online_interfaces.mtt_vdd_pipe_access_denied
+        let mtt_config_dir_writable = if (online_interfaces.mtt_vdd_pipe_online
+            && !online_interfaces.mtt_vdd_pipe_access_denied)
+            || (online_interfaces.mtt_vdd_pnp_ready
+                && !online_interfaces.mtt_vdd_pipe_access_denied)
         {
-            is_dir_writable_probe(Path::new(MTT_VDD_CONFIG_DIR))
+            crate::platform::win_mtt_settings::mtt_vdd_config_is_ready(Path::new(
+                crate::platform::win_idd_mtt::MTT_VDD_DEFAULT_XML_PATH,
+            ))
         } else {
             false
         };
@@ -848,28 +886,6 @@ fn select_primary_vdd_inf(infs: &[PathBuf]) -> Option<PathBuf> {
 
 /// 在仅用于真实 MttVDD 在线探测时，安全核验目标配置目录是否对当前用户进程可写（使用随机 UUID 原子创建并立即清理空探针文件，避免多线程并发冲突）。
 #[cfg(windows)]
-fn is_dir_writable_probe(dir: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return false;
-    }
-    let probe = dir.join(format!(".nndesk-acl-probe-{}.tmp", uuid::Uuid::new_v4()));
-    let created = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe);
-    match created {
-        Ok(file) => {
-            drop(file);
-            let _ = fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
 #[cfg(windows)]
 mod win_ops {
     use std::{
@@ -906,7 +922,7 @@ mod win_ops {
         NNDESK_MANAGED_VDD_MARKER_FILENAME, find_oem_inf_in_pnputil_enum,
         find_steam_audio_driver_infs, is_valid_inf_filename, is_valid_oem_inf_name,
         parse_inf_catalog_filename, parse_inf_root_hardware_id, parse_published_oem_inf,
-        resolve_host_exe_path_from,
+        resolve_host_exe_path_from, should_disable_idle_mtt_for_setup,
     };
     use crate::{
         error::InfraError,
@@ -916,7 +932,9 @@ mod win_ops {
                 ensure_root_vdd_device_installed, remove_root_vdd_devices,
                 trust_catalog_signer_certificate,
             },
-            win_idd_mtt::{probe_primary_hardware_encode_gpu, write_mtt_vdd_settings_xml},
+            win_idd_mtt::probe_primary_hardware_encode_gpu,
+            win_mtt_pnp::{MttVddPnpPort, MttVddPnpState, WindowsMttVddPnpPort},
+            win_mtt_settings::initialize_mtt_vdd_settings_idle,
             win_policy_config_com::{
                 capture_default_audio_endpoints_snapshot, restore_default_audio_endpoints_snapshot,
             },
@@ -983,17 +1001,17 @@ mod win_ops {
             .map_err(|err| InfraError::storage_io("创建 MttVDD 配置目录", err))?;
 
         let xml_path = config_dir.join("vdd_settings.xml");
-        if !xml_path.is_file() {
-            let bundled_xml = inf_path.parent().map(|dir| dir.join("vdd_settings.xml"));
-            if let Some(src_xml) = bundled_xml.filter(|p| p.is_file()) {
-                fs::copy(&src_xml, &xml_path)
-                    .map_err(|err| InfraError::storage_io("初始化 MttVDD 默认配置文件", err))?;
-            } else {
-                let encode_gpu = probe_primary_hardware_encode_gpu();
-                write_mtt_vdd_settings_xml(&xml_path, 1, encode_gpu.as_ref(), None)
-                    .map_err(|err| err.into_infra_error())?;
-            }
-        }
+        let bundled_template = inf_path
+            .parent()
+            .map(|dir| dir.join("vdd_settings.xml"))
+            .filter(|path| path.is_file());
+        let encode_gpu = probe_primary_hardware_encode_gpu();
+        initialize_mtt_vdd_settings_idle(
+            &xml_path,
+            bundled_template.as_deref(),
+            encode_gpu.as_ref(),
+        )
+        .map_err(|err| err.into_infra_error())?;
 
         let grant_spec = format!("{BUILTIN_USERS_SID}:(OI)(CI)M");
         let acl_output = Command::new("icacls.exe")
@@ -1078,6 +1096,24 @@ mod win_ops {
             })?;
         let marker_path = config_dir.join(NNDESK_MANAGED_VDD_MARKER_FILENAME);
         atomic_write_file(&marker_path, &marker_bytes)?;
+
+        // 空闲安装不以一屏幻影显示器干扰用户：存在其它活跃物理/非 MttVDD 输出时，
+        // 将安装刚启用的 Root\MttVDD 置于 DICS_DISABLE，首次使用由 PnP 事务按需唤醒。
+        let adapters = crate::platform::virtual_display_win::enumerate_host_display_adapters()
+            .map_err(|err| InfraError::VirtualDisplay {
+                reason: format!("枚举宿主机显示输出以回收空闲 MttVDD 失败：{err}"),
+            })?;
+        if should_disable_idle_mtt_for_setup(&adapters) {
+            let pnp = WindowsMttVddPnpPort;
+            if pnp
+                .query_state(&hardware_id)
+                .map_err(|err| err.into_infra_error())?
+                == MttVddPnpState::Enabled
+            {
+                pnp.set_enabled(&hardware_id, false)
+                    .map_err(|err| err.into_infra_error())?;
+            }
+        }
 
         let reboot_hint = if exit_code == EXIT_REBOOT_REQUIRED || pnp_reboot_required {
             "（系统提示可能需要重启后生效）"
@@ -1205,7 +1241,11 @@ mod win_ops {
             );
         }
 
-        let _ = fs::remove_file(&marker_path);
+        match fs::remove_file(&marker_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(InfraError::storage_io("清理虚拟屏托管标记文件", err)),
+        }
         Ok(detail)
     }
 

@@ -199,10 +199,15 @@ fn run_headless_until_signal(
     let rt = build_tokio_runtime()?;
     let vdisp_state_path = virtual_display_state_path(layout.root());
     let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_state_file(vdisp_state_path));
-    if !options.loopback_only
-        && let Err(err) = sys_vdisp.startup_self_heal()
-    {
-        warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
+    if !options.loopback_only {
+        let recovery = if is_service_worker && cfg!(windows) {
+            sys_vdisp.service_worker_startup_self_heal()
+        } else {
+            sys_vdisp.startup_self_heal()
+        };
+        if let Err(err) = recovery {
+            warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
+        }
     }
     let virtual_display: Arc<dyn VirtualDisplayPort> =
         Arc::clone(&sys_vdisp) as Arc<dyn VirtualDisplayPort>;

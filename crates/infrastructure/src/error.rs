@@ -73,6 +73,10 @@ pub enum InfraError {
     #[error("虚拟显示器操作失败：{reason}")]
     VirtualDisplay { reason: String },
 
+    /// 操作会移除宿主机唯一活跃显示输出，防黑屏保护已拒绝执行。
+    #[error("显示防黑屏保护拒绝：{reason}")]
+    WouldBlackout { reason: String },
+
     /// 系统电源、锁屏、输入锁定或隐私黑屏控制失败。
     #[error("系统控制操作失败（{action}）：{reason}")]
     SystemControl {
@@ -133,6 +137,7 @@ impl From<InfraError> for AppError {
             InfraError::Conflict { reason } => AppError::Conflict(reason),
             InfraError::InvalidInput { .. } => AppError::InvalidState(error.to_string()),
             InfraError::VirtualDisplay { .. } => AppError::Media(error.to_string()),
+            InfraError::WouldBlackout { reason } => AppError::Conflict(reason),
             InfraError::PermissionDenied { .. } => AppError::PermissionDenied(error.to_string()),
             InfraError::Unsupported { .. } => AppError::InvalidState(error.to_string()),
             InfraError::SystemControl { .. } => AppError::Internal(error.to_string()),

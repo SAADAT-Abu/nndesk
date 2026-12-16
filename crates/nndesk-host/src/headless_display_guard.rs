@@ -278,7 +278,11 @@ impl HeadlessDisplayGuard {
             match res {
                 Ok(Ok(true)) => info!(epoch, "无头被控端自动虚拟主屏宽限期满且空闲，已自动回收"),
                 Ok(Ok(false)) => {
-                    debug!(epoch, active_now, "无头被控端延迟回收被重连或活跃会话取消")
+                    debug!(
+                        epoch,
+                        active_now,
+                        "无头被控端延迟回收被重连/活跃会话取消，或因唯一显示防黑屏保护保留"
+                    )
                 }
                 Ok(Err(err)) => warn!(epoch, "无头被控端延迟回收虚拟主屏失败：{err}"),
                 Err(err) => warn!(epoch, "无头被控端延迟回收阻塞任务异常：{err}"),
