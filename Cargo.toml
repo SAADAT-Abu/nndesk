@@ -145,3 +145,20 @@ opt-level = 3
 
 [profile.dev.package.image]
 opt-level = 3
+
+# Windows 调试态在同一运行时收发文件、视频和控制包，批量帧编解码、QUIC 解析及 UDP 调度
+# 会耗尽收包预算。与媒体热路径一样优化协议和传输依赖，保留调试断言和溢出检查。
+[profile.dev.package.nndesk-protocol]
+opt-level = 3
+
+[profile.dev.package.noq-proto]
+opt-level = 3
+
+[profile.dev.package.noq-udp]
+opt-level = 3
+
+[profile.dev.package.noq]
+opt-level = 3
+
+[profile.dev.package.iroh]
+opt-level = 3
