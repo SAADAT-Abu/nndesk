@@ -70,6 +70,8 @@ pub struct DesktopSessionBridge {
     pub(super) local_cursor_hidden: AtomicBool,
     pub(super) local_display_probed: AtomicBool,
     pub(super) last_seen_ack_seq: AtomicU64,
+    /// 手动重连异步任务早期失败的一次性错误槽，由 UI 通过 `take_reconnect_error` 消费。
+    pub(super) reconnect_error: Arc<Mutex<Option<String>>>,
 }
 
 impl DesktopSessionBridge {
@@ -233,6 +235,7 @@ impl DesktopSessionBridge {
             local_cursor_hidden: AtomicBool::new(false),
             local_display_probed: AtomicBool::new(false),
             last_seen_ack_seq: AtomicU64::new(initial_ack_seq),
+            reconnect_error: Arc::new(Mutex::new(None)),
         })
     }
 

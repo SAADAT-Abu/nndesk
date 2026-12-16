@@ -58,6 +58,20 @@ pub(crate) const MAX_PENDING_CONTROL_ACKS: usize = 64;
 /// 用户乐观更新 `StreamProfile` 后等待远端权威 `NegotiateStream` 回包的保护窗口（防止 240ms 快照轮询闪回旧值）。
 const OPTIMISTIC_PROFILE_GUARD_WINDOW: Duration = Duration::from_millis(1500);
 
+/// 会话窗口空闲轮询快照间隔（毫秒）。
+pub const SNAPSHOT_POLL_INTERVAL_MS: u64 = 240;
+
+/// 判定本轮是否必须先同步会话快照：
+/// 强制刷新、240ms 轮询到期或任何最新解码帧到达都必须同步，
+/// 确保新代次 `Streaming` 快照先于首帧应用，避免刚推入的新鲜帧被快照 `clear()` 擦除。
+pub const fn should_sync_snapshot_before_frame(
+    force_refresh: bool,
+    has_latest_frame: bool,
+    elapsed_since_last_snapshot_ms: u64,
+) -> bool {
+    force_refresh || has_latest_frame || elapsed_since_last_snapshot_ms >= SNAPSHOT_POLL_INTERVAL_MS
+}
+
 /// 主控端远端静音状态追踪器：在远端拒绝或发送失败时精确回滚至上次权威确认态。
 #[derive(Debug, Default)]
 pub(crate) struct HostMuteTracker {

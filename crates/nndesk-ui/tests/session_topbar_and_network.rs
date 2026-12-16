@@ -373,7 +373,7 @@ fn waiting_first_frame_card_shows_elevation_button_only_for_eligible_windows_ses
     };
 
     assert!(WAITING_FIRST_FRAME_COPY.contains("锁屏"));
-    assert!(WAITING_FIRST_FRAME_COPY.contains("解锁后将自动出画"));
+    assert!(WAITING_FIRST_FRAME_COPY.contains("解锁后会自动出画"));
 
     assert!(should_show_waiting_frame_elevation_button(
         Some(DeviceOs::Windows),

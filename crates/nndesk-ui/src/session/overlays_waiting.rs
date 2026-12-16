@@ -1,6 +1,6 @@
 //! 已建链等待远端首帧进度覆盖层（`overlays` 子模块）：
 //! - `0~8s` 平静等待态仅展示轻量旋转指示与「正在等待远端画面…」，保留断开出口；
-//! - 超过 `8s` 仍无首帧时展开 2~3 条短句排障指引，提供主操作「重新请求画面」与次操作「重新连接」；
+//! - 超过 `8s` 仍无首帧时展开 2 条短句排障指引，提供主操作「重新请求画面」与次操作「重新连接」；
 //! - 高权限请求在途时保留按钮并置为禁用加载态，避免按钮消失造成操作位置跳动。
 //!
 //! 纯状态模型与动作派发独立于 GPUI 视图，便于外置测试锁死首帧前/超时后/首帧到达三态与动作接线。
@@ -10,10 +10,10 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight,
+    AnyElement, Context, FontWeight, Keystroke,
     assets::IconName,
     component::{
-        Disableable as _, Icon, Sizable as _,
+        Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         spinner::Spinner,
     },
@@ -26,7 +26,10 @@ use nndesk_domain::SessionPhase;
 
 use crate::{
     bridge::SessionCommandBridge,
-    session::{RemoteSessionView, overlays::UIPI_ELEVATION_ACTION_LABEL},
+    session::{
+        RemoteSessionView, capture_policy::is_waiting_first_frame_blocking_input,
+        overlays::UIPI_ELEVATION_ACTION_LABEL,
+    },
     theme::ThemeTokens,
 };
 
@@ -36,27 +39,32 @@ pub const WAITING_FIRST_FRAME_DELAYED_AFTER: Duration = Duration::from_secs(8);
 /// 原地「重新请求画面」的按钮冷却时间：等待超时无首帧后自动恢复可点击，防止按钮永久锁死。
 pub const WAITING_REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
 
-/// 平静等待态的极简主文案。
+/// 等待首帧卡片的极简主标题。
 pub const WAITING_FIRST_FRAME_CALM_COPY: &str = "正在等待远端画面…";
 
-/// 延迟等待态的 3 条可扫读排障指引；与 `WAITING_FIRST_FRAME_COPY` 共用同一语义真值。
-pub const WAITING_FIRST_FRAME_GUIDANCE: [&str; 3] = [
-    "若远端锁屏、息屏或处于受保护桌面，解锁后将自动出画",
-    "Windows 锁屏直控需在被控端启用「后台系统服务」",
-    "若只是画面短暂卡滞，可重新请求画面",
+/// 延迟等待态的 2 条可扫读排障指引；与 `WAITING_FIRST_FRAME_COPY` 共用同一语义真值。
+pub const WAITING_FIRST_FRAME_GUIDANCE: [&str; 2] = [
+    "远端锁屏、息屏或处于安全桌面时，解锁后会自动出画",
+    "Windows 锁屏直控需在被控端「设置 → 常规」启用「后台系统服务」",
 ];
 
 /// 延迟等待态的完整排障引导文案（保留供文案契约与测试引用）。
-pub const WAITING_FIRST_FRAME_COPY: &str = "若远端锁屏、息屏或处于受保护桌面，解锁后将自动出画；Windows 锁屏直控需在被控端启用「后台系统服务」；若只是画面短暂卡滞，可重新请求画面。";
+pub const WAITING_FIRST_FRAME_COPY: &str = "远端锁屏、息屏或处于安全桌面时，解锁后会自动出画；Windows 锁屏直控需在被控端「设置 → 常规」启用「后台系统服务」。";
 
 /// 延迟等待态主操作按钮文案：原地补发 IDR，不中断当前加密连接。
 pub const WAITING_REQUEST_FRAME_LABEL: &str = "重新请求画面";
 
+/// 延迟等待态主操作按钮在途加载文案。
+pub const WAITING_REQUEST_FRAME_PENDING_LABEL: &str = "正在请求画面…";
+
 /// 延迟等待态次操作按钮文案：干净重连当前会话。
 pub const WAITING_RECONNECT_LABEL: &str = "重新连接";
 
-/// 高权限请求在途时按钮保留占位并展示的加载文案。
-pub const WAITING_REQUEST_ELEVATION_PENDING_LABEL: &str = "正在请求高权限…";
+/// 延迟等待态次操作按钮在途加载文案。
+pub const WAITING_RECONNECT_PENDING_LABEL: &str = "正在重新连接…";
+
+/// 高权限请求在途时按钮保留占位并展示的加载文案（与 UAC 提示条统一）。
+pub const WAITING_REQUEST_ELEVATION_PENDING_LABEL: &str = "正在请求…";
 
 /// 用户在等待首帧期间主动断开的统一原因文本。
 pub const WAITING_FIRST_FRAME_DISCONNECT_REASON: &str = "用户在等待首帧期间主动断开";
@@ -95,26 +103,69 @@ impl WaitingFrameStage {
     }
 }
 
-/// 等待首帧覆盖层的可测试展示模型。
+/// 等待首帧覆盖层的可测试展示模型（直接由三态派生全部视觉决策，避免平行布尔字段漂移）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WaitingFrameOverlayModel {
     pub stage: WaitingFrameStage,
-    pub show_spinner: bool,
-    pub show_guidance: bool,
-    pub show_recovery_actions: bool,
 }
 
 impl WaitingFrameOverlayModel {
-    /// 由三态派生可见元素布尔值，确保平静态与延迟态视觉层级严格分离。
+    /// 由当前会话状态解析展示模型。
     pub fn resolve(phase: SessionPhase, has_first_frame: bool, waited: Duration) -> Self {
-        let stage = WaitingFrameStage::resolve(phase, has_first_frame, waited);
         Self {
-            stage,
-            show_spinner: stage == WaitingFrameStage::Calm,
-            show_guidance: stage == WaitingFrameStage::Delayed,
-            show_recovery_actions: stage == WaitingFrameStage::Delayed,
+            stage: WaitingFrameStage::resolve(phase, has_first_frame, waited),
         }
     }
+
+    /// 当前是否处于延迟恢复态。
+    pub const fn is_delayed(&self) -> bool {
+        matches!(self.stage, WaitingFrameStage::Delayed)
+    }
+
+    /// 当前覆盖层是否应当可见。
+    pub const fn is_visible(&self) -> bool {
+        !matches!(self.stage, WaitingFrameStage::Hidden)
+    }
+}
+
+/// 等待首帧覆盖层可见期间的本地键盘路由决策。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WaitingOverlayKeyAction {
+    /// `Esc`：使用统一原因干净断开当前等待会话。
+    Disconnect,
+    /// 延迟恢复态 `Enter`：触发主操作「重新请求画面」。
+    RequestFrame,
+    /// `Tab` / `Shift+Tab`：不拦截，允许焦点在等待卡片按钮间正常遍历。
+    AllowFocusTraversal,
+    /// 其余按键或非延迟态 `Enter`：严格阻断，绝不透传远端主机或锁屏。
+    BlockRemote,
+}
+
+/// 解析等待首帧覆盖层可见期间按键路由：
+/// 远端尚未出画时键盘不得泄漏到远端；仅开放本地 `Esc` 断开、延迟态 `Enter` 刷新与 `Tab` 焦点遍历。
+pub fn resolve_waiting_overlay_key_action(
+    stage: WaitingFrameStage,
+    keystroke: &Keystroke,
+    is_held: bool,
+) -> WaitingOverlayKeyAction {
+    let key = keystroke.key.to_ascii_lowercase();
+    let modifiers = keystroke.modifiers;
+    let plain_modifiers =
+        !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.function;
+    if plain_modifiers && !is_held && matches!(key.as_str(), "escape" | "esc") {
+        return WaitingOverlayKeyAction::Disconnect;
+    }
+    if plain_modifiers
+        && !is_held
+        && matches!(key.as_str(), "enter" | "return")
+        && stage == WaitingFrameStage::Delayed
+    {
+        return WaitingOverlayKeyAction::RequestFrame;
+    }
+    if plain_modifiers && key == "tab" {
+        return WaitingOverlayKeyAction::AllowFocusTraversal;
+    }
+    WaitingOverlayKeyAction::BlockRemote
 }
 
 /// 等待首帧覆盖层可触发的恢复动作（纯值，供渲染回调与外置测试共享）。
@@ -157,6 +208,14 @@ pub const fn should_show_waiting_frame_elevation_button(
 }
 
 impl RemoteSessionView {
+    /// 当前是否显示等待首帧覆盖层（`Streaming` 且尚无首帧）。
+    pub(crate) fn is_waiting_first_frame_overlay_visible(&self) -> bool {
+        is_waiting_first_frame_blocking_input(
+            self.snapshot.phase == SessionPhase::Streaming,
+            self.frame_store.current_image().is_some(),
+        )
+    }
+
     /// 解析当前等待首帧覆盖层模型：结合首帧缓存在场与视图维护的等待起始/延迟态。
     pub(crate) fn waiting_frame_overlay_model(&self) -> WaitingFrameOverlayModel {
         let waited = if self.waiting_frame_delayed {
@@ -186,8 +245,7 @@ impl RemoteSessionView {
     /// 满延迟阈值后把视图切换为延迟恢复态；首帧到达或离开推流即丢弃任务句柄取消调度。
     /// 返回状态是否发生变化，供调用方决定是否 `cx.notify()`。
     pub(crate) fn sync_waiting_first_frame_timer(&mut self, cx: &mut Context<Self>) -> bool {
-        let waiting = self.snapshot.phase == SessionPhase::Streaming
-            && self.frame_store.current_image().is_none();
+        let waiting = self.is_waiting_first_frame_overlay_visible();
         if !waiting {
             let changed = self.waiting_frame_timer.is_some()
                 || self.waiting_frame_started_at.is_some()
@@ -216,9 +274,7 @@ impl RemoteSessionView {
                         return;
                     }
                     view.waiting_frame_timer = None;
-                    if view.snapshot.phase == SessionPhase::Streaming
-                        && view.frame_store.current_image().is_none()
-                        && !view.waiting_frame_delayed
+                    if view.is_waiting_first_frame_overlay_visible() && !view.waiting_frame_delayed
                     {
                         view.waiting_frame_delayed = true;
                         cx.notify();
@@ -264,7 +320,7 @@ impl RemoteSessionView {
                         }
                     });
                 }));
-                self.show_banner_note("已重新请求远端画面，正在等待关键帧…", cx);
+                cx.notify();
             }
             Err(err) => self.show_error_banner(err, cx),
         }
@@ -278,81 +334,92 @@ pub(super) fn render_waiting_first_frame_card(
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let model = view.waiting_frame_overlay_model();
-    let delayed = model.stage == WaitingFrameStage::Delayed;
+    let delayed = model.is_delayed();
     let elevation_pending = view.uipi_elevation.is_pending();
-    let show_elevation_btn = should_show_waiting_frame_elevation_button(
-        view.snapshot.remote_os,
-        view.snapshot.access_mode,
-        elevation_pending,
-    );
+    let show_elevation_btn = delayed
+        && should_show_waiting_frame_elevation_button(
+            view.snapshot.remote_os,
+            view.snapshot.access_mode,
+            elevation_pending,
+        );
+    let spinner_bg = if delayed {
+        theme
+            .warning
+            .opacity(if theme.is_dark() { 0.16 } else { 0.10 })
+    } else {
+        theme.surface_subtle
+    };
+    let spinner_color = if delayed { theme.warning } else { theme.muted };
 
-    let mut card = div()
-        .id("session-waiting-card-scroll")
-        .w(px(420.0))
-        .max_w_full()
-        .max_h_full()
-        .overflow_y_scroll()
-        .px(px(20.0))
-        .py(px(16.0))
-        .rounded(theme.radius_panel)
-        .border_1()
-        .border_color(theme.popup_border)
-        .bg(theme.popup_surface)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(10.0));
-
-    if delayed {
-        card = card
+    let mut content = div().flex().flex_col().gap_3().p_5().child(
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2p5()
             .child(
                 div()
+                    .size_8()
+                    .flex_shrink_0()
+                    .rounded(theme.radius_ctrl)
+                    .bg(spinner_bg)
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        Icon::new(IconName::Monitor)
-                            .size(px(16.0))
-                            .text_color(theme.warning),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.text_sm)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child(format!(
-                                "超过 {} 秒仍未收到远端画面",
-                                WAITING_FIRST_FRAME_DELAYED_AFTER.as_secs()
-                            )),
-                    ),
+                    .justify_center()
+                    .child(Spinner::new().xsmall().color(spinner_color)),
             )
             .child(
                 div()
-                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .px(px(12.0))
-                    .py(px(10.0))
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(theme.text_heading)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(WAITING_FIRST_FRAME_CALM_COPY),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.text_xs)
+                            .text_color(theme.muted)
+                            .truncate()
+                            .child(format!("目标主机：{}", view.device_name)),
+                    ),
+            ),
+    );
+
+    if delayed {
+        content = content
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .rounded(theme.radius_ctrl)
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.surface_subtle)
+                    .px_3()
+                    .py_2p5()
                     .children(WAITING_FIRST_FRAME_GUIDANCE.into_iter().map(|line| {
                         div()
                             .flex()
                             .items_start()
-                            .gap(px(6.0))
+                            .gap_2()
                             .child(
                                 div()
-                                    .mt(px(5.0))
-                                    .size(px(4.0))
+                                    .flex_shrink_0()
+                                    .mt_1p5()
+                                    .size_1()
                                     .rounded_full()
                                     .bg(theme.muted),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(theme.text_xs)
                                     .text_color(theme.muted)
                                     .child(line),
@@ -361,24 +428,21 @@ pub(super) fn render_waiting_first_frame_card(
             )
             .child(
                 div()
-                    .text_size(theme.text_xs)
-                    .text_color(theme.subtle)
-                    .child(format!("目标主机：{}", view.device_name)),
-            )
-            .child(
-                div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .justify_center()
-                    .gap(px(8.0))
-                    .pt(px(2.0))
+                    .gap_2()
                     .child(
                         Button::new("session-waiting-refresh")
                             .small()
                             .primary()
                             .disabled(view.waiting_refresh_in_flight)
                             .loading(view.waiting_refresh_in_flight)
-                            .label(WAITING_REQUEST_FRAME_LABEL)
+                            .label(if view.waiting_refresh_in_flight {
+                                WAITING_REQUEST_FRAME_PENDING_LABEL
+                            } else {
+                                WAITING_REQUEST_FRAME_LABEL
+                            })
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.request_waiting_frame_refresh(cx);
                             })),
@@ -388,96 +452,93 @@ pub(super) fn render_waiting_first_frame_card(
                             .small()
                             .disabled(view.reconnect_in_flight)
                             .loading(view.reconnect_in_flight)
-                            .label(WAITING_RECONNECT_LABEL)
+                            .label(if view.reconnect_in_flight {
+                                WAITING_RECONNECT_PENDING_LABEL
+                            } else {
+                                WAITING_RECONNECT_LABEL
+                            })
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.trigger_reconnect_from_overlay(cx);
                             })),
                     ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.0))
-                    .when(show_elevation_btn, |row| {
-                        row.child(
-                            Button::new("session-waiting-request-elevation")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Shield)
-                                .disabled(elevation_pending)
-                                .loading(elevation_pending)
-                                .label(if elevation_pending {
-                                    WAITING_REQUEST_ELEVATION_PENDING_LABEL
-                                } else {
-                                    UIPI_ELEVATION_ACTION_LABEL
-                                })
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.request_remote_input_elevation(window, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("session-waiting-disconnect")
-                            .xsmall()
-                            .ghost()
-                            .label("断开连接")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.disconnect_session(WAITING_FIRST_FRAME_DISCONNECT_REASON, cx);
-                            })),
-                    ),
-            );
-    } else {
-        card = card
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(Spinner::new().xsmall().color(theme.muted))
-                    .child(
-                        div()
-                            .text_size(theme.text_sm)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child(WAITING_FIRST_FRAME_CALM_COPY),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(theme.text_xs)
-                    .text_color(theme.muted)
-                    .child(format!("目标主机：{}", view.device_name)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.0))
-                    .pt(px(2.0))
-                    .child(
-                        Button::new("session-waiting-disconnect")
-                            .xsmall()
-                            .ghost()
-                            .label("断开连接")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.disconnect_session(WAITING_FIRST_FRAME_DISCONNECT_REASON, cx);
-                            })),
-                    ),
             );
     }
+
+    content = content.child(
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pt_1()
+            .child(div().flex().flex_wrap().items_center().gap_2().when(
+                show_elevation_btn,
+                |row| {
+                    row.child(
+                        Button::new("session-waiting-request-elevation")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Shield)
+                            .disabled(elevation_pending)
+                            .loading(elevation_pending)
+                            .label(if elevation_pending {
+                                WAITING_REQUEST_ELEVATION_PENDING_LABEL
+                            } else {
+                                UIPI_ELEVATION_ACTION_LABEL
+                            })
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.request_remote_input_elevation(window, cx);
+                            })),
+                    )
+                },
+            ))
+            .child(
+                div().flex().items_center().gap_2().child(
+                    Button::new("session-waiting-disconnect")
+                        .small()
+                        .ghost()
+                        .label("断开连接")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.disconnect_session(WAITING_FIRST_FRAME_DISCONNECT_REASON, cx);
+                        })),
+                ),
+            ),
+    );
 
     div()
         .id("session-waiting-first-frame-overlay")
         .occlude()
         .absolute()
         .inset_0()
-        .p(px(16.0))
+        .p_4()
+        .bg(theme.scrim)
         .flex()
         .items_center()
         .justify_center()
-        .child(card)
+        .child(
+            div()
+                .id("session-waiting-card")
+                .w(px(408.0))
+                .max_w_full()
+                .max_h_full()
+                .rounded(theme.radius_panel)
+                .border_1()
+                .border_color(theme.popup_border)
+                .bg(theme.popup_surface)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("session-waiting-card-scroll")
+                        .min_h_0()
+                        .max_h_full()
+                        .overflow_y_scroll()
+                        .rounded(theme.radius_panel)
+                        .child(content),
+                ),
+        )
         .into_any_element()
 }

@@ -11,13 +11,14 @@ use nndesk_application::KeyState;
 use nndesk_domain::{AccessMode, CursorMode};
 
 use crate::session::{
-    RemoteSessionView,
+    RemoteSessionView, WAITING_FIRST_FRAME_DISCONNECT_REASON, WaitingOverlayKeyAction,
     capture_policy::{
         OverlayKeyDecision, resolve_overlay_key_decision,
         should_forward_remote_pointer_or_modifiers,
     },
     input_bridge::{KeyDispatchOutcome, current_local_os},
     paste_and_drag_out::is_remote_paste_keystroke,
+    resolve_waiting_overlay_key_action,
     video_canvas::map_window_point,
 };
 
@@ -204,6 +205,28 @@ impl RemoteSessionView {
             cx.stop_propagation();
             window.prevent_default();
             return;
+        }
+        if self.is_waiting_first_frame_overlay_visible() {
+            let stage = self.waiting_frame_overlay_model().stage;
+            match resolve_waiting_overlay_key_action(stage, &event.keystroke, event.is_held) {
+                WaitingOverlayKeyAction::Disconnect => {
+                    self.disconnect_session(WAITING_FIRST_FRAME_DISCONNECT_REASON, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                WaitingOverlayKeyAction::RequestFrame => {
+                    self.request_waiting_frame_refresh(cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                WaitingOverlayKeyAction::AllowFocusTraversal => {
+                    // 不拦截 Tab，交由 GPUI 焦点遍历在等待卡片按钮间正常移动，绝不重新聚焦隐藏画布。
+                    return;
+                }
+                WaitingOverlayKeyAction::BlockRemote => {}
+            }
         }
         match resolve_overlay_key_decision(
             &event.keystroke,

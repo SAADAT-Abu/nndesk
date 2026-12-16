@@ -101,8 +101,8 @@ pub(super) fn video_stream_termination_reason(
 ) -> Option<String> {
     match result {
         Ok(Some(_)) => None,
-        Ok(None) => Some("远端视频流意外结束（EOF），会话连接已中断".to_owned()),
-        Err(err) => Some(format!("远端视频流接收异常：{err}")),
+        Ok(None) => Some("远端已停止发送画面，连接已中断".to_owned()),
+        Err(err) => Some(format!("接收远端画面失败：{err}")),
     }
 }
 

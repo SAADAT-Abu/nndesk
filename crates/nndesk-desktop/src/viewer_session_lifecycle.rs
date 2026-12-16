@@ -111,6 +111,8 @@ impl LiveViewerSession {
             .send_peer_capabilities_ext(viewer_capabilities_ext())
             .await;
         self.start_media_and_rx_loops(&snapshot).await?;
+        // 媒体与接收泵就绪后立即唤醒所有会话窗口，让 UI 快照在首帧前同步切换到最新阶段/代次。
+        self.notify_all_session_windows();
         self.notify_transport_ready();
         let final_snapshot = self.apply_preferred_display_if_needed(snapshot).await;
         self.resubscribe_detached_displays().await;
@@ -151,6 +153,8 @@ impl LiveViewerSession {
             .send_peer_capabilities_ext(viewer_capabilities_ext())
             .await;
         self.start_media_and_rx_loops(&snapshot).await?;
+        // 重连成功后立即唤醒全部会话窗口，避免 UI 滞后到下一次 240ms 轮询才离开等待/断线态。
+        self.notify_all_session_windows();
         self.notify_transport_ready();
         let final_snapshot = self.apply_preferred_display_if_needed(snapshot).await;
         self.resubscribe_detached_displays().await;

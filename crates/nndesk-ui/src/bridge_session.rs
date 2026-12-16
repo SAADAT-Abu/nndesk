@@ -179,6 +179,12 @@ pub trait SessionCommandBridge: Send + Sync {
         None
     }
 
+    /// 异步桥按次交付手动重连早期失败原因（如尚未推进阶段/代次即被拒绝），
+    /// 供 UI 立即清除在途按钮态并向用户展示错误；同步桥默认无待处理失败。
+    fn take_reconnect_error(&self) -> Option<String> {
+        None
+    }
+
     /// 请求远端立即编码并发送 IDR 关键帧。
     fn request_idr(&self, reason: IdrReason) -> Result<(), String>;
 

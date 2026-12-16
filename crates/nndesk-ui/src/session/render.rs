@@ -211,11 +211,40 @@ impl Render for RemoteSessionView {
             .on_key_down(
                 cx.listener(|view, event: &gpui_kit::KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.to_ascii_lowercase();
+                    if matches!(key.as_str(), "escape" | "esc")
+                        && view.dismiss_top_overlay_on_escape(window, cx)
+                    {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        return;
+                    }
+                    if view.is_waiting_first_frame_overlay_visible() {
+                        let stage = view.waiting_frame_overlay_model().stage;
+                        match overlays::resolve_waiting_overlay_key_action(
+                            stage,
+                            &event.keystroke,
+                            event.is_held,
+                        ) {
+                            overlays::WaitingOverlayKeyAction::Disconnect => {
+                                view.disconnect_session(
+                                    overlays::WAITING_FIRST_FRAME_DISCONNECT_REASON,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                                window.prevent_default();
+                            }
+                            overlays::WaitingOverlayKeyAction::RequestFrame => {
+                                view.request_waiting_frame_refresh(cx);
+                                cx.stop_propagation();
+                                window.prevent_default();
+                            }
+                            overlays::WaitingOverlayKeyAction::AllowFocusTraversal
+                            | overlays::WaitingOverlayKeyAction::BlockRemote => {}
+                        }
+                        return;
+                    }
                     if matches!(key.as_str(), "escape" | "esc") {
-                        if view.dismiss_top_overlay_on_escape(window, cx) {
-                            cx.stop_propagation();
-                            window.prevent_default();
-                        } else if let Some(reason) = resolve_escape_disconnect_reason(
+                        if let Some(reason) = resolve_escape_disconnect_reason(
                             view.snapshot.phase,
                             view.snapshot.last_error.is_some(),
                         ) {

@@ -36,9 +36,11 @@ pub use power::render_power_confirm_overlay;
 pub use waiting::{
     WAITING_FIRST_FRAME_CALM_COPY, WAITING_FIRST_FRAME_COPY, WAITING_FIRST_FRAME_DELAYED_AFTER,
     WAITING_FIRST_FRAME_DISCONNECT_REASON, WAITING_FIRST_FRAME_GUIDANCE, WAITING_RECONNECT_LABEL,
-    WAITING_REFRESH_COOLDOWN, WAITING_REQUEST_ELEVATION_PENDING_LABEL, WAITING_REQUEST_FRAME_LABEL,
-    WaitingFrameOverlayModel, WaitingFrameRecoveryAction, WaitingFrameStage,
-    dispatch_waiting_frame_recovery_action, should_reset_waiting_refresh_cooldown,
+    WAITING_RECONNECT_PENDING_LABEL, WAITING_REFRESH_COOLDOWN,
+    WAITING_REQUEST_ELEVATION_PENDING_LABEL, WAITING_REQUEST_FRAME_LABEL,
+    WAITING_REQUEST_FRAME_PENDING_LABEL, WaitingFrameOverlayModel, WaitingFrameRecoveryAction,
+    WaitingFrameStage, WaitingOverlayKeyAction, dispatch_waiting_frame_recovery_action,
+    resolve_waiting_overlay_key_action, should_reset_waiting_refresh_cooldown,
     should_show_waiting_frame_elevation_button,
 };
 

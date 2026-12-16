@@ -64,6 +64,15 @@ pub const fn should_forward_remote_pointer_or_modifiers(
     is_streaming && !has_blocking_overlay
 }
 
+/// 判定当前是否处于「已进入推流但尚未收到首帧」的等待覆盖层阻断态：
+/// 覆盖层可见期间必须视同阻断浮层，彻底隔离远端键鼠输入，避免等待首帧时误操作远端锁屏。
+pub const fn is_waiting_first_frame_blocking_input(
+    is_streaming: bool,
+    has_first_frame: bool,
+) -> bool {
+    is_streaming && !has_first_frame
+}
+
 /// 键盘按下事件在阻断弹层打开/关闭场景下的路由决策。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OverlayKeyDecision {
