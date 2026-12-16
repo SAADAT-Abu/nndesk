@@ -75,9 +75,15 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
 
     fn switch_display(&self, display_id: u16) -> Result<(), String> {
+        // 在发送 `SwitchDisplay` 前先登记目标屏期望映射，防止新屏首批包丢失或流重置被误归因到旧主屏。
+        if let Some(iroh) = self.session.current_iroh_transport() {
+            iroh.register_expected_video_display(display_id);
+        }
         let orch = Arc::clone(&self.session.orchestrator);
+        let session = Arc::clone(&self.session);
         self.session.runtime.spawn(async move {
             if let Err(err) = orch.switch_display(display_id).await {
+                session.release_unused_expected_video_display(display_id);
                 warn!(display_id, "切换远端显示器失败：{err}");
             }
         });

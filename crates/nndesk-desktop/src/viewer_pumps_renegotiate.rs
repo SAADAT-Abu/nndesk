@@ -47,7 +47,7 @@ pub const SERVICE_TAKEOVER_RETRY_DELAYS_MS: [u64; 9] =
 /// - 通过 `auto_reconnect_in_flight` 防止重复启动多个并发重连协程；
 /// - 若用户已关闭窗口（`closed_by_user`）或连接已处于活跃/手动建链中（`Streaming | ConnectingTransport | Authenticating | NegotiatingStream`），立即退让绝不强拆正常会话；
 /// - 若遇 `AppError::AuthFailed` 或 9 轮退避（累计 ~19.4s）全部失败，才显式落回 `remote_failure` 并通知界面展示可操作重试。
-pub(super) fn spawn_service_takeover_auto_reconnect(
+pub(in crate::viewer_pumps) fn spawn_service_takeover_auto_reconnect(
     session: Arc<LiveViewerSession>,
     failed_generation: SessionGeneration,
 ) {

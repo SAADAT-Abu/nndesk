@@ -37,17 +37,33 @@ pub struct CaptureRetryBudget {
     pub wake_cooldown: Duration,
 }
 
-/// 纯函数：判断给定 Win32 `HRESULT` 是否属于可通过「唤醒显示器 + 切输入桌面 + 重建复制」自愈的瞬态或桌面切换错误。
-pub const fn is_recoverable_dxgi_capture_hresult(hresult: i32) -> bool {
+/// 纯函数：判断给定 Win32 `HRESULT` 是否属于可由锁屏/安全桌面/显示器休眠/桌面切换恢复的瞬态访问状态。
+///
+/// 设计与历史兼容：明确排除 `DXGI_ERROR_UNSUPPORTED`，避免把 RDP/虚拟机/基础显示驱动等
+/// 确定性不支持误当成锁屏过渡无限重试；该集合专供运行期恢复与启动延迟恢复决策使用。
+pub const fn is_transient_dxgi_capture_hresult(hresult: i32) -> bool {
     matches!(
         hresult,
         HRESULT_E_ACCESSDENIED
             | HRESULT_DXGI_ERROR_ACCESS_LOST
             | HRESULT_DXGI_ERROR_INVALID_CALL
             | HRESULT_DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
-            | HRESULT_DXGI_ERROR_UNSUPPORTED
             | HRESULT_DXGI_ERROR_SESSION_DISCONNECTED
     )
+}
+
+/// 纯函数：判断给定 `HRESULT` 是否属于确定性不支持/适配器或功能级别不兼容错误，
+/// 此类错误无法靠等待解锁自愈，必须及时返回错误交由上层透明降级 GDI。
+pub const fn is_deterministic_dxgi_unsupported_hresult(hresult: i32) -> bool {
+    matches!(hresult, HRESULT_DXGI_ERROR_UNSUPPORTED)
+}
+
+/// 纯函数：判断给定 Win32 `HRESULT` 是否属于可尝试「唤醒显示器 + 切输入桌面 + 重建复制」的错误集合。
+///
+/// 说明：保留对 `DXGI_ERROR_UNSUPPORTED` 的兼容判定供既有诊断与测试使用；
+/// 是否允许进入延迟恢复态必须再经 `should_defer_dxgi_startup_recovery_for_hresult` 过滤。
+pub const fn is_recoverable_dxgi_capture_hresult(hresult: i32) -> bool {
+    is_transient_dxgi_capture_hresult(hresult) || is_deterministic_dxgi_unsupported_hresult(hresult)
 }
 
 /// 纯函数：按当前进程权限级别计算 DXGI 启动唤醒重试预算。

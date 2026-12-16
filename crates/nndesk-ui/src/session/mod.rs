@@ -6,7 +6,7 @@
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use gpui_kit::{
-    AnyWindowHandle, Bounds, Context, Entity, FocusHandle, Pixels, Subscription, Window,
+    AnyWindowHandle, Bounds, Context, Entity, FocusHandle, Pixels, Subscription, Task, Window,
     component::{
         input::{InputEvent, InputState},
         slider::{SliderEvent, SliderScale, SliderState},
@@ -86,6 +86,7 @@ pub use display_resolution_model::{
     resolve_virtual_display_footer_actions, rollback_resolution_transition,
     rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
 };
+pub use lifecycle::should_clear_frame_store_for_snapshot;
 pub use network_popover::{
     MetricSeverity, NetworkPopoverInput, NetworkPopoverModel, SignalQualitySummary,
     SignalQualityTone, evaluate_signal_quality, format_bandwidth_label,
@@ -94,9 +95,13 @@ pub use network_popover::{
 };
 pub use overlays::{
     FailedCardPresentation, UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY,
-    WAITING_FIRST_FRAME_COPY, build_failed_card_copy_text, build_failed_card_presentation,
-    classify_failed_card_guidance, format_offered_files_bar_title,
-    should_show_waiting_frame_elevation_button,
+    WAITING_FIRST_FRAME_CALM_COPY, WAITING_FIRST_FRAME_COPY, WAITING_FIRST_FRAME_DELAYED_AFTER,
+    WAITING_FIRST_FRAME_DISCONNECT_REASON, WAITING_FIRST_FRAME_GUIDANCE, WAITING_RECONNECT_LABEL,
+    WAITING_REFRESH_COOLDOWN, WAITING_REQUEST_ELEVATION_PENDING_LABEL, WAITING_REQUEST_FRAME_LABEL,
+    WaitingFrameOverlayModel, WaitingFrameRecoveryAction, WaitingFrameStage,
+    build_failed_card_copy_text, build_failed_card_presentation, classify_failed_card_guidance,
+    dispatch_waiting_frame_recovery_action, format_offered_files_bar_title,
+    should_reset_waiting_refresh_cooldown, should_show_waiting_frame_elevation_button,
 };
 pub use render::resolve_escape_disconnect_reason;
 pub use security_popover::{SecurityStatusLevel, SecurityStatusSummary, resolve_security_status};
@@ -214,6 +219,11 @@ pub struct RemoteSessionView {
     pub(crate) dismissed_file_offer_id: Option<u64>,
     pub(crate) saving_offered_files: bool,
     pub(crate) reconnect_in_flight: bool,
+    pub(crate) waiting_frame_started_at: Option<Instant>,
+    pub(crate) waiting_frame_delayed: bool,
+    pub(crate) waiting_frame_timer: Option<Task<()>>,
+    pub(crate) waiting_refresh_timer: Option<Task<()>>,
+    pub(crate) waiting_refresh_in_flight: bool,
     pub(crate) banner_note: Option<(u64, BannerTone, String)>,
     pub(crate) last_negotiation_reasons: Vec<String>,
     pub(crate) banner_generation: u64,
@@ -399,7 +409,7 @@ impl RemoteSessionView {
             false,
         );
 
-        Self {
+        let mut view = Self {
             bridge,
             device_name: device_name.into(),
             snapshot,
@@ -471,6 +481,11 @@ impl RemoteSessionView {
             dismissed_file_offer_id: None,
             saving_offered_files: false,
             reconnect_in_flight: false,
+            waiting_frame_started_at: None,
+            waiting_frame_delayed: false,
+            waiting_frame_timer: None,
+            waiting_refresh_timer: None,
+            waiting_refresh_in_flight: false,
             banner_note: None,
             last_negotiation_reasons: Vec::new(),
             banner_generation: 0,
@@ -487,6 +502,9 @@ impl RemoteSessionView {
             _appearance_sub: appearance_sub,
             _release_sub: release_sub,
             _slider_subs: subs,
-        }
+        };
+        // 若视图以已建链但尚未首帧的 Streaming 快照创建，立即启动 8s 延迟引导计时任务。
+        view.sync_waiting_first_frame_timer(cx);
+        view
     }
 }

@@ -10,7 +10,7 @@ mod state;
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -22,7 +22,8 @@ use nndesk_application::{
     AppError,
     ports::media::{CursorInfo, EncodedFrame, ScreenCapturer},
 };
-use tracing::warn;
+use tokio::sync::watch;
+use tracing::error;
 
 use crate::{
     capture::{win_dxgi::DxgiScreenCapturer, win_dxgi_gpu::GpuCaptureOutcome},
@@ -81,9 +82,13 @@ fn spawn_vram_runner(
     let (encoded_tx, encoded_rx) = bounded::<EncodedFrame>(config.encoded_queue_depth.max(1));
     let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let pending_idr = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
+    let (fatal_exit_tx, fatal_exit_rx) = watch::channel(None::<String>);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), AppError>>(1);
-    let (stop_for_thread, counters_for_thread) = (Arc::clone(&stop_flag), Arc::clone(&counters));
+    let stop_for_thread = Arc::clone(&stop_flag);
+    let pending_idr_for_thread = Arc::clone(&pending_idr);
+    let counters_for_thread = Arc::clone(&counters);
 
     let join_handle = thread::Builder::new()
         .name("nndesk-host-vram".to_owned())
@@ -115,7 +120,9 @@ fn spawn_vram_runner(
                 encoded_tx,
                 cursor_tx,
                 stop_flag: stop_for_thread,
+                pending_idr: pending_idr_for_thread,
                 counters: counters_for_thread,
+                fatal_exit: fatal_exit_tx,
             });
         })
         .map_err(|err| AppError::Media(format!("启动 VRAM 零拷贝被控端线程失败：{err}")))?;
@@ -129,13 +136,17 @@ fn spawn_vram_runner(
         return Err(err);
     }
     Ok(HostMediaRunner::from_parts(
-        cmd_tx,
-        encoded_rx,
-        cursor_rx,
-        stop_flag,
-        counters,
-        Some("DXGI"),
-        join_handle,
+        crate::pipeline::host_runner::HostRunnerParts {
+            cmd_tx,
+            encoded_rx,
+            cursor_rx,
+            stop_flag,
+            pending_idr,
+            counters,
+            capture_backend_label: Arc::new(Mutex::new(Some("DXGI"))),
+            fatal_exit_rx,
+            join_handle,
+        },
     ))
 }
 
@@ -147,7 +158,9 @@ struct VramHostLoopContext {
     encoded_tx: Sender<EncodedFrame>,
     cursor_tx: Sender<CursorInfo>,
     stop_flag: Arc<AtomicBool>,
+    pending_idr: Arc<AtomicBool>,
     counters: Arc<SharedHostCounters>,
+    fatal_exit: watch::Sender<Option<String>>,
 }
 
 /// Windows VRAM 零拷贝被控端主循环：串接 4 槽环形纹理采集、背压抑制、静帧保活与硬编输出。
@@ -169,10 +182,15 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         idr_reencode_non_keyframe_attempts: 0,
         consecutive_encode_errors: 0,
     };
+    // 新会话首帧必须为 IDR，确保即使首个外部 RequestIdr 丢失或首帧静止也立即出画。
+    state.arm_idr_reencode();
 
     while !ctx.stop_flag.load(Ordering::Acquire) {
         if state.drain_commands(&ctx.cmd_rx) {
             break;
+        }
+        if ctx.pending_idr.swap(false, Ordering::AcqRel) {
+            state.arm_idr_reencode();
         }
         let tick_start = Instant::now();
         let backpressured = ctx.config.is_backpressured();
@@ -181,6 +199,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
             .capture_gpu_frame(ctx.config.capture_timeout_ms)
         {
             Ok(GpuCaptureOutcome::Unchanged) => {
+                state.counters.record_capture_healthy();
                 state
                     .counters
                     .unchanged_polls
@@ -192,10 +211,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 }
             }
             Ok(GpuCaptureOutcome::AccessLost) => {
-                state
-                    .counters
-                    .access_lost_events
-                    .fetch_add(1, Ordering::Relaxed);
+                state.counters.record_capture_access_lost();
                 state.captured_dimensions = None;
                 state.counters.clear_captured_dimensions();
                 state.clear_still_cache();
@@ -203,6 +219,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(GpuCaptureOutcome::Frame(frame)) => {
+                state.counters.record_capture_healthy();
                 state
                     .counters
                     .set_captured_dimensions(frame.display_id, frame.width, frame.height);
@@ -260,8 +277,11 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 );
             }
             Err(err) => {
-                warn!("VRAM 零拷贝 DXGI 采集发生错误：{err}");
-                thread::sleep(Duration::from_millis(25));
+                state.clear_still_cache();
+                let reason = format!("VRAM 零拷贝 DXGI 采集发生不可恢复错误，终止媒体线程：{err}");
+                error!("{reason}");
+                let _ = ctx.fatal_exit.send(Some(reason));
+                break;
             }
         }
     }

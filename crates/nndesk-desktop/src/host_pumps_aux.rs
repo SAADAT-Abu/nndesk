@@ -488,11 +488,16 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                 _ = cancel_abr.cancelled() => break,
                 _ = interval.tick() => {
                     let is_keepalive = streams.all_idle();
-                    let captured_dims = runner_abr
+                    let (is_deferred_recovery, captured_dims) = runner_abr
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .as_ref()
-                        .and_then(HostMediaRunner::captured_display_dimensions);
+                        .map_or((false, None), |runner| {
+                            (
+                                runner.is_in_deferred_recovery(),
+                                runner.captured_display_dimensions(),
+                            )
+                        });
                     let resync_requested = injector
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -555,6 +560,11 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                         {
                             sync_state.mark_delivered(cur_gen);
                         }
+                    }
+                    if is_deferred_recovery {
+                        // 锁屏/息屏延迟恢复期没有真实采集帧，暂停 ABR 采样避免把过渡态零吞吐误判为拥塞降码率。
+                        streams.rebalance();
+                        continue;
                     }
                     let (sample, activity) = webrtc_slot.sample_abr_inputs(&peer_abr, is_keepalive);
                     let decision = {

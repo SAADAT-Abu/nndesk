@@ -312,14 +312,23 @@ pub fn should_fallback_windows_dxgi_to_gdi(err: &AppError) -> bool {
     }
     let raw = err.to_string();
     let lower = raw.to_ascii_lowercase();
-    let is_access_denied = lower.contains("0x80070005")
+    // 与 DXGI 错误分类保持单一真值：锁屏/安全桌面（E_ACCESSDENIED）与桌面切换/会话重连瞬态错误
+    // 由延迟恢复机制处理，绝不降级到同样无法访问安全桌面的 GDI；其余兼容/适配器错误一律允许降级。
+    let is_transient_desktop_access = lower.contains("0x80070005")
+        || lower.contains("0x887a0026")
+        || lower.contains("0x887a0028")
         || lower.contains("e_accessdenied")
         || lower.contains("accessdenied")
         || lower.contains("access_denied")
         || lower.contains("access is denied")
+        || lower.contains("access_lost")
+        || lower.contains("session_disconnected")
         || raw.contains("拒绝访问")
         || raw.contains("安全桌面");
-    !is_access_denied
+    if is_transient_desktop_access {
+        return false;
+    }
+    true
 }
 
 /// 配对构造的被控端屏幕采集器与键鼠输入注入器组合（在 Linux Wayland 下自动共享同一 Portal 会话）。

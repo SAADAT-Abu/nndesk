@@ -15,6 +15,7 @@ use nndesk_application::{
     AppError, IdrReason,
     ports::{media::EncodedFrame, transport::IncomingVideoFrame},
 };
+
 use nndesk_domain::VideoCodecKind;
 use nndesk_media::{
     DEFAULT_FRAME_POOL_MAX_BYTES, DecoderFactory, FrameBufferPool, ViewerMediaRunner,
@@ -154,20 +155,71 @@ impl ViewerFrameRecoveryGate {
 /// 用户发生键鼠交互后若连续 `800ms` 无新帧解码落槽，自动触发一次 `RequestIdr` 自愈。
 pub(super) const INTERACTIVE_NO_FRAME_WATCHDOG_US: u64 = 800_000;
 
+/// 首帧未解码前周期补发 `RequestIdr` 的最大退避间隔（1s → 2s → … → 5s 封顶），
+/// 既避免高频空转，又确保首帧丢失或建链竞态可在固定上限内自愈。
+pub const FIRST_FRAME_IDR_RETRY_CAP: Duration = Duration::from_secs(5);
+
+/// 计算第 `attempt` 次首帧重试前应等待的间隔（线性递增并在 `FIRST_FRAME_IDR_RETRY_CAP` 封顶）。
+pub const fn first_frame_idr_retry_delay(attempt: u32) -> Duration {
+    let secs = if attempt < 1 { 1 } else { attempt } as u64;
+    let capped = if secs > FIRST_FRAME_IDR_RETRY_CAP.as_secs() {
+        FIRST_FRAME_IDR_RETRY_CAP.as_secs()
+    } else {
+        secs
+    };
+    Duration::from_secs(capped)
+}
+
 /// 统一读取下一条 Plane 2 视频事件（优先走具象 `IrohPeerTransport` 获取 `StreamReset`）。
+///
+/// 设计原因：返回原始 `Result<Option<_>>` 而不是折叠为 `Option`，让接收循环能明确区分
+/// 「用户取消/会话关闭（调用方 cancel 已触发）」与「视频流意外 EOF/传输错误」，
+/// 避免后者吞掉错误后 UI 永久停留在 `SessionPhase::Streaming` 等待首帧黑屏。
 pub(super) async fn recv_next_video_event(
     transport: &Arc<dyn nndesk_application::ports::transport::PeerTransport>,
     iroh_peer: Option<&Arc<nndesk_transport::IrohPeerTransport>>,
-) -> Option<VideoRecvEvent> {
+) -> Result<Option<VideoRecvEvent>, AppError> {
     if let Some(peer) = iroh_peer {
-        peer.recv_video_event().await.ok().flatten()
+        peer.recv_video_event().await
     } else {
         transport
             .recv_video_frame()
             .await
-            .ok()
-            .flatten()
-            .map(VideoRecvEvent::Frame)
+            .map(|frame| frame.map(VideoRecvEvent::Frame))
+    }
+}
+
+/// 首帧自愈重试循环：仅在主解码器 `decoded_frames == 0` 时按退避策略补发 `RequestIdr`，
+/// 一旦首帧真正解码落槽或会话取消立即退出，绝不遗留后台任务。
+pub(super) async fn run_first_frame_idr_retry_loop(
+    runner_arc: Arc<Mutex<Option<ViewerMediaRunner>>>,
+    cancel: CancellationToken,
+    first_frame_stop: CancellationToken,
+    retry_delay: impl Fn(u32) -> Duration,
+    mut request_idr: impl FnMut(),
+) {
+    let mut attempt = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let delay = retry_delay(attempt);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = first_frame_stop.cancelled() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        if cancel.is_cancelled() || first_frame_stop.is_cancelled() {
+            break;
+        }
+        let still_waiting_for_first_frame = runner_arc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|runner| runner.stats().decoded_frames == 0);
+        if !still_waiting_for_first_frame {
+            break;
+        }
+        request_idr();
     }
 }
 

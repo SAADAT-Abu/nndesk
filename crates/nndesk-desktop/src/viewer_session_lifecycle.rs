@@ -28,6 +28,16 @@ fn viewer_capabilities_ext() -> PeerCapabilitiesExtInfo {
     }
 }
 
+/// 判定失败切屏后是否应回收预登记的期望视频显示器槽位：
+/// 目标屏若仍是当前活跃观察屏或某个已订阅拆出副屏，其槽位仍需保留；否则释放防止幽灵等待 IDR。
+pub(crate) fn should_release_expected_display_after_switch_failure(
+    display_id: u16,
+    active_display_id: Option<u16>,
+    detached_display_ids: &[u16],
+) -> bool {
+    active_display_id != Some(display_id) && !detached_display_ids.contains(&display_id)
+}
+
 impl LiveViewerSession {
     /// 准备建链取消令牌并在可抢占的前提下获取 `lifecycle_lock`：
     /// 严禁在获取 `lifecycle_lock` 前覆盖旧 `connect_cancel` 令牌，防止冲掉并发 `disconnect_and_stop` 发出的用户关闭取消信号；
@@ -154,15 +164,61 @@ impl LiveViewerSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(display_id);
+        // 订阅发出前预注册副屏槽位，确保该屏首包丢失/流重置时仍能精确归因并补发 RequestIdr。
+        if let Some(iroh) = self.current_iroh_transport() {
+            iroh.register_expected_video_display(display_id);
+        }
         let profile = self
             .request
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .profile
             .clone();
-        self.orchestrator
+        if let Err(err) = self
+            .orchestrator
             .subscribe_display(display_id, profile)
             .await
+        {
+            // 订阅被编排器拒绝时必须完整回滚预登记槽位与期望显示映射，避免残留幽灵副屏状态。
+            self.detached_displays
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&display_id);
+            self.per_display_slots
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&display_id);
+            self.per_display_wakeups
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&display_id);
+            self.per_display_rendered_images
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&display_id);
+            if let Some(iroh) = self.current_iroh_transport() {
+                iroh.release_display(display_id);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 切屏失败时回滚预登记的期望显示器槽位：若目标屏当前仍是活跃观察屏或已订阅的拆出副屏，
+    /// 则保留其接收槽位；否则释放 `IncomingVideoQueue` 与发送槽位，避免失败切屏残留幽灵期望槽位。
+    pub(crate) fn release_unused_expected_video_display(&self, display_id: u16) {
+        let active_display_id = self.snapshot().active_display_id;
+        let detached = self.detached_display_ids();
+        if !should_release_expected_display_after_switch_failure(
+            display_id,
+            active_display_id,
+            &detached,
+        ) {
+            return;
+        }
+        if let Some(iroh) = self.current_iroh_transport() {
+            iroh.release_display(display_id);
+        }
     }
 
     /// 关闭拆出的独立副屏窗口时仅退订该 `display_id` 并回收其从属解码线程，绝不断开主连接或触发自动锁屏。
@@ -257,10 +313,18 @@ impl LiveViewerSession {
             .profile
             .clone();
         for display_id in detached {
-            let _ = self
+            if let Some(iroh) = self.current_iroh_transport() {
+                iroh.register_expected_video_display(display_id);
+            }
+            if self
                 .orchestrator
                 .subscribe_display(display_id, profile.clone())
-                .await;
+                .await
+                .is_err()
+                && let Some(iroh) = self.current_iroh_transport()
+            {
+                iroh.release_display(display_id);
+            }
         }
     }
 
@@ -424,9 +488,14 @@ impl LiveViewerSession {
         if !needs_switch {
             return snapshot;
         }
+        // 切屏指令发出前先登记目标屏期望映射，确保切换瞬间首批包丢失/重置也能精确归因并自愈。
+        if let Some(iroh) = self.current_iroh_transport() {
+            iroh.register_expected_video_display(target_id);
+        }
         match self.orchestrator.switch_display(target_id).await {
             Ok(()) => self.orchestrator.snapshot(),
             Err(err) => {
+                self.release_unused_expected_video_display(target_id);
                 warn!(
                     preferred_display_id = target_id,
                     "建链后切换预设目标显示器失败：{err}"

@@ -221,6 +221,18 @@ impl VideoFrameStore {
         Ok(next)
     }
 
+    /// 流代次切换时清空上一代画面：已上传纹理进入退休队列等待下一帧回收，未上传纹理直接释放，
+    /// 防止新连接首帧尚未到达时继续展示旧会话残帧并误判首帧已就绪。
+    pub fn clear(&mut self) {
+        if let Some((previous, was_painted)) = self.current.take()
+            && was_painted.load(Ordering::Acquire)
+        {
+            self.retired.push(previous);
+        }
+        self.resolution = (0, 0);
+        self.last_frame_seq = 0;
+    }
+
     /// 显式标记当前活帧已上传至 GPU 图集，用于测试与自定义绘制管线核验回收路径。
     pub fn mark_current_painted(&self) {
         if let Some((_, flag)) = &self.current {

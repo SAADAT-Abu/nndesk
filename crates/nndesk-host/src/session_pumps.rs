@@ -6,6 +6,8 @@
 pub(crate) mod app;
 #[path = "standalone_clipboard_bulk.rs"]
 pub(crate) mod clip_bulk;
+#[path = "session_pumps_fatal.rs"]
+mod fatal;
 #[path = "session_pumps_media.rs"]
 mod media;
 #[path = "session_pumps_running.rs"]
@@ -13,6 +15,7 @@ mod running;
 #[path = "session_pumps_subordinate.rs"]
 pub(crate) mod subordinate;
 
+pub(crate) use fatal::spawn_host_media_fatal_watcher;
 use media::{
     AbrTaskArgs, TopologyDriftSync, spawn_abr_task, spawn_audio_tx_task, spawn_cursor_shape_tx_task,
 };
@@ -186,6 +189,13 @@ pub async fn spawn_session_pumps(
         )
         .await?;
         started.runner.request_idr();
+        tasks.push(spawn_host_media_fatal_watcher(
+            started.runner.fatal_exit_receiver(),
+            Arc::clone(&peer),
+            Arc::clone(&deps.orchestrator),
+            record.session_id,
+            session_cancel.clone(),
+        ));
         let (video_bridge, cursor_bridge) = spawn_runner_bridges(
             &started.runner,
             Arc::clone(&peer),

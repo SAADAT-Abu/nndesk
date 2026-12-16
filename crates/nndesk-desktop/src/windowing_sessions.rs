@@ -319,6 +319,12 @@ pub(super) fn open_remote_session_window(
                 let session_for_img = Arc::clone(&session_for_pump);
                 let alive = weak_view
                     .update(app, |view, cx| {
+                        // 必须先应用快照再推入新解码帧：进入新流 `Streaming` 时快照会清空旧代残帧，
+                        // 若先推帧再清空会把刚到位的首帧擦掉并触发假等待。
+                        if let Some(snap) = next_snapshot {
+                            view.apply_snapshot(snap, cx);
+                            view.set_uac_secure_desktop_warning(uac_warning, cx);
+                        }
                         if let Some(frame) = latest_frame
                             && let Some(rendered_img) = view.push_decoded_frame_owned(frame, cx)
                         {
@@ -335,10 +341,6 @@ pub(super) fn open_remote_session_window(
                         }
                         for ack in pending_acks {
                             view.apply_system_control_ack(ack, cx);
-                        }
-                        if let Some(snap) = next_snapshot {
-                            view.apply_snapshot(snap, cx);
-                            view.set_uac_secure_desktop_warning(uac_warning, cx);
                         }
                         if force_refresh {
                             cx.notify();

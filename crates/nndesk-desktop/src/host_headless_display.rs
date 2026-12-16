@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 use crate::shared_peer::display_infos_to_descriptors;
 
 const HEADLESS_DISPLAY_POLL_STEP: Duration = Duration::from_millis(100);
-const HEADLESS_DISPLAY_POLL_ATTEMPTS: usize = 15;
+const HEADLESS_DISPLAY_POLL_ATTEMPTS: usize = 30;
 
 /// 管理无头自动虚拟主屏在认证会话生命周期内的按需挂载与 15 秒宽限延迟回收。
 pub struct HeadlessDisplayCoordinator {
@@ -313,12 +313,12 @@ impl HeadlessDisplayCoordinator {
     }
 }
 
-/// 在无头虚拟主屏刚挂载完成后轮询等待系统枚举出可见显示器，刷新编排器并向主控端推送最新拓扑。
+/// 在无头虚拟主屏刚挂载完成后于有界等待窗口内轮询系统枚举出真实可见显示器，
+/// 刷新编排器并向主控端推送最新拓扑；超时仍无可用显示器时返回清晰可读错误供上层回收引用并关闭会话。
 pub(crate) async fn wait_and_publish_headless_displays(
     orchestrator: &HostSessionOrchestrator,
     peer: &dyn PeerTransport,
-    fallback_displays: &[DisplayInfo],
-) -> Vec<DisplayInfo> {
+) -> Result<Vec<DisplayInfo>, AppError> {
     let mut latest = Vec::new();
     for step in 0..HEADLESS_DISPLAY_POLL_ATTEMPTS {
         if step > 0 {
@@ -333,7 +333,12 @@ pub(crate) async fn wait_and_publish_headless_displays(
         }
     }
     if latest.is_empty() {
-        return fallback_displays.to_vec();
+        let waited_ms = (HEADLESS_DISPLAY_POLL_STEP
+            * HEADLESS_DISPLAY_POLL_ATTEMPTS.saturating_sub(1) as u32)
+            .as_millis();
+        return Err(AppError::Media(format!(
+            "无头虚拟主屏已挂载，但等待 {waited_ms}ms 后系统仍未枚举出可用显示器，请检查虚拟显示器驱动状态后重试"
+        )));
     }
     let descriptors = display_infos_to_descriptors(&latest);
     orchestrator.update_displays(descriptors.clone());
@@ -342,7 +347,7 @@ pub(crate) async fn wait_and_publish_headless_displays(
         peer.send_control(&ControlMessage::DisplayTopology(descriptors)),
     )
     .await;
-    latest
+    Ok(latest)
 }
 
 /// 仅在入站视频会话鉴权通过后核验是否存在活跃显示器；若为无头主机则自动挂载虚拟主屏并同步拓扑。
@@ -352,9 +357,9 @@ pub(super) async fn prepare_headless_display_after_auth(
     record: &mut nndesk_application::HostSessionRecord,
     effective_deps: &mut super::HostRuntimeDeps,
     peer: &dyn PeerTransport,
-) {
+) -> Result<(), AppError> {
     if !effective_deps.displays.is_empty() {
-        return;
+        return Ok(());
     }
     let live_before = tokio::task::spawn_blocking(CaptureFactory::enumerate_displays)
         .await
@@ -363,7 +368,7 @@ pub(super) async fn prepare_headless_display_after_auth(
         .unwrap_or_default();
     if !live_before.is_empty() {
         effective_deps.displays = live_before;
-        return;
+        return Ok(());
     }
     match coordinator
         .ensure_display_after_auth(
@@ -376,20 +381,17 @@ pub(super) async fn prepare_headless_display_after_auth(
         .await
     {
         Ok(true) => {
-            let latest =
-                wait_and_publish_headless_displays(orchestrator, peer, &effective_deps.displays)
-                    .await;
-            if let Some(first) = latest.first() {
-                record.negotiated.display_id = first.id;
-                effective_deps.displays = latest;
-            }
+            let latest = wait_and_publish_headless_displays(orchestrator, peer).await?;
+            let first = latest.first().ok_or_else(|| {
+                AppError::Media("无头虚拟主屏挂载后未枚举到可用显示器".to_owned())
+            })?;
+            record.negotiated.display_id = first.id;
+            effective_deps.displays = latest;
+            Ok(())
         }
-        Ok(false) => {}
-        Err(err) => {
-            warn!(
-                session_id = %record.session_id,
-                "无头桌面宿主鉴权后自动挂载虚拟主屏失败：{err}"
-            );
-        }
+        Ok(false) => Ok(()),
+        Err(err) => Err(AppError::Media(format!(
+            "无头桌面宿主鉴权后自动挂载虚拟主屏失败：{err}"
+        ))),
     }
 }

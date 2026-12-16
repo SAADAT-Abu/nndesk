@@ -51,7 +51,7 @@ impl HostRuntimeService {
         record: &mut nndesk_application::HostSessionRecord,
         effective_deps: &mut super::HostRuntimeDeps,
         peer: &dyn PeerTransport,
-    ) {
+    ) -> Result<(), AppError> {
         super::headless_display::prepare_headless_display_after_auth(
             &self.headless_display,
             &self.deps.orchestrator,
@@ -59,7 +59,7 @@ impl HostRuntimeService {
             effective_deps,
             peer,
         )
-        .await;
+        .await
     }
 
     /// 会话断开或媒体启动失败时始终释放无头虚拟主屏引用；末个会话归零后在锁内实时探测常驻开关决定是否延迟回收。

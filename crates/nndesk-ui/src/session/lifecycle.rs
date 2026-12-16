@@ -39,6 +39,22 @@ use crate::{
     },
 };
 
+/// 判定一次快照切换是否需要清空上一帧画布缓存：
+/// - `Reconnecting` 及其间的 `ConnectingTransport` / `Authenticating` / `NegotiatingStream`
+///   重连进度阶段始终保留最后一帧，避免自动重连链路上画面闪黑；
+/// - 仅在进入 `Streaming` 且属于新流（换代或从非推流阶段跨入）时清空旧代残帧，
+///   由调用方先应用快照再推入新代首帧，避免清除刚到位的新鲜画面。
+pub const fn should_clear_frame_store_for_snapshot(
+    generation_changed: bool,
+    previous_phase: SessionPhase,
+    next_phase: SessionPhase,
+) -> bool {
+    if !matches!(next_phase, SessionPhase::Streaming) {
+        return false;
+    }
+    generation_changed || !matches!(previous_phase, SessionPhase::Streaming)
+}
+
 impl RemoteSessionView {
     /// 以零拷贝所有权方式推送最新解码 BGRA 帧到画布缓存，并返回共享 `Arc<RenderImage>` 供按需截屏复用。
     pub fn push_decoded_frame_owned(
@@ -48,6 +64,8 @@ impl RemoteSessionView {
     ) -> Option<Arc<gpui_pre::RenderImage>> {
         match self.frame_store.push_decoded_frame_owned(frame) {
             Ok(image) => {
+                // 首帧到达立即取消 8s 延迟引导定时器并重置刷新在途态，避免首帧后残留任务或遮罩。
+                self.clear_waiting_frame_overlay_state();
                 cx.notify();
                 Some(image)
             }
@@ -64,6 +82,7 @@ impl RemoteSessionView {
             self.show_error_banner(err, cx);
             return;
         }
+        self.clear_waiting_frame_overlay_state();
         cx.notify();
     }
 
@@ -208,6 +227,8 @@ impl RemoteSessionView {
     pub fn apply_snapshot(&mut self, next: ViewerSessionSnapshot, cx: &mut Context<Self>) {
         let mut ui_changed = false;
         let gen_changed = next.generation != self.snapshot.generation;
+        let previous_phase = self.snapshot.phase;
+        let next_phase = next.phase;
         let left_streaming =
             self.snapshot.phase == SessionPhase::Streaming && next.phase != SessionPhase::Streaming;
         if gen_changed
@@ -222,6 +243,10 @@ impl RemoteSessionView {
                 self.close_control_center(cx);
             }
         }
+        if should_clear_frame_store_for_snapshot(gen_changed, previous_phase, next_phase) {
+            self.frame_store.clear();
+            ui_changed = true;
+        }
         if gen_changed || left_streaming {
             self.manual_p2p_upgrade_pending = None;
             self.manual_p2p_upgrade_saw_probing = false;
@@ -233,6 +258,8 @@ impl RemoteSessionView {
             self.started_at = Instant::now();
             self.frozen_elapsed_secs = None;
             self.last_notified_elapsed_secs = None;
+            // 新代次重置等待计时；画面缓存由 `should_clear_frame_store_for_snapshot` 决定是否保留（重连态保留最后一帧）。
+            self.clear_waiting_frame_overlay_state();
             self.control_ack.reset_for_new_session();
             self.bitrate_choice = BitrateChoice::Auto;
             self.custom_bitrate_enabled = false;
@@ -404,6 +431,9 @@ impl RemoteSessionView {
             .unwrap_or_else(|| self.started_at.elapsed().as_secs());
         if self.last_notified_elapsed_secs != Some(current_elapsed) {
             self.last_notified_elapsed_secs = Some(current_elapsed);
+            ui_changed = true;
+        }
+        if self.sync_waiting_first_frame_timer(cx) {
             ui_changed = true;
         }
         if let Some(reasons) = adjustment_toast {

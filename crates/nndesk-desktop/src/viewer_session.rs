@@ -48,6 +48,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+pub(crate) use lifecycle::should_release_expected_display_after_switch_failure;
+
 use crate::{viewer_force_relay::HomeRelayProvider, viewer_pumps::ViewerAudioCommand};
 
 /// 单会话待消费 `SystemControlAck` 队列上限。

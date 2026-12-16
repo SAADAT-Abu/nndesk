@@ -475,6 +475,13 @@ async fn rebuild_media_runner(
         .await;
         return Err(AppError::Cancelled("会话已断开".to_owned()));
     }
+    drop(crate::session_pumps::spawn_host_media_fatal_watcher(
+        started.runner.fatal_exit_receiver(),
+        Arc::clone(&ctx.peer),
+        Arc::clone(&ctx.orchestrator),
+        ctx.session_id,
+        ctx.cancel.clone(),
+    ));
     started.runner.request_idr();
     ctx.active_hw_encode
         .store(started.hw_encode, Ordering::Release);
