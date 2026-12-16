@@ -6,7 +6,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -21,12 +21,30 @@ use nndesk_application::{
         VideoEncoder,
     },
 };
-use tracing::{debug, warn};
+use tokio::sync::watch;
+use tracing::{debug, error, warn};
 
 pub(crate) use crate::pipeline::still_keepalive::{
     EncoderPipelineShape, pin_reconfigure_to_captured_dimensions, sleep_for_frame_pacing,
     target_frame_interval, track_captured_dimensions,
 };
+
+/// `HostMediaRunner` 构造部件包：避免多参数构造函数触发 clippy 参数上限，
+/// 同时把通道、原子状态与线程句柄的归属一次性封口为可审计结构体。
+pub(crate) struct HostRunnerParts {
+    pub(crate) cmd_tx: Sender<HostPipelineCommand>,
+    pub(crate) encoded_rx: Receiver<EncodedFrame>,
+    pub(crate) cursor_rx: Receiver<CursorInfo>,
+    pub(crate) stop_flag: Arc<AtomicBool>,
+    pub(crate) pending_idr: Arc<AtomicBool>,
+    pub(crate) counters: Arc<SharedHostCounters>,
+    pub(crate) capture_backend_label: Arc<Mutex<Option<&'static str>>>,
+    pub(crate) fatal_exit_rx: HostFatalExitReceiver,
+    pub(crate) join_handle: JoinHandle<()>,
+}
+
+/// 被控端媒体线程不可恢复退出时发送的可读原因接收端；正常关闭与热重建时线程直接退出而不写入原因。
+pub type HostFatalExitReceiver = watch::Receiver<Option<String>>;
 pub use crate::pipeline::{HostMediaConfig, HostPipelineCommand, still_keepalive::HostMediaStats};
 use crate::{
     frame_pool::FrameBufferPool,
@@ -46,8 +64,13 @@ pub struct HostMediaRunner {
     encoded_rx: Receiver<EncodedFrame>,
     cursor_rx: Receiver<CursorInfo>,
     stop_flag: Arc<AtomicBool>,
+    /// 无锁合并的待发 IDR 标志：命令通道满或被阻塞时仍保证 100% 送达下一轮采集/编码迭代。
+    pending_idr: Arc<AtomicBool>,
     counters: Arc<SharedHostCounters>,
-    capture_backend_label: Option<&'static str>,
+    /// 采集线程与 `HostMediaRunner` 共享的后端标签槽，运行期 DXGI 降级 GDI 后必须同步更新。
+    capture_backend_label: Arc<Mutex<Option<&'static str>>>,
+    /// 不可恢复采集错误原因接收端，供宿主会话层立即向主控端发送 `SessionClosing`。
+    fatal_exit_rx: HostFatalExitReceiver,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -78,10 +101,16 @@ impl HostMediaRunner {
         let (encoded_tx, encoded_rx) = bounded::<EncodedFrame>(config.encoded_queue_depth.max(1));
         let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let pending_idr = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
+        let capture_backend_label = Arc::new(Mutex::new(None));
+        let capture_backend_label_for_thread = Arc::clone(&capture_backend_label);
+        let (fatal_exit_tx, fatal_exit_rx) = watch::channel(None::<String>);
+        let fatal_exit_for_thread = fatal_exit_tx.clone();
         let (ready_tx, ready_rx) =
             std::sync::mpsc::sync_channel::<Result<Option<&'static str>, AppError>>(1);
         let stop_for_thread = Arc::clone(&stop_flag);
+        let pending_idr_for_thread = Arc::clone(&pending_idr);
         let counters_for_thread = Arc::clone(&counters);
 
         let join_handle = thread::Builder::new()
@@ -95,6 +124,9 @@ impl HostMediaRunner {
                 let capturer = match capturer_builder() {
                     Ok(cap) => {
                         let backend_label = cap.backend_label();
+                        *capture_backend_label_for_thread
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = backend_label;
                         let _ = ready_tx.send(Ok(backend_label));
                         cap
                     }
@@ -112,22 +144,27 @@ impl HostMediaRunner {
                     encoded_tx,
                     cursor_tx,
                     stop_flag: stop_for_thread,
+                    pending_idr: pending_idr_for_thread,
                     counters: counters_for_thread,
+                    capture_backend_label: capture_backend_label_for_thread,
+                    fatal_exit: fatal_exit_for_thread,
                 };
                 run_host_loop(ctx);
             })
             .map_err(|err| AppError::Media(format!("启动被控端媒体线程失败：{err}")))?;
 
         match ready_rx.recv() {
-            Ok(Ok(capture_backend_label)) => Ok(Self::from_parts(
+            Ok(Ok(_)) => Ok(Self::from_parts(HostRunnerParts {
                 cmd_tx,
                 encoded_rx,
                 cursor_rx,
                 stop_flag,
+                pending_idr,
                 counters,
                 capture_backend_label,
+                fatal_exit_rx,
                 join_handle,
-            )),
+            })),
             Ok(Err(err)) => {
                 let _ = join_handle.join();
                 Err(err)
@@ -141,29 +178,33 @@ impl HostMediaRunner {
         }
     }
 
-    pub(crate) fn from_parts(
-        cmd_tx: Sender<HostPipelineCommand>,
-        encoded_rx: Receiver<EncodedFrame>,
-        cursor_rx: Receiver<CursorInfo>,
-        stop_flag: Arc<AtomicBool>,
-        counters: Arc<SharedHostCounters>,
-        capture_backend_label: Option<&'static str>,
-        join_handle: JoinHandle<()>,
-    ) -> Self {
+    pub(crate) fn from_parts(parts: HostRunnerParts) -> Self {
         Self {
-            cmd_tx,
-            encoded_rx,
-            cursor_rx,
-            stop_flag,
-            counters,
-            capture_backend_label,
-            join_handle: Some(join_handle),
+            cmd_tx: parts.cmd_tx,
+            encoded_rx: parts.encoded_rx,
+            cursor_rx: parts.cursor_rx,
+            stop_flag: parts.stop_flag,
+            pending_idr: parts.pending_idr,
+            counters: parts.counters,
+            capture_backend_label: parts.capture_backend_label,
+            fatal_exit_rx: parts.fatal_exit_rx,
+            join_handle: Some(parts.join_handle),
         }
     }
 
-    /// 返回采集线程实际构造生效的屏幕采集后端短标签（如 `"DXGI"` / `"GDI"`），用于诚实上报遥测与诊断。
+    /// 返回采集线程当前实际生效的屏幕采集后端短标签（如 `"DXGI"` / `"GDI"`），
+    /// 运行期透明降级重建 GDI 后仍能诚实反映新后端。
     pub fn capture_backend_label(&self) -> Option<&'static str> {
-        self.capture_backend_label
+        *self
+            .capture_backend_label
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// 返回媒体线程因不可恢复采集错误退出时写入可读原因的通知接收端；
+    /// 宿主会话层据此向主控端发送 `SessionClosing` 并回收传输，避免静默等待。
+    pub fn fatal_exit_receiver(&self) -> HostFatalExitReceiver {
+        self.fatal_exit_rx.clone()
     }
 
     /// 返回零阻塞读取编码帧的 `crossbeam-channel` 接收端。
@@ -177,7 +218,11 @@ impl HostMediaRunner {
     }
 
     /// 非阻塞请求下一帧立即输出带内联参数集的 IDR 关键帧。
+    ///
+    /// 根因约束：不依赖可能已满的 `cmd_tx` 送达指令，先以 `AtomicBool` 合并置位待发 IDR，
+    /// 再由采集/编码循环每轮 `swap(false, AcqRel)` 消费并强制关键帧；命令通道仅作唤醒提示。
     pub fn request_idr(&self) {
+        self.pending_idr.store(true, Ordering::Release);
         let _ = self.cmd_tx.try_send(HostPipelineCommand::RequestIdr);
     }
 
@@ -208,6 +253,15 @@ impl HostMediaRunner {
     /// 返回当前管线是否处于画面静止收敛后的 1~2fps 保活脉冲阶段。
     pub fn is_in_keepalive(&self) -> bool {
         self.counters.in_keepalive.load(Ordering::Acquire)
+    }
+
+    /// 返回当前采集是否连续处于 `AccessLost` 延迟恢复等待（如锁屏/安全桌面/显示器休眠），
+    /// 供被控端 ABR 循环在过渡态暂停码率采样。
+    pub fn is_in_deferred_recovery(&self) -> bool {
+        self.counters
+            .consecutive_access_lost_polls
+            .load(Ordering::Acquire)
+            > 0
     }
 
     /// 返回下一次待分配的单调递增帧序号，供运行器热重建时无断层续接帧序号。
@@ -242,7 +296,10 @@ struct HostLoopContext {
     encoded_tx: Sender<EncodedFrame>,
     cursor_tx: Sender<CursorInfo>,
     stop_flag: Arc<AtomicBool>,
+    pending_idr: Arc<AtomicBool>,
     counters: Arc<SharedHostCounters>,
+    capture_backend_label: Arc<Mutex<Option<&'static str>>>,
+    fatal_exit: watch::Sender<Option<String>>,
 }
 
 struct HostLoopState {
@@ -251,6 +308,7 @@ struct HostLoopState {
     recycle_pool: Option<FrameBufferPool>,
     encoded_tx: Sender<EncodedFrame>,
     counters: Arc<SharedHostCounters>,
+    capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     active_display_id: u16,
     frame_seq: u64,
     encoded_scratch: Vec<u8>,
@@ -265,6 +323,14 @@ struct HostLoopState {
 }
 
 impl HostLoopState {
+    /// 统一武装下一帧关键帧编码：请求编码器输出 IDR 并置位静帧缓存回补标志，
+    /// 供启动首帧、控制指令、尺寸变化与采集恢复复用，避免各分支遗漏重置重试计数。
+    fn arm_idr_reencode(&mut self) {
+        self.encoder.request_keyframe();
+        self.pending_idr_reencode = true;
+        self.idr_reencode_non_keyframe_attempts = 0;
+    }
+
     fn clear_still_frame(&mut self) {
         if let Some(prev) = self.still_frame.take()
             && let Some(pool) = &self.recycle_pool
@@ -391,13 +457,61 @@ impl HostLoopState {
         disc
     }
 
+    /// 采集运行期遇到不可恢复的 DXGI/D3D11 失败时，在 Windows 上透明重建 GDI 采集器并保留当前编码线程；
+    /// 非 DXGI 致命错误、已降级 GDI 后再次失败或 GDI 重建失败返回 `false` 交由循环终止并报清晰错误。
+    #[cfg(windows)]
+    fn recover_capture_failure_to_gdi(&mut self, err: &AppError) -> bool {
+        if self.capturer.backend_label() == Some("GDI") {
+            return false;
+        }
+        let lower = err.to_string().to_ascii_lowercase();
+        let is_dxgi_failure = crate::capture::is_dxgi_capture_unsupported_error(err)
+            || lower.contains("dxgi")
+            || lower.contains("d3d11")
+            || lower.contains("duplicateoutput");
+        if !is_dxgi_failure || !crate::capture::should_fallback_windows_dxgi_to_gdi(err) {
+            return false;
+        }
+        let pool = self.recycle_pool.clone().unwrap_or_else(|| {
+            FrameBufferPool::new(4, crate::frame_pool::DEFAULT_FRAME_POOL_MAX_BYTES)
+        });
+        match crate::capture::win_gdi::WinGdiScreenCapturer::new(Some(self.active_display_id), pool)
+        {
+            Ok(capturer) => {
+                self.capturer = Box::new(capturer);
+                *self
+                    .capture_backend_label
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some("GDI");
+                self.captured_dimensions = None;
+                self.counters.clear_captured_dimensions();
+                self.clear_still_frame();
+                self.cursor_tracker.reset();
+                self.arm_idr_reencode();
+                warn!(
+                    display_id = self.active_display_id,
+                    error = %err,
+                    "被控端 DXGI 采集发生不可恢复错误，运行期已透明重建为 Windows GDI 采集器"
+                );
+                true
+            }
+            Err(gdi_err) => {
+                warn!(error = %gdi_err, "运行期重建 Windows GDI 采集器失败");
+                false
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn recover_capture_failure_to_gdi(&mut self, _err: &AppError) -> bool {
+        false
+    }
+
     fn drain_commands(&mut self, cmd_rx: &Receiver<HostPipelineCommand>) -> bool {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 HostPipelineCommand::RequestIdr => {
-                    self.encoder.request_keyframe();
-                    self.pending_idr_reencode = true;
-                    self.idr_reencode_non_keyframe_attempts = 0;
+                    self.arm_idr_reencode();
                 }
                 HostPipelineCommand::Reconfigure(mut cfg) => {
                     pin_reconfigure_to_captured_dimensions(&mut cfg, self.captured_dimensions);
@@ -411,9 +525,7 @@ impl HostLoopState {
                         warn!("热重配编码器失败：{err}");
                     }
                     if shape_changed {
-                        self.encoder.request_keyframe();
-                        self.pending_idr_reencode = true;
-                        self.idr_reencode_non_keyframe_attempts = 0;
+                        self.arm_idr_reencode();
                     }
                 }
                 HostPipelineCommand::SwitchDisplay(display_id) => {
@@ -424,10 +536,8 @@ impl HostLoopState {
                         self.captured_dimensions = None;
                         self.counters.clear_captured_dimensions();
                         self.clear_still_frame();
-                        self.pending_idr_reencode = true;
-                        self.idr_reencode_non_keyframe_attempts = 0;
                         self.cursor_tracker.reset();
-                        self.encoder.request_keyframe();
+                        self.arm_idr_reencode();
                     }
                 }
                 HostPipelineCommand::Stop => return true,
@@ -444,6 +554,7 @@ fn run_host_loop(ctx: HostLoopContext) {
         recycle_pool: ctx.recycle_pool,
         encoded_tx: ctx.encoded_tx,
         counters: ctx.counters,
+        capture_backend_label: ctx.capture_backend_label,
         active_display_id: ctx.config.initial_display_id,
         frame_seq: ctx.config.initial_frame_seq.max(1),
         encoded_scratch: Vec::with_capacity(256 * 1024),
@@ -456,10 +567,15 @@ fn run_host_loop(ctx: HostLoopContext) {
         pending_idr_reencode: false,
         idr_reencode_non_keyframe_attempts: 0,
     };
+    // 新会话首帧必须为 IDR，即使外部启动补发请求在调度前丢失或首帧恰逢静止。
+    state.arm_idr_reencode();
 
     while !ctx.stop_flag.load(Ordering::Acquire) {
         if state.drain_commands(&ctx.cmd_rx) {
             break;
+        }
+        if ctx.pending_idr.swap(false, Ordering::AcqRel) {
+            state.arm_idr_reencode();
         }
         let tick_start = Instant::now();
         match state.capturer.capture_next(ctx.config.capture_timeout_ms) {
@@ -468,6 +584,7 @@ fn run_host_loop(ctx: HostLoopContext) {
                     .counters
                     .unchanged_polls
                     .fetch_add(1, Ordering::Relaxed);
+                state.counters.record_capture_healthy();
                 if let Some(cursor) = state.capturer.take_pending_cursor()
                     && let Some(delta) = state.cursor_tracker.filter_delta(cursor)
                 {
@@ -478,18 +595,15 @@ fn run_host_loop(ctx: HostLoopContext) {
                 }
             }
             Ok(CaptureOutcome::AccessLost) => {
-                state
-                    .counters
-                    .access_lost_events
-                    .fetch_add(1, Ordering::Relaxed);
+                state.counters.record_capture_access_lost();
                 state.captured_dimensions = None;
                 state.counters.clear_captured_dimensions();
                 state.clear_still_frame();
-                state.pending_idr_reencode = true;
-                state.encoder.request_keyframe();
+                state.arm_idr_reencode();
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(CaptureOutcome::Frame(mut frame)) => {
+                state.counters.record_capture_healthy();
                 state
                     .counters
                     .set_captured_dimensions(frame.display_id, frame.width, frame.height);
@@ -500,9 +614,7 @@ fn run_host_loop(ctx: HostLoopContext) {
                     frame.height,
                 ) {
                     state.clear_still_frame();
-                    state.pending_idr_reencode = true;
-                    state.idr_reencode_non_keyframe_attempts = 0;
-                    state.encoder.request_keyframe();
+                    state.arm_idr_reencode();
                 }
                 frame.capture_timestamp_us = state
                     .still_pacing
@@ -533,8 +645,13 @@ fn run_host_loop(ctx: HostLoopContext) {
                 );
             }
             Err(err) => {
-                warn!("被控端采集发生错误：{err}");
-                thread::sleep(Duration::from_millis(25));
+                if state.recover_capture_failure_to_gdi(&err) {
+                    continue;
+                }
+                let reason = format!("被控端采集发生不可恢复错误，终止媒体线程：{err}");
+                error!("{reason}");
+                let _ = ctx.fatal_exit.send(Some(reason));
+                break;
             }
         }
     }

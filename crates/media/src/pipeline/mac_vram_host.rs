@@ -12,7 +12,7 @@ mod encode_worker;
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -25,7 +25,8 @@ use nndesk_application::{
     ports::media::{CursorInfo, EncodedFrame, EncoderConfig, H264ProfileHint, ScreenCapturer},
 };
 use nndesk_domain::{ChromaSubsampling, VideoCodecKind};
-use tracing::{info, warn};
+use tokio::sync::watch;
+use tracing::{error, info, warn};
 
 pub use self::encode_worker::MacEncodeBackpressureProbe;
 use self::encode_worker::{
@@ -83,9 +84,12 @@ impl HostMediaRunner {
         let (encoded_tx, encoded_rx) = bounded::<EncodedFrame>(config.encoded_queue_depth.max(1));
         let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let pending_idr = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
+        let (fatal_exit_tx, fatal_exit_rx) = watch::channel(None::<String>);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), AppError>>(1);
         let stop_for_cap = Arc::clone(&stop_flag);
+        let pending_idr_for_cap = Arc::clone(&pending_idr);
         let counters_for_cap = Arc::clone(&counters);
 
         let join_handle = thread::Builder::new()
@@ -195,9 +199,11 @@ impl HostMediaRunner {
                     cmd_rx,
                     cursor_tx,
                     stop_flag: stop_for_cap,
+                    pending_idr: pending_idr_for_cap,
                     counters: counters_for_cap,
                     downstream_needs_idr,
                     encode_disconnected,
+                    fatal_exit: fatal_exit_tx,
                 });
                 mailbox.close_and_drain();
                 let _ = enc_thread.join();
@@ -206,13 +212,17 @@ impl HostMediaRunner {
 
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(HostMediaRunner::from_parts(
-                cmd_tx,
-                encoded_rx,
-                cursor_rx,
-                stop_flag,
-                counters,
-                Some("SCK"),
-                join_handle,
+                crate::pipeline::host_runner::HostRunnerParts {
+                    cmd_tx,
+                    encoded_rx,
+                    cursor_rx,
+                    stop_flag,
+                    pending_idr,
+                    counters,
+                    capture_backend_label: Arc::new(Mutex::new(Some("SCK"))),
+                    fatal_exit_rx,
+                    join_handle,
+                },
             )),
             Ok(Err(err)) => {
                 let _ = join_handle.join();
@@ -239,9 +249,11 @@ struct MacCaptureLoopCtx {
     cmd_rx: Receiver<HostPipelineCommand>,
     cursor_tx: Sender<CursorInfo>,
     stop_flag: Arc<AtomicBool>,
+    pending_idr: Arc<AtomicBool>,
     counters: Arc<SharedHostCounters>,
     downstream_needs_idr: Arc<AtomicBool>,
     encode_disconnected: Arc<AtomicBool>,
+    fatal_exit: watch::Sender<Option<String>>,
 }
 
 struct MacCaptureLoopState {
@@ -349,7 +361,7 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
         last_shape: Some(EncoderPipelineShape::from_config(&ctx.initial_encoder_cfg)),
         still_cache: None,
         still_pacing: StillPacingTracker::new(ctx.config.keepalive_interval, Instant::now()),
-        pending_idr_reencode: false,
+        pending_idr_reencode: true,
         init_scratch: Vec::new(),
     };
 
@@ -357,6 +369,10 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
     {
         if ctx.downstream_needs_idr.swap(false, Ordering::AcqRel) {
             st.pending_idr_reencode = true;
+        }
+        if ctx.pending_idr.swap(false, Ordering::AcqRel) {
+            st.pending_idr_reencode = true;
+            ctx.mailbox.request_idr();
         }
         while let Ok(cmd) = ctx.cmd_rx.try_recv() {
             match cmd {
@@ -420,6 +436,7 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
             .capture_zero_copy(ctx.config.capture_timeout_ms)
         {
             Ok(MacZeroCopyOutcome::Unchanged) => {
+                ctx.counters.record_capture_healthy();
                 ctx.counters.unchanged_polls.fetch_add(1, Ordering::Relaxed);
                 if let Some(cursor) = ctx.capturer.take_pending_cursor()
                     && let Some(delta) = st.cursor_tracker.filter_delta(cursor)
@@ -429,9 +446,7 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                 st.handle_unchanged_tick(&ctx);
             }
             Ok(MacZeroCopyOutcome::AccessLost) => {
-                ctx.counters
-                    .access_lost_events
-                    .fetch_add(1, Ordering::Relaxed);
+                ctx.counters.record_capture_access_lost();
                 st.captured_dimensions = None;
                 ctx.counters.clear_captured_dimensions();
                 st.still_cache = None;
@@ -442,6 +457,7 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(MacZeroCopyOutcome::Frame(frame)) => {
+                ctx.counters.record_capture_healthy();
                 ctx.counters
                     .set_captured_dimensions(frame.display_id, frame.width, frame.height);
                 if track_captured_dimensions(
@@ -483,8 +499,10 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                 sleep_for_frame_pacing(tick_start, st.frame_interval, &ctx.stop_flag, &ctx.cmd_rx);
             }
             Err(err) => {
-                warn!("macOS 零拷贝采集发生错误：{err}");
-                thread::sleep(Duration::from_millis(25));
+                let reason = format!("macOS 零拷贝采集发生不可恢复错误，终止媒体线程：{err}");
+                error!("{reason}");
+                let _ = ctx.fatal_exit.send(Some(reason));
+                break;
             }
         }
     }

@@ -302,24 +302,31 @@ impl HostRuntimeService {
             effective_deps.prefer_hardware_encoder && nndesk_media::is_hardware_codec_allowed();
         effective_deps.prefer_hardware_encoder = hw_allowed;
         effective_deps.prefer_vram_zero_copy = effective_deps.prefer_vram_zero_copy && hw_allowed;
-        if is_video_session {
+        let prepare_result = if is_video_session {
             self.prepare_headless_display_after_auth(
                 &mut record,
                 &mut effective_deps,
                 peer.as_ref(),
             )
-            .await;
-        }
+            .await
+        } else {
+            Ok(())
+        };
+        let started = match prepare_result {
+            Ok(()) => {
+                spawn_session_pumps(
+                    &effective_deps,
+                    &self.cancel,
+                    record.clone(),
+                    Arc::clone(&peer),
+                    pump_hooks,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        };
 
-        match spawn_session_pumps(
-            &effective_deps,
-            &self.cancel,
-            record.clone(),
-            Arc::clone(&peer),
-            pump_hooks,
-        )
-        .await
-        {
+        match started {
             Ok(running) => {
                 let sid = running.session_id();
                 let is_video_free = running.is_video_free();

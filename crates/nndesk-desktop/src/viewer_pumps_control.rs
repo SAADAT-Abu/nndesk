@@ -17,7 +17,7 @@ use std::{
 };
 
 use nndesk_application::{
-    ClipboardPayload, ControlMessage, ShutdownDeadline, StreamNegotiation,
+    ClipboardPayload, ControlMessage, ShutdownDeadline, StreamNegotiation, ViewerSessionSnapshot,
     ports::system::ClipboardPort,
 };
 use nndesk_media::ViewerMediaRunner;
@@ -27,9 +27,9 @@ use tracing::info;
 
 pub use audio::ViewerAudioCommand;
 pub(super) use audio::spawn_viewer_audio_worker;
+pub(in crate::viewer_pumps) use renegotiate::spawn_service_takeover_auto_reconnect;
 use renegotiate::{
     drain_and_stop_secondary_decoders, handle_hot_stream_renegotiation, rebuild_viewer_decoder,
-    spawn_service_takeover_auto_reconnect,
 };
 
 use super::telemetry::IdrRequestDispatcher;
@@ -104,6 +104,7 @@ pub(super) struct ViewerControlRxArgs {
     pub(super) idr_dispatcher: IdrRequestDispatcher,
     pub(super) generation: nndesk_domain::SessionGeneration,
     pub(super) cancel: CancellationToken,
+    pub(super) termination: Arc<super::termination::ViewerTerminationCoordinator>,
 }
 
 /// 将麦克风硬件打开与推流启动下沉到独立串行异步任务（由 `voice_op_lock` 保序并受会话 `cancel` 约束），
@@ -148,6 +149,52 @@ pub fn should_auto_reconnect_for_service_takeover(detail: Option<&str>) -> bool 
     detail.is_some_and(|text| text.contains("自动切换至服务托管"))
 }
 
+/// 统一收尾已中断的主控端媒体会话：取消全部管线任务、停止主/副屏解码线程、
+/// 清空语音状态并在代次仍匹配时关闭编排器，返回关闭后的会话快照供上层决定失败展示或服务托管重连。
+///
+/// 设计取舍：视频接收循环与控制流接收循环共用同一幂等收尾入口，避免任一通道先断时重复回收
+/// 解码线程或遗漏 `remote_failure` 提示；调用前由调用方判断是否为用户主动取消。
+pub(super) async fn teardown_viewer_pipelines(
+    session: &Arc<LiveViewerSession>,
+    generation: nndesk_domain::SessionGeneration,
+    reason: &str,
+    runner_arc: &Arc<Mutex<Option<ViewerMediaRunner>>>,
+    secondary_decoders: &Arc<Mutex<HashMap<u16, ViewerMediaRunner>>>,
+    cancel: &CancellationToken,
+) -> Option<ViewerSessionSnapshot> {
+    cancel.cancel();
+    session.reset_voice_state();
+    let cleanup_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+    let mut runners: Vec<ViewerMediaRunner> = secondary_decoders
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .drain()
+        .map(|(_, runner)| runner)
+        .collect();
+    if let Some(primary) = runner_arc.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        runners.push(primary);
+    }
+    for mut runner in runners {
+        let remaining = cleanup_deadline.remaining();
+        let stop_task = tokio::task::spawn_blocking(move || {
+            let _ = runner.shutdown(cleanup_deadline);
+        });
+        if !remaining.is_zero() {
+            let _ = tokio::time::timeout(remaining, stop_task).await;
+        }
+    }
+    if session.orchestrator.snapshot().generation == generation
+        && let Ok(closed_snap) = session
+            .orchestrator
+            .disconnect(reason, cleanup_deadline)
+            .await
+    {
+        session.uac_warning.store(false, Ordering::Relaxed);
+        return Some(closed_snap);
+    }
+    None
+}
+
 /// 生成主控端 Plane 0 控制消息接收任务，完整处理剪贴板、显示器拓扑、光标形状、热切解码器与异常断线收尾。
 pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -157,7 +204,6 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
             (writer, handle)
         });
         let mut remote_disconnect_reason: Option<String> = None;
-        let mut auto_reconnect_on_service_takeover = false;
         loop {
             let msg = tokio::select! {
                 _ = args.cancel.cancelled() => break,
@@ -297,7 +343,7 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                             if accepted {
                                 args.session.uac_warning.store(false, Ordering::Relaxed);
                                 if should_auto_reconnect_for_service_takeover(detail.as_deref()) {
-                                    auto_reconnect_on_service_takeover = true;
+                                    args.termination.mark_service_takeover_auto_reconnect();
                                 }
                             } else if should_activate_uac_warning_for_rejection(detail.as_deref()) {
                                 args.session.uac_warning.store(true, Ordering::Relaxed);
@@ -308,7 +354,7 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                         }
                         nndesk_application::SystemControlKind::HostServiceTakeover if accepted => {
                             args.session.uac_warning.store(false, Ordering::Relaxed);
-                            auto_reconnect_on_service_takeover = true;
+                            args.termination.mark_service_takeover_auto_reconnect();
                         }
                         _ => {}
                     }
@@ -390,68 +436,8 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
             handle.abort();
         }
         crate::viewer_virtual_files::clear_offered_remote_files(&args.session);
-        if let Some(reason) = remote_disconnect_reason
-            && !args.cancel.is_cancelled()
-        {
-            args.cancel.cancel();
-            args.session.reset_voice_state();
-            let cleanup_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
-            let mut runners: Vec<ViewerMediaRunner> = args
-                .secondary_decoders
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .drain()
-                .map(|(_, r)| r)
-                .collect();
-            if let Some(primary) = args
-                .runner_arc
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take()
-            {
-                runners.push(primary);
-            }
-            for mut runner in runners {
-                let remaining = cleanup_deadline.remaining();
-                let stop_task = tokio::task::spawn_blocking(move || {
-                    let _ = runner.shutdown(cleanup_deadline);
-                });
-                if !remaining.is_zero() {
-                    let _ = tokio::time::timeout(remaining, stop_task).await;
-                }
-            }
-            if args.session.orchestrator.snapshot().generation == args.generation
-                && let Ok(closed_snap) = args
-                    .session
-                    .orchestrator
-                    .disconnect(&reason, cleanup_deadline)
-                    .await
-            {
-                // 会话已进入终态断开：清除活跃期 UIPI 横幅标记，避免与终态 `Failed`/`Closed` 模态卡片重叠；
-                // 锁屏/安全桌面（0x80070005）的具体可操作引导由终态失败卡片自身呈现。
-                args.session.uac_warning.store(false, Ordering::Relaxed);
-                if auto_reconnect_on_service_takeover
-                    && !args.session.closed_by_user.load(Ordering::Acquire)
-                {
-                    // 服务托管切换期间进入非破坏 `Reconnecting` 态保留最后一帧，不写入 `remote_failure` 闪现全屏大红框。
-                    args.session
-                        .service_takeover_reconnecting
-                        .store(true, Ordering::Release);
-                    args.session.notify_all_session_windows();
-                    spawn_service_takeover_auto_reconnect(
-                        Arc::clone(&args.session),
-                        closed_snap.generation,
-                    );
-                } else {
-                    *args
-                        .session
-                        .remote_failure
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) =
-                        Some((closed_snap.generation, reason));
-                    args.session.notify_all_session_windows();
-                }
-            }
+        if let Some(reason) = remote_disconnect_reason {
+            let _ = args.termination.handle_control_termination(reason).await;
         }
     })
 }

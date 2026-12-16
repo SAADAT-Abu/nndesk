@@ -23,6 +23,7 @@ use nndesk_application::ports::media::{
 };
 use nndesk_domain::VideoCodecKind;
 use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
+use tracing::{info, warn};
 
 use crate::frame_pool::FrameBufferPool;
 
@@ -272,6 +273,7 @@ pub(crate) struct SharedHostCounters {
     pub(crate) last_encode_time_us: AtomicU32,
     pub(crate) next_frame_seq: AtomicU64,
     pub(crate) in_keepalive: AtomicBool,
+    pub(crate) consecutive_access_lost_polls: AtomicU64,
     /// 原子打包最近真实采集帧的 `(display_id: u16 << 48 | width: u24 << 24 | height: u24)`，`0` 表示尚未采集。
     pub(crate) captured_dims_packed: AtomicU64,
 }
@@ -289,7 +291,36 @@ impl SharedHostCounters {
             last_encode_time_us: AtomicU32::new(0),
             next_frame_seq: AtomicU64::new(initial_frame_seq.max(1)),
             in_keepalive: AtomicBool::new(false),
+            consecutive_access_lost_polls: AtomicU64::new(0),
             captured_dims_packed: AtomicU64::new(0),
+        }
+    }
+
+    /// 记录一次采集访问丢失（锁屏/安全桌面/显示器休眠过渡态）并按节流周期输出结构化告警，
+    /// 让运维与测试能够明确区分「延迟恢复等待」与「采集管线卡死」。
+    pub(crate) fn record_capture_access_lost(&self) -> u64 {
+        self.access_lost_events.fetch_add(1, Ordering::Relaxed);
+        let streak = self
+            .consecutive_access_lost_polls
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if streak == 1 || streak.is_multiple_of(25) {
+            warn!(
+                consecutive_access_lost_polls = streak,
+                "被控端屏幕采集处于 AccessLost 延迟恢复等待（可能处于锁屏/安全桌面或显示器休眠），将持续重试直至桌面恢复"
+            );
+        }
+        streak
+    }
+
+    /// 记录一次正常采集轮询（真实帧或静态 Unchanged），若此前处于延迟恢复态则清零并输出恢复日志。
+    pub(crate) fn record_capture_healthy(&self) {
+        let previous = self.consecutive_access_lost_polls.swap(0, Ordering::AcqRel);
+        if previous > 0 {
+            info!(
+                previous_lost_polls = previous,
+                "被控端屏幕采集已从 AccessLost 延迟恢复等待中恢复"
+            );
         }
     }
 

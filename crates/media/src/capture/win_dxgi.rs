@@ -39,8 +39,8 @@ use crate::{
     capture::{
         hdr_policy::should_mark_hdr_tonemap_unavailable,
         win_desktop_wake::{
-            HRESULT_DXGI_ERROR_UNSUPPORTED, is_current_process_system_privilege,
-            is_recoverable_dxgi_capture_hresult, should_trigger_wake_pulse,
+            is_current_process_system_privilege, is_deterministic_dxgi_unsupported_hresult,
+            is_transient_dxgi_capture_hresult, should_trigger_wake_pulse,
             startup_capture_retry_budget, sync_current_thread_to_input_desktop,
             wake_windows_display,
         },
@@ -110,12 +110,13 @@ impl From<AppError> for DuplicationInitError {
 
 impl From<DxgiDuplicateFailure> for DuplicationInitError {
     fn from(failure: DxgiDuplicateFailure) -> Self {
+        // 仅瞬态桌面访问/切换错误允许启动重试；`DXGI_ERROR_UNSUPPORTED` 等确定性错误立即失败交由上层降级 GDI。
         Self {
             error: failure.error,
             hresult: failure.hresult,
             recoverable: failure
                 .hresult
-                .is_some_and(is_recoverable_dxgi_capture_hresult),
+                .is_some_and(is_transient_dxgi_capture_hresult),
         }
     }
 }
@@ -140,7 +141,10 @@ pub const fn should_defer_dxgi_startup_recovery_for_hresult(
     if !recoverable {
         return false;
     }
-    !matches!(last_hresult, Some(HRESULT_DXGI_ERROR_UNSUPPORTED))
+    match last_hresult {
+        Some(code) => is_transient_dxgi_capture_hresult(code),
+        None => true,
+    }
 }
 
 /// Windows DXGI Desktop Duplication 屏幕采集器。
@@ -590,14 +594,29 @@ impl DxgiScreenCapturer {
         ) -> Result<T, AppError>,
     {
         if self.duplication.is_none()
-            && let Err(err) = self.init_duplication_for(self.selected_display_id)
+            && let Err(err) = self.init_duplication_for_detailed(self.selected_display_id)
         {
+            // 只有瞬态桌面访问/切换错误才退避重试；其余任何初始化错误都必须向上抛出，
+            // 避免 `E_INVALIDARG` 等致命失败被伪装成 `AccessLost` 无限空转。
+            let transient = err
+                .hresult
+                .map_or(err.recoverable, is_transient_dxgi_capture_hresult);
+            if !transient {
+                warn!(
+                    error = %err.error,
+                    "DXGI 重建遇到不可恢复错误，停止延迟恢复循环并交由上层降级或终止"
+                );
+                return Err(err.error);
+            }
             let now = Instant::now();
             if should_trigger_wake_pulse(self.last_wake_at, now, RUNTIME_WAKE_COOLDOWN) {
                 let _ = wake_windows_display();
                 self.last_wake_at = Some(now);
             }
-            debug!("DXGI 重建尚未就绪，退避 50ms 等待桌面过渡完成：{err}");
+            debug!(
+                "DXGI 重建尚未就绪，退避 50ms 等待桌面过渡完成：{}",
+                err.error
+            );
             thread::sleep(Duration::from_millis(50));
             return Ok(AcquiredStep::AccessLost);
         }
@@ -622,7 +641,7 @@ impl DxgiScreenCapturer {
                 thread::sleep(DXGI_WAIT_TIMEOUT_YIELD);
                 return Ok(AcquiredStep::Unchanged);
             }
-            if is_recoverable_dxgi_capture_hresult(code.0) {
+            if is_transient_dxgi_capture_hresult(code.0) {
                 drop(duplication);
                 warn!("DXGI 桌面复制句柄失效或桌面切换 ({code:?})，准备切桌面并安全重建");
                 self.reset_duplication();
@@ -631,9 +650,36 @@ impl DxgiScreenCapturer {
                     let _ = wake_windows_display();
                     self.last_wake_at = Some(now);
                 }
-                let _ = self.init_duplication_for(self.selected_display_id);
+                if let Err(init_err) = self.init_duplication_for_detailed(self.selected_display_id)
+                {
+                    let transient_init = init_err
+                        .hresult
+                        .map_or(init_err.recoverable, is_transient_dxgi_capture_hresult);
+                    if !transient_init {
+                        warn!(
+                            error = %init_err.error,
+                            "DXGI 重建遇到不可恢复错误，停止恢复循环并交由上层降级或终止"
+                        );
+                        return Err(init_err.error);
+                    }
+                }
                 return Ok(AcquiredStep::AccessLost);
             }
+            drop(duplication);
+            self.reset_duplication();
+            if is_deterministic_dxgi_unsupported_hresult(code.0) {
+                warn!(
+                    error = ?code,
+                    "DXGI AcquireNextFrame 返回确定性不支持错误，停止恢复循环并交由上层降级 GDI"
+                );
+                return Err(AppError::Media(format!(
+                    "DXGI AcquireNextFrame 不支持当前桌面复制：{err}"
+                )));
+            }
+            warn!(
+                error = ?code,
+                "DXGI AcquireNextFrame 返回不可恢复错误，停止恢复循环并交由上层处理"
+            );
             return Err(AppError::Media(format!(
                 "DXGI AcquireNextFrame 失败：{err}"
             )));

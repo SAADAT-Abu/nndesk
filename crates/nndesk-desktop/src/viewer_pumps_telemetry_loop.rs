@@ -41,6 +41,8 @@ pub(in crate::viewer_pumps) struct TelemetryTaskArgs {
     pub(in crate::viewer_pumps) idr_dispatcher: IdrRequestDispatcher,
     pub(in crate::viewer_pumps) generation: nndesk_domain::SessionGeneration,
     pub(in crate::viewer_pumps) cancel: CancellationToken,
+    /// 首帧已实际解码落槽时置位取消信号，立即结束周期补发 IDR 任务（不影响主会话取消）。
+    pub(in crate::viewer_pumps) first_frame_stop: CancellationToken,
 }
 
 /// 解析用于 HUD 与端到端延迟估算的权威网络 RTT（毫秒）：
@@ -167,6 +169,9 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
                     let delta_frames = decoded_total.saturating_sub(last_decoded_frames);
                     if delta_frames > 0 {
                         args.last_decoded_activity_us.store(now_unix_us(), Ordering::Release);
+                    }
+                    if decoded_total > 0 {
+                        args.first_frame_stop.cancel();
                     }
                     last_decoded_frames = decoded_total;
                     let fps = delta_frames as f32 / dt;

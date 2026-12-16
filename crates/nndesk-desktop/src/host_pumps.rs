@@ -7,11 +7,14 @@
 pub(crate) mod app;
 #[path = "../../nndesk-host/src/standalone_clipboard_bulk.rs"]
 pub(crate) mod clip_bulk;
+#[path = "host_pumps_fatal.rs"]
+mod fatal;
 #[path = "host_pumps_running.rs"]
 mod running;
 #[path = "host_pumps_subordinate.rs"]
 pub(crate) mod subordinate;
 
+pub(crate) use fatal::spawn_host_media_fatal_watcher;
 pub use running::RunningHostSession;
 
 use std::{
@@ -126,6 +129,7 @@ pub async fn spawn_session_pumps(
         color_depth: record.negotiated.color_depth,
         intra_refresh: true,
     };
+    let mut tasks = Vec::new();
 
     let (
         media_runner,
@@ -170,6 +174,13 @@ pub async fn spawn_session_pumps(
         )
         .await?;
         started.runner.request_idr();
+        tasks.push(spawn_host_media_fatal_watcher(
+            started.runner.fatal_exit_receiver(),
+            Arc::clone(&peer),
+            Arc::clone(&deps.orchestrator),
+            record.session_id,
+            session_cancel.clone(),
+        ));
         let erx = Arc::new(Mutex::new(started.runner.encoded_receiver().clone()));
         let crx = Arc::new(Mutex::new(started.runner.cursor_receiver().clone()));
         let inj_box = match started.paired_injector {
@@ -260,7 +271,6 @@ pub async fn spawn_session_pumps(
     let voice_intercom_enabled = Arc::new(AtomicBool::new(false));
     let mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>> = Arc::new(Mutex::new(None));
     let voice_op_lock = Arc::new(AsyncMutex::new(()));
-    let mut tasks = Vec::new();
 
     if !video_free {
         debug!("已挂载桌面被控端主屏视频与光标泵");

@@ -404,6 +404,8 @@ impl RemoteSessionView {
 
     /// 原子触发断开会话并可选执行断开前自动锁屏，同时彻底释放顶栏弹层、OS 键鼠钩子与本地光标隐藏状态。
     pub(crate) fn disconnect_session(&mut self, _reason: &str, cx: &mut Context<Self>) {
+        // 主动断开立即取消等待首帧定时器，避免会话关闭后旧任务仍尝试唤醒视图。
+        self.clear_waiting_frame_overlay_state();
         self.close_topbar_popovers();
         self.local_pointer_canvas = None;
         self.sync_local_cursor_visibility();

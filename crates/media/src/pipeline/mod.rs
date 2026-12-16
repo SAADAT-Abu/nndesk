@@ -36,7 +36,7 @@ use nndesk_application::{
     ports::transport::VideoSendBackpressureToken,
 };
 
-pub use host_runner::{HostMediaRunner, HostMediaStats};
+pub use host_runner::{HostFatalExitReceiver, HostMediaRunner, HostMediaStats};
 pub use still_keepalive::{
     DEFAULT_STILL_KEEPALIVE_INTERVAL, STILL_FRAME_REFINEMENT_COUNT,
     STILL_FRAME_REFINEMENT_INTERVAL, STILL_REFINEMENT_CONVERGED_BYTES, StillPacingTracker,

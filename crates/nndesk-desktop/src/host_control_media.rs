@@ -479,6 +479,13 @@ async fn rebuild_desktop_media_runner(
             "会话已断开，回收刚创建的媒体管线".to_owned(),
         ));
     }
+    drop(crate::host_pumps::spawn_host_media_fatal_watcher(
+        started.runner.fatal_exit_receiver(),
+        Arc::clone(&ctx.peer_ctrl),
+        Arc::clone(&ctx.orchestrator),
+        ctx.session_id,
+        ctx.cancel_ctrl.clone(),
+    ));
     started.runner.request_idr();
     ctx.active_hw_encode
         .store(started.hw_encode, Ordering::Release);

@@ -58,9 +58,10 @@ pub use capture::mac_sck::{
 pub use capture::win_desktop_wake::{
     CaptureRetryBudget, HRESULT_DXGI_ERROR_ACCESS_LOST, HRESULT_DXGI_ERROR_INVALID_CALL,
     HRESULT_DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, HRESULT_DXGI_ERROR_SESSION_DISCONNECTED,
-    HRESULT_DXGI_ERROR_UNSUPPORTED, HRESULT_E_ACCESSDENIED, is_recoverable_dxgi_capture_hresult,
-    is_windows_remote_session, should_trigger_wake_pulse, startup_capture_retry_budget,
-    sync_current_thread_to_input_desktop, wake_windows_display,
+    HRESULT_DXGI_ERROR_UNSUPPORTED, HRESULT_E_ACCESSDENIED,
+    is_deterministic_dxgi_unsupported_hresult, is_recoverable_dxgi_capture_hresult,
+    is_transient_dxgi_capture_hresult, is_windows_remote_session, should_trigger_wake_pulse,
+    startup_capture_retry_budget, sync_current_thread_to_input_desktop, wake_windows_display,
 };
 #[cfg(feature = "desktop")]
 pub use capture::{
@@ -170,10 +171,11 @@ pub use pipeline::mac_vram_host::MacEncodeBackpressureProbe;
 #[cfg(feature = "desktop")]
 pub use pipeline::{
     DECODER_REBUILD_ERROR_THRESHOLD, DEFAULT_STILL_KEEPALIVE_INTERVAL, DecoderRebuilder,
-    HostEncodeBackpressureHook, HostMediaConfig, HostMediaRunner, HostMediaStats,
-    HostPipelineCommand, STILL_FRAME_REFINEMENT_COUNT, STILL_FRAME_REFINEMENT_INTERVAL,
-    STILL_REFINEMENT_CONVERGED_BYTES, StillPacingTracker, UnchangedEncodeAction,
-    VIEWER_IDR_STALL_RETRY_INTERVAL, ViewerIdrNeededCallback, ViewerMediaRunner, ViewerMediaStats,
+    HostEncodeBackpressureHook, HostFatalExitReceiver, HostMediaConfig, HostMediaRunner,
+    HostMediaStats, HostPipelineCommand, STILL_FRAME_REFINEMENT_COUNT,
+    STILL_FRAME_REFINEMENT_INTERVAL, STILL_REFINEMENT_CONVERGED_BYTES, StillPacingTracker,
+    UnchangedEncodeAction, VIEWER_IDR_STALL_RETRY_INTERVAL, ViewerIdrNeededCallback,
+    ViewerMediaRunner, ViewerMediaStats,
 };
 
 /// 返回媒体层默认的推荐串流配置（均衡 60fps HEVC/H.264 模式），便于组合根初始化探针。

@@ -363,7 +363,8 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
 }
 
 /// 回归测试（Finding 2B）：等待首帧过渡卡片明确提示锁屏/息屏解锁后自动出画，
-/// 且仅在 Windows + FullControl + 未发起提权请求时展示「启用高权限控制」快捷按钮。
+/// 且仅在 Windows + FullControl 时展示「启用高权限控制」快捷按钮；
+/// 请求在途时按钮保留为禁用加载态而非消失。
 #[test]
 fn waiting_first_frame_card_shows_elevation_button_only_for_eligible_windows_sessions() {
     use nndesk_domain::AccessMode;
@@ -379,7 +380,7 @@ fn waiting_first_frame_card_shows_elevation_button_only_for_eligible_windows_ses
         AccessMode::FullControl,
         false,
     ));
-    assert!(!should_show_waiting_frame_elevation_button(
+    assert!(should_show_waiting_frame_elevation_button(
         Some(DeviceOs::Windows),
         AccessMode::FullControl,
         true,

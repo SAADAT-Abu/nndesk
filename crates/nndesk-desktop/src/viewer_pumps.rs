@@ -9,6 +9,8 @@
 mod control;
 #[path = "viewer_pumps_telemetry.rs"]
 mod telemetry;
+#[path = "viewer_pumps_termination.rs"]
+mod termination;
 
 use std::{
     collections::HashMap,
@@ -37,14 +39,15 @@ pub use control::{
 };
 use control::{ViewerControlRxArgs, spawn_viewer_audio_worker, spawn_viewer_control_rx};
 pub use telemetry::{
-    FrameRecoveryDecision, ViewerFrameRecoveryGate, resolve_measured_rtt_ms,
-    update_telemetry_ewma_ms,
+    FIRST_FRAME_IDR_RETRY_CAP, FrameRecoveryDecision, ViewerFrameRecoveryGate,
+    first_frame_idr_retry_delay, resolve_measured_rtt_ms, update_telemetry_ewma_ms,
 };
 use telemetry::{
     IdrRequestDispatcher, SecondaryFrameDispatch, TelemetryTaskArgs, bind_decoder_idr_callback,
-    dispatch_to_secondary_decoder, recv_next_video_event, spawn_decoder_runner_blocking,
-    spawn_telemetry_and_watchdog_task, update_frame_encode_timing,
+    dispatch_to_secondary_decoder, recv_next_video_event, run_first_frame_idr_retry_loop,
+    spawn_decoder_runner_blocking, spawn_telemetry_and_watchdog_task, update_frame_encode_timing,
 };
+use termination::ViewerTerminationCoordinator;
 
 use crate::{
     shared_peer::now_unix_us,
@@ -85,8 +88,23 @@ fn recover_stream(
 }
 
 #[cfg(test)]
+#[path = "../tests/suites/viewer_recovery_teardown.rs"]
+mod recovery_teardown_tests;
+#[cfg(test)]
 #[path = "../tests/suites/viewer_recovery.rs"]
 mod recovery_tests;
+
+/// 将视频接收通道的终止结果分类为可读原因：正常事件返回 `None`，
+/// 意外 EOF 或传输错误必须返回可上报原因，绝不能折叠为静默退出导致 UI 永久等待首帧。
+pub(super) fn video_stream_termination_reason(
+    result: &Result<Option<VideoRecvEvent>, AppError>,
+) -> Option<String> {
+    match result {
+        Ok(Some(_)) => None,
+        Ok(None) => Some("远端视频流意外结束（EOF），会话连接已中断".to_owned()),
+        Err(err) => Some(format!("远端视频流接收异常：{err}")),
+    }
+}
 
 /// 仅消费队列中已归因的重置事件，避免无参回调在下一帧再次清空其他屏幕的参考链。
 pub(crate) async fn start_viewer_pipelines(
@@ -125,19 +143,55 @@ pub(crate) async fn start_viewer_pipelines(
         .actual_height
         .store(negotiated.height, Ordering::Relaxed);
 
+    let initial_display_id = snapshot
+        .active_display_id
+        .or_else(|| snapshot.negotiated.as_ref().map(|neg| neg.display_id))
+        .unwrap_or(0);
     let runner_arc = Arc::new(Mutex::new(Some(runner)));
     let secondary_decoders: Arc<Mutex<HashMap<u16, ViewerMediaRunner>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let active_negotiated = Arc::new(Mutex::new(negotiated));
     let reset_recovery_gate = Arc::new(AtomicBool::new(false));
     let generation = snapshot.generation;
+    let termination = Arc::new(ViewerTerminationCoordinator::new(
+        Arc::clone(session),
+        generation,
+        Arc::clone(&runner_arc),
+        Arc::clone(&secondary_decoders),
+        cancel.clone(),
+    ));
     let rx_bytes_counter = Arc::new(AtomicU64::new(0));
     let clock_sync = Arc::new(ClockSyncFilter::new());
     let encode_timing = Arc::new(EncodeTimingTracker::new());
     let last_decoded_activity_us = Arc::new(AtomicU64::new(now_unix_us()));
     let mut tasks = vec![idr_dispatcher.spawn_worker(Arc::clone(session), cancel.clone())];
+    // 建链后立即索要一次首帧 IDR，并在首帧真正解码落槽前按 1s→2s→…→5s 有界重试，
+    // 修复初始关键帧丢失或建链竞态导致的永久「等待远端画面」；首帧到达后任务自动退出。
+    idr_dispatcher.request(None, IdrReason::InitialSync);
+    let first_frame_stop = CancellationToken::new();
+    let retry_runner = Arc::clone(&runner_arc);
+    let retry_dispatcher = idr_dispatcher.clone();
+    let retry_cancel = cancel.clone();
+    let retry_first_frame_stop = first_frame_stop.clone();
+    tasks.push(tokio::spawn(async move {
+        run_first_frame_idr_retry_loop(
+            retry_runner,
+            retry_cancel,
+            retry_first_frame_stop,
+            first_frame_idr_retry_delay,
+            move || retry_dispatcher.request(None, IdrReason::InitialSync),
+        )
+        .await;
+    }));
 
     let iroh_peer = session.current_iroh_transport();
+    // 预注册主观察屏幕，确保建链 0~500ms 内首批流被 RESET/截断时仍能精确归因到正确 display_id。
+    if let Some(peer) = iroh_peer.as_ref() {
+        peer.register_expected_video_display(initial_display_id);
+        for display_id in session.detached_display_ids() {
+            peer.register_expected_video_display(display_id);
+        }
+    }
 
     let t_video = Arc::clone(&transport);
     let sess_video = Arc::clone(session);
@@ -150,16 +204,27 @@ pub(crate) async fn start_viewer_pipelines(
     let reset_gate_video = Arc::clone(&reset_recovery_gate);
     let idr_video = idr_dispatcher.clone();
     let c_video = cancel.clone();
+    let first_frame_stop_video = first_frame_stop.clone();
+    let termination_video = Arc::clone(&termination);
     tasks.push(tokio::spawn(async move {
         let mut primary_gate = ViewerFrameRecoveryGate::new();
         let mut secondary_gates: HashMap<u16, ViewerFrameRecoveryGate> = HashMap::new();
         let mut wire_seq = DisplayWireSeqTracker::new();
         loop {
             let recv_event = tokio::select! {
+                biased;
                 _ = c_video.cancelled() => break,
-                ev = recv_next_video_event(&t_video, iroh_peer.as_ref()) => match ev {
-                    Some(ev) => ev,
-                    None => break,
+                res = recv_next_video_event(&t_video, iroh_peer.as_ref()) => match res {
+                    Ok(Some(event)) => event,
+                    other => {
+                        if c_video.is_cancelled()
+                            || sess_video.closed_by_user.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        let _ = termination_video.handle_video_stream_end(other).await;
+                        break;
+                    }
                 }
             };
             let rtt_ms = clock_video.last_rtt_us() / 1000;
@@ -171,7 +236,7 @@ pub(crate) async fn start_viewer_pipelines(
                         .orchestrator
                         .snapshot()
                         .active_display_id
-                        .unwrap_or(0);
+                        .unwrap_or(initial_display_id);
                     if recover_stream(
                         display_id,
                         primary_id,
@@ -181,7 +246,8 @@ pub(crate) async fn start_viewer_pipelines(
                         rtt_ms,
                         now,
                     ) {
-                        idr_video.request(display_id, IdrReason::PacketLoss);
+                        let target_display = display_id.or(Some(primary_id));
+                        idr_video.request(target_display, IdrReason::PacketLoss);
                     }
                     continue;
                 }
@@ -200,7 +266,7 @@ pub(crate) async fn start_viewer_pipelines(
                 .orchestrator
                 .snapshot()
                 .active_display_id
-                .unwrap_or(pkt_display_id);
+                .unwrap_or(initial_display_id);
             if wire_seq
                 .observe(pkt_display_id, incoming.header.frame_seq)
                 .is_gap()
@@ -282,6 +348,15 @@ pub(crate) async fn start_viewer_pipelines(
                 if !submitted {
                     request_idr |= primary_gate.on_submit_dropped(rtt_ms, now);
                 }
+                let decoded_any = !first_frame_stop_video.is_cancelled()
+                    && r_video
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .is_some_and(|runner| runner.stats().decoded_frames > 0);
+                if decoded_any {
+                    first_frame_stop_video.cancel();
+                }
             }
             if request_idr {
                 idr_video.request(None, IdrReason::PacketLoss);
@@ -301,6 +376,7 @@ pub(crate) async fn start_viewer_pipelines(
         idr_dispatcher: idr_dispatcher.clone(),
         generation,
         cancel: cancel.clone(),
+        termination: Arc::clone(&termination),
     }));
 
     let audio_tx = if session.enable_audio_playback {
@@ -489,6 +565,7 @@ pub(crate) async fn start_viewer_pipelines(
         idr_dispatcher,
         generation,
         cancel: cancel.clone(),
+        first_frame_stop: first_frame_stop.clone(),
     }));
 
     Ok(ActiveViewerPipelines {

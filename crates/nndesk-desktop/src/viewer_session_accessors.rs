@@ -62,6 +62,27 @@ impl LiveViewerSession {
         self.force_relay.load(Ordering::Acquire)
     }
 
+    /// 为指定代次登记首次远端/管线异常原因；同代次已有记录时保留先到根因，
+    /// 避免视频流与控制流同时断开时后到错误覆写更准确的首发诊断。
+    pub(crate) fn record_remote_failure_once(
+        &self,
+        generation: nndesk_domain::SessionGeneration,
+        reason: String,
+    ) -> bool {
+        let mut guard = self
+            .remote_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|(existing_gen, _)| *existing_gen == generation)
+        {
+            return false;
+        }
+        *guard = Some((generation, reason));
+        true
+    }
+
     /// 配置“断开会话后自动锁屏”原子开关。
     pub fn set_lock_on_disconnect(&self, enabled: bool) {
         self.lock_on_disconnect.store(enabled, Ordering::Release);
