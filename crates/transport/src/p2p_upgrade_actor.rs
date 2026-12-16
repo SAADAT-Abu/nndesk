@@ -264,7 +264,7 @@ fn restore_primary(
     }
 }
 
-/// 被动端回送主动端的同一切换代次；两侧均消费主流栅栏后才交付直连业务。
+/// 两侧均消费同代次的主流栅栏后才交付直连业务，并保留本轮套接字的收包时间用于回退。
 async fn activate(
     session: &SidecarMux,
     state: &State,
@@ -303,9 +303,9 @@ async fn activate(
     if !is_relayed_now(session, timing.exercise_loopback_relay) {
         return Err(AppError::Cancelled("原生直连已就绪".into()));
     }
-    session.switch(QuicConn::Noq(connection.clone()));
+    session.switch(QuicConn::Noq(connection));
     *state.stage.lock().unwrap() = Stage::ActiveDirect;
-    session.serve(connection, id, recv, timing).await;
+    session.serve(&sidecar, id, recv, timing).await;
     Ok(())
 }
 

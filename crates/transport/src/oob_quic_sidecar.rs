@@ -159,6 +159,7 @@ type SenderSlot = Mutex<Pin<Box<dyn UdpSender>>>;
 struct SocketLease {
     socket: Box<dyn AsyncUdpSocket>,
     senders: Vec<Arc<SenderSlot>>,
+    last_receive: tokio::time::Instant,
 }
 
 #[derive(Debug)]
@@ -193,6 +194,7 @@ impl Runtime for SidecarRuntime {
         *self.0.lock().unwrap() = Some(SocketLease {
             socket: noq::TokioRuntime.wrap_udp_socket(socket)?,
             senders: Vec::new(),
+            last_receive: tokio::time::Instant::now(),
         });
         Ok(Box::new(LeasedSocket(self.0.clone())))
     }
@@ -241,20 +243,20 @@ impl AsyncUdpSocket for LeasedSocket {
             .unwrap_or_default();
         Box::pin(LeasedSender(sender))
     }
-    /// 读侧沿用 Tokio 的批量接收和就绪通知。
+    /// 利用已有租约锁记录真实收包时刻，不把心跳协程晚醒的时间算入链路存活期。
     fn poll_recv(
         &mut self,
         cx: &mut Context<'_>,
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [noq::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        self.0
-            .lock()
-            .unwrap()
-            .as_mut()
-            .ok_or_else(closed)?
-            .socket
-            .poll_recv(cx, bufs, meta)
+        let mut guard = self.0.lock().unwrap();
+        let lease = guard.as_mut().ok_or_else(closed)?;
+        let received = lease.socket.poll_recv(cx, bufs, meta);
+        if matches!(received, Poll::Ready(Ok(n)) if n > 0) {
+            lease.last_receive = tokio::time::Instant::now();
+        }
+        received
     }
     /// 读取真实的获胜绑定并保留系统错误。
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -442,6 +444,15 @@ impl DirectQuicSidecar {
     /// 允许适配器借用或克隆同一条已认证连接。
     pub fn connection(&self) -> &noq::Connection {
         &self.connection
+    }
+    /// 仅在 QUIC 入站计数增长后读取时间，裸 UDP 数据不能单独续期。租约撤销时停止保活。
+    pub(crate) fn last_receive(&self) -> Option<tokio::time::Instant> {
+        self.lease
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|lease| lease.last_receive)
     }
     /// 返回探测与握手共同验证的对端地址。
     pub fn remote_addr(&self) -> SocketAddr {

@@ -3,6 +3,7 @@
 use crate::{
     control_ingress::ControlIngress,
     control_plane::{ControlPlane, run_bi_stream_router},
+    oob_quic_sidecar::DirectQuicSidecar,
     quic_adapter::QuicConn,
     video_display_hub::{IdrCallbackSlots, VideoSendHub},
     video_queue::VideoFrameBacklog,
@@ -18,37 +19,75 @@ use tokio_util::sync::CancellationToken;
 
 const HEARTBEAT: &[u8] = b"\xffNNDesk/sidecar/live";
 
-/// 利用认证后的入站 QUIC 计数覆盖静默 UDP 黑洞。专用保活包不进入业务队列。
+/// 计算旁路直连的失活阈值：短阈值保持原值快速回退，长阈值按 RTT 放宽但封顶 4 秒。
+pub(crate) fn direct_inactivity_timeout(
+    blackhole_timeout: std::time::Duration,
+    rtt: std::time::Duration,
+) -> std::time::Duration {
+    use std::time::Duration;
+    if blackhole_timeout >= Duration::from_millis(500) {
+        blackhole_timeout
+            .max(rtt.saturating_mul(4))
+            .min(Duration::from_secs(4))
+    } else {
+        blackhole_timeout
+    }
+}
+
+/// 仅在 QUIC 入站计数增长时按套接字真实收包时刻续期，计数未变不续期，租约撤销则终止监测。
+pub(crate) fn renew_direct_last_seen(
+    last_seen: tokio::time::Instant,
+    last_count: u64,
+    count: u64,
+    received_at: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    if count == last_count {
+        return Some(last_seen);
+    }
+    received_at.map(|received_at| last_seen.max(received_at))
+}
+
+/// 到达或超过失活阈值即判定失效，精确覆盖阈值时刻的边界。
+pub(crate) fn direct_inactivity_reached(
+    last_seen: tokio::time::Instant,
+    timeout: std::time::Duration,
+    now: tokio::time::Instant,
+) -> bool {
+    now >= last_seen + timeout
+}
+
+/// 以入站 QUIC 计数监测静默丢包，失活截止时刻独立于发包节拍，避免超时后再等一轮心跳。
 async fn watch_direct(
-    conn: &noq::Connection,
+    sidecar: &DirectQuicSidecar,
     heartbeat_interval: std::time::Duration,
     blackhole_timeout: std::time::Duration,
 ) {
     use std::time::Duration;
+    let conn = sidecar.connection();
     let mut tick = tokio::time::interval(heartbeat_interval.max(Duration::from_millis(10)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_count = conn.stats().udp_rx.datagrams;
     let mut last_seen = tokio::time::Instant::now();
     loop {
-        tick.tick().await;
+        let timeout = direct_inactivity_timeout(blackhole_timeout, sidecar.rtt());
+        let deadline = last_seen + timeout;
+        let heartbeat_due = tokio::time::timeout_at(deadline, tick.tick()).await.is_ok();
+        // 先核对该连接的入站计数，再按套接字收包时间续期，避免轮询间隔和调度延迟叠加。
         let count = conn.stats().udp_rx.datagrams;
         if count != last_count {
+            let Some(renewed) =
+                renew_direct_last_seen(last_seen, last_count, count, sidecar.last_receive())
+            else {
+                return;
+            };
             last_count = count;
-            last_seen = tokio::time::Instant::now();
+            last_seen = renewed;
         }
-        let timeout = if blackhole_timeout >= Duration::from_millis(500) {
-            blackhole_timeout
-                .max(
-                    conn.rtt(noq::PathId::ZERO)
-                        .unwrap_or_default()
-                        .saturating_mul(4),
-                )
-                .min(Duration::from_secs(4))
-        } else {
-            blackhole_timeout
-        };
-        if last_seen.elapsed() >= timeout
-            || conn
+        if direct_inactivity_reached(last_seen, timeout, tokio::time::Instant::now()) {
+            return;
+        }
+        if heartbeat_due
+            && conn
                 .send_datagram(bytes::Bytes::from_static(HEARTBEAT))
                 .is_err()
         {
@@ -107,20 +146,21 @@ impl SidecarMux {
         epoch
     }
 
-    /// 所有直连读泵由同一 future 持有，关闭直连不会关闭主流队列。
+    /// 直连读泵与失活监测共用同一轮旁路租约，关闭直连不会关闭主流队列。
     pub(crate) async fn serve(
         &self,
-        conn: noq::Connection,
+        sidecar: &DirectQuicSidecar,
         nonce: u64,
         recv: noq::RecvStream,
         timing: &crate::p2p_upgrade_actor::OobUpgradeTimingConfig,
     ) {
+        let conn = sidecar.connection();
         let direct = QuicConn::Noq(conn.clone());
         let cancel = self.cancel.child_token();
         tokio::select! {
             _ = self.cancel.cancelled()=>(),
             _ = conn.closed()=>(),
-            _ = watch_direct(&conn, timing.direct_heartbeat_interval, timing.direct_blackhole_timeout)=>(),
+            _ = watch_direct(sidecar, timing.direct_heartbeat_interval, timing.direct_blackhole_timeout)=>(),
             _ = self.primary.closed()=>(),
             _ = self.ingress.direct(nonce,recv,&self.writer.receipts)=>(),
             _ = run_bi_stream_router(direct.clone(),ControlPlane::pending(),self.bulk.clone(),cancel.clone())=>(),
@@ -165,3 +205,7 @@ pub(crate) async fn pump_datagrams(
     };
     tokio::select! {_=future=>(),_=cancel.cancelled()=>()}
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/direct_sidecar_liveness.rs"]
+mod tests;
