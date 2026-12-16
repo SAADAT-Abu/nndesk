@@ -2,7 +2,7 @@
 //!
 //! @author kongweiguang
 
-use std::{borrow::Cow, path::PathBuf};
+use std::{borrow::Cow, path::PathBuf, time::Duration};
 
 use nndesk_application::ports::system::ClipboardPayload;
 
@@ -30,6 +30,24 @@ struct ArboardSingleThreadDriver {
     clipboard: arboard::Clipboard,
 }
 
+/// Windows 上其他应用（Office、浏览器、剪贴板管理器）短暂持有剪贴板时会返回
+/// `ClipboardOccupied`（`OpenClipboard` 的 `ERROR_ACCESS_DENIED`）；在专用剪贴板线程内
+/// 做有界退避重试，避免单次抢锁失败直接丢弃用户复制内容，同时不阻塞主控/控制线程。
+fn retry_clipboard_occupied<T>(
+    mut operation: impl FnMut() -> Result<T, arboard::Error>,
+) -> Result<T, arboard::Error> {
+    let mut retries = 0_u32;
+    loop {
+        match operation() {
+            Err(arboard::Error::ClipboardOccupied) if retries < 4 => {
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(5 * u64::from(retries)));
+            }
+            result => return result,
+        }
+    }
+}
+
 impl ArboardSingleThreadDriver {
     /// 附着活动输入桌面后创建唯一 `arboard` 实例。
     fn open() -> Result<Self, InfraError> {
@@ -55,7 +73,7 @@ impl ArboardSingleThreadDriver {
 
     /// 优先读取文本，其次读取图像并自适应压缩至单帧预算内。
     fn read_once(&mut self) -> Result<Option<ClipboardPayload>, InfraError> {
-        match self.clipboard.get_text() {
+        match retry_clipboard_occupied(|| self.clipboard.get_text()) {
             Ok(text) => {
                 if text.len() > MAX_CLIPBOARD_PAYLOAD_BYTES {
                     return Err(InfraError::Clipboard {
@@ -75,7 +93,7 @@ impl ArboardSingleThreadDriver {
             }
         }
 
-        match self.clipboard.get_image() {
+        match retry_clipboard_occupied(|| self.clipboard.get_image()) {
             Ok(image_data) => {
                 let width = u32::try_from(image_data.width).map_err(|_| InfraError::Clipboard {
                     reason: "剪贴板图像宽度超出 u32 范围".to_owned(),
@@ -108,24 +126,25 @@ impl ArboardSingleThreadDriver {
                         reason: "待写入剪贴板文本超过大小上限".to_owned(),
                     });
                 }
-                self.clipboard
-                    .set_text(text.as_str())
-                    .map_err(|err| InfraError::Clipboard {
+                retry_clipboard_occupied(|| self.clipboard.set_text(text.as_str())).map_err(|err| {
+                    InfraError::Clipboard {
                         reason: format!("写入系统剪贴板文本失败：{err}"),
-                    })
+                    }
+                })
             }
             ClipboardPayload::ImagePng(png) => {
                 let (width, height, rgba) = decode_png_to_rgba(png)?;
-                let image_data = arboard::ImageData {
-                    width: width as usize,
-                    height: height as usize,
-                    bytes: Cow::Owned(rgba),
-                };
-                self.clipboard
-                    .set_image(image_data)
-                    .map_err(|err| InfraError::Clipboard {
-                        reason: format!("写入系统剪贴板图像失败：{err}"),
-                    })
+                retry_clipboard_occupied(|| {
+                    let image_data = arboard::ImageData {
+                        width: width as usize,
+                        height: height as usize,
+                        bytes: Cow::Borrowed(rgba.as_slice()),
+                    };
+                    self.clipboard.set_image(image_data)
+                })
+                .map_err(|err| InfraError::Clipboard {
+                    reason: format!("写入系统剪贴板图像失败：{err}"),
+                })
             }
         }
     }

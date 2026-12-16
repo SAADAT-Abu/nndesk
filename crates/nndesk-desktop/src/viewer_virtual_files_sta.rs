@@ -246,6 +246,10 @@ pub(crate) fn submit_virtual_clipboard_files_for_owner(
 
 impl crate::session_bridge::DesktopSessionBridge {
     /// 会话内按下 `Ctrl+V` / `Cmd+V` 时的 `<=80ms` 微超时无竞态剪贴板抢同步。
+    ///
+    /// 关键约束：只有本次 `ClipboardUpdate` 真正成功入队/发送后才推进 `last_synced_clipboard_seq`。
+    /// 早期实现在读取超时、去重抑制或发送失败时仍无条件写入该序号，随后 250ms 轮询会因序号等于
+    /// “已同步”而永久跳过这份新复制内容，导致主控端复制后在远控端无法粘贴。
     pub(crate) fn pre_paste_clipboard_sync_impl(&self) {
         use nndesk_application::ControlMessage;
         use nndesk_infrastructure::platform::clipboard_privacy::PRE_PASTE_SYNC_BUDGET;
@@ -261,16 +265,13 @@ impl crate::session_bridge::DesktopSessionBridge {
             return;
         };
         let sys_clip = self.session.system_clipboard();
-        let last_seen = sys_clip
-            .as_ref()
-            .and_then(|sc| sc.peek_last_polled_sequence())
-            .or_else(|| {
-                let seq = self
-                    .session
-                    .last_synced_clipboard_seq
-                    .load(Ordering::Acquire);
-                (seq != 0).then_some(seq)
-            });
+        // 仅把本会话真正发送过的序号视为已同步：共享 SystemClipboardPort 的 poll 游标会被
+        // 其他会话/虚拟文件写入推进，不能用来判定本会话是否已把内容送达对端。
+        let last_synced = self
+            .session
+            .last_synced_clipboard_seq
+            .load(Ordering::Acquire);
+        let last_seen = (last_synced != 0).then_some(last_synced);
         let current_seq = sys_clip
             .as_ref()
             .and_then(|sc| sc.peek_change_sequence())
@@ -295,26 +296,31 @@ impl crate::session_bridge::DesktopSessionBridge {
                     .await
                     .ok()
                     .flatten(),
-                None => tokio::time::timeout(read_budget, trait_clip.poll_changed())
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten(),
+                None => {
+                    let clip = trait_clip.clone();
+                    tokio::time::timeout(read_budget, async move { clip.read().await })
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                }
             };
+            let mut sent = false;
             if let Some(payload) = maybe_payload {
                 let msg = ControlMessage::ClipboardUpdate(payload);
-                let enqueued = session
+                sent = session
                     .current_iroh_transport()
                     .is_some_and(|iroh| iroh.try_enqueue_control(msg.clone()));
-                if !enqueued {
-                    let _ = tokio::time::timeout(
+                if !sent {
+                    sent = tokio::time::timeout(
                         Duration::from_millis(20),
                         transport.send_control(&msg),
                     )
-                    .await;
+                    .await
+                    .is_ok_and(|result| result.is_ok());
                 }
             }
-            if let Some(seq) = current_seq {
+            if sent && let Some(seq) = current_seq {
                 session
                     .last_synced_clipboard_seq
                     .store(seq, Ordering::Release);

@@ -265,6 +265,37 @@ impl ClipboardBackend for DelayedSequenceBackend {
     }
 }
 
+/// 验证粘贴前抢同步不会被后台同代读取的本地去重误判为空，且超时后不会阻断后续常规读取。
+#[tokio::test]
+async fn clipboard_sync_before_paste_survives_concurrent_poll_and_timeout() -> TestResult {
+    let backend = Arc::new(DelayedSequenceBackend::new(Duration::ZERO));
+    let port = SystemClipboardPort::with_backend(backend.clone());
+    let before = port.change_sequence();
+    let local = ClipboardPayload::Text("fresh-shared-with-background-poll".to_owned());
+    backend.set_local(local.clone(), Duration::ZERO);
+    // 模拟后台轮询先通过 read() 读取同一代内容并记录本地观测槽。
+    assert_eq!(port.read().await?, Some(local.clone()));
+    // 粘贴前抢同步必须仍返回当前内容，不能被 `poll_changed()` 的本地去重误吞。
+    assert_eq!(
+        port.sync_before_paste(before, PRE_PASTE_SYNC_BUDGET)
+            .await?,
+        Some(local)
+    );
+
+    // 模拟慢读取超时：丢弃的抢同步任务不得阻止后台后续常规轮询读取当前代。
+    let before_slow = port.change_sequence();
+    let slow = ClipboardPayload::Text("slow-but-must-still-sync".to_owned());
+    backend.set_local(slow.clone(), Duration::from_millis(80));
+    assert_eq!(
+        port.sync_before_paste(before_slow, Duration::from_millis(15))
+            .await?,
+        None
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(port.read().await?, Some(slow));
+    Ok(())
+}
+
 /// 验证非阻塞 `change_sequence()` / `changed_since()` 与 `sync_before_paste` 80ms 微超时抢同步。
 #[tokio::test]
 async fn clipboard_sync_before_paste_fast_path_and_micro_timeout() -> TestResult {

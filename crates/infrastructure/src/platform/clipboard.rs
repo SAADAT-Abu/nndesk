@@ -119,7 +119,12 @@ impl SystemClipboardPort {
     }
 
     /// 主控端 `Ctrl+V`/`Cmd+V` 前抢同步：序列号未变直接 `Ok(None)`；否则在 `budget`（推荐 80ms）内
-    /// 执行一次增量读取，超时即放弃返回 `Ok(None)`，由调用方立即放行按键，绝不卡顿输入。
+    /// 执行一次非增量读取，超时即放弃返回 `Ok(None)`，由调用方立即放行按键，绝不卡顿输入。
+    ///
+    /// 设计原因：此处不得复用 `poll_changed()` 的本地去重状态。后台 250ms 轮询已经通过 `read()`
+    /// 观察同一份新剪贴板时，增量去重会把抢同步误判为“未变化”而返回空；若后台任务随后才发送，
+    /// 顺序会晚于按键，或在超时后被调用方误记为已同步。改用不消费共享序列号游标的完整读取，
+    /// 既能在并发轮询下拿到当前内容，也不会因超时丢弃读取而污染后续轮询。
     pub async fn sync_before_paste(
         &self,
         last_seen: Option<u64>,
@@ -128,8 +133,16 @@ impl SystemClipboardPort {
         if self.changed_since(last_seen) == Some(false) {
             return Ok(None);
         }
-        match tokio::time::timeout(budget, self.poll_changed()).await {
-            Ok(result) => result,
+        let port = self.clone();
+        let read = task::spawn_blocking(move || port.read_inner(false));
+        match tokio::time::timeout(budget, read).await {
+            Ok(joined) => joined
+                .map_err(|err| {
+                    AppError::from(InfraError::TaskJoin {
+                        reason: format!("读取粘贴前剪贴板：{err}"),
+                    })
+                })?
+                .map_err(AppError::from),
             Err(_elapsed) => Ok(None),
         }
     }

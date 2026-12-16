@@ -226,6 +226,28 @@ impl From<ControlRxArgs> for ControlRxContext {
     }
 }
 
+/// 被控端在注入键盘输入前等待刚提交的剪贴板写入落盘的有界预算，避免 `Ctrl+V` 抢在异步写盘前执行。
+const HOST_CLIPBOARD_BEFORE_INPUT_WAIT: Duration = Duration::from_millis(300);
+
+/// 仅按键按下与文本注入需要与剪贴板同步保序；按键释放不等待，避免修饰键迟释卡键。
+fn is_keyboard_injection_message(msg: &ControlMessage) -> bool {
+    matches!(
+        msg,
+        ControlMessage::InputReliable(
+            nndesk_protocol::ReliableInputEvent::Key {
+                state: nndesk_protocol::KeyState::Pressed,
+                ..
+            } | nndesk_protocol::ReliableInputEvent::UnicodeText { .. }
+        ) | ControlMessage::AppWindowInput {
+            event: nndesk_protocol::AppWindowInputEvent::Key {
+                state: nndesk_protocol::KeyState::Pressed,
+                ..
+            } | nndesk_protocol::AppWindowInputEvent::Text { .. },
+            ..
+        }
+    )
+}
+
 /// 生成单会话 Plane 0 非阻塞控制消息接收任务。
 /// 在显示操作快速路径前按握手用途过滤，避免绕过应用层权限。
 pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
@@ -313,6 +335,15 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             }
 
             let closing = matches!(msg, ControlMessage::SessionClosing { .. });
+            // 主控端 `Ctrl+V` 前抢发的 ClipboardUpdate 与后续按键位于同一 FIFO 控制流，这里只需等异步
+            // 剪贴板写入落盘即可以严格先后次序注入粘贴，而同流 Ping/Pong 等其他消息仍保持零阻塞。
+            if ctx.granted_mode == AccessMode::FullControl
+                && is_keyboard_injection_message(&msg)
+                && let Some((writer, _, _)) = clip_writer.as_ref()
+            {
+                let _ = tokio::time::timeout(HOST_CLIPBOARD_BEFORE_INPUT_WAIT, writer.wait_idle())
+                    .await;
+            }
             let is_interactive_input_msg = matches!(
                 msg,
                 ControlMessage::InputReliable(ref ev)

@@ -197,3 +197,167 @@ async fn headless_host_e2e_clipboard_pump_and_system_control_cleanup() -> TestRe
         .await?;
     Ok(())
 }
+
+/// 慢写且记录完成顺序的被控端剪贴板后端，验证粘贴按键不会抢在异步剪贴板落盘前注入。
+struct OrderedSlowClipboardBackend {
+    log: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl ClipboardBackend for OrderedSlowClipboardBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        Ok(None)
+    }
+
+    /// 模拟 Windows 剪贴板写入耗时，仅在真正完成后记录日志。
+    fn write_raw(&self, _payload: &ClipboardPayload) -> Result<(), InfraError> {
+        std::thread::sleep(Duration::from_millis(80));
+        self.log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push("clipboard_write");
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// 记录按键注入顺序的观测型输入注入器。
+struct OrderedInjector {
+    log: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl InputInjector for OrderedInjector {
+    fn inject_reliable(&mut self, event: &ReliableInputEvent) -> Result<(), AppError> {
+        if matches!(event, ReliableInputEvent::Key { .. }) {
+            self.log
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push("input_key");
+        }
+        Ok(())
+    }
+
+    fn inject_mouse_move(
+        &mut self,
+        _display_id: u16,
+        _x_norm: u16,
+        _y_norm: u16,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn inject_mouse_relative(&mut self, _dx: i16, _dy: i16) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn release_all_modifiers(&mut self) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn update_displays(&mut self, _displays: Vec<DisplayInfo>) {}
+}
+
+/// 无头被控端在注入粘贴按键前必须等待异步剪贴板写入落盘，避免 `Ctrl+V` 抢跑旧剪贴板。
+#[tokio::test]
+async fn headless_host_waits_for_pending_clipboard_write_before_paste_input() -> TestResult {
+    use nndesk_protocol::{KeyState, ModifierFlags};
+
+    let tmp = TempDirGuard::new("clipboard-order")?;
+    let layout = DataDirLayout::from_root(tmp.path().to_path_buf())?;
+    let master_key = Arc::new(MemoryMasterKeyProvider::with_key([0x33u8; 32]));
+    let vdisp = Arc::new(RecordingVirtualDisplay::default());
+    let order_log = Arc::new(Mutex::new(Vec::new()));
+    let clipboard_backend: Arc<dyn ClipboardBackend> = Arc::new(OrderedSlowClipboardBackend {
+        log: Arc::clone(&order_log),
+    });
+    let log_for_injector = Arc::clone(&order_log);
+    let injector_factory: InjectorFactoryFn = Arc::new(move |_displays| {
+        Ok(Box::new(OrderedInjector {
+            log: Arc::clone(&log_for_injector),
+        }))
+    });
+    let config = isolated_host_config_with_clipboard_and_injector(
+        layout,
+        master_key,
+        Arc::clone(&vdisp),
+        clipboard_backend,
+        SystemControlAdapter::with_backend(Arc::new(RecordingSystemControlBackend::default())),
+        injector_factory,
+    );
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), config).await?;
+    let host_id = host.local_endpoint_id();
+    let pin = host.initial_pin().to_owned();
+    let host_addr = host.endpoint().local_peer_address()?;
+
+    let viewer_ep = Arc::new(IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?);
+    let mut profile = StreamProfile::balanced();
+    profile.preferred_codec = VideoCodecKind::H264;
+    profile.clipboard_sync = true;
+    let mut caps = CodecCapabilities::baseline();
+    caps.supported_codecs = vec![VideoCodecKind::H264];
+    let viewer_orch = ViewerSessionOrchestrator::new(
+        Arc::clone(&viewer_ep) as Arc<dyn TransportEndpoint>,
+        host_id,
+        None,
+        AccessMode::FullControl,
+        profile.clone(),
+    )?;
+    viewer_orch
+        .connect(
+            ViewerConnectRequest {
+                target: host_addr,
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile,
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin.into_bytes(),
+                capabilities: caps,
+                client_name: "Clipboard-Order-Viewer".to_owned(),
+                client_os: DeviceOs::Windows,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(10)),
+        )
+        .await?;
+    let transport = viewer_orch
+        .active_transport()
+        .ok_or("建链后必须持有活跃传输句柄")?;
+    transport
+        .send_control(&ControlMessage::ClipboardUpdate(ClipboardPayload::Text(
+            "paste-must-see-this".to_owned(),
+        )))
+        .await?;
+    transport
+        .send_control(&ControlMessage::InputReliable(ReliableInputEvent::Key {
+            scancode: 0x2f,
+            hid_usage: Some(0x19),
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags(ModifierFlags::CTRL),
+        }))
+        .await?;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if order_log.lock().unwrap_or_else(|p| p.into_inner()).len() >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "无头被控端未完成剪贴板写入与粘贴按键注入"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let order = order_log.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    assert_eq!(
+        order,
+        vec!["clipboard_write", "input_key"],
+        "无头被控端必须先把剪贴板写入落盘再注入粘贴按键"
+    );
+    let _ = viewer_ep
+        .shutdown(Instant::now() + Duration::from_secs(2))
+        .await;
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5)))
+        .await?;
+    Ok(())
+}

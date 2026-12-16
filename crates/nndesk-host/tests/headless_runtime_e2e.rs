@@ -237,13 +237,14 @@ impl SystemControlBackend for RecordingSystemControlBackend {
     }
 }
 
-/// 构造隔离的无头测试配置（内存主密钥、可注入内存剪贴板、模拟系统控制、合成采集器与零副作用输入注入器）。
-fn isolated_host_config_with_io(
+/// 构造隔离的无头测试配置（可替换任意剪贴板后端与输入注入器，便于验证剪贴板与输入顺序）。
+fn isolated_host_config_with_clipboard_and_injector(
     layout: DataDirLayout,
     master_key: Arc<MemoryMasterKeyProvider>,
     virtual_display: Arc<RecordingVirtualDisplay>,
-    clipboard_backend: Arc<MemoryClipboardBackend>,
+    clipboard_backend: Arc<dyn ClipboardBackend>,
     system_control: SystemControlAdapter,
+    injector_factory: InjectorFactoryFn,
 ) -> HeadlessHostConfig {
     let capturer_factory: CapturerFactoryFn = Arc::new(|display_id, _pool| {
         Ok(Box::new(SyntheticCapturer {
@@ -251,7 +252,6 @@ fn isolated_host_config_with_io(
             frame_idx: 0,
         }))
     });
-    let injector_factory: InjectorFactoryFn = Arc::new(|_displays| Ok(Box::new(RecordingInjector)));
 
     HeadlessHostConfig {
         prefer_hardware_encoder: false,
@@ -282,6 +282,25 @@ fn isolated_host_config_with_io(
         injector_factory: Some(injector_factory),
         ..HeadlessHostConfig::production(layout, true)
     }
+}
+
+/// 构造隔离的无头测试配置（内存主密钥、可注入内存剪贴板、模拟系统控制、合成采集器与零副作用输入注入器）。
+fn isolated_host_config_with_io(
+    layout: DataDirLayout,
+    master_key: Arc<MemoryMasterKeyProvider>,
+    virtual_display: Arc<RecordingVirtualDisplay>,
+    clipboard_backend: Arc<MemoryClipboardBackend>,
+    system_control: SystemControlAdapter,
+) -> HeadlessHostConfig {
+    let injector_factory: InjectorFactoryFn = Arc::new(|_displays| Ok(Box::new(RecordingInjector)));
+    isolated_host_config_with_clipboard_and_injector(
+        layout,
+        master_key,
+        virtual_display,
+        clipboard_backend,
+        system_control,
+        injector_factory,
+    )
 }
 
 /// 构造默认零副作用隔离测试配置。

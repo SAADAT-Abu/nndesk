@@ -5,7 +5,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -344,15 +344,34 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
 /// - 绑定会话 `cancel` 与单次写入超时，会话断开后绝不写入残留远端数据。
 #[derive(Clone, Default)]
 pub(crate) struct HostLatestClipboardWriter {
-    latest: Arc<Mutex<Option<ClipboardPayload>>>,
+    latest: Arc<Mutex<Option<(u64, ClipboardPayload)>>>,
     notify: Arc<Notify>,
+    submitted_seq: Arc<AtomicU64>,
+    applied_seq: Arc<AtomicU64>,
+    idle: Arc<Notify>,
 }
 
 impl HostLatestClipboardWriter {
     /// 非阻塞提交最新主控端剪贴板载荷（覆盖尚未写入的陈旧值）。
     pub(crate) fn submit(&self, payload: ClipboardPayload) {
-        *self.latest.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload);
+        let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.latest.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, payload));
         self.notify.notify_one();
+    }
+
+    /// 等待调用时刻之前已提交的剪贴板写入完成（无论成功或失败），供被控端在注入粘贴按键前
+    /// 消除“剪贴板更新已排队但异步写入尚未落盘”的竞态；无待写内容时立即返回。
+    pub(crate) async fn wait_idle(&self) {
+        let target = self.submitted_seq.load(Ordering::Acquire);
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.applied_seq.load(Ordering::Acquire) >= target {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// 启动唯一受 `cancel` 约束的有界串行剪贴板写入协程。
@@ -363,14 +382,16 @@ impl HostLatestClipboardWriter {
     ) -> JoinHandle<()> {
         let latest = Arc::clone(&self.latest);
         let notify = Arc::clone(&self.notify);
+        let applied = Arc::clone(&self.applied_seq);
+        let idle = Arc::clone(&self.idle);
         tokio::spawn(async move {
             loop {
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
 
-                let payload = latest.lock().unwrap_or_else(|p| p.into_inner()).take();
-                let Some(payload) = payload else {
+                let item = latest.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let Some((seq, payload)) = item else {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break,
@@ -380,12 +401,20 @@ impl HostLatestClipboardWriter {
                 if cancel.is_cancelled() {
                     break;
                 }
-                tokio::select! {
+                let outcome = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = tokio::time::timeout(OS_CONTROL_OP_TIMEOUT, clip.write(&payload)) => {}
+                    result = tokio::time::timeout(OS_CONTROL_OP_TIMEOUT, clip.write(&payload)) => result,
+                };
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => warn!(%error, "写入被控端系统剪贴板失败"),
+                    Err(_) => warn!("写入被控端系统剪贴板超时"),
                 }
+                applied.fetch_max(seq, Ordering::AcqRel);
+                idle.notify_waiters();
             }
+            idle.notify_waiters();
         })
     }
 }
