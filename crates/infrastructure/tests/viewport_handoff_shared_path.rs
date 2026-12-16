@@ -224,6 +224,53 @@ fn shared_viewport_ledger_path_merges_default_roots_and_isolates_custom_dirs() -
     Ok(())
 }
 
+/// 用子进程独立指定可写的临时 ProgramData，复现已装服务的机器上隔离账本误写真实服务目录的问题。
+#[cfg(windows)]
+#[test]
+fn isolated_handoff_does_not_write_to_available_service_dir() -> TestResult {
+    const CHILD: &str = "NNDESK_TEST_ISOLATED_HANDOFF_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir()?;
+        let service = root.path().join("nnDesk").join("host");
+        fs::create_dir_all(&service)?;
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "isolated_handoff_does_not_write_to_available_service_dir",
+            ])
+            .env(CHILD, "1")
+            .env("ProgramData", root.path())
+            .env_remove("NNDESK_CONFIG_ROOT")
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert!(fs::read_dir(service)?.next().is_none());
+        return Ok(());
+    }
+
+    let isolated = tempfile::tempdir()?;
+    let primary = isolated.path().join("viewport_ledger.json");
+    let backend = FakeWindowBackend::single(7, WindowRect::new(60, 60, 1600, 960));
+    let ctrl = HostViewportFitController::with_backend_and_path(backend, primary.clone());
+    ctrl.apply(MobileViewportFitParams {
+        enabled: true,
+        canvas_width_pt: 412,
+        canvas_height_pt: 915,
+        device_pixel_ratio_x100: 100,
+        is_tablet: false,
+        font_zoom_delta: 0,
+        force_restore_all: false,
+    })?;
+    assert_eq!(
+        ctrl.begin_service_handoff(OwnerKind::HostService, None)?,
+        Some(primary)
+    );
+    Ok(())
+}
+
 /// 验证首次装服务时的镜像交接落盘、取消交接清理镜像、服务态无闪回接手与 `MacPowerControl` 对称注入。
 #[test]
 fn first_time_service_handoff_mirrors_to_shared_path_and_cleans_up_on_cancel() -> TestResult {

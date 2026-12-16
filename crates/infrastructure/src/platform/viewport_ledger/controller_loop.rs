@@ -343,19 +343,28 @@ pub fn resolve_shared_viewport_ledger_path(
     )
     .ok()
     .map(|layout| layout.root().to_path_buf());
+    // 先按路径判断是否需要共享，隔离目录连写权限探针也不应落入真实的服务目录。
+    let resolve = |writable| {
+        resolve_shared_viewport_ledger_path_with_inputs(
+            explicit_config_root,
+            env_override.as_deref(),
+            default_user_root.as_deref(),
+            default_service_root.as_deref(),
+            cfg!(windows),
+            writable,
+        )
+    };
+    let candidate = resolve(true)?;
     #[cfg(windows)]
-    let service_dir_writable = default_service_root.as_deref().is_some_and(is_dir_writable);
-    #[cfg(not(windows))]
-    let service_dir_writable = false;
-
-    resolve_shared_viewport_ledger_path_with_inputs(
-        explicit_config_root,
-        env_override.as_deref(),
-        default_user_root.as_deref(),
-        default_service_root.as_deref(),
-        cfg!(windows),
-        service_dir_writable,
-    )
+    if let Some(service) = default_service_root.as_deref()
+        && candidate
+            .parent()
+            .is_some_and(|root| paths_equivalent(root, service))
+        && !is_dir_writable(service)
+    {
+        return resolve(false);
+    }
+    Ok(candidate)
 }
 
 /// 检测目标目录是否存在且当前进程可写（用于判断用户态能否共享已配置 ACL 的服务数据目录）。

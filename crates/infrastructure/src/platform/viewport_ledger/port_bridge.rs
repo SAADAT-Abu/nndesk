@@ -434,18 +434,16 @@ impl HostViewportFitController {
         resolve_shared_viewport_ledger_path(None)
     }
 
-    /// 解析首次安装服务提权时的镜像交接目标路径（仅当与当前账本路径不同且目标目录可写时返回）。
+    /// 交接时沿用主账本所在根目录的隔离规则，只有生产默认目录才能自动切换到新建的共享目录。
     fn resolve_handoff_mirror_path(&self, primary_path: &Path) -> Option<PathBuf> {
         if let Some(override_path) = &self.handoff_mirror_override {
             return (!paths_equivalent(override_path, primary_path)).then(|| override_path.clone());
         }
         #[cfg(windows)]
         {
-            let shared = resolve_shared_viewport_ledger_path(None).ok()?;
-            let writable = shared
-                .parent()
-                .is_some_and(super::controller_loop::is_dir_writable);
-            (writable && !paths_equivalent(&shared, primary_path)).then_some(shared)
+            let root = primary_path.parent()?;
+            let shared = resolve_shared_viewport_ledger_path(Some(root)).ok()?;
+            (!paths_equivalent(shared.parent()?, root)).then_some(shared)
         }
         #[cfg(not(windows))]
         {
