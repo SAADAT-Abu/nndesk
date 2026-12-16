@@ -87,6 +87,8 @@
 
 前往 [**GitHub Releases**](https://github.com/kongweiguang/nndesk/releases) 下载 **Windows / macOS / Linux** 原生签名安装包。安装版可在「设置 → 关于」中完成 Ed25519 签名验证的一键应用内升级。
 
+> **Windows 系统要求**：64 位 Windows 10/11 或 Windows Server 2016 及以上；不支持 Windows 7/8/8.1、Windows Server 2008 R2 与 Windows Server 2012 R2。
+
 ### 方式二：从源码编译运行
 
 #### 环境准备

@@ -87,6 +87,8 @@ To connect your self-hosted server, enter its URL in **Settings → Network / Ac
 
 Download signed native installers for **Windows**, **macOS**, and **Linux** from [**GitHub Releases**](https://github.com/kongweiguang/nndesk/releases). Installed builds support Ed25519-verified in-app self-updates under **Settings → About**.
 
+> **Windows system requirement**: 64-bit Windows 10/11 or Windows Server 2016 and later. Windows 7/8/8.1, Windows Server 2008 R2, and Windows Server 2012 R2 are not supported.
+
 ### Option 2: Build from Source
 
 #### Prerequisites

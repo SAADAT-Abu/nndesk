@@ -47,6 +47,8 @@ AppSupportURL=https://github.com/kongweiguang/nndesk/issues
 AppUpdatesURL=https://github.com/kongweiguang/nndesk/releases
 DefaultDirName={autopf}\nnDesk
 DefaultGroupName=nnDesk
+; Rust 1.98.1 Windows x64 最低要求 Windows 10 / Server 2016（NT 10.0），提前拒绝旧系统避免安装后无法启动。
+MinVersion=10.0
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
