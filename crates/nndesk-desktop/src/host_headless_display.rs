@@ -388,8 +388,14 @@ pub(super) async fn prepare_headless_display_after_auth(
             Ok(())
         }
         Ok(false) => Ok(()),
-        Err(err) => Err(AppError::Media(format!(
-            "无头桌面宿主鉴权后自动挂载虚拟主屏失败：{err}"
-        ))),
+        Err(err) => Err(map_headless_mount_failure(&err)),
     }
+}
+
+/// 将无头桌面主屏挂载失败投影为面向主控端的清晰提示，避免把内部“鉴权后”时序词写入错误而误导用户；
+/// 同时剥离内层“媒体管线错误：”前缀，防止经上层统一格式化后出现重复嵌套错误前缀。
+pub fn map_headless_mount_failure(err: &AppError) -> AppError {
+    let raw = err.to_string();
+    let detail = nndesk_application::strip_redundant_media_error_prefix(&raw);
+    AppError::Media(format!("无头桌面宿主自动挂载虚拟主屏失败：{detail}"))
 }

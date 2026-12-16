@@ -304,9 +304,9 @@ impl HeadlessHostRuntime {
                 Ok(())
             }
             Ok(false) => Ok(()),
-            Err(err) => Err(AppError::Media(format!(
-                "无头被控端鉴权后自动挂载虚拟主屏失败：{err}"
-            ))),
+            Err(err) => Err(crate::headless_display_guard::map_headless_mount_failure(
+                &err,
+            )),
         }
     }
 
