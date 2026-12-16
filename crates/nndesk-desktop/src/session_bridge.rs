@@ -133,13 +133,13 @@ impl DesktopSessionBridge {
         )
     }
 
-    /// 在 GPUI 窗口创建线程绑定精确原生窗口句柄，供置顶/透明度/小窗模式、独立任务栏分组 ID 与 Win32 `WM_INPUT` 硬件锁鼠使用。
+    /// 在 GPUI 窗口创建线程绑定精确原生窗口句柄，供置顶/透明度/小窗模式、统一任务栏分组 ID 与 Win32 `WM_INPUT` 硬件锁鼠使用。
     pub fn attach_window_on_gui_thread(&self, target: SessionWindowTarget) {
         self.pointer_lock.attach_window_on_gui_thread(&target);
         if target.win32_hwnd.is_some()
             && let Err(err) = assign_session_window_taskbar_identity(&target)
         {
-            warn!("为远控会话窗口设置独立任务栏分组 AppUserModelID 失败：{err}");
+            warn!("为远控会话窗口设置统一任务栏分组 AppUserModelID 失败：{err}");
         }
         *self.window_target.lock().unwrap_or_else(|p| p.into_inner()) = Some(target);
     }

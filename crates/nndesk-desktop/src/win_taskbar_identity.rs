@@ -1,8 +1,9 @@
-//! Windows 任务栏独立分组标识（`System.AppUserModel.ID`）管理模块：
+//! Windows 任务栏分组标识（`System.AppUserModel.ID`）管理模块：
 //! - 进程启动时通过 `SetCurrentProcessExplicitAppUserModelID` 为主控制台赋予稳定基线分组 ID；
-//! - 每个打开的远程桌面主会话窗及单连接拆出的独立副屏窗口，在创建瞬间通过
-//!   `SHGetPropertyStoreForWindow` + `PKEY_AppUserModel_ID` 写入独立 `AppUserModelID`，
-//!   使 Windows 任务栏将主控台、不同远控会话以及拆出副屏呈现为互不折叠混杂的独立任务栏图标；
+//! - 打开的远程桌面主会话窗及单连接拆出的独立副屏窗口，在创建瞬间通过
+//!   `SHGetPropertyStoreForWindow` + `PKEY_AppUserModel_ID` 写入与主控制台相同的 `AppUserModelID`，
+//!   使 Windows 任务栏将主控台与全部远控会话窗合并为单一应用图标（Alt+Tab 仍保留独立窗口）；
+//! - 独立远程应用窗口仍使用各自独立 `AppUserModelID`，保持独立任务栏分组语义；
 //! - 窗口关闭前将 `PKEY_AppUserModel_ID` 清回 `VT_EMPTY`，防止长生命周期进程残留窗口属性表条目。
 //!
 //! 参考：`ref/OpenUU/apps/windows/OpenUUApp/Shared/Win32Interop.cs:467-602` 与 Win32 Shell Property Store 规范。
@@ -45,24 +46,16 @@ pub fn assign_standalone_app_taskbar_identity(
     Ok(app_id)
 }
 
-/// 为指定远控会话窗口（主会话窗或拆出的独立副屏窗口）生成确定性、合法的 Windows `AppUserModelID`。
+/// 远控桌面会话窗口（主会话窗与拆出的独立副屏窗口）统一使用主控制台 `AppUserModelID`。
 ///
-/// 设计约束：
-/// - 必须符合 Microsoft `CompanyName.ProductName.SubProduct[.VersionInformation]` 最多 4 段无空白规范，
-///   总长度严格 `<= 128` 字符；
-/// - 主会话窗与同连接拆出的每块副屏窗口拥有不同 ID，使副屏拖到物理第二显示器时在副屏任务栏独立成组；
-/// - 同一 `(session_id, secondary_display_id)` 重入幂等。
+/// 设计原因：Windows Shell 只按显式 `AppUserModelID` 分组合并任务栏按钮；曾为每个会话/副屏
+/// 生成独立 ID，导致开启任务栏合并时主控台与远控窗口仍显示为两个不合并的 nnDesk 图标。
+/// 统一复用进程级有效 ID 后，主控台、多个远控会话与副屏共享单一任务栏图标，窗口切换仍由 Shell 正常保留。
 pub fn build_session_taskbar_app_id(
-    session_id: SessionId,
-    secondary_display_id: Option<u16>,
+    _session_id: SessionId,
+    _secondary_display_id: Option<u16>,
 ) -> String {
-    let compact_sid = session_id.0.simple();
-    let app_id = match secondary_display_id {
-        None => format!("NNDesk.RemoteSession.S{compact_sid}"),
-        Some(display_id) => format!("NNDesk.RemoteSession.S{compact_sid}.D{display_id}"),
-    };
-    debug_assert!(app_id.len() <= MAX_APP_USER_MODEL_ID_CHARS);
-    app_id
+    CONSOLE_TASKBAR_APP_ID.to_owned()
 }
 
 /// 校验候选 `AppUserModelID` 是否符合 Windows Shell 约束（非空、`<= 128` ASCII 字符、2~4 段且仅含字母数字/连字符/下划线）。
@@ -84,7 +77,7 @@ pub fn is_valid_taskbar_app_id(app_id: &str) -> bool {
     (2..=4).contains(&segment_count)
 }
 
-/// 在进程创建任何窗口前设置显式默认 `AppUserModelID`，确保主控制台拥有确定性任务栏身份且不与远控会话窗合并。
+/// 在进程创建任何窗口前设置显式默认 `AppUserModelID`，为主控台与全部远控会话窗提供统一任务栏分组身份。
 pub fn apply_process_taskbar_identity() {
     #[cfg(windows)]
     {
@@ -101,7 +94,7 @@ pub fn apply_process_taskbar_identity() {
     }
 }
 
-/// 为指定远程会话窗口（或拆出的独立副屏窗口）写入独立任务栏分组 `AppUserModelID`，返回实际赋予的 ID。
+/// 为指定远程会话窗口（或拆出的独立副屏窗口）写入与主控制台一致的 `AppUserModelID`，返回实际赋予的 ID。
 ///
 /// 非 Windows 平台仍返回计算出的逻辑 ID（零副作用），保持调用点跨平台无条件简洁接线。
 pub fn assign_session_window_taskbar_identity(

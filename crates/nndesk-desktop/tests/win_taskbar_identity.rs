@@ -1,5 +1,5 @@
-//! Windows 任务栏独立分组标识（`System.AppUserModel.ID`）回归测试：
-//! - 校验主控台、远控主会话窗与单连接拆出副屏窗口的 `AppUserModelID` 格式合法性、长度边界（`<= 128`）与两两互不冲突；
+//! Windows 任务栏分组标识（`System.AppUserModel.ID`）回归测试：
+//! - 校验主控台与全部远控会话窗/副屏窗共用同一合法 `AppUserModelID`，确保任务栏合并为单图标；
 //! - 校验无窗口 / 空句柄目标的安全拒绝；
 //! - 在 Windows 下创建零可见、零抢焦点的 `HWND_MESSAGE` 消息窗口，实测
 //!   `SHGetPropertyStoreForWindow` + `PKEY_AppUserModel_ID` 写入 → 回读 → 清空闭环。
@@ -33,13 +33,13 @@ fn console_and_session_taskbar_app_ids_satisfy_windows_shell_constraints() {
             "生成的 AppUserModelID 不符合 Windows Shell 规范：{candidate}"
         );
         assert!(candidate.len() <= MAX_APP_USER_MODEL_ID_CHARS);
-        assert_ne!(candidate, CONSOLE_TASKBAR_APP_ID);
     }
 
-    // 主会话窗、不同拆出副屏窗口、不同远控会话之间必须两两独立，避免任务栏错误折叠成同一图标。
-    assert_ne!(main_1, sec_1_d0);
-    assert_ne!(sec_1_d0, sec_1_d1);
-    assert_ne!(main_1, main_2);
+    // 主控台、主会话窗、拆出副屏窗口与不同远控会话必须统一分组到同一个任务栏图标。
+    assert_eq!(main_1, CONSOLE_TASKBAR_APP_ID);
+    assert_eq!(sec_1_d0, CONSOLE_TASKBAR_APP_ID);
+    assert_eq!(sec_1_d1, CONSOLE_TASKBAR_APP_ID);
+    assert_eq!(main_2, CONSOLE_TASKBAR_APP_ID);
     // 同参数重入必须确定性幂等。
     assert_eq!(main_1, build_session_taskbar_app_id(s1, None));
 }
@@ -117,6 +117,7 @@ fn win32_property_store_round_trips_primary_and_secondary_app_user_model_id() {
     };
     let assigned_primary =
         assign_session_window_taskbar_identity(&primary_target).expect("写入主会话 AppID 应成功");
+    assert_eq!(assigned_primary, CONSOLE_TASKBAR_APP_ID);
     let read_primary =
         read_session_window_taskbar_identity(&primary_target).expect("回读主会话 AppID 应成功");
     assert_eq!(read_primary.as_deref(), Some(assigned_primary.as_str()));
@@ -127,7 +128,7 @@ fn win32_property_store_round_trips_primary_and_secondary_app_user_model_id() {
     };
     let assigned_secondary =
         assign_session_window_taskbar_identity(&secondary_target).expect("写入副屏 AppID 应成功");
-    assert_ne!(assigned_primary, assigned_secondary);
+    assert_eq!(assigned_secondary, assigned_primary);
     let read_secondary =
         read_session_window_taskbar_identity(&secondary_target).expect("回读副屏 AppID 应成功");
     assert_eq!(read_secondary.as_deref(), Some(assigned_secondary.as_str()));

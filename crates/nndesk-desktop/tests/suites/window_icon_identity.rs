@@ -18,6 +18,11 @@ fn independent_ids() {
     );
     assert!(is_valid_taskbar_app_id(&id));
     assert_ne!(id, CONSOLE_TASKBAR_APP_ID);
+    // 桌面会话窗统一复用主控台 AppID，而独立应用窗仍须保持独立分组。
+    assert_eq!(
+        build_session_taskbar_app_id(session, None),
+        CONSOLE_TASKBAR_APP_ID
+    );
     assert_ne!(id, build_session_taskbar_app_id(session, None));
     assert_ne!(id, standalone_app_taskbar_app_id(session, 1));
     assert_ne!(
