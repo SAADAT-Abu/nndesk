@@ -59,7 +59,6 @@ pub trait MttVddPnpPort: Send + Sync {
 
 /// 默认 MttVDD 硬件 ID（用于枚举时严格匹配）。
 pub const MTT_VDD_HARDWARE_ID: &str = r"Root\MttVDD";
-const DEFAULT_MTT_HARDWARE_ID: &str = MTT_VDD_HARDWARE_ID;
 
 /// Win32 devnode 状态位与问题码（与 cfgmgr32.h 保持稳定数值一致，供跨平台纯函数测试）。
 const DN_STARTED_BIT: u32 = 0x0000_0008;
@@ -116,7 +115,7 @@ mod windows_pnp {
     };
 
     use super::{
-        DEFAULT_MTT_HARDWARE_ID, MttVddOpError, MttVddPnpDevice, MttVddPnpPort, MttVddPnpState,
+        MTT_VDD_HARDWARE_ID, MttVddOpError, MttVddPnpDevice, MttVddPnpPort, MttVddPnpState,
         classify_mtt_devnode_status, is_mtt_pnp_elevation_code,
     };
 
@@ -336,11 +335,11 @@ mod windows_pnp {
     impl MttVddPnpPort for WindowsMttVddPnpPort {
         /// 枚举本机严格匹配 `Root\MttVDD` 的设备节点及真实状态。
         fn enumerate_devices(&self) -> Result<Vec<MttVddPnpDevice>, MttVddOpError> {
-            let (_set, matches) = matching_devices(DEFAULT_MTT_HARDWARE_ID)?;
+            let (_set, matches) = matching_devices(MTT_VDD_HARDWARE_ID)?;
             Ok(matches
                 .into_iter()
                 .map(|(_, state)| MttVddPnpDevice {
-                    hardware_id: DEFAULT_MTT_HARDWARE_ID.to_owned(),
+                    hardware_id: MTT_VDD_HARDWARE_ID.to_owned(),
                     state: state.aggregate(),
                 })
                 .collect())

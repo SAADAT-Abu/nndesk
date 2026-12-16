@@ -2,13 +2,12 @@
 //!
 //! @author kongweiguang
 
-use crate::{
-    error::InfraError,
-    platform::{
-        virtual_display::{DisplayAdapterInfo, DisplayModeCandidate},
-        win_idd_driver::VirtualDisplayMountMode,
-        win_idd_mtt::MttVddOpError,
-    },
+#[cfg(windows)]
+use crate::error::InfraError;
+use crate::platform::{
+    virtual_display::{DisplayAdapterInfo, DisplayModeCandidate},
+    win_idd_driver::VirtualDisplayMountMode,
+    win_idd_mtt::MttVddOpError,
 };
 
 /// MttVDD 主机显示适配器枚举端口（可注入替身）。
@@ -79,7 +78,9 @@ impl MttVddDisplayEnumeratorPort for SystemMttVddDisplayEnumerator {
 /// 真实 Windows CCD 桌面路径激活/分离端口。
 pub struct SystemMttVddCcdPort;
 
-/// 将基础设施显示错误映射为 MttVdd 结构化错误，保留类型化防黑屏/提权语义。
+/// 将基础设施显示错误映射为 MttVdd 结构化错误，保留类型化防黑屏/提权语义；
+/// 仅 Windows 真实 CCD 操作路径调用，避免非 Windows 平台产生未使用死代码。
+#[cfg(windows)]
 fn map_ccd_infra_error(context: &str, err: InfraError) -> MttVddOpError {
     match err {
         InfraError::PermissionDenied { reason, .. } => MttVddOpError::ElevationRequired(reason),

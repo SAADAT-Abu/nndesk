@@ -23,12 +23,13 @@ use nndesk_application::{
     },
 };
 use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
+#[cfg(windows)]
+use nndesk_media::should_defer_dxgi_startup_recovery_for_hresult;
 use nndesk_media::{
     HRESULT_DXGI_ERROR_ACCESS_LOST, HRESULT_DXGI_ERROR_SESSION_DISCONNECTED,
     HRESULT_DXGI_ERROR_UNSUPPORTED, HRESULT_E_ACCESSDENIED, HostMediaConfig, HostMediaRunner,
     is_deterministic_dxgi_unsupported_hresult, is_recoverable_dxgi_capture_hresult,
-    is_transient_dxgi_capture_hresult, should_defer_dxgi_startup_recovery_for_hresult,
-    should_fallback_windows_dxgi_to_gdi,
+    is_transient_dxgi_capture_hresult, should_fallback_windows_dxgi_to_gdi,
 };
 
 /// 构造最小合法 BGRA 采集帧，满足 HostMediaRunner 的尺寸与内存布局校验。
@@ -370,7 +371,7 @@ fn host_runner_stops_retrying_fatal_capture_error() {
 }
 
 /// 回归测试：DXGI 瞬态桌面访问错误与确定性不支持错误严格分离；
-/// 持续 `DXGI_ERROR_UNSUPPORTED` 绝不进入延迟恢复而必须允许透明降级 GDI。
+/// 持续 `DXGI_ERROR_UNSUPPORTED` 在 Windows 启动延迟恢复决策中必须被拒绝并交由上层降级 GDI。
 #[test]
 fn dxgi_recovery_policy_separates_transient_access_from_deterministic_unsupported() {
     for transient in [
@@ -384,11 +385,6 @@ fn dxgi_recovery_policy_separates_transient_access_from_deterministic_unsupporte
             transient as u32
         );
         assert!(!is_deterministic_dxgi_unsupported_hresult(transient));
-        assert!(
-            should_defer_dxgi_startup_recovery_for_hresult(true, Some(transient)),
-            "0x{:08X} 启动预算耗尽后仍应保持延迟恢复",
-            transient as u32
-        );
     }
 
     assert!(!is_transient_dxgi_capture_hresult(
@@ -400,14 +396,6 @@ fn dxgi_recovery_policy_separates_transient_access_from_deterministic_unsupporte
     // 兼容分类函数保留对既有测试与诊断的并集语义，但延迟恢复决策必须排除确定性不支持。
     assert!(is_recoverable_dxgi_capture_hresult(
         HRESULT_DXGI_ERROR_UNSUPPORTED
-    ));
-    assert!(!should_defer_dxgi_startup_recovery_for_hresult(
-        true,
-        Some(HRESULT_DXGI_ERROR_UNSUPPORTED)
-    ));
-    assert!(!should_defer_dxgi_startup_recovery_for_hresult(
-        false,
-        Some(HRESULT_DXGI_ERROR_ACCESS_LOST)
     ));
 
     let unsupported = AppError::Media(
@@ -423,4 +411,29 @@ fn dxgi_recovery_policy_separates_transient_access_from_deterministic_unsupporte
     assert!(!should_fallback_windows_dxgi_to_gdi(&session_disconnected));
     let not_found = AppError::NotFound("未找到 DXGI 显示器 #9".to_owned());
     assert!(!should_fallback_windows_dxgi_to_gdi(&not_found));
+}
+
+/// Windows 启动延迟恢复决策：瞬态桌面访问错误保持延迟恢复，确定性不支持与预算耗尽则退出重试。
+#[cfg(windows)]
+#[test]
+fn dxgi_startup_recovery_defers_only_transient_access_errors() {
+    for transient in [
+        HRESULT_E_ACCESSDENIED,
+        HRESULT_DXGI_ERROR_ACCESS_LOST,
+        HRESULT_DXGI_ERROR_SESSION_DISCONNECTED,
+    ] {
+        assert!(
+            should_defer_dxgi_startup_recovery_for_hresult(true, Some(transient)),
+            "0x{:08X} 启动预算耗尽后仍应保持延迟恢复",
+            transient as u32
+        );
+    }
+    assert!(!should_defer_dxgi_startup_recovery_for_hresult(
+        true,
+        Some(HRESULT_DXGI_ERROR_UNSUPPORTED)
+    ));
+    assert!(!should_defer_dxgi_startup_recovery_for_hresult(
+        false,
+        Some(HRESULT_DXGI_ERROR_ACCESS_LOST)
+    ));
 }

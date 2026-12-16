@@ -146,6 +146,8 @@ impl HostMediaRunner {
                     stop_flag: stop_for_thread,
                     pending_idr: pending_idr_for_thread,
                     counters: counters_for_thread,
+                    // 仅 Windows 运行期 DXGI→GDI 降级需要回写共享标签；非 Windows 初始标签仍由启动分支写入。
+                    #[cfg(windows)]
                     capture_backend_label: capture_backend_label_for_thread,
                     fatal_exit: fatal_exit_for_thread,
                 };
@@ -298,6 +300,8 @@ pub(crate) struct HostLoopContext {
     pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) pending_idr: Arc<AtomicBool>,
     pub(crate) counters: Arc<SharedHostCounters>,
+    /// 运行期 DXGI→GDI 降级时需同步更新共享后端标签，因此只在 Windows 主循环中持有。
+    #[cfg(windows)]
     pub(crate) capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     pub(crate) fatal_exit: watch::Sender<Option<String>>,
 }
@@ -320,6 +324,8 @@ struct HostLoopState {
     recycle_pool: Option<FrameBufferPool>,
     encoded_tx: Sender<EncodedFrame>,
     counters: Arc<SharedHostCounters>,
+    /// 仅 Windows 运行期 GDI 降级需要写入共享后端标签，避免非 Windows 死字段。
+    #[cfg(windows)]
     capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     active_display_id: u16,
     frame_seq: u64,
@@ -561,6 +567,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         recycle_pool: ctx.recycle_pool,
         encoded_tx: ctx.encoded_tx,
         counters: ctx.counters,
+        #[cfg(windows)]
         capture_backend_label: ctx.capture_backend_label,
         active_display_id: ctx.config.initial_display_id,
         frame_seq: ctx.config.initial_frame_seq.max(1),

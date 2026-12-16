@@ -932,13 +932,18 @@ fn lock_io_failure_during_active_lease_returns_explicit_error_and_keeps_protecti
         .expect("应复用 DISPLAY2");
     let events_before = fixture.state.events();
 
-    let mut readonly = fs::metadata(&fixture.lock_path)?.permissions();
-    readonly.set_readonly(true);
-    fs::set_permissions(&fixture.lock_path, readonly)?;
+    set_file_readonly(&fixture.lock_path, true)?;
+    // 非 Windows 平台使用独立 `.lock.gate` 文件串行化事务，必须同时置只读才能真实制造锁 I/O 失败。
+    #[cfg(not(windows))]
+    let gate_path = fixture.lock_path.with_extension("lock.gate");
+    #[cfg(not(windows))]
+    set_file_readonly(&gate_path, true)?;
     let result = fixture
         .pool
         .detach_display(0, None, &[DISPLAY2.to_owned()], Some(DISPLAY2));
     set_file_readonly(&fixture.lock_path, false)?;
+    #[cfg(not(windows))]
+    set_file_readonly(&gate_path, false)?;
 
     match result {
         Err(MttVddOpError::ElevationRequired(_)) | Err(MttVddOpError::IoFailure(_)) => {}
