@@ -499,9 +499,11 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                 sleep_for_frame_pacing(tick_start, st.frame_interval, &ctx.stop_flag, &ctx.cmd_rx);
             }
             Err(err) => {
-                let reason = format!("macOS 零拷贝采集发生不可恢复错误，终止媒体线程：{err}");
-                error!("{reason}");
-                let _ = ctx.fatal_exit.send(Some(reason));
+                error!(error = %err, "macOS 零拷贝采集发生不可恢复错误，终止媒体线程");
+                let _ = ctx.fatal_exit.send(Some(
+                    "被控端屏幕采集发生不可恢复错误，无法继续共享画面，请重新连接；若问题持续，请检查屏幕录制权限或系统显示状态"
+                        .to_owned(),
+                ));
                 break;
             }
         }

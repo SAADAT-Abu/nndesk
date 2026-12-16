@@ -587,7 +587,7 @@ where
 {
     let device_name =
         device_name_from_token(&handle.token).ok_or_else(|| InfraError::VirtualDisplay {
-            reason: "缺少显示设备名，无法核验显示路径，已停止卸载".to_owned(),
+            reason: "无法确定要移除的显示器，请刷新显示器列表后重试".to_owned(),
         })?;
     let slot = slot_from_token(&handle.token);
     let (bindings, _) = idd_controller.active_slots_and_heartbeat()?;
@@ -596,7 +596,7 @@ where
             && (Some(entry.slot) == slot) != entry.device_name.eq_ignore_ascii_case(device_name)
     }) {
         return Err(InfraError::VirtualDisplay {
-            reason: "虚拟屏槽位绑定已变化，请刷新显示器列表后重试".to_owned(),
+            reason: "虚拟显示器已发生变化，请刷新显示器列表后重试".to_owned(),
         });
     }
     // 真实 MttVDD 池事务会先验证独占租约与防黑屏守卫，再在内部执行唯一一次 CCD 分离。
@@ -604,8 +604,7 @@ where
     let untracked_mtt_pool_owns = slot.is_none()
         && untracked_protocol.is_some_and(|(protocol, other_same_protocol_adapters)| {
             protocol == IddDriverProtocol::MttVdd && other_same_protocol_adapters == 0
-        })
-        && idd_controller.supports_mtt_pool_transactions();
+        });
     let pool_handles_ccd = pool_owns_ccd_detach || untracked_mtt_pool_owns;
     if !pool_handles_ccd {
         detach_adapter(device_name)?;
@@ -635,12 +634,10 @@ where
         }
         Err(driver_err) => {
             let reason = if pool_handles_ccd {
-                format!(
-                    "MttVDD 显示分离/同步事务失败，驱动状态未确认（恢复记录已保留）：{driver_err}"
-                )
+                format!("无法安全移除虚拟显示器，请稍后重试或重启系统服务（详情：{driver_err}）")
             } else {
                 format!(
-                    "已分离显示路径，但同步更新底层虚拟屏驱动失败（重启后可能复现）：{driver_err}"
+                    "已分离显示路径，但虚拟显示器驱动更新失败，请重启系统服务后重试（详情：{driver_err}）"
                 )
             };
             Err(InfraError::VirtualDisplay { reason })
@@ -703,7 +700,10 @@ fn plug_in_fallback_or_error(
         }
     }
     Err(InfraError::VirtualDisplay {
-        reason: format!("所有候选虚拟显示器激活失败：{}", errors.join("；")),
+        reason: format!(
+            "无法启用虚拟显示器，请检查虚拟显示器驱动状态后重试（详情：{}）",
+            errors.join("；")
+        ),
     })
 }
 

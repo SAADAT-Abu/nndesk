@@ -72,6 +72,9 @@ VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#MyAppFileVersion}
 LicenseFile={#SourceDir}\LICENSE.txt
 
+[Messages]
+WinVersionTooLowError=nnDesk 需要 64 位 Windows 10/11 或 Windows Server 2016 及以上版本，当前系统不受支持。%n%n(nnDesk requires 64-bit Windows 10/11 or Windows Server 2016 and later.)
+
 [Languages]
 ; 说明：Inno Setup 6.7.1 官方发行包（含 GitHub Actions choco innosetup 6.7.1）默认未内置 ChineseSimplified.isl，
 ; 为避免依赖外部社区语言文件导致 CI 或本地编译失败，此处保持官方内置 compiler:Default.isl 安全编译。

@@ -120,6 +120,7 @@ struct FakeState {
     fail_disable: AtomicBool,
     fail_activate: AtomicBool,
     fail_detach: AtomicBool,
+    fail_detach_on: Mutex<Option<String>>,
     fail_enumerate_after_activate: AtomicBool,
     activated_since_enumerate: AtomicBool,
 }
@@ -143,6 +144,7 @@ impl FakeState {
             fail_disable: AtomicBool::new(false),
             fail_activate: AtomicBool::new(false),
             fail_detach: AtomicBool::new(false),
+            fail_detach_on: Mutex::new(None),
             fail_enumerate_after_activate: AtomicBool::new(false),
             activated_since_enumerate: AtomicBool::new(false),
         })
@@ -177,6 +179,10 @@ impl FakeState {
 
     fn pnp_state(&self) -> MttVddPnpState {
         *self.pnp.lock().unwrap()
+    }
+
+    fn set_fail_detach_on(&self, device: Option<&str>) {
+        *self.fail_detach_on.lock().unwrap() = device.map(str::to_owned);
     }
 }
 
@@ -319,7 +325,14 @@ impl MttVddCcdPort for FakeCcd {
             .lock()
             .unwrap()
             .push(format!("ccd:detach:{device_name}"));
-        if self.0.fail_detach.load(Ordering::SeqCst) {
+        let targeted_failure = self
+            .0
+            .fail_detach_on
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|target| target.eq_ignore_ascii_case(device_name));
+        if self.0.fail_detach.load(Ordering::SeqCst) || targeted_failure {
             return Err(MttVddOpError::PnpFailed("模拟 CCD 分离失败".to_owned()));
         }
         let mut mtt = self.0.mtt.lock().unwrap();
@@ -1041,5 +1054,131 @@ fn reconcile_names_exact_positional_mapping_and_attach_rejects_zero() -> TestRes
     assert_eq!(fixture.xml(), TEMPLATE_WITH_COMMENT);
     assert_eq!(fixture.state.pnp_state(), MttVddPnpState::Disabled);
     assert!(!Path::new(&fixture.lock_path).exists() || !fixture.pool.other_process_active()?);
+    Ok(())
+}
+
+/// 回归锁死：恢复日志写入失败必须在任何 CCD 分离之前中止，绝不能让屏幕已分离却无日志可回滚。
+#[test]
+fn journal_write_failure_aborts_before_any_ccd_detach() -> TestResult {
+    let xml = render_mtt_vdd_settings_xml(1, None, None);
+    for use_idle_reclaim in [false, true] {
+        let fixture = Fixture::new(
+            Some(&xml),
+            MttVddPnpState::Enabled,
+            vec![physical_adapter(DISPLAY1, true)],
+            vec![mtt_adapter(DISPLAY2, true)],
+        )?;
+        // 用目录占据恢复日志路径，迫使原子落盘在触碰 CCD 之前失败。
+        fs::create_dir_all(&fixture.recovery_path)?;
+        let result = if use_idle_reclaim {
+            fixture
+                .pool
+                .reclaim_idle()
+                .map(|_| MttVddIdleOutcome::Disabled)
+        } else {
+            fixture
+                .pool
+                .detach_display(0, None, &[DISPLAY2.to_owned()], Some(DISPLAY2))
+                .map(|outcome| {
+                    if outcome.applied_count == 0 {
+                        MttVddIdleOutcome::Disabled
+                    } else {
+                        MttVddIdleOutcome::AlreadyIdle
+                    }
+                })
+        };
+        assert!(result.is_err(), "恢复日志写入失败必须显式返回错误");
+        assert!(
+            fixture
+                .state
+                .events()
+                .iter()
+                .all(|event| !event.starts_with("ccd:detach")),
+            "恢复日志落盘失败前绝不得执行 CCD 分离：{:?}",
+            fixture.state.events()
+        );
+        assert_eq!(fixture.xml(), xml, "未分离显示时 XML 必须保持原样");
+        assert_eq!(fixture.state.pnp_state(), MttVddPnpState::Enabled);
+    }
+    Ok(())
+}
+
+/// 回归锁死：循环分离中途失败必须触发快照回滚（恢复 XML/PnP 并清理日志），不得直接 abort 丢弃现场。
+#[test]
+fn mid_loop_detach_failure_rolls_back_snapshot_and_cleans_journal() -> TestResult {
+    let xml = render_mtt_vdd_settings_xml(2, None, None);
+    let fixture = Fixture::new(
+        Some(&xml),
+        MttVddPnpState::Enabled,
+        vec![physical_adapter(DISPLAY1, true)],
+        vec![mtt_adapter(DISPLAY2, true), mtt_adapter(DISPLAY3, true)],
+    )?;
+    fixture.state.set_fail_detach_on(Some(DISPLAY3));
+
+    match fixture.pool.reclaim_idle() {
+        Err(MttVddOpError::PnpFailed(reason)) if reason.contains("模拟 CCD 分离失败") => {}
+        other => panic!("mid-loop 分离失败必须返回原始 PnP 错误，实际：{other:?}"),
+    }
+    assert_eq!(fixture.xml(), xml, "回滚必须恢复操作前 XML 字节");
+    assert_eq!(fixture.state.pnp_state(), MttVddPnpState::Enabled);
+    assert!(
+        !fixture.recovery_path.exists(),
+        "成功回滚必须清理恢复日志，不得遗留悬空事务记录"
+    );
+    assert!(fixture.pool.pending_recovery().is_none());
+    let events = fixture.state.events();
+    let first_detach = events
+        .iter()
+        .position(|event| event == "ccd:detach:\\\\.\\DISPLAY2")
+        .expect("应已分离第一个输出");
+    let failed_detach = events
+        .iter()
+        .position(|event| event == "ccd:detach:\\\\.\\DISPLAY3")
+        .expect("应尝试分离第二个输出");
+    let rollback_restart = events
+        .iter()
+        .rposition(|event| event == "pnp:enable")
+        .expect("失败回滚必须重启 PnP 恢复快照");
+    assert!(first_detach < failed_detach);
+    assert!(
+        failed_detach < rollback_restart,
+        "回滚必须发生在分离失败之后：{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| event == "pnp:disable"),
+        "启用态快照回滚必须通过停用再启用恢复原显示配置"
+    );
+    Ok(())
+}
+
+/// 回归锁死：非末屏单路分离失败同样必须走 fail_and_rollback 而不是 tx.abort，保留恢复日志语义。
+#[test]
+fn targeted_detach_failure_rolls_back_journal_and_preserves_snapshot() -> TestResult {
+    let xml = render_mtt_vdd_settings_xml(2, None, None);
+    let fixture = Fixture::new(
+        Some(&xml),
+        MttVddPnpState::Enabled,
+        vec![physical_adapter(DISPLAY1, true)],
+        vec![mtt_adapter(DISPLAY2, true), mtt_adapter(DISPLAY3, true)],
+    )?;
+    fixture.state.set_fail_detach_on(Some(DISPLAY2));
+
+    match fixture.pool.detach_display(
+        1,
+        None,
+        &[DISPLAY2.to_owned(), DISPLAY3.to_owned()],
+        Some(DISPLAY2),
+    ) {
+        Err(MttVddOpError::PnpFailed(reason)) if reason.contains("模拟 CCD 分离失败") => {}
+        other => panic!("目标分离失败必须返回原始错误，实际：{other:?}"),
+    }
+    assert_eq!(fixture.xml(), xml);
+    assert!(!fixture.recovery_path.exists());
+    assert!(fixture.pool.pending_recovery().is_none());
+    let events = fixture.state.events();
+    assert!(
+        events.iter().any(|event| event == "pnp:enable"),
+        "目标分离失败回滚必须重启 PnP 还原显示：{events:?}"
+    );
     Ok(())
 }

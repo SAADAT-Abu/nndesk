@@ -341,15 +341,32 @@ impl IddDriverTransport for FakeControllerTransport {
         _requested_mode: Option<(u32, u32, u16)>,
         _mode: VirtualDisplayMountMode,
         _tracked_outputs: &[String],
-    ) -> Option<Result<MttVddCountOutcome, MttVddOpError>> {
+    ) -> Result<MttVddCountOutcome, MttVddOpError> {
         if let Some(entered) = self.attach_entered.lock().unwrap().take() {
             let _ = entered.send(());
         }
         if let Some(release) = self.attach_release.lock().unwrap().take() {
             let _ = release.recv();
         }
-        let outcome = self.outcomes.lock().unwrap().pop_front()?;
-        Some(Ok(outcome))
+        self.outcomes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| MttVddOpError::PipeUnavailable("无预置事务结果".to_owned()))
+    }
+
+    fn mtt_release_display(
+        &self,
+        _remaining_count: u8,
+        _gpu: Option<&nndesk_infrastructure::HardwareEncodeGpuBinding>,
+        _tracked_outputs: &[String],
+        _target_device: Option<&str>,
+    ) -> Result<MttVddCountOutcome, MttVddOpError> {
+        self.outcomes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| MttVddOpError::PipeUnavailable("无预置事务结果".to_owned()))
     }
 
     fn take_mtt_rebindings(&self) -> Result<Vec<(String, String)>, MttVddOpError> {
@@ -358,15 +375,6 @@ impl IddDriverTransport for FakeControllerTransport {
 
     fn probe_encode_gpu(&self) -> Option<nndesk_infrastructure::HardwareEncodeGpuBinding> {
         None
-    }
-
-    fn mtt_set_display_count(
-        &self,
-        _count: u8,
-        _gpu: Option<&nndesk_infrastructure::HardwareEncodeGpuBinding>,
-        _requested_mode: Option<(u32, u32, u16)>,
-    ) -> Result<(), MttVddOpError> {
-        Ok(())
     }
 
     fn parsec_add_display(&self) -> Result<u16, VirtualDisplayDiagnostic> {
@@ -555,23 +563,26 @@ impl IddDriverTransport for BusyFallbackTransport {
         _requested_mode: Option<(u32, u32, u16)>,
         _mode: VirtualDisplayMountMode,
         _tracked_outputs: &[String],
-    ) -> Option<Result<MttVddCountOutcome, MttVddOpError>> {
-        Some(Err(MttVddOpError::Busy(
+    ) -> Result<MttVddCountOutcome, MttVddOpError> {
+        Err(MttVddOpError::Busy(
             "Process A 持有 MttVDD 独占活动租约".to_owned(),
-        )))
+        ))
+    }
+
+    fn mtt_release_display(
+        &self,
+        _remaining_count: u8,
+        _gpu: Option<&nndesk_infrastructure::HardwareEncodeGpuBinding>,
+        _tracked_outputs: &[String],
+        _target_device: Option<&str>,
+    ) -> Result<MttVddCountOutcome, MttVddOpError> {
+        Err(MttVddOpError::Busy(
+            "Process A 持有 MttVDD 独占活动租约".to_owned(),
+        ))
     }
 
     fn probe_encode_gpu(&self) -> Option<nndesk_infrastructure::HardwareEncodeGpuBinding> {
         None
-    }
-
-    fn mtt_set_display_count(
-        &self,
-        _count: u8,
-        _gpu: Option<&nndesk_infrastructure::HardwareEncodeGpuBinding>,
-        _requested_mode: Option<(u32, u32, u16)>,
-    ) -> Result<(), MttVddOpError> {
-        Ok(())
     }
 
     fn parsec_add_display(&self) -> Result<u16, VirtualDisplayDiagnostic> {

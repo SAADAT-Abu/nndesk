@@ -53,6 +53,40 @@ fn same_device_name(left: &str, right: &str) -> bool {
         || cg_virtual_device(left).is_some_and(|id| cg_virtual_device(right) == Some(id))
 }
 
+/// 合并一条链式设备名重排映射，避免 `A -> B`、`B -> C` 因消费顺序不同丢失最终目标。
+fn merge_rebinding_pair(list: &mut Vec<(String, String)>, old: &str, new: &str) {
+    if old.eq_ignore_ascii_case(new) {
+        return;
+    }
+    for (_, target) in list.iter_mut() {
+        if target.eq_ignore_ascii_case(old) {
+            *target = new.to_owned();
+        }
+    }
+    if let Some((_, target)) = list
+        .iter_mut()
+        .find(|(source, _)| source.eq_ignore_ascii_case(old))
+    {
+        *target = new.to_owned();
+    } else {
+        list.push((old.to_owned(), new.to_owned()));
+    }
+    list.retain(|(source, target)| !source.eq_ignore_ascii_case(target));
+}
+
+/// 把最近一次 PnP 重启产生的输出名映射登记到待上游消费队列。
+fn queue_device_rebindings(queue: &Mutex<Vec<(String, String)>>, rebindings: &[(String, String)]) {
+    if rebindings.is_empty() {
+        return;
+    }
+    let mut guard = queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (old, new) in rebindings {
+        merge_rebinding_pair(&mut guard, old, new);
+    }
+}
+
 /// 将 PnP 重启后的 `\.\DISPLAY#` 输出名重排映射同步到端口活跃句柄、槽位记录与防窥借用记录。
 fn apply_handle_device_rebindings(
     state: &mut VirtualDisplayRuntimeState,
@@ -124,6 +158,7 @@ pub struct SystemVirtualDisplayPort {
     backend: Arc<dyn VirtualDisplayDriverBackend>,
     state: Arc<Mutex<VirtualDisplayRuntimeState>>,
     mount_lock: Arc<Mutex<()>>,
+    pending_device_rebindings: Arc<Mutex<Vec<(String, String)>>>,
     state_path: Option<PathBuf>,
     uses_os_backend: bool,
 }
@@ -142,6 +177,7 @@ impl SystemVirtualDisplayPort {
             backend: Self::default_platform_backend(),
             state: Arc::new(Mutex::new(VirtualDisplayRuntimeState::default())),
             mount_lock: Arc::default(),
+            pending_device_rebindings: Arc::default(),
             state_path: None,
             uses_os_backend: true,
         }
@@ -169,6 +205,7 @@ impl SystemVirtualDisplayPort {
             backend,
             state: Arc::new(Mutex::new(VirtualDisplayRuntimeState::default())),
             mount_lock: Arc::default(),
+            pending_device_rebindings: Arc::default(),
             state_path: None,
             uses_os_backend: false,
         }
@@ -487,6 +524,7 @@ impl SystemVirtualDisplayPort {
             .backend
             .create_virtual_display_in_slot(slot, spec, mode, &claimed)?;
         let rebindings = self.backend.take_device_rebindings()?;
+        queue_device_rebindings(&self.pending_device_rebindings, &rebindings);
         handle.slot = slot;
         handle.mode = if qmode == VirtualDisplayMountMode::SuperScreenExclusive {
             VirtualDisplayMode::SuperScreenExclusive
@@ -650,6 +688,14 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
         restore_physical_topology_impl(self, handle).map_err(RestorePhysicalError::into_app_error)
     }
 
+    /// 取出最近一次 PnP 重启产生的输出名重排映射，供会话句柄在拓扑对齐前同步稳定设备名。
+    fn take_device_rebindings(&self) -> Vec<(String, String)> {
+        self.pending_device_rebindings
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+
     /// 受管屏统一走句柄保护检查，避免孤儿卸载绕过占用约束或将会话编号作为 macOS 托管键。
     fn detach_untracked_virtual_display(
         &self,
@@ -794,10 +840,12 @@ fn restore_physical_topology_impl(
     let slot = VirtualDisplayRuntimeState::effective_slot(&target);
     port.backend.destroy_virtual_display(&target)?;
     let rebindings = port.backend.take_device_rebindings()?;
+    queue_device_rebindings(&port.pending_device_rebindings, &rebindings);
     if let Some(record) = recovered {
         port.backend.release_protected_idd_slot(&record)?;
     }
     let rebindings_after_protected = port.backend.take_device_rebindings()?;
+    queue_device_rebindings(&port.pending_device_rebindings, &rebindings_after_protected);
     {
         let mut gate = port.lock_state()?;
         gate.remove_slot_records(&target, slot);

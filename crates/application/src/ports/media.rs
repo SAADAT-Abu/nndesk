@@ -515,4 +515,12 @@ pub trait VirtualDisplayPort: Send + Sync {
 
     /// 紧急全量还原所有由 NNDesk 创建的虚拟显示器，防止异常断开导致用户物理屏黑屏。
     fn restore_all(&self) -> Result<(), AppError>;
+
+    /// 取出自上次调用以来底层 PnP 重启产生的旧设备名到新设备名映射（默认为空，兼容轻量替身）。
+    ///
+    /// 设计原因：真实虚拟屏驱动重启后 `\\.\DISPLAY#` 会整体重排，编排器必须在下一次拓扑对齐前
+    /// 先同步已存句柄令牌，否则旧名称会误匹配新拓扑或导致句柄长期停留在失效名称。
+    fn take_device_rebindings(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }

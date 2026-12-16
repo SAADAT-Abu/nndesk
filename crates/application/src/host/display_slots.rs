@@ -96,6 +96,21 @@ impl SessionVirtualDisplaySlots {
         updated
     }
 
+    /// 在拓扑编号对齐前，把底层 PnP 重启产生的旧输出名映射同步到已存句柄令牌，
+    /// 避免句柄仍携带重启前的 `\\.\DISPLAY#` 名称而无法按稳定设备身份认领新编号。
+    pub(crate) fn apply_device_rebindings(&mut self, rebindings: &[(String, String)]) {
+        if rebindings.is_empty() {
+            return;
+        }
+        for handle in self
+            .super_screen
+            .iter_mut()
+            .chain(self.extend_slots.values_mut())
+        {
+            rewrite_handle_device_rebinding(handle, rebindings);
+        }
+    }
+
     /// 根据最新系统显示器拓扑中的设备名（如 `\\.\DISPLAY2`）对齐全部活跃虚拟屏句柄的真实 `display_id`，
     /// 返回所有发生重映射的 `(old_id, new_id)` 列表供上层同步活跃屏编号。
     ///
@@ -744,6 +759,36 @@ fn owns_synthetic_display_entry(
         return false;
     };
     online.is_virtual && (handle.device_name().is_none() || is_opaque_display_token(&handle.token))
+}
+
+/// 按链式映射重写句柄令牌中的设备名，保留 `slot=N` 前缀与无设备名/不透明令牌原样。
+///
+/// 设计原因：PnP 重启映射可能是多次操作链式累积（`A -> B` 后又 `B -> C`），必须一次折叠到
+/// 最终设备名，且在映射对命中句柄时保留槽位归属信息。
+pub(super) fn rewrite_handle_device_rebinding(
+    handle: &mut VirtualDisplayHandle,
+    rebindings: &[(String, String)],
+) {
+    let Some(original) = handle.device_name().map(str::to_owned) else {
+        return;
+    };
+    let mut current = original.clone();
+    for (old, new) in rebindings {
+        if old.eq_ignore_ascii_case(&current) {
+            current = new.clone();
+        }
+    }
+    if current.eq_ignore_ascii_case(&original) {
+        return;
+    }
+    let slot = handle
+        .token
+        .split(';')
+        .find_map(|segment| segment.trim().strip_prefix("slot=").map(str::trim));
+    handle.token = match slot {
+        Some(slot) => format!("slot={slot};device={current}"),
+        None => current,
+    };
 }
 
 /// 枚举中恰有一块虚拟屏使用该稳定设备名时才承认其真实编号；缺失或重名都视为身份无法确定。

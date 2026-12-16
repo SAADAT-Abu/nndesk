@@ -121,12 +121,37 @@ impl HeadlessHostRuntime {
 
         if is_desktop_video_session {
             peer.set_video_backpressure_hub(Arc::clone(&self.video_backpressure_hub));
-            self.prepare_headless_display_after_auth(
-                &mut record,
-                &mut effective_deps,
-                peer.as_ref(),
-            )
-            .await;
+            if let Err(err) = self
+                .prepare_headless_display_after_auth(
+                    &mut record,
+                    &mut effective_deps,
+                    peer.as_ref(),
+                )
+                .await
+            {
+                self.release_headless_display_for_session(record.session_id);
+                let readable_reason = format_media_start_failure(&err);
+                warn!(session_id = %record.session_id, "准备无头被控端虚拟显示器失败：{err}");
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    peer.send_control(&ControlMessage::SessionClosing {
+                        reason: readable_reason.clone(),
+                    }),
+                )
+                .await;
+                let _ = self
+                    .orchestrator
+                    .disconnect_session(
+                        record.session_id,
+                        &readable_reason,
+                        ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+                    )
+                    .await;
+                if record.owns_interactive_slot() {
+                    self.sync_interactive_sleep();
+                }
+                return;
+            }
         }
 
         match spawn_session_pumps(
@@ -239,9 +264,9 @@ impl HeadlessHostRuntime {
         record: &mut nndesk_application::HostSessionRecord,
         effective_deps: &mut crate::session_pumps::SessionPumpDeps,
         peer: &dyn PeerTransport,
-    ) {
+    ) -> Result<(), AppError> {
         if effective_deps.displays_override.is_some() || !effective_deps.displays.is_empty() {
-            return;
+            return Ok(());
         }
         let live_before = tokio::task::spawn_blocking(CaptureFactory::enumerate_displays)
             .await
@@ -252,7 +277,7 @@ impl HeadlessHostRuntime {
             self.orchestrator
                 .update_displays(display_infos_to_descriptors(&live_before));
             effective_deps.displays = live_before;
-            return;
+            return Ok(());
         }
         match self
             .headless_display
@@ -269,21 +294,19 @@ impl HeadlessHostRuntime {
                 let latest = crate::headless_display_guard::wait_and_publish_headless_displays(
                     &self.orchestrator,
                     peer,
-                    &effective_deps.displays,
                 )
-                .await;
-                if let Some(first) = latest.first() {
-                    record.negotiated.display_id = first.id;
-                    effective_deps.displays = latest;
-                }
+                .await?;
+                let first = latest.first().ok_or_else(|| {
+                    AppError::Media("无头虚拟主屏挂载后未枚举到可用显示器".to_owned())
+                })?;
+                record.negotiated.display_id = first.id;
+                effective_deps.displays = latest;
+                Ok(())
             }
-            Ok(false) => {}
-            Err(err) => {
-                warn!(
-                    session_id = %record.session_id,
-                    "无头被控端鉴权后自动挂载虚拟主屏失败：{err}"
-                );
-            }
+            Ok(false) => Ok(()),
+            Err(err) => Err(AppError::Media(format!(
+                "无头被控端鉴权后自动挂载虚拟主屏失败：{err}"
+            ))),
         }
     }
 

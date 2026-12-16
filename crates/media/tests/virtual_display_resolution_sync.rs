@@ -81,7 +81,7 @@ fn resolve_dxgi_output_geometry_corrects_stale_oversized_rect_and_keeps_dpi_virt
     );
 }
 
-/// 回归验证：`VirtualDisplaySettleTracker` 吸收 MttVDD `RELOAD_DRIVER` 期间 `3456x2234 -> 1920x1080`
+/// 回归验证：`VirtualDisplaySettleTracker` 吸收 MttVDD 驱动重载期间 `3456x2234 -> 1920x1080`
 /// 的瞬态抖动，仅在连续 2 轮观测到稳定 `1920x1080` 时返回已落稳。
 #[test]
 fn virtual_display_settle_tracker_absorbs_transient_fallback_mode() {

@@ -24,7 +24,7 @@ use crate::{
     host::{
         auth::HostAuthVerifier,
         control_router::{recompute_session_negotiation, reconcile_restored_displays},
-        display_slots::SessionVirtualDisplaySlots,
+        display_slots::{SessionVirtualDisplaySlots, rewrite_handle_device_rebinding},
         incoming_handshake::pin_params_for_policy,
         slot_ownership::{VirtualDisplaySlotRegistry, extract_physical_displays},
     },
@@ -417,7 +417,16 @@ impl HostSessionOrchestrator {
     /// 按稳定设备名原子迁移槽位、订阅与主流编号，避免旧编号被其他屏幕复用后串流，并同步重算活跃屏的 `StreamNegotiation` 分辨率。
     pub fn update_displays(&self, displays: Vec<DisplayDescriptor>) {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
-        Self::apply_displays_locked(&mut guard, displays);
+        let rebindings = self.take_port_device_rebindings();
+        Self::apply_displays_locked(&mut guard, displays, &rebindings);
+    }
+
+    /// 在拓扑对齐前消费端口侧 PnP 重启产生的设备名映射，保持旧名句柄不会与新拓扑错配。
+    fn take_port_device_rebindings(&self) -> Vec<(String, String)> {
+        self.virtual_display_port
+            .as_ref()
+            .map(|port| port.take_device_rebindings())
+            .unwrap_or_default()
     }
 
     /// 返回当前全局显示器拓扑快照及其单调递增代际，供多会话同步与过期枚举校验使用。
@@ -449,13 +458,23 @@ impl HostSessionOrchestrator {
     }
 
     /// 锁内原子刷新缓存拓扑、对齐全部活跃/暂存虚拟屏编号、重算活跃会话协商参数并递增拓扑代际。
+    ///
+    /// 设备名重绑定必须严格先于 `reconcile_display_ids` 应用：PnP 重启后旧 `\\.\DISPLAY#`
+    /// 可能已被新屏占用，若先按编号/旧名对齐会把句柄和订阅误绑到另一块显示输出。
     fn apply_displays_locked(
         guard: &mut HostInternalState,
         displays: Vec<DisplayDescriptor>,
+        rebindings: &[(String, String)],
     ) -> u64 {
         let physical = extract_physical_displays(&displays);
         if !physical.is_empty() {
             guard.last_physical_displays = physical;
+        }
+        for entry in guard.sessions.values_mut() {
+            entry.display_slots.apply_device_rebindings(rebindings);
+        }
+        for handle in &mut guard.retained_virtual_displays {
+            rewrite_handle_device_rebinding(handle, rebindings);
         }
         let host_caps = guard.config.capabilities.clone();
         for entry in guard.sessions.values_mut() {
@@ -594,7 +613,12 @@ impl HostSessionOrchestrator {
                 return None;
             }
         }
-        Some(Self::apply_displays_locked(&mut guard, displays))
+        let rebindings = self.take_port_device_rebindings();
+        Some(Self::apply_displays_locked(
+            &mut guard,
+            displays,
+            &rebindings,
+        ))
     }
 
     /// 在同一次临界区内读取会话主流身份与已登记句柄，供挂载尝试建立失败回滚基线。

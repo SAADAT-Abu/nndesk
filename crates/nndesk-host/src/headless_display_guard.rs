@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 use crate::shared_peer::display_infos_to_descriptors;
 
 const HEADLESS_DISPLAY_POLL_STEP: Duration = Duration::from_millis(100);
-const HEADLESS_DISPLAY_POLL_ATTEMPTS: usize = 15;
+const HEADLESS_DISPLAY_POLL_ATTEMPTS: usize = 30;
 
 /// 管理无头被控端在认证会话生命周期内的无头主虚拟屏按需申请与 15 秒延迟回收。
 pub struct HeadlessDisplayGuard {
@@ -303,28 +303,52 @@ impl HeadlessDisplayGuard {
     }
 }
 
-/// 等待刚挂载的无头主虚拟屏在系统采集枚举中可见，并刷新编排器与对端显示拓扑。
-pub(crate) async fn wait_and_publish_headless_displays(
-    orchestrator: &HostSessionOrchestrator,
-    peer: &dyn PeerTransport,
-    fallback_displays: &[DisplayInfo],
-) -> Vec<DisplayInfo> {
-    let mut latest = Vec::new();
-    for step in 0..HEADLESS_DISPLAY_POLL_ATTEMPTS {
-        if step > 0 {
-            tokio::time::sleep(HEADLESS_DISPLAY_POLL_STEP).await;
+/// 构造无头虚拟主屏等待超时的面向用户可读错误，供上层释放引用并向主控端发送 `SessionClosing`。
+fn headless_display_wait_failure() -> AppError {
+    AppError::Media(
+        "已启动虚拟显示器，但系统在预期时间内未识别到可用屏幕，请检查虚拟显示器驱动状态后重试"
+            .to_owned(),
+    )
+}
+
+/// 在有界尝试预算内轮询显示器枚举，任何一次枚举到非空列表即返回；
+/// 分离纯轮询逻辑使超时文案、尝试次数与成功/失败路径可独立回归验证。
+async fn poll_headless_displays_until<F>(
+    attempts: usize,
+    step: Duration,
+    enumerate: F,
+) -> Result<Vec<DisplayInfo>, AppError>
+where
+    F: Fn() -> Result<Vec<DisplayInfo>, AppError> + Send + Sync + 'static,
+{
+    let enumerate = Arc::new(enumerate);
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            tokio::time::sleep(step).await;
         }
-        if let Ok(found) = tokio::task::spawn_blocking(CaptureFactory::enumerate_displays).await
+        let probe = Arc::clone(&enumerate);
+        if let Ok(found) = tokio::task::spawn_blocking(move || probe()).await
             && let Ok(list) = found
             && !list.is_empty()
         {
-            latest = list;
-            break;
+            return Ok(list);
         }
     }
-    if latest.is_empty() {
-        return fallback_displays.to_vec();
-    }
+    Err(headless_display_wait_failure())
+}
+
+/// 在无头虚拟主屏刚挂载完成后于有界等待窗口内轮询系统枚举出真实可见显示器，
+/// 刷新编排器并向主控端推送最新拓扑；超时仍无可用显示器时返回可读错误供上层回收引用并关闭会话。
+pub(crate) async fn wait_and_publish_headless_displays(
+    orchestrator: &HostSessionOrchestrator,
+    peer: &dyn PeerTransport,
+) -> Result<Vec<DisplayInfo>, AppError> {
+    let latest = poll_headless_displays_until(
+        HEADLESS_DISPLAY_POLL_ATTEMPTS,
+        HEADLESS_DISPLAY_POLL_STEP,
+        CaptureFactory::enumerate_displays,
+    )
+    .await?;
     let descriptors = display_infos_to_descriptors(&latest);
     orchestrator.update_displays(descriptors.clone());
     let _ = tokio::time::timeout(
@@ -332,5 +356,9 @@ pub(crate) async fn wait_and_publish_headless_displays(
         peer.send_control(&ControlMessage::DisplayTopology(descriptors)),
     )
     .await;
-    latest
+    Ok(latest)
 }
+
+#[cfg(test)]
+#[path = "../tests/suites/headless_display_guard_unit.rs"]
+mod unit_tests;

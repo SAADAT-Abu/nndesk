@@ -333,12 +333,10 @@ pub(crate) async fn wait_and_publish_headless_displays(
         }
     }
     if latest.is_empty() {
-        let waited_ms = (HEADLESS_DISPLAY_POLL_STEP
-            * HEADLESS_DISPLAY_POLL_ATTEMPTS.saturating_sub(1) as u32)
-            .as_millis();
-        return Err(AppError::Media(format!(
-            "无头虚拟主屏已挂载，但等待 {waited_ms}ms 后系统仍未枚举出可用显示器，请检查虚拟显示器驱动状态后重试"
-        )));
+        return Err(AppError::Media(
+            "已启动虚拟显示器，但系统在预期时间内未识别到可用屏幕，请检查虚拟显示器驱动状态后重试"
+                .to_owned(),
+        ));
     }
     let descriptors = display_infos_to_descriptors(&latest);
     orchestrator.update_displays(descriptors.clone());
