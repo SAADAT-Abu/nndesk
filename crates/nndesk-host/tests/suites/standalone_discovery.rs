@@ -296,3 +296,56 @@ fn independently_streamed_modal_is_excluded_from_parent_input_scope() {
         "独立推流的模态必须从父壳点击白名单排除"
     );
 }
+
+/// 已选中的归属瞬态菜单仍允许父壳输入，而同进程兄弟与独立流模态都不能越过父壳白名单。
+#[test]
+fn selected_transient_popup_stays_in_parent_scope_but_siblings_and_modal_do_not() {
+    use nndesk_application::{DiscoveredWindowRect, NativeWindowHandle, WindowInstanceToken};
+    let rect = DiscoveredWindowRect {
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 300,
+    };
+    let token = |handle| WindowInstanceToken {
+        handle: NativeWindowHandle(handle),
+        pid: 42,
+        process_create_time_100ns: 99,
+        class_name: "App".into(),
+    };
+    let window = |id, parent, handle, kind| Window {
+        window_id: id,
+        parent_window_id: parent,
+        token: token(handle),
+        app_id: "app".into(),
+        title: format!("window-{id}"),
+        kind,
+        rect,
+        client_rect: rect,
+        dpi_scale_percent: 100,
+        minimized: false,
+        maximized: false,
+        focused: false,
+        z_order: id as u32,
+    };
+    let parent = window(1, None, 1001, Kind::Main);
+    let popup = window(2, Some(1), 1002, Kind::TransientPopup);
+    let modal = window(3, Some(1), 1003, Kind::ModalDialog);
+    let sibling = window(4, None, 1004, Kind::TransientPopup);
+    let adapter: Arc<dyn WindowDiscoveryPort> = Arc::new(WinWindowDiscoveryAdapter::default());
+    let mut discovery = Discovery::default();
+    for window in [parent, popup, modal, sibling] {
+        let id = window.window_id;
+        discovery.windows.insert(id, (window, adapter.clone()));
+    }
+    let cancel = tokio_util::sync::CancellationToken::new();
+    discovery.selected = HashSet::from([1, 2, 3]);
+    let target = discovery.input(1, &cancel).expect("parent target");
+    let handles: HashSet<u64> = target.owned.iter().map(|token| token.handle.0).collect();
+    assert!(handles.contains(&1002), "已选瞬态菜单仍属于父壳输入范围");
+    assert!(!handles.contains(&1003), "独立推流模态不得进入父壳输入范围");
+    assert!(
+        !handles.contains(&1004),
+        "同进程无归属兄弟不得进入父壳输入范围"
+    );
+}

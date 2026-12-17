@@ -2,7 +2,7 @@
 //! @author kongweiguang
 
 use super::{
-    Snapshot, Status, WindowState,
+    Actor, Snapshot, Status, WindowState,
     bridge::{Bridge, Intent, Ticket},
     request_roots,
     routing::Router,
@@ -219,4 +219,167 @@ async fn revoke_clears_connection_scoped_state_for_manual_reconnect() {
         done: tokio::sync::watch::channel(false).1,
     };
     assert!(session.launch(queued).is_err());
+}
+
+/// 构造带多个已绑定流壳的测试 Actor，供激活替换、回滚和代次退休回归复用。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_activation_supersedes_reverts_and_retires_on_generation() {
+    use nndesk_infrastructure::DataDirLayout;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir().unwrap();
+    let layout = DataDirLayout::from_root(temp.path()).unwrap();
+    let runtime =
+        crate::runtime::DesktopRuntime::start(tokio::runtime::Handle::current(), layout, true)
+            .await
+            .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let (done, _) = tokio::sync::watch::channel(false);
+    let mut router = Router::default();
+    assert!(router.begin_connection(1));
+    // 直接创建并绑定两个独立壳，固定窗口号与代次，避免依赖随机壳编号。
+    let shell_a = router.create_shell("a".into());
+    let shell_b = router.create_shell("b".into());
+    assert!(router.attach(shell_a, 7));
+    assert!(router.attach(shell_b, 8));
+    let make_state = |shell: SessionId, window_id: u64, sender: &mpsc::UnboundedSender<Intent>| {
+        let mut state = window_state(shell, "app");
+        state.snapshot.status = Status::Streaming;
+        state.snapshot.window_id = window_id;
+        state.snapshot.stream_slot = Some(window_id as u16);
+        state.snapshot.generation = 1;
+        state.snapshot.control_state = nndesk_ui::AppWindowControlState::Background;
+        state.bridge = Bridge::new(shell, None, None, sender.clone());
+        state
+    };
+    let state_a = make_state(shell_a, 7, &sender);
+    let state_b = make_state(shell_b, 8, &sender);
+    let mut actor = Actor {
+        runtime,
+        device: nndesk_domain::DeviceId::new(),
+        logical_id: SessionId::new(),
+        generation: 1,
+        sender,
+        accepting: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        receiver,
+        router,
+        windows: BTreeMap::from([(shell_a, state_a), (shell_b, state_b)]),
+        requests: HashMap::new(),
+        cancelled_requests: HashSet::new(),
+        detached_windows: HashSet::new(),
+        requested_icons: HashSet::new(),
+        supports_icons: false,
+        next_request: 0,
+        cancel: CancellationToken::new(),
+        done,
+        profile: nndesk_domain::StreamProfile::balanced(),
+        hard_pauses: BTreeMap::new(),
+        pending_activation: None,
+    };
+
+    actor.begin_pending_activation(shell_a, 7, 1);
+    assert_eq!(
+        actor.windows[&shell_a].snapshot.control_state,
+        nndesk_ui::AppWindowControlState::Activating
+    );
+    assert!(actor.pending_activation.is_some_and(|p| p.shell == shell_a));
+
+    let transition = actor.begin_pending_activation(shell_b, 8, 1);
+    assert_eq!(
+        actor.windows[&shell_a].snapshot.control_state,
+        nndesk_ui::AppWindowControlState::Background,
+        "B 覆盖 A 时旧壳必须退出激活态"
+    );
+    assert_eq!(
+        actor.windows[&shell_b].snapshot.control_state,
+        nndesk_ui::AppWindowControlState::Activating
+    );
+    assert!(actor.pending_activation.is_some_and(|p| p.shell == shell_b));
+
+    // 写入失败回滚必须恢复旧待确认目标及两个壳的原控制态。
+    actor.rollback_pending_activation(transition);
+    assert_eq!(
+        actor.windows[&shell_a].snapshot.control_state,
+        nndesk_ui::AppWindowControlState::Activating
+    );
+    assert_eq!(
+        actor.windows[&shell_b].snapshot.control_state,
+        nndesk_ui::AppWindowControlState::Background
+    );
+    assert!(actor.pending_activation.is_some_and(|p| p.shell == shell_a));
+
+    // A 待确认 → B 待确认 → B 被拒绝 → 再次选择 A 必须重新激活 A。
+    actor.begin_pending_activation(shell_b, 8, 1);
+    {
+        let state = actor.windows.get_mut(&shell_b).unwrap();
+        assert!(super::state::apply_soft_pause(
+            &mut state.snapshot,
+            1,
+            nndesk_protocol::AppWindowPauseReason::Occluded,
+            true,
+        ));
+        assert_eq!(
+            state.snapshot.control_state,
+            nndesk_ui::AppWindowControlState::Blocked(
+                nndesk_ui::AppWindowInputBlock::ObstructionPersistent
+            )
+        );
+    }
+    actor.clear_pending_target(shell_b, 8, 1);
+    assert!(actor.pending_activation.is_none());
+    actor.begin_pending_activation(shell_a, 7, 1);
+    assert_eq!(
+        actor.windows[&shell_a].snapshot.control_state,
+        nndesk_ui::AppWindowControlState::Activating
+    );
+    assert!(actor.pending_activation.is_some_and(|p| p.shell == shell_a));
+
+    // 激活命令写入失败必须回滚本次待确认目标与乐观 Activating 控制态。
+    let ticket = Ticket {
+        connection_generation: 1,
+        window_id: 7,
+        generation: 1,
+        stream_slot: Some(7),
+    };
+    actor.windows.get_mut(&shell_a).unwrap().ticket = Some(ticket);
+    {
+        let state = actor.windows.get_mut(&shell_a).unwrap();
+        state.snapshot.control_state = nndesk_ui::AppWindowControlState::Background;
+    }
+    actor.pending_activation = None;
+    assert!(
+        !actor
+            .write_activation_command(
+                shell_a,
+                ticket,
+                nndesk_protocol::RemoteAppWindowCommand::Focus,
+                std::future::ready(Err(nndesk_application::AppError::Transport(
+                    "write failed".into()
+                ))),
+            )
+            .await
+    );
+    assert!(actor.pending_activation.is_none());
+    assert_eq!(
+        actor.windows[&shell_a].snapshot.control_state,
+        nndesk_ui::AppWindowControlState::Background,
+        "写入失败不得残留乐观激活态"
+    );
+
+    actor.begin_pending_activation(shell_a, 7, 1);
+    // Restore G1 → G2 干净换代时退休旧待确认目标，旧超时不得再影响新代次。
+    actor.windows.get_mut(&shell_a).unwrap().snapshot.generation = 2;
+    actor
+        .windows
+        .get_mut(&shell_a)
+        .unwrap()
+        .snapshot
+        .control_state = nndesk_ui::AppWindowControlState::Activating;
+    actor.retire_pending_generation(shell_a, 7, 2);
+    assert!(actor.pending_activation.is_none());
+    assert_eq!(
+        actor.windows[&shell_a].snapshot.control_state,
+        nndesk_ui::AppWindowControlState::Background
+    );
 }

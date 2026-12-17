@@ -71,12 +71,8 @@ pub(crate) fn apply_soft_pause(
 pub(crate) fn reconcile_catalog_control(
     snapshot: &mut Snapshot,
     item: &RemoteAppWindowDescriptor,
-    generation_matches: bool,
     activation_pending: bool,
 ) {
-    if !generation_matches {
-        return;
-    }
     if item.focused {
         snapshot.control_state = Control::Ready;
         return;

@@ -152,6 +152,67 @@ fn hooks_start_rescan_and_join() {
     discovery.enumerate("self", std::process::id()).unwrap();
 }
 
+/// 归属瞬态菜单命中父窗前台，模态、跨进程、隐藏/最小化及普通浮层都不得误抬父窗焦点。
+#[test]
+fn shared_foreground_policy_marks_parent_only_for_owned_transient_popup() {
+    use nndesk_application::{ForegroundFacts, is_owned_effective_foreground};
+    let facts = |handle, owner, pid, visible, minimized, class, popup, tool| ForegroundFacts {
+        handle,
+        owner,
+        pid,
+        visible,
+        minimized,
+        class_name: class,
+        popup_style: popup,
+        tool_or_no_activate: tool,
+    };
+    assert!(is_owned_effective_foreground(
+        10,
+        42,
+        &facts(100, Some(10), 42, true, false, "#32768", false, false)
+    ));
+    assert!(is_owned_effective_foreground(
+        10,
+        42,
+        &facts(101, Some(10), 42, true, false, "Popup", true, true)
+    ));
+    assert!(is_owned_effective_foreground(
+        10,
+        42,
+        &facts(10, None, 42, true, false, "App", false, false)
+    ));
+    assert!(!is_owned_effective_foreground(
+        10,
+        42,
+        &facts(102, Some(10), 42, true, false, "#32770", true, true)
+    ));
+    assert!(!is_owned_effective_foreground(
+        10,
+        42,
+        &facts(103, Some(10), 43, true, false, "#32768", false, false)
+    ));
+    assert!(!is_owned_effective_foreground(
+        10,
+        42,
+        &facts(104, Some(10), 42, false, false, "#32768", false, false)
+    ));
+    assert!(!is_owned_effective_foreground(
+        10,
+        42,
+        &facts(105, Some(10), 42, true, true, "#32768", false, false)
+    ));
+    assert!(!is_owned_effective_foreground(
+        10,
+        42,
+        &facts(106, Some(11), 42, true, false, "#32768", false, false)
+    ));
+    assert!(!is_owned_effective_foreground(
+        10,
+        42,
+        &facts(107, Some(10), 42, true, false, "Popup", true, false)
+    ));
+}
+
 /// 进程快照必须区分系统枚举失败与真实空集，成功时包含当前进程供宿主校验真实快照格式。
 #[cfg(windows)]
 #[test]

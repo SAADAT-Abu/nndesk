@@ -525,6 +525,109 @@ fn inactive_local_stream_entry_stays_silent_background_preview() {
     assert_eq!(view.soft_recovery_block(false, true), None);
 }
 
+/// 本地已乐观进入激活态后，迟到的旧 Background 快照不得倒退状态或重复请求激活。
+#[test]
+fn stale_background_snapshot_does_not_clear_optimistic_activating() {
+    let (mut view, recorder) = setup();
+    let mut background = snapshot(Status::Streaming);
+    background.control_state = nndesk_ui::AppWindowControlState::Background;
+    view.apply_snapshot(background.clone());
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        view.control_state(),
+        nndesk_ui::AppWindowControlState::Activating
+    );
+    assert!(!view.apply_snapshot(background));
+    assert_eq!(
+        view.control_state(),
+        nndesk_ui::AppWindowControlState::Activating
+    );
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+}
+
+/// 主导端确认 Activating 或本地失焦后，权威 Background 必须生效并允许窗口重新激活。
+#[test]
+fn acknowledged_or_unfocused_optimistic_activation_accepts_authoritative_background() {
+    let (mut view, recorder) = setup();
+    let mut background = snapshot(Status::Streaming);
+    background.control_state = nndesk_ui::AppWindowControlState::Background;
+    view.apply_snapshot(background.clone());
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        view.control_state(),
+        nndesk_ui::AppWindowControlState::Activating
+    );
+
+    let mut acknowledged = background.clone();
+    acknowledged.control_state = nndesk_ui::AppWindowControlState::Activating;
+    view.apply_snapshot(acknowledged);
+    assert_eq!(
+        view.control_state(),
+        nndesk_ui::AppWindowControlState::Activating
+    );
+    view.apply_snapshot(background.clone());
+    assert_eq!(
+        view.control_state(),
+        nndesk_ui::AppWindowControlState::Background
+    );
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+    assert!(view.begin_activation());
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 2);
+
+    let (mut view, recorder) = setup();
+    view.apply_snapshot(background.clone());
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        view.control_state(),
+        nndesk_ui::AppWindowControlState::Activating
+    );
+    view.set_focused(false);
+    view.apply_snapshot(background);
+    assert_eq!(
+        view.control_state(),
+        nndesk_ui::AppWindowControlState::Background
+    );
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+    view.set_focused(true);
+    assert!(view.begin_activation());
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 2);
+}
+
+/// 首次推流自动激活只消费一次，常规 Launching → Streaming 重绑不得再次抢回焦点。
+#[test]
+fn routine_stream_rebind_never_rearms_auto_activation() {
+    let (mut view, recorder) = setup();
+    let mut background = snapshot(Status::Streaming);
+    background.control_state = nndesk_ui::AppWindowControlState::Background;
+    view.apply_snapshot(background.clone());
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+    view.apply_snapshot(snapshot(Status::Streaming));
+    let launching = snapshot(Status::Launching {
+        app_name: "应用".into(),
+        can_cancel: false,
+    });
+    view.apply_snapshot(launching);
+    view.apply_snapshot(background);
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+}
+
+/// 显式恢复动作重新武装后，下一次进入推流才允许再自动激活一次。
+#[test]
+fn explicit_recovery_rearms_auto_activation_for_next_stream() {
+    let (mut view, recorder) = setup();
+    view.apply_snapshot(snapshot(Status::Streaming));
+    let mut background = snapshot(Status::Streaming);
+    background.control_state = nndesk_ui::AppWindowControlState::Background;
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 0);
+    view.apply_snapshot(snapshot(Status::Paused {
+        reason: Pause::BudgetSuspended,
+        can_restore: true,
+    }));
+    view.arm_auto_activation();
+    view.apply_snapshot(background);
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+}
+
 /// 已推流窗口因远端切换失焦时绝不反抢焦点，只释放一次输入并显示紧凑继续控制胶囊。
 #[test]
 fn streaming_remote_focus_loss_preserves_payload_and_offers_pill() {

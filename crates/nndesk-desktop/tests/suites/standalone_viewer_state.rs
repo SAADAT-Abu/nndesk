@@ -67,10 +67,10 @@ fn streaming_to_occluded_and_focus_preserves_binding_and_block() {
     );
     assert_eq!(snapshot.control_state, Control::Blocked(Block::Occluded));
     assert!(!state::input_allowed(&snapshot, true, false));
-    state::reconcile_catalog_control(&mut snapshot, &descriptor(9, false), true, false);
+    state::reconcile_catalog_control(&mut snapshot, &descriptor(9, false), false);
     assert_eq!(snapshot.control_state, Control::Blocked(Block::Occluded));
     assert_eq!(snapshot.status, Status::Streaming);
-    state::reconcile_catalog_control(&mut snapshot, &descriptor(9, true), true, false);
+    state::reconcile_catalog_control(&mut snapshot, &descriptor(9, true), false);
     assert_eq!(snapshot.control_state, Control::Ready);
     assert!(state::input_allowed(&snapshot, true, false));
 }
@@ -118,7 +118,7 @@ fn soft_notice_before_stream_bound_survives_binding() {
         false
     ));
     snapshot.status = Status::Streaming;
-    state::reconcile_catalog_control(&mut snapshot, &descriptor(9, false), true, false);
+    state::reconcile_catalog_control(&mut snapshot, &descriptor(9, false), false);
     assert_eq!(snapshot.status, Status::Streaming);
     assert_eq!(snapshot.control_state, Control::Blocked(Block::FocusLost));
     assert!(!state::input_allowed(&snapshot, true, false));

@@ -7,8 +7,7 @@ use nndesk_media::input::{
     VirtualDesktopBounds,
     win_sendinput::resolve_win_key,
     win_window_input::{
-        InputBlockReason, WindowInputOutcome, blocked_key, claims_input_ownership, focus_gate,
-        map_point,
+        InputBlockReason, WindowInputOutcome, blocked_key, claims_input_ownership, map_point,
     },
 };
 use nndesk_protocol::{
@@ -49,13 +48,33 @@ fn physical_negative_monitors_and_offscreen_padding() {
     assert!(map_point(Rect::default(), NormalizedCoord::default(), desktop).is_none());
 }
 
-/// 首次按下只能触发激活申请；被遮挡时不允许向覆盖者转发。
+/// 窗口移动或缩放后拖拽坐标必须按新外框映射，不能用旧缓存矩形把抬起事件投到窗外。
 #[test]
-fn activation_does_not_forward_first_click() {
-    assert_eq!(focus_gate(false, true, true), Err(Pause::FocusLost));
-    assert_eq!(focus_gate(false, false, false), Err(Pause::Occluded));
-    assert_eq!(focus_gate(true, false, true), Err(Pause::Occluded));
-    assert_eq!(focus_gate(true, true, true), Ok(()));
+fn resized_window_maps_drag_to_fresh_bounds() {
+    let desktop = VirtualDesktopBounds {
+        left: 0,
+        top: 0,
+        width: 3840,
+        height: 2160,
+    };
+    let position = NormalizedCoord::from_unit_f32(0.0, 0.0);
+    let old = Rect {
+        x: 100,
+        y: 100,
+        width: 800,
+        height: 600,
+    };
+    let fresh = Rect {
+        x: 420,
+        y: 260,
+        width: 1024,
+        height: 768,
+    };
+    let (old_pixel, _) = map_point(old, position, desktop).unwrap();
+    let (fresh_pixel, _) = map_point(fresh, position, desktop).unwrap();
+    assert_eq!(old_pixel, (100, 100));
+    assert_eq!(fresh_pixel, (420, 260));
+    assert_ne!(old_pixel, fresh_pixel);
 }
 
 /// HID 优先时也要按实际注入的键检查组合。

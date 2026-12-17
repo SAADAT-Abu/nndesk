@@ -3,7 +3,7 @@
 
 use nndesk_application::{
     DiscoveredWindow as Window, DiscoveredWindowKind as Kind, DiscoveredWindowRect as Rect,
-    NativeWindowHandle, WindowInstanceToken,
+    NativeWindowHandle, WindowInstanceToken, is_transient_popup as shared_transient_popup,
 };
 use std::collections::HashMap;
 
@@ -43,15 +43,14 @@ pub fn eligible(class: &str, visible: bool, cloaked: bool, rect: Rect) -> bool {
 /// 原生菜单比 owner 更具体；文件对话框及禁用父窗的模态窗不能当作下拉框合成。
 pub fn classify(window: &Window, hints: WindowHints) -> Kind {
     let class = window.token.class_name.as_str();
-    if class == "#32768" {
+    if shared_transient_popup(class, hints.popup_style, hints.tool_or_no_activate) {
         Kind::TransientPopup
     } else if class == "#32770" || hints.owner_disabled {
         Kind::ModalDialog
-    } else if (hints.popup_style && hints.tool_or_no_activate)
-        || (window.title.trim().is_empty()
-            && window.rect.width <= 640
-            && window.rect.height <= 480
-            && (hints.popup_style || hints.owner.is_some() || hints.tool_or_no_activate))
+    } else if window.title.trim().is_empty()
+        && window.rect.width <= 640
+        && window.rect.height <= 480
+        && (hints.popup_style || hints.owner.is_some() || hints.tool_or_no_activate)
     {
         Kind::TransientPopup
     } else if hints.owner.is_some() {

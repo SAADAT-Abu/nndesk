@@ -7,27 +7,55 @@ use super::{
     AppWindowInputBlock, AppWindowPauseReason as Pause, StandaloneAppWindowStatus as Status,
     StandaloneAppWindowView, menu::Action,
 };
-use crate::ThemeTokens;
+use crate::{ThemeTokens, contrasting_foreground};
 
 #[cfg(test)]
 #[path = "../../tests/suites/app_window_overlays.rs"]
 mod tests;
 
-/// 软阻塞紧凑胶囊对应的键盘与鼠标恢复动作，与胶囊按钮共用同一定义。
+/// 软阻塞紧凑胶囊对应的键盘与鼠标恢复动作，与胶囊按钮共用同一文案定义。
 pub(super) fn soft_actions(block: AppWindowInputBlock) -> Vec<(Action, String)> {
-    let label = match block {
-        AppWindowInputBlock::ObstructionPersistent => "重试",
-        AppWindowInputBlock::FocusLost | AppWindowInputBlock::Occluded => "继续控制",
-    };
+    let (_, label) = soft_recovery_copy(block);
     vec![(Action::Focus, label.into())]
 }
 
-/// 软恢复胶囊文案与按钮标签，保持与 `design.md` §2.3 一致。
-fn soft_recovery_copy(block: AppWindowInputBlock) -> (&'static str, &'static str) {
+/// 软恢复胶囊文案与按钮标签，保持与 `design.md` §2.3 一致；所有恢复入口只读取此单一真值。
+pub(super) fn soft_recovery_copy(block: AppWindowInputBlock) -> (&'static str, &'static str) {
     match block {
         AppWindowInputBlock::FocusLost => ("远端窗口未激活", "继续控制"),
         AppWindowInputBlock::Occluded => ("远端窗口被遮挡", "继续控制"),
         AppWindowInputBlock::ObstructionPersistent => ("请在远端移开遮挡窗口", "重试"),
+    }
+}
+
+/// 软恢复胶囊的双主题配色，由单一入口集中派生以在浅/深主题都能核验 WCAG 对比度。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SoftRecoveryStyle {
+    pub surface: gpui_kit::Hsla,
+    pub border: gpui_kit::Hsla,
+    pub copy: gpui_kit::Hsla,
+    pub button_bg: gpui_kit::Hsla,
+    pub button_hover: gpui_kit::Hsla,
+    pub button_fg: gpui_kit::Hsla,
+    pub focus_ring: gpui_kit::Hsla,
+}
+
+/// 从当前语义令牌解析软恢复胶囊样式：按钮前景自动选择对比度更高的深浅文字。
+pub(super) fn soft_recovery_style(theme: ThemeTokens) -> SoftRecoveryStyle {
+    let button_bg = theme.accent;
+    SoftRecoveryStyle {
+        surface: theme.popup_surface,
+        border: theme.border_strong,
+        copy: theme.muted,
+        button_bg,
+        button_hover: theme.accent_hover,
+        button_fg: contrasting_foreground(
+            theme.surface,
+            button_bg,
+            theme.dark_foreground,
+            theme.primary_foreground,
+        ),
+        focus_ring: theme.foreground,
     }
 }
 
@@ -54,6 +82,7 @@ pub(super) fn render_soft_pill(
         return div().into_any_element();
     };
     let metrics = theme.metrics;
+    let style = soft_recovery_style(theme);
     let (message, action_label) = soft_pill_copy(state);
     let mut pill = div()
         .id("app-soft-recovery")
@@ -66,17 +95,18 @@ pub(super) fn render_soft_pill(
         .py(metrics.gap_sm)
         .rounded(theme.radius_ctrl)
         .border_1()
-        .border_color(theme.border_strong)
-        .bg(theme.popup_surface)
+        .border_color(style.border)
+        .bg(style.surface)
         .shadow_lg()
         .text_size(theme.text_sm)
-        .text_color(theme.foreground)
+        .text_color(style.copy)
         .child(div().min_w_0().truncate().child(message));
     if let Some(label) = action_label {
         pill = pill.child(
             div()
                 .id("app-soft-recovery-action")
                 .role(Role::Button)
+                .tab_index(0)
                 .aria_label(label)
                 .flex_shrink_0()
                 .flex()
@@ -84,11 +114,14 @@ pub(super) fn render_soft_pill(
                 .justify_center()
                 .cursor_pointer()
                 .rounded(theme.radius_ctrl)
+                .border_2()
+                .border_color(style.button_bg)
+                .focus_visible(move |focused| focused.border_color(style.focus_ring))
                 .px(metrics.gap)
                 .py(metrics.gap_sm)
-                .bg(theme.accent)
-                .text_color(theme.primary_foreground)
-                .hover(move |style| style.bg(theme.accent_hover))
+                .bg(style.button_bg)
+                .text_color(style.button_fg)
+                .hover(move |hovered| hovered.bg(style.button_hover))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.activate(Action::Focus, window, cx);
                     cx.stop_propagation();

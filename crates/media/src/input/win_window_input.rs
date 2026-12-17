@@ -70,19 +70,6 @@ pub fn blocked_key(key: ResolvedWinKey, mods: Mods) -> bool {
             && (code == 1 || mods.contains(Mods::ALT)))
 }
 
-/// 未聚焦时只有明确按下能申请激活，当前按下及配对抬起都不投递。
-pub fn focus_gate(focused: bool, visible: bool, press: bool) -> Result<(), Pause> {
-    if !focused && press {
-        Err(Pause::FocusLost)
-    } else if !visible {
-        Err(Pause::Occluded)
-    } else if !focused {
-        Err(Pause::FocusLost)
-    } else {
-        Ok(())
-    }
-}
-
 /// 窗口输入被阻止的软原因，不解除视频流也不销毁解码器。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputBlockReason {
@@ -165,8 +152,8 @@ impl InputTarget {
             })
     }
 
-    /// 核验桌面安全、令牌仍有效、未最小化与几何仍一致；几何变动单独分类以便重新发现。
-    fn check_base(&self) -> Result<(), WindowInputOutcome> {
+    /// 先核验安全桌面、实例令牌与最小化等硬屏障，确保安全失败优先于几何重扫。
+    fn check_environment(&self) -> Result<(), WindowInputOutcome> {
         (self.desktop)().map_err(outcome_from_pause)?;
         let token = &self.window.token;
         if !self.discovery.validate(token) {
@@ -175,12 +162,11 @@ impl InputTarget {
         if unsafe { IsIconic(hwnd(token)) }.as_bool() {
             return Err(WindowInputOutcome::HardPause(Pause::Minimized));
         }
-        classify_geometry(bounds(token, true), self.window.rect)
+        Ok(())
     }
 
-    /// 键盘/文本只核验前台归属与前台 UIPI，不因窗口中心被遮挡而拒绝键盘。
-    pub(super) fn check_keyboard(&self) -> Result<(), WindowInputOutcome> {
-        self.check_base()?;
+    /// 核验目标或其验证归属弹层仍在前台且未被 UIPI 拦截，独立于几何缓存。
+    fn check_foreground(&self) -> Result<(), WindowInputOutcome> {
         if !self.allows(unsafe { GetForegroundWindow() }) {
             return Err(WindowInputOutcome::InputBlocked(
                 InputBlockReason::FocusLost,
@@ -192,12 +178,39 @@ impl InputTarget {
             .map_err(|_| WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied))
     }
 
+    /// 读取最新 DWM 外框判断缓存几何是否已过期，供拖拽巡检只触发重扫而不释放持键。
+    fn geometry_changed(&self) -> bool {
+        bounds(&self.window.token, true) != Some(self.window.rect)
+    }
+
+    /// 注入前用最新已验证外框刷新映射矩形；刷新失败返回 GeometryChanged 以保留持键状态。
+    fn refresh_geometry(&mut self) -> Result<bool, WindowInputOutcome> {
+        self.check_environment()?;
+        let Some(actual) = bounds(&self.window.token, true) else {
+            return Err(WindowInputOutcome::GeometryChanged);
+        };
+        if actual == self.window.rect {
+            Ok(false)
+        } else {
+            self.window.rect = actual;
+            Ok(true)
+        }
+    }
+
+    /// 键盘/文本只核验环境、前台归属与前台 UIPI，不因窗口中心被遮挡而拒绝键盘。
+    pub(super) fn check_keyboard(&self) -> Result<(), WindowInputOutcome> {
+        self.check_environment()?;
+        self.check_foreground()?;
+        classify_geometry(bounds(&self.window.token, true), self.window.rect)
+    }
+
     /// 位置类事件按真实目标像素命中测试，仅接受目标根窗及其已验证子控件/受控弹层。
     pub(super) fn check_positional(
         &self,
         pixel: Option<(i32, i32)>,
     ) -> Result<(), WindowInputOutcome> {
-        self.check_base()?;
+        self.check_environment()?;
+        self.check_foreground()?;
         let client = self.window.client_rect;
         let (left, top) = pixel.unwrap_or_else(|| {
             (
@@ -205,6 +218,7 @@ impl InputTarget {
                 client.y.saturating_add(client.height / 2),
             )
         });
+        classify_geometry(bounds(&self.window.token, true), self.window.rect)?;
         let mut probe = UipiTargetProbe::new();
         probe
             .check_point(left, top)
@@ -218,12 +232,23 @@ impl InputTarget {
         if !self.allows(root) {
             return Err(WindowInputOutcome::InputBlocked(InputBlockReason::Occluded));
         }
-        if !self.allows(unsafe { GetForegroundWindow() }) {
-            return Err(WindowInputOutcome::InputBlocked(
-                InputBlockReason::FocusLost,
-            ));
-        }
         Ok(())
+    }
+
+    /// 巡检持键/拖拽：安全失败优先，几何变化相对上次映射矩形时也只返回重扫而不释放输入。
+    fn inspect_held(
+        &self,
+        point: Option<(i32, i32)>,
+        mapped_rect: Option<Rect>,
+        keyboard_only: bool,
+    ) -> Result<(), WindowInputOutcome> {
+        resolve_inspection(
+            self.check_environment(),
+            self.check_foreground(),
+            self.geometry_changed() || mapped_rect.is_some_and(|rect| rect != self.window.rect),
+            keyboard_only,
+            || self.check_positional(point),
+        )
     }
 }
 
@@ -276,7 +301,64 @@ impl InputTarget {
     }
 }
 
-type HeldTarget = (u64, u16, u64, Option<(i32, i32)>);
+/// 同窗几何/DPI 换代或槽位重绑时传给输入账本的完整改绑描述。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowInputRebind {
+    /// 保持不变的逻辑窗口编号。
+    pub window_id: u64,
+    /// 改绑前的流槽位。
+    pub old_slot: u16,
+    /// 改绑前的目录代次。
+    pub old_generation: u64,
+    /// 改绑后的新流槽位。
+    pub new_slot: u16,
+    /// 改绑后的新目录代次。
+    pub new_generation: u64,
+    /// 必须一致的最新原生 HWND 句柄，身份变化一律拒绝改绑。
+    pub handle: u64,
+}
+
+/// 当前持键/拖拽的完整账本，额外携带原生 HWND 身份防止跨实例重绑偷带旧按下状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldInput {
+    window_id: u64,
+    stream_slot: u16,
+    generation: u64,
+    handle: u64,
+    point: Option<(i32, i32)>,
+    mapped_rect: Rect,
+}
+
+impl HeldInput {
+    /// 返回协议绑定三元组，供宿主与输入归属匹配。
+    fn binding(&self) -> (u64, u16, u64) {
+        (self.window_id, self.stream_slot, self.generation)
+    }
+}
+
+/// 判断一次注入结果是否必须立即释放持键；几何重扫与被动忽略不得合成抬起。
+pub(super) fn outcome_requires_release(outcome: WindowInputOutcome) -> bool {
+    matches!(
+        outcome,
+        WindowInputOutcome::InputBlocked(_) | WindowInputOutcome::HardPause(_)
+    )
+}
+
+/// 综合巡检结果：安全/前台失败立即返回释放原因，仅几何变化优先返回重扫而不做命中判定。
+fn resolve_inspection(
+    environment: Result<(), WindowInputOutcome>,
+    foreground: Result<(), WindowInputOutcome>,
+    geometry_changed: bool,
+    keyboard_only: bool,
+    positional: impl FnOnce() -> Result<(), WindowInputOutcome>,
+) -> Result<(), WindowInputOutcome> {
+    environment?;
+    foreground?;
+    if geometry_changed {
+        return Err(WindowInputOutcome::GeometryChanged);
+    }
+    if keyboard_only { Ok(()) } else { positional() }
+}
 
 /// 当前唯一的前台输入归属；同一时刻只有该归属允许注入并持有按键/鼠标按下账本。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,7 +393,7 @@ pub struct WindowInputEngine {
     worker: WinSendInputWorker,
     keys: HashSet<ResolvedWinKey>,
     buttons: HashSet<MouseButton>,
-    held: Option<HeldTarget>,
+    held: Option<HeldInput>,
     retry: bool,
 }
 
@@ -325,6 +407,7 @@ struct InputCoordinator {
 
 static SHARED_INPUT: OnceLock<Mutex<InputCoordinator>> = OnceLock::new();
 
+/// 取得全局输入归属协调器锁，锁只覆盖单次同步状态转换或注入，不跨异步边界。
 fn coordinator() -> MutexGuard<'static, InputCoordinator> {
     SHARED_INPUT
         .get_or_init(|| {
@@ -433,6 +516,37 @@ impl InputCoordinator {
         self.owner = InputOwner::None;
         self.epoch = self.epoch.wrapping_add(1);
         Ok(true)
+    }
+
+    /// 同一原生窗因尺寸/DPI 世代或槽位重绑时在归属内改绑持键账本，不触发任何合成释放。
+    fn rebind_app_window(&mut self, session_id: SessionId, rebind: WindowInputRebind) -> bool {
+        let InputOwner::AppWindow {
+            session_id: owner_session,
+            window_id: owner_window,
+            generation: owner_generation,
+        } = &mut self.owner
+        else {
+            return false;
+        };
+        if *owner_session != session_id
+            || *owner_window != rebind.window_id
+            || *owner_generation != rebind.old_generation
+        {
+            return false;
+        }
+        if !self.app.rebind_binding(
+            rebind.window_id,
+            rebind.old_slot,
+            rebind.old_generation,
+            rebind.new_slot,
+            rebind.new_generation,
+            rebind.handle,
+        ) {
+            return false;
+        }
+        *owner_generation = rebind.new_generation;
+        self.epoch = self.epoch.wrapping_add(1);
+        true
     }
 
     /// 仅在当前归属仍为调用方时同步桌面持键快照，供下次切换释放。
@@ -587,6 +701,12 @@ fn release_error_outcome(error: AppError) -> WindowInputOutcome {
     }
 }
 
+/// 同窗几何/DPI 换代或槽位重绑时改绑持键绑定，HWND 身份变化或非当前归属时返回否由宿主释放。
+pub fn rebind_window_input(session_id: SessionId, rebind: WindowInputRebind) -> bool {
+    let mut inner = coordinator();
+    inner.rebind_app_window(session_id, rebind)
+}
+
 /// 返回当前属于该单应用会话的持键绑定三元组，其他归属持键不会泄漏给本会话。
 pub fn held_window_input(session_id: SessionId) -> Option<(u64, u16, u64)> {
     let inner = coordinator();
@@ -626,29 +746,54 @@ impl WindowInputEngine {
         }
         unreachable!()
     }
-    /// 即使没有后续输入，也必须对拖动和长按进行失焦巡检。
-    pub fn held_target(&self) -> Option<(u64, u16, u64)> {
-        self.held
-            .map(|(id, slot, generation, _)| (id, slot, generation))
+    /// 同一原生窗口换代/重槽时只改绑内部账本，HWND 身份变化与旧绑定不匹配均拒绝。
+    fn rebind_binding(
+        &mut self,
+        window_id: u64,
+        old_slot: u16,
+        old_generation: u64,
+        new_slot: u16,
+        new_generation: u64,
+        new_handle: u64,
+    ) -> bool {
+        let Some(held) = self.held.as_mut() else {
+            return false;
+        };
+        if held.window_id != window_id
+            || held.stream_slot != old_slot
+            || held.generation != old_generation
+            || held.handle != new_handle
+        {
+            return false;
+        }
+        held.stream_slot = new_slot;
+        held.generation = new_generation;
+        true
     }
 
-    /// 先核验绑定，再检测桌面和遮挡；失败立即释放但不误将软失焦升级为硬停流。
+    /// 即使没有后续输入，也必须对拖动和长按进行失焦巡检。
+    pub fn held_target(&self) -> Option<(u64, u16, u64)> {
+        self.held.map(|held| held.binding())
+    }
+
+    /// 先核验绑定，再检测桌面和遮挡；几何变化仅保留持键待重扫，安全失败立即释放。
     pub fn inspect(&mut self, target: Option<&InputTarget>) -> WindowInputOutcome {
-        let Some((_, _, _, point)) = self.held else {
+        let Some(held) = self.held else {
             return WindowInputOutcome::Ignored;
         };
         let status = match target {
             None => Err(WindowInputOutcome::InputBlocked(
                 InputBlockReason::FocusLost,
             )),
-            Some(target) => {
-                if self.buttons.is_empty() {
-                    target.check_keyboard()
-                } else {
-                    target.check_positional(point)
-                }
-            }
+            Some(target) => target.inspect_held(
+                held.point,
+                (!self.buttons.is_empty()).then_some(held.mapped_rect),
+                self.buttons.is_empty(),
+            ),
         };
+        if status == Err(WindowInputOutcome::GeometryChanged) {
+            return WindowInputOutcome::GeometryChanged;
+        }
         if status.is_ok() && !self.retry {
             return WindowInputOutcome::Ignored;
         }
@@ -732,25 +877,27 @@ impl WindowInputEngine {
             }
         }
         let outcome = self.send(target, slot, generation, event);
-        if !matches!(
-            outcome,
-            WindowInputOutcome::Injected | WindowInputOutcome::Ignored
-        ) && let Err(error) = self.release_all_modifiers()
+        if outcome_requires_release(outcome)
+            && let Err(error) = self.release_all_modifiers()
         {
             tracing::warn!(%error, "窗口输入受阻后释放持键失败");
         }
         outcome
     }
 
-    /// 单批次原子提交移动与点击，绝不构造相对输入；最终屏障结果原样向上传递。
+    /// 单批次原子提交移动与点击，绝不构造相对输入；变化中的拖拽使用最新已验证外框映射。
     fn send(
         &mut self,
-        target: InputTarget,
+        mut target: InputTarget,
         slot: u16,
         generation: u64,
         event: Event,
     ) -> WindowInputOutcome {
         let id = target.window.window_id;
+        let handle = target.window.token.handle.0;
+        if let Err(outcome) = target.refresh_geometry() {
+            return outcome;
+        }
         let mut batch = Vec::new();
         let mut point = None;
         let kind;
@@ -905,6 +1052,7 @@ impl WindowInputEngine {
             Event::ReleaseAll => unreachable!("ReleaseAll 已在 inject 中处理"),
         }
 
+        let mapped_rect = target.window.rect;
         let guard_target = target;
         let outcome = match self
             .worker
@@ -931,10 +1079,16 @@ impl WindowInputEngine {
         let drag = if self.buttons.is_empty() {
             None
         } else {
-            point.or(self.held.and_then(|old| old.3))
+            point.or(self.held.and_then(|old| old.point))
         };
-        self.held = (!self.keys.is_empty() || !self.buttons.is_empty())
-            .then_some((id, slot, generation, drag));
+        self.held = (!self.keys.is_empty() || !self.buttons.is_empty()).then_some(HeldInput {
+            window_id: id,
+            stream_slot: slot,
+            generation,
+            handle,
+            point: drag,
+            mapped_rect,
+        });
         WindowInputOutcome::Injected
     }
 }

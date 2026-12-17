@@ -69,6 +69,32 @@ fn first_frame_retry_is_keyboard_accessible() {
     assert!(keyboard_activation("enter", true, &timed_out, 0).is_none());
 }
 
+/// 双主题下软恢复胶囊文字、按钮前景与焦点环均满足 WCAG 对比度门槛。
+#[test]
+fn soft_recovery_pill_colors_meet_wcag_contrast_in_both_themes() {
+    use crate::theme::{ThemeTokens, contrast_ratio};
+    use gpui_kit::px;
+    for dark in [false, true] {
+        let theme = ThemeTokens::from_dark(dark, px(16.0));
+        let style = soft_recovery_style(theme);
+        assert_eq!(style.surface, theme.popup_surface);
+        assert_eq!(style.border, theme.border_strong);
+        assert_eq!(style.copy, theme.muted);
+        assert!(
+            contrast_ratio(style.copy, style.surface) >= 4.5,
+            "copy must be readable in dark={dark}"
+        );
+        assert!(
+            contrast_ratio(style.button_fg, style.button_bg) >= 4.5,
+            "action label must clear 4.5:1 against accent in dark={dark}"
+        );
+        assert!(
+            contrast_ratio(style.focus_ring, style.surface) >= 3.0,
+            "keyboard focus ring must remain visible in dark={dark}"
+        );
+    }
+}
+
 /// 软阻塞胶囊文案与动作逐类对齐设计规范，Enter/Space 恢复动作保持可访问。
 #[test]
 fn soft_recovery_copy_and_keyboard_activation_match_contract() {
@@ -96,6 +122,7 @@ fn soft_recovery_copy_and_keyboard_activation_match_contract() {
     ] {
         let rows = soft_actions(block);
         assert!(matches!(rows.as_slice(), [(Action::Focus, _)]));
+        assert_eq!(rows[0].1, soft_recovery_copy(block).1);
         assert_eq!(
             keyboard_activation("enter", false, &rows, 0),
             Some(Action::Focus)

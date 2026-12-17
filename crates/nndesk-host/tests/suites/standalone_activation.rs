@@ -18,6 +18,7 @@ struct FakeSystem {
 }
 
 impl FakeSystem {
+    /// 将假系统状态包装为控制器回调，记录调用次数并模拟拒绝或延迟切换。
     fn hooks(&self) -> ActivationHooks<'_> {
         ActivationHooks {
             is_foreground: Box::new(|handle| self.foreground.get() == handle),
@@ -45,6 +46,7 @@ impl FakeSystem {
     }
 }
 
+/// 构造固定窗口与代次的激活请求，减少各用例重复样板。
 fn request(handle: u64, command: ActivationCommand) -> ActivationRequest {
     ActivationRequest {
         window_id: 7,
@@ -258,20 +260,223 @@ fn restore_generation_bump_keeps_pending_and_resolves_current_generation() {
 /// 归属菜单与工具浮层视为目标在前台，普通无扩展样式的弹窗与模态框不误判。
 #[test]
 fn transient_owned_popup_classification_excludes_modals() {
-    assert!(is_transient_owned_popup("#32768", 0, 0));
-    assert!(is_transient_owned_popup(
-        "Chrome_WidgetWin_1",
-        0x8000_0000,
-        0x0000_0080
-    ));
-    assert!(is_transient_owned_popup(
-        "Dropdown",
-        0x8000_0000,
-        0x0800_0000
-    ));
-    assert!(!is_transient_owned_popup("#32770", 0x8000_0000, 0));
-    assert!(!is_transient_owned_popup("App", 0x8000_0000, 0));
-    assert!(!is_transient_owned_popup("App", 0x10CF_0000, 0));
+    let transient = |class, style: u32, ex: u32| {
+        nndesk_application::is_transient_popup(
+            class,
+            style & 0x8000_0000 != 0,
+            ex & (0x0800_0000 | 0x0000_0080) != 0,
+        )
+    };
+    assert!(transient("#32768", 0, 0));
+    assert!(transient("Chrome_WidgetWin_1", 0x8000_0000, 0x0000_0080));
+    assert!(transient("Dropdown", 0x8000_0000, 0x0800_0000));
+    assert!(!transient("#32770", 0x8000_0000, 0));
+    assert!(!transient("App", 0x8000_0000, 0));
+    assert!(!transient("App", 0x10CF_0000, 0));
+}
+
+/// 附着失败时惰性守卫不得执行未配对解绑，成功后析构恰好解绑一次。
+#[test]
+fn thread_input_attach_only_detaches_after_successful_attach() {
+    use std::rc::Rc;
+    let detached = Rc::new(Cell::new(0u32));
+    let failed_sink = Rc::clone(&detached);
+    let failed = ThreadInputAttach::attach_with(
+        7,
+        9,
+        |_, _| false,
+        move |_, _| failed_sink.set(failed_sink.get() + 1),
+    );
+    assert!(failed.is_none());
+    assert_eq!(detached.get(), 0, "附着失败不能触发 Drop 解绑");
+
+    let attached_sink = Rc::clone(&detached);
+    let attached = ThreadInputAttach::attach_with(
+        7,
+        9,
+        |_, _| true,
+        move |_, _| attached_sink.set(attached_sink.get() + 1),
+    );
+    assert!(attached.is_some());
+    drop(attached);
+    assert_eq!(detached.get(), 1, "成功附着后析构应解绑一次");
+}
+
+/// 可编程 Z 序假后端，记录每次调用并可按调用次序模拟失败或异步重试。
+struct FakeZOrder {
+    topmost: bool,
+    promote_ok: bool,
+    promote_sets_topmost: bool,
+    immediate_ok: bool,
+    immediate_clears: bool,
+    async_ok: bool,
+    async_clears: bool,
+    calls: Vec<(bool, bool)>,
+}
+
+impl FakeZOrder {
+    /// 构造正常往返状态机，默认提升成功、立即降级成功并清除置顶。
+    fn normal() -> Self {
+        Self {
+            topmost: false,
+            promote_ok: true,
+            promote_sets_topmost: true,
+            immediate_ok: true,
+            immediate_clears: true,
+            async_ok: true,
+            async_clears: true,
+            calls: Vec::new(),
+        }
+    }
+}
+
+impl ZOrderBackend for FakeZOrder {
+    /// 记录置顶/降级调用并更新模拟样式位。
+    fn set_topmost(&mut self, _: u64, topmost: bool, async_window_pos: bool) -> bool {
+        self.calls.push((topmost, async_window_pos));
+        if topmost {
+            if self.promote_ok && self.promote_sets_topmost {
+                self.topmost = true;
+            }
+            return self.promote_ok;
+        }
+        if async_window_pos {
+            if self.async_clears {
+                self.topmost = false;
+            }
+            return self.async_ok;
+        }
+        if self.immediate_clears {
+            self.topmost = false;
+        }
+        self.immediate_ok
+    }
+
+    /// 直接返回当前模拟的 `WS_EX_TOPMOST` 样式位。
+    fn is_topmost(&self, _: u64) -> bool {
+        self.topmost
+    }
+}
+
+/// 仅非置顶目标执行往返，普通成功与异步重试降级都必须核对清除样式位。
+#[test]
+fn z_order_round_trip_checks_promotion_demotion_and_single_async_retry() {
+    let mut already = FakeZOrder::normal();
+    already.topmost = true;
+    assert_eq!(
+        z_order_round_trip(1, &mut already),
+        ZOrderOutcome::SkippedAlreadyTopmost
+    );
+    assert!(already.calls.is_empty(), "已置顶目标不得再次提升");
+
+    let mut normal = FakeZOrder::normal();
+    assert_eq!(z_order_round_trip(1, &mut normal), ZOrderOutcome::Restored);
+    assert_eq!(normal.calls, vec![(true, false), (false, false)]);
+    assert!(!normal.topmost);
+
+    let mut retry = FakeZOrder::normal();
+    retry.immediate_ok = false;
+    retry.immediate_clears = false;
+    assert_eq!(z_order_round_trip(1, &mut retry), ZOrderOutcome::Restored);
+    assert_eq!(
+        retry.calls,
+        vec![(true, false), (false, false), (false, true)]
+    );
+    assert!(!retry.topmost);
+}
+
+/// 提升失败不得伪装成功；若系统意外残留置顶或降级失败，必须显式失败并触发回滚。
+#[test]
+fn z_order_round_trip_rejects_failed_promotion_and_stuck_topmost() {
+    let mut promote_failed = FakeZOrder::normal();
+    promote_failed.promote_ok = false;
+    assert_eq!(
+        z_order_round_trip(1, &mut promote_failed),
+        ZOrderOutcome::Failed
+    );
+    assert!(!promote_failed.topmost);
+    assert_eq!(promote_failed.calls, vec![(true, false)]);
+
+    let mut stuck = FakeZOrder::normal();
+    stuck.immediate_ok = false;
+    stuck.immediate_clears = false;
+    stuck.async_ok = false;
+    stuck.async_clears = false;
+    assert_eq!(z_order_round_trip(1, &mut stuck), ZOrderOutcome::Failed);
+    assert!(stuck.topmost, "假后端持续拒绝降级时保持置顶供断言");
+    assert!(stuck.calls.iter().any(|(topmost, _)| !*topmost));
+    assert!(
+        stuck.calls.len() >= 4,
+        "立即降级、一次异步重试与守卫回滚都应尝试"
+    );
+}
+
+/// 多采样点遮挡：DWM 外框先与虚拟桌面求交，任一点可见或查询歧义都回退失焦。
+#[test]
+fn occlusion_sampling_clips_to_desktop_and_falls_back_on_ambiguity() {
+    let window = SampleRect {
+        left: -200,
+        top: -100,
+        width: 800,
+        height: 600,
+    };
+    let desktop = SampleRect {
+        left: -50,
+        top: -20,
+        width: 1000,
+        height: 700,
+    };
+    let clipped = intersect_sample_rect(window, desktop).expect("应有交集");
+    assert_eq!(
+        clipped,
+        SampleRect {
+            left: -50,
+            top: -20,
+            width: 650,
+            height: 520,
+        }
+    );
+    let points = occlusion_sample_points(clipped);
+    assert_eq!(points.len(), 5);
+    assert_eq!(points[0], (275, 240));
+    for (x, y) in points {
+        assert!(x >= clipped.left && x < clipped.left + clipped.width);
+        assert!(y >= clipped.top && y < clipped.top + clipped.height);
+    }
+    assert!(
+        intersect_sample_rect(
+            SampleRect {
+                left: 0,
+                top: 0,
+                width: 10,
+                height: 10,
+            },
+            desktop
+        )
+        .is_some()
+    );
+    assert!(
+        intersect_sample_rect(
+            SampleRect {
+                left: 5000,
+                top: 0,
+                width: 10,
+                height: 10,
+            },
+            desktop
+        )
+        .is_none()
+    );
+
+    let foreign = [OcclusionHit::Foreign; 5];
+    assert!(is_occluded_from_hits(&foreign));
+    let mut owned = foreign;
+    owned[2] = OcclusionHit::TargetOrOwned;
+    assert!(!is_occluded_from_hits(&owned), "归属菜单不算遮挡");
+    let mut ambiguous = foreign;
+    ambiguous[4] = OcclusionHit::Ambiguous;
+    assert!(!is_occluded_from_hits(&ambiguous), "歧义应回退失焦");
+    assert!(!is_occluded_from_hits(&[]));
 }
 
 /// 构造最小会话窗口，用于验证最小化恢复及目录代次变化。

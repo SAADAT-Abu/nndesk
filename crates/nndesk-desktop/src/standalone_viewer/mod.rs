@@ -67,6 +67,12 @@ pub(crate) struct Session {
     done: tokio::sync::watch::Receiver<bool>,
 }
 
+/// 一次待确认激活状态迁移的可回滚快照，写失败时恢复旧目标与受影响壳的原控制态。
+struct ActivationTransition {
+    previous: Option<state::PendingActivation>,
+    previous_controls: BTreeMap<SessionId, nndesk_ui::AppWindowControlState>,
+}
+
 struct WindowState {
     app: QuickLaunchApp,
     snapshot: Snapshot,
@@ -264,6 +270,110 @@ impl Actor {
         })
     }
 
+    /// 原子地替换唯一待确认激活：先把旧壳的 Activating 退回 Background，再优化发布新目标。
+    fn begin_pending_activation(
+        &mut self,
+        shell: SessionId,
+        window_id: u64,
+        generation: u64,
+    ) -> ActivationTransition {
+        let previous = self.pending_activation;
+        let mut previous_controls = BTreeMap::new();
+        let mut changed = Vec::new();
+        if let Some(old) = previous {
+            let replaced =
+                old.shell != shell || old.window_id != window_id || old.generation != generation;
+            if replaced && let Some(state) = self.windows.get_mut(&old.shell) {
+                previous_controls.insert(old.shell, state.snapshot.control_state);
+                if state.snapshot.control_state == nndesk_ui::AppWindowControlState::Activating {
+                    state.snapshot.control_state = nndesk_ui::AppWindowControlState::Background;
+                    changed.push(old.shell);
+                }
+            }
+        }
+        if let Some(state) = self.windows.get_mut(&shell) {
+            previous_controls
+                .entry(shell)
+                .or_insert(state.snapshot.control_state);
+            if state.snapshot.status == Status::Streaming
+                && state.snapshot.window_id == window_id
+                && state.snapshot.generation == generation
+            {
+                state.snapshot.control_state = nndesk_ui::AppWindowControlState::Activating;
+                changed.push(shell);
+            }
+        }
+        self.pending_activation = Some(state::PendingActivation {
+            shell,
+            window_id,
+            generation,
+            deadline: std::time::Instant::now() + state::ACTIVATION_FALLBACK_TIMEOUT,
+        });
+        let mut published = Vec::new();
+        for shell in changed {
+            if !published.contains(&shell) {
+                published.push(shell);
+                self.publish(shell);
+            }
+        }
+        ActivationTransition {
+            previous,
+            previous_controls,
+        }
+    }
+
+    /// 控制命令写入失败时回滚待确认目标与受影响壳的控制态，并发布恢复后的快照。
+    fn rollback_pending_activation(&mut self, transition: ActivationTransition) {
+        self.pending_activation = transition.previous;
+        let mut changed = Vec::new();
+        for (shell, control) in transition.previous_controls {
+            if let Some(state) = self.windows.get_mut(&shell) {
+                state.snapshot.control_state = control;
+                changed.push(shell);
+            }
+        }
+        for shell in changed {
+            self.publish(shell);
+        }
+    }
+
+    /// 壳被摘除或重试时清掉其待确认激活，避免超时回调影响新绑定。
+    fn retire_pending_for_shell(&mut self, shell: SessionId) {
+        if self
+            .pending_activation
+            .is_some_and(|pending| pending.shell == shell)
+        {
+            self.pending_activation = None;
+        }
+    }
+
+    /// 仅清除与指定目标和代次完全一致的待确认激活，供暂停或聚焦确认使用。
+    fn clear_pending_target(&mut self, shell: SessionId, window_id: u64, generation: u64) {
+        if self.pending_activation.is_some_and(|pending| {
+            pending.shell == shell
+                && pending.window_id == window_id
+                && pending.generation == generation
+        }) {
+            self.pending_activation = None;
+        }
+    }
+
+    /// 目录出现同窗更高代次或窗口切换时退休旧待确认目标，防止旧代次超时污染新画面。
+    fn retire_pending_generation(&mut self, shell: SessionId, window_id: u64, generation: u64) {
+        if self.pending_activation.is_some_and(|pending| {
+            pending.shell == shell
+                && (pending.window_id != window_id || generation > pending.generation)
+        }) {
+            self.pending_activation = None;
+            if let Some(state) = self.windows.get_mut(&shell)
+                && state.snapshot.generation == generation
+                && state.snapshot.control_state == nndesk_ui::AppWindowControlState::Activating
+            {
+                state.snapshot.control_state = nndesk_ui::AppWindowControlState::Background;
+            }
+        }
+    }
+
     /// 轮询本地激活回退时限，消息丢失或旧宿主未回目录时也能退出 Activating。
     pub(super) fn expire_activation(&mut self, now: std::time::Instant) -> bool {
         let Some((shell, window_id, generation)) = self
@@ -308,6 +418,7 @@ impl Actor {
                     self.publish(shell);
                 }
                 Intent::Cancel(shell) | Intent::Detach(shell) => {
+                    self.retire_pending_for_shell(shell);
                     self.router.remove(shell);
                     self.windows.remove(&shell);
                     let _ = self
@@ -339,6 +450,7 @@ impl Actor {
     /// 根请求终止后回收同应用尚未选定的旧壳，避免它们永久占用连接。
     fn close_unattached_siblings(&mut self, root: SessionId) {
         for shell in take_unattached_siblings(&mut self.router, &mut self.windows, root) {
+            self.retire_pending_for_shell(shell);
             let _ = self
                 .runtime
                 .window_command_sender()
@@ -367,8 +479,9 @@ impl Actor {
         }
     }
 
-    /// 先原子占用失败壳的重试资格，避免等待连接期间重复点击产生多次请求。
+    /// 先原子占用失败壳的重试资格并退休旧待确认激活，避免等待连接期间重复点击产生多次请求。
     fn prepare_retry(&mut self, shell: SessionId) -> Option<bool> {
+        self.retire_pending_for_shell(shell);
         let state = self.windows.get_mut(&shell)?;
         let reattach = state.prepare_retry()?;
         self.publish(shell);
@@ -613,6 +726,7 @@ impl Actor {
         }
         let (created, removed) = self.router.reconcile(&list);
         for shell in removed {
+            self.retire_pending_for_shell(shell);
             self.windows.remove(&shell);
             let _ = self
                 .runtime
@@ -621,6 +735,8 @@ impl Actor {
                     StandaloneCommand::Close { shell_id: shell },
                 )));
         }
+        let mut retire_generation = Vec::new();
+        let mut clear_pending = Vec::new();
         for shell in created {
             let Some(item) = list
                 .iter()
@@ -722,7 +838,7 @@ impl Actor {
                     app_name: state.app.name.clone(),
                 },
             };
-            state::reconcile_catalog_control(&mut state.snapshot, &item, true, pending);
+            state::reconcile_catalog_control(&mut state.snapshot, &item, pending);
             if item.state != RemoteAppWindowState::Streaming {
                 state.snapshot.control_state = nndesk_ui::AppWindowControlState::Background;
                 video.unbind(item.window_id);
@@ -735,10 +851,22 @@ impl Actor {
                     stream_slot: None,
                 });
             }
+            if self.pending_activation.is_some_and(|pending| {
+                pending.shell == shell
+                    && (pending.window_id != item.window_id || item.generation > pending.generation)
+            }) {
+                retire_generation.push((shell, item.window_id, item.generation));
+            }
             if pending && item.focused {
-                self.pending_activation = None;
+                clear_pending.push((shell, item.window_id, item.generation));
             }
             self.publish(shell);
+        }
+        for (shell, window_id, generation) in retire_generation {
+            self.retire_pending_generation(shell, window_id, generation);
+        }
+        for (shell, window_id, generation) in clear_pending {
+            self.clear_pending_target(shell, window_id, generation);
         }
     }
 

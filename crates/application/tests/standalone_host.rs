@@ -276,6 +276,66 @@ fn ten_thousand_foreground_switches_consume_zero_extra_slots() {
     }
 }
 
+/// 一次桌面锁定对账应暂停所有实时未阻塞窗口并返回原始代次，重复扫描不重复通告；
+/// 交互桌面恢复后无需状态边沿就必须无条件清除遗留 Locked/UAC 屏障。
+#[test]
+fn desktop_lock_pauses_all_live_once_and_recovery_clears_without_edge() {
+    let mut windows = [window(1), window(2), window(3)];
+    windows[2].minimized = true;
+    let mut session = WindowSession::default();
+    session.reconcile(windows.clone());
+    let paused = session.reconcile_desktop(Err(Pause::Locked));
+    assert_eq!(
+        paused.len(),
+        2,
+        "两个实时窗口应在同一轮暂停，最小化窗口不重复处理"
+    );
+    assert!(paused.iter().all(|(_, _, reason)| *reason == Pause::Locked));
+    assert!(session.reconcile_desktop(Err(Pause::Locked)).is_empty());
+    let messages = session.reconcile(windows.clone());
+    assert!(
+        session
+            .catalog()
+            .filter(|item| item.window_id != 3)
+            .all(|item| item.state == State::PausedBlocked && item.stream_slot.is_none())
+    );
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        Message::AppWindowPauseNotice {
+            reason: Pause::Locked,
+            ..
+        }
+    )));
+
+    // 不设置任何“上一轮桌面状态”字段：一次 Ok 对账也必须清除遗留 Locked/UAC。
+    assert!(session.reconcile_desktop(Ok(())).is_empty());
+    session.reconcile(windows.clone());
+    assert!(
+        session
+            .catalog()
+            .filter(|item| item.window_id != 3)
+            .all(|item| item.state == State::Streaming && item.stream_slot.is_some())
+    );
+
+    // 两次扫描之间 UAC 已恢复：先前 UAC 屏障不再依赖 true→false 边沿即可清除。
+    session.pause(1, Pause::UacOrSecureDesktop);
+    session.reconcile(windows.clone());
+    assert!(
+        session
+            .catalog()
+            .find(|item| item.window_id == 1)
+            .is_some_and(|item| item.state == State::PausedBlocked)
+    );
+    assert!(session.reconcile_desktop(Ok(())).is_empty());
+    session.reconcile(windows);
+    assert!(
+        session
+            .catalog()
+            .find(|item| item.window_id == 1)
+            .is_some_and(|item| item.state == State::Streaming && item.stream_slot.is_some())
+    );
+}
+
 /// 被动前台发现或显式聚焦都不得清除硬屏障，只有对应原因的显式重试才恢复。
 #[test]
 fn passive_foreground_discovery_cannot_clear_hard_blocks() {

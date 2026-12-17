@@ -12,8 +12,8 @@ use nndesk_infrastructure::platform::{
 };
 use nndesk_media::{
     input::win_window_input::{
-        InputOwner, InputTarget, WindowInputOutcome, held_window_input, inject_window_input,
-        inspect_window_input, release_window_input,
+        InputOwner, InputTarget, WindowInputOutcome, WindowInputRebind, held_window_input,
+        inject_window_input, inspect_window_input, rebind_window_input, release_window_input,
     },
     pipeline::win_window_host::{
         MAX_WINDOW_MEDIA_RETRIES, WindowMediaRunner, WindowMediaSpec, WindowMediaStatus as Status,
@@ -22,6 +22,7 @@ use nndesk_media::{
 };
 use nndesk_protocol::{
     AppLaunchStatus as Launch, AppWindowPauseReason as Pause, RemoteAppWindowCommand as Command,
+    RemoteAppWindowState as CatalogState,
 };
 use nndesk_transport::AbrController;
 use std::{
@@ -101,6 +102,61 @@ pub(super) fn desktop() -> Result<(), Pause> {
     }
 }
 
+/// 交互桌面上的普通捕获拒绝归为 CaptureError；仅桌面本身锁定或安全桌面才保留对应硬原因。
+fn media_denied_pause(desktop: Result<(), Pause>) -> Pause {
+    match desktop {
+        Err(reason @ (Pause::Locked | Pause::UacOrSecureDesktop)) => reason,
+        _ => Pause::CaptureError,
+    }
+}
+
+/// 同窗几何/DPI 换代或槽位重绑时的持键处理决策，安全/暂停/关闭路径一律释放。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldBindingAction {
+    Keep,
+    Rebind {
+        stream_slot: u16,
+        generation: u64,
+        handle: u64,
+    },
+    Release,
+}
+
+/// 按最新目录判断持键绑定：同窗流换代可改绑，关闭、暂停、丢槽或令牌失效必须释放。
+fn held_binding_action(
+    session: &WindowSession,
+    held: (u64, u16, u64),
+    current: Option<(&Window, bool)>,
+) -> HeldBindingAction {
+    let (id, old_slot, old_generation) = held;
+    let Some((window, valid)) = current else {
+        return HeldBindingAction::Release;
+    };
+    if !valid {
+        return HeldBindingAction::Release;
+    }
+    if session.bound(id, old_slot, old_generation).is_some() {
+        return HeldBindingAction::Keep;
+    }
+    let Some(item) = session.catalog().find(|item| item.window_id == id) else {
+        return HeldBindingAction::Release;
+    };
+    if item.state != CatalogState::Streaming {
+        return HeldBindingAction::Release;
+    }
+    let Some(stream_slot) = item.stream_slot else {
+        return HeldBindingAction::Release;
+    };
+    if stream_slot == old_slot && item.generation == old_generation {
+        return HeldBindingAction::Release;
+    }
+    HeldBindingAction::Rebind {
+        stream_slot,
+        generation: item.generation,
+        handle: window.token.handle.0,
+    }
+}
+
 /// 硬暂停原因不可被同代次软提示覆盖，且跨代次通告保持原生命周期顺序。
 fn pause_is_hard(reason: Pause) -> bool {
     !matches!(reason, Pause::Occluded | Pause::FocusLost)
@@ -157,7 +213,6 @@ struct Session {
     activation: activation::ActivationController,
     peer_supports_live_preview: bool,
     legacy_recovery: HashSet<(u64, u64)>,
-    desktop_blocked: bool,
 }
 
 /// 待发控制队列合并：只替换可覆盖状态，且必须原位保留它们的先后位置。
@@ -264,7 +319,6 @@ pub(super) fn run(
         activation: activation::ActivationController::default(),
         peer_supports_live_preview,
         legacy_recovery: HashSet::new(),
-        desktop_blocked: desktop().is_err(),
     };
     state.ensure_viewport();
     let mut hook = WinWindowDiscoveryAdapter::default()
@@ -274,6 +328,7 @@ pub(super) fn run(
     let mut next_scan = Instant::now();
     let mut next_abr = Instant::now() + Duration::from_millis(250);
     while !state.start.cancel.is_cancelled() {
+        state.reconcile_held_input();
         let mut refresh = Instant::now() >= next_scan;
         if let Some(source) = &hook {
             match source.recv_timeout(0) {
@@ -363,6 +418,11 @@ pub(super) fn run(
     if let Some(viewport) = &mut state.viewport {
         viewport.finish(state.clean.load(Ordering::Acquire));
     }
+}
+
+/// 确认激活后的目录补发判定：校准已发布时不得重复发送目录更新。
+fn activation_catalog_fallback(published: bool, cancelled: bool) -> bool {
+    !published && !cancelled
 }
 
 impl Session {
@@ -470,6 +530,19 @@ impl Session {
         });
     }
 
+    /// 桌面锁定或安全桌面出现时一轮暂停全部实时未阻塞窗口；交互桌面恢复后无条件清除遗留桌面屏障。
+    fn reconcile_desktop_blocks(&mut self, desktop_state: Result<(), Pause>) {
+        let paused = self.session.reconcile_desktop(desktop_state);
+        for (window_id, generation, reason) in paused {
+            self.activation.cancel_window(window_id);
+            self.emit(Message::AppWindowPauseNotice {
+                window_id,
+                generation,
+                reason,
+            });
+        }
+    }
+
     /// 统一路由输入结果：几何变动只触发校准，软阻塞保活，硬屏障立即停流并发布。
     fn apply_input_outcome(
         &mut self,
@@ -523,8 +596,8 @@ impl Session {
         self.legacy_recovery.remove(&(window_id, generation));
         self.legacy_recovery
             .remove(&(window_id, current_generation));
-        self.scan();
-        if !self.start.cancel.is_cancelled() {
+        let published_catalog = self.scan();
+        if activation_catalog_fallback(published_catalog, self.start.cancel.is_cancelled()) {
             self.emit(Message::AppWindowCatalogUpdate {
                 windows: self.session.catalog().cloned().collect(),
             });
@@ -537,6 +610,41 @@ impl Session {
             return;
         };
         self.notice_soft(window_id, current_generation, reason);
+    }
+
+    /// 对账持键与当前目录：同窗换代/换槽改绑账本，关闭、暂停、丢槽或令牌变化立即释放。
+    fn reconcile_held_input(&mut self) {
+        let session_id = self.start.record.session_id;
+        let Some(held) = held_window_input(session_id) else {
+            return;
+        };
+        let id = held.0;
+        let current = self
+            .discovery
+            .windows
+            .get(&id)
+            .map(|(window, adapter)| (window, adapter.validate(&window.token)));
+        match held_binding_action(&self.session, held, current) {
+            HeldBindingAction::Keep => {}
+            HeldBindingAction::Rebind {
+                stream_slot,
+                generation,
+                handle,
+            } => {
+                let rebind = WindowInputRebind {
+                    window_id: id,
+                    old_slot: held.1,
+                    old_generation: held.2,
+                    new_slot: stream_slot,
+                    new_generation: generation,
+                    handle,
+                };
+                if !rebind_window_input(session_id, rebind) {
+                    release_window_input(session_id);
+                }
+            }
+            HeldBindingAction::Release => release_window_input(session_id),
+        }
     }
 
     /// 应用控制器返回的立即确认/拒绝效果。
@@ -814,7 +922,7 @@ impl Session {
                 }
                 let reason = match status {
                     Status::Minimized => Pause::Minimized,
-                    Status::Denied => desktop().err().unwrap_or(Pause::UacOrSecureDesktop),
+                    Status::Denied => media_denied_pause(desktop()),
                     Status::Resized(width, height) => {
                         self.session.surface_changed(id, width, height);
                         return true;
@@ -1033,8 +1141,8 @@ impl Session {
         }
     }
 
-    /// 先刷新发现结果再通过发布流程提交改窗，避免租约恢复时沿用上一轮目录。
-    fn scan(&mut self) {
+    /// 先刷新发现结果再通过发布流程提交改窗，返回本轮是否已发布目录更新。
+    fn scan(&mut self) -> bool {
         self.discovery.scan();
         let now = self.since.elapsed().as_millis() as u64;
         for (id, _) in self
@@ -1096,18 +1204,10 @@ impl Session {
                 self.emit(reply);
             }
         }
-        // 桌面从锁定/安全桌面恢复到可交互时清除对应硬阻塞，且不误清永久捕获访问失败。
-        let desktop_blocked = desktop().is_err();
-        if self.desktop_blocked && !desktop_blocked {
-            let ids: Vec<u64> = self.session.catalog().map(|item| item.window_id).collect();
-            for id in ids {
-                self.session.clear_block_if(id, |reason| {
-                    matches!(reason, Pause::Locked | Pause::UacOrSecureDesktop)
-                });
-            }
-        }
-        self.desktop_blocked = desktop_blocked;
-        if !desktop_blocked {
+        // 桌面锁定/安全桌面主动暂停全部实时窗口；交互桌面恢复时无条件清除遗留桌面屏障。
+        let desktop_state = desktop();
+        self.reconcile_desktop_blocks(desktop_state);
+        if desktop_state.is_ok() {
             self.retry.retain(|id, when| {
                 if *when <= Instant::now() {
                     self.session.retry(*id);
@@ -1117,7 +1217,7 @@ impl Session {
                 }
             });
         }
-        self.publish();
+        let published_catalog = self.publish();
         let awaiting_files = self.attached
             && self.session.catalog().next().is_none()
             && self.resolving.is_empty()
@@ -1145,10 +1245,11 @@ impl Session {
         } else {
             self.empty_since = None;
         }
+        published_catalog
     }
 
-    /// 目录校准后立即撤销关闭或换代的权限，待提交命令与工作者共用同一轮目录。
-    fn publish(&mut self) {
+    /// 目录校准后立即撤销关闭或换代的权限，待提交命令与工作者共用同一轮目录，返回是否已发布目录。
+    fn publish(&mut self) -> bool {
         let windows = self.discovery.selected.iter().filter_map(|id| {
             self.discovery
                 .windows
@@ -1159,12 +1260,10 @@ impl Session {
         if let Some(viewport) = &mut self.viewport {
             viewport.reconcile(&self.session);
         }
-        let session_id = self.start.record.session_id;
-        if let Some((id, slot, generation)) = held_window_input(session_id)
-            && self.session.bound(id, slot, generation).is_none()
-        {
-            release_window_input(session_id);
-        }
+        let published_catalog = changes
+            .iter()
+            .any(|message| matches!(message, Message::AppWindowCatalogUpdate { .. }));
+        self.reconcile_held_input();
         for message in changes {
             self.emit(message);
         }
@@ -1175,5 +1274,6 @@ impl Session {
             self.restore_detached();
         }
         self.sync();
+        published_catalog && !self.start.cancel.is_cancelled()
     }
 }

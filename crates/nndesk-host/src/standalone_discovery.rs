@@ -633,7 +633,7 @@ impl Discovery {
         count == 1
     }
 
-    /// 模态框和弹出层只能通过发现器的归属关系进入点击白名单。
+    /// 模态框只在未独立推流时进入父壳白名单；已验证的同进程瞬态菜单浮层始终允许归属点击。
     pub fn input(&self, id: u64, cancel: &CancellationToken) -> Option<InputTarget> {
         let revoke = cancel.clone();
         let (window, discovery) = self.windows.get(&id)?;
@@ -642,10 +642,11 @@ impl Discovery {
             .iter()
             .filter(|(child_id, (child, _))| {
                 child.parent_window_id == Some(id)
-                    && !self.selected.contains(child_id)
-                    && (child.kind == Kind::ModalDialog
-                        || (child.kind == Kind::TransientPopup
-                            && child.token.pid == window.token.pid))
+                    && match child.kind {
+                        Kind::ModalDialog => !self.selected.contains(child_id),
+                        Kind::TransientPopup => child.token.pid == window.token.pid,
+                        Kind::Main | Kind::Secondary => false,
+                    }
             })
             .map(|(_, (child, _))| child.token.clone())
             .collect();

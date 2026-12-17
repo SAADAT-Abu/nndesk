@@ -20,6 +20,41 @@ pub(crate) async fn send_input_with_paste_sync(
 }
 
 impl Actor {
+    /// 写入窗口命令并在激活命令写入前原子登记待确认目标；写入失败回滚控制态与旧目标。
+    pub(super) async fn write_activation_command(
+        &mut self,
+        shell: SessionId,
+        ticket: Ticket,
+        command: nndesk_protocol::RemoteAppWindowCommand,
+        write: impl std::future::Future<Output = Result<(), nndesk_application::AppError>>,
+    ) -> bool {
+        let activates = matches!(
+            command,
+            nndesk_protocol::RemoteAppWindowCommand::Focus
+                | nndesk_protocol::RemoteAppWindowCommand::Restore
+        );
+        if activates && self.pending_activation_matches(shell, ticket.window_id, ticket.generation)
+        {
+            return true;
+        }
+        let restore = policy::restore_bounds_after_command(&command);
+        let activation = activates
+            .then(|| self.begin_pending_activation(shell, ticket.window_id, ticket.generation));
+        if write.await.is_err() {
+            if let Some(transition) = activation {
+                self.rollback_pending_activation(transition);
+            }
+            return false;
+        }
+        if let Some(value) = restore
+            && let Some(state) = self.windows.get_mut(&shell)
+        {
+            state.snapshot.can_restore_original_bounds = value;
+            self.publish(shell);
+        }
+        true
+    }
+
     /// 用户操作携带当时窗口所见票据，重新对账后才可发往远端。
     pub(super) async fn intent(
         &mut self,
@@ -90,55 +125,17 @@ impl Actor {
                         .get(&shell)
                         .is_some_and(|state| state.ticket == Some(ticket))
                 {
-                    let activates = matches!(
-                        command,
-                        nndesk_protocol::RemoteAppWindowCommand::Focus
-                            | nndesk_protocol::RemoteAppWindowCommand::Restore
-                    );
-                    if activates
-                        && self.pending_activation_matches(
-                            shell,
-                            ticket.window_id,
-                            ticket.generation,
-                        )
-                    {
-                        return true;
-                    }
-                    let restore = policy::restore_bounds_after_command(&command);
-                    if send_control(
-                        transport,
-                        &ControlMessage::AppWindowCommand {
-                            window_id: ticket.window_id,
-                            generation: ticket.generation,
-                            command,
-                        },
-                    )
-                    .await
-                    .is_err()
+                    let message = ControlMessage::AppWindowCommand {
+                        window_id: ticket.window_id,
+                        generation: ticket.generation,
+                        command: command.clone(),
+                    };
+                    let write = send_control(transport, &message);
+                    if !self
+                        .write_activation_command(shell, ticket, command, write)
+                        .await
                     {
                         return false;
-                    }
-                    if activates {
-                        self.pending_activation = Some(state::PendingActivation {
-                            shell,
-                            window_id: ticket.window_id,
-                            generation: ticket.generation,
-                            deadline: std::time::Instant::now()
-                                + state::ACTIVATION_FALLBACK_TIMEOUT,
-                        });
-                        if let Some(state) = self.windows.get_mut(&shell)
-                            && state.snapshot.status == Status::Streaming
-                        {
-                            state.snapshot.control_state =
-                                nndesk_ui::AppWindowControlState::Activating;
-                        }
-                        self.publish(shell);
-                    }
-                    if let Some(value) = restore
-                        && let Some(state) = self.windows.get_mut(&shell)
-                    {
-                        state.snapshot.can_restore_original_bounds = value;
-                        self.publish(shell);
                     }
                 }
             }
@@ -175,6 +172,7 @@ impl Actor {
                 }
             }
             Intent::Cancel(shell) | Intent::Detach(shell) => {
+                self.retire_pending_for_shell(shell);
                 let mut write_failed = false;
                 if let Some(state) = self.windows.remove(&shell) {
                     if state.request.is_some() || state.candidate_request.is_some() {
@@ -311,6 +309,7 @@ impl Actor {
                     Some(Intent::Relaunch(shell)) => if self.prepare_retry(shell).is_some() { return true; },
                     Some(Intent::Launch(app)) => { self.add(app); if self.has_active_shells() { return true; } },
                     Some(Intent::Detach(shell) | Intent::Cancel(shell)) => {
+                        self.retire_pending_for_shell(shell);
                         self.router.remove(shell);
                         self.windows.remove(&shell);
                         let _ = self.runtime.window_command_sender().send(WindowCommand::Standalone(Box::new(StandaloneCommand::Close { shell_id: shell })));

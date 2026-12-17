@@ -177,6 +177,9 @@ pub struct WindowInteraction {
     presentation: Presentation,
     closed: bool,
     capture_observer: Option<Rc<dyn Fn(bool)>>,
+    auto_activate_on_stream: bool,
+    /// 标记本地刚发起且尚未被主导端快照确认的乐观激活，仅用于挡住同焦点的在途旧 Background。
+    optimistic_activating: bool,
 }
 
 impl WindowInteraction {
@@ -207,6 +210,7 @@ impl WindowInteraction {
             self.bridge = bridge;
             self.presentation = Presentation::default();
             self.menu_open = false;
+            self.optimistic_activating = false;
             self.notify_capture_observer();
             return true;
         }
@@ -226,6 +230,8 @@ impl WindowInteraction {
             presentation: Presentation::default(),
             closed: false,
             capture_observer: None,
+            auto_activate_on_stream: true,
+            optimistic_activating: false,
         }
     }
 
@@ -241,6 +247,7 @@ impl WindowInteraction {
         self.notify_capture_observer();
     }
 
+    /// 将当前捕获许可同步给已注册的原生键盘钩子观察者。
     fn notify_capture_observer(&self) {
         if let Some(observer) = &self.capture_observer {
             observer(self.accepts_input());
@@ -248,12 +255,25 @@ impl WindowInteraction {
     }
 
     /// 保留同一推流代次的绘制许可，避免每次遥测刷新都阻断按键；仅离开 Ready 控制态时释放一次。
-    pub fn apply_snapshot(&mut self, next: StandaloneAppWindowSnapshot) -> bool {
-        let was_streaming = self.streaming();
+    pub fn apply_snapshot(&mut self, mut next: StandaloneAppWindowSnapshot) -> bool {
         let old_control = self.snapshot.control_state;
         let old_accepts = self.accepts_input();
         let reset =
             self.snapshot.binding() != next.binding() || self.snapshot.status != next.status;
+        if reset {
+            self.optimistic_activating = false;
+        } else if self.optimistic_activating {
+            // 只抑制同一本地焦点下尚未被主导端确认的在途 Background；
+            // 一旦主导端回传任意其他状态或本地失焦，就交还权威控制态，避免卡死在 Activating。
+            if self.focused
+                && next.status == StandaloneAppWindowStatus::Streaming
+                && next.control_state == AppWindowControlState::Background
+            {
+                next.control_state = AppWindowControlState::Activating;
+            } else {
+                self.optimistic_activating = false;
+            }
+        }
         if reset {
             if self.streaming() {
                 self.release();
@@ -274,14 +294,24 @@ impl WindowInteraction {
         }
         self.snapshot = next;
         self.notify_capture_observer();
-        if !was_streaming
-            && self.streaming()
-            && self.focused
-            && self.snapshot.control_state == AppWindowControlState::Background
-        {
-            self.begin_activation();
-        }
+        let _ = self.consume_auto_activation();
         reset
+    }
+
+    /// 仅新壳或显式恢复动作重新武装一次首流自动激活，常规换代/DPI 重绑不得抢回焦点。
+    pub fn arm_auto_activation(&mut self) {
+        self.auto_activate_on_stream = true;
+    }
+
+    /// 当前壳到达首次可推流状态时消费一次性自动激活标记，且只在本地活跃后台态真正请求焦点。
+    pub fn consume_auto_activation(&mut self) -> bool {
+        if !self.auto_activate_on_stream || !self.streaming() {
+            return false;
+        }
+        self.auto_activate_on_stream = false;
+        self.focused
+            && self.snapshot.control_state == AppWindowControlState::Background
+            && self.begin_activation()
     }
 
     /// 本地活跃且已呈现画面时的软恢复胶囊状态；后台非活跃窗口保持纯实时预览无提示。
@@ -316,6 +346,7 @@ impl WindowInteraction {
             return false;
         }
         self.snapshot.control_state = AppWindowControlState::Activating;
+        self.optimistic_activating = true;
         self.bridge.request_focus();
         self.notify_capture_observer();
         true
@@ -407,6 +438,9 @@ impl WindowInteraction {
             self.release();
             self.menu_open = false;
         }
+        if !focused {
+            self.optimistic_activating = false;
+        }
         self.focused = focused;
         self.notify_capture_observer();
     }
@@ -433,6 +467,7 @@ impl WindowInteraction {
         if !self.closed {
             self.release();
             self.closed = true;
+            self.optimistic_activating = false;
             self.bridge.detach_and_close();
             self.notify_capture_observer();
         }

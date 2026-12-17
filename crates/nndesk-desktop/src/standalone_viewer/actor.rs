@@ -37,7 +37,7 @@ impl Actor {
                     intent = self.receiver.recv() => match intent {
                         Some(Intent::Launch(app)) => { self.add(app); },
                         Some(Intent::Relaunch(shell)) => { self.prepare_retry(shell); },
-                        Some(Intent::Detach(shell) | Intent::Cancel(shell)) => { self.router.remove(shell); self.windows.remove(&shell); let _ = self.runtime.window_command_sender().send(WindowCommand::Standalone(Box::new(StandaloneCommand::Close { shell_id: shell }))); if !self.has_active_shells() { break None; } },
+                        Some(Intent::Detach(shell) | Intent::Cancel(shell)) => { self.retire_pending_for_shell(shell); self.router.remove(shell); self.windows.remove(&shell); let _ = self.runtime.window_command_sender().send(WindowCommand::Standalone(Box::new(StandaloneCommand::Close { shell_id: shell }))); if !self.has_active_shells() { break None; } },
                         None => break 'connections,
                         _ => {},
                     }
@@ -214,7 +214,7 @@ impl Actor {
                                                 );
                                             }
                                             if pending {
-                                                self.pending_activation = None;
+                                                self.clear_pending_target(shell, window_id, generation);
                                             }
                                             self.publish(shell);
                                         } else if let Some(state) = self.windows.get_mut(&shell) {
@@ -230,7 +230,7 @@ impl Actor {
                                             state.snapshot.control_state = nndesk_ui::AppWindowControlState::Background;
                                             self.hard_pauses.insert(shell, (generation, reason));
                                             if pending {
-                                                self.pending_activation = None;
+                                                self.clear_pending_target(shell, window_id, generation);
                                             }
                                             self.publish(shell);
                                         }

@@ -32,6 +32,18 @@ pub(super) enum Action {
     Close,
 }
 
+/// 显式恢复动作是否需要重新武装首次推流自动激活；后台普通重绑不在此列。
+pub(super) fn action_arms_auto_activation(
+    action: Action,
+    status: &super::StandaloneAppWindowStatus,
+) -> bool {
+    match action {
+        Action::Restore | Action::Relaunch | Action::Reconnect => true,
+        Action::Focus => !matches!(status, super::StandaloneAppWindowStatus::Streaming),
+        _ => false,
+    }
+}
+
 /// 首帧超时前不暴露无效操作，超时后只请求本窗口恢复画面。
 pub(super) fn first_frame_actions(timed_out: bool) -> Vec<(Action, String)> {
     if timed_out {
@@ -96,10 +108,16 @@ impl StandaloneAppWindowView {
                 self.cancel_resize();
                 bridge.request_restore_original_bounds();
             }
-            Action::Reconnect => bridge.reconnect(),
+            Action::Reconnect => {
+                self.interaction.arm_auto_activation();
+                bridge.reconnect();
+            }
             Action::Cancel => bridge.cancel_launch(),
             Action::Select(id) => bridge.select_candidate(id),
-            Action::Restore => bridge.request_restore_window(),
+            Action::Restore => {
+                self.interaction.arm_auto_activation();
+                bridge.request_restore_window();
+            }
             Action::Focus => {
                 if self.waiting_for_frame() {
                     bridge.request_keyframe();
@@ -109,10 +127,17 @@ impl StandaloneAppWindowView {
                     self.sync_activation_hint(cx);
                     cx.notify();
                 } else if !self.interaction.activating() {
+                    if action_arms_auto_activation(Action::Focus, &self.interaction.snapshot.status)
+                    {
+                        self.interaction.arm_auto_activation();
+                    }
                     bridge.request_focus();
                 }
             }
-            Action::Relaunch => bridge.relaunch(),
+            Action::Relaunch => {
+                self.interaction.arm_auto_activation();
+                bridge.relaunch();
+            }
             Action::Close => {
                 self.close(window);
                 window.remove_window();

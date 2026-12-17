@@ -211,6 +211,139 @@ fn invalidated_binding_keeps_sibling_clicks_and_release_barriers() {
     ));
 }
 
+/// 交互桌面上的普通捕获拒绝必须归为 CaptureError，只有桌面级锁定/安全桌面才保留原因。
+#[test]
+fn media_denied_separates_interactive_capture_failure_from_desktop_barriers() {
+    assert_eq!(media_denied_pause(Ok(())), Pause::CaptureError);
+    assert_eq!(media_denied_pause(Err(Pause::Locked)), Pause::Locked);
+    assert_eq!(
+        media_denied_pause(Err(Pause::UacOrSecureDesktop)),
+        Pause::UacOrSecureDesktop
+    );
+}
+
+/// 同窗 resize 换代/换槽应改绑持键，关闭、暂停、丢槽与令牌失效一律立即释放。
+#[test]
+fn held_input_rebind_plan_preserves_resize_and_releases_terminal_states() {
+    let rect = nndesk_application::DiscoveredWindowRect {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+    };
+    let window = nndesk_application::DiscoveredWindow {
+        window_id: 7,
+        parent_window_id: None,
+        token: nndesk_application::WindowInstanceToken {
+            handle: nndesk_application::NativeWindowHandle(1007),
+            pid: 30,
+            process_create_time_100ns: 20,
+            class_name: "App".into(),
+        },
+        app_id: "app".into(),
+        title: "Window".into(),
+        kind: nndesk_application::DiscoveredWindowKind::Main,
+        rect,
+        client_rect: rect,
+        dpi_scale_percent: 100,
+        minimized: false,
+        maximized: false,
+        focused: false,
+        z_order: 0,
+    };
+    let mut session = WindowSession::default();
+    session.reconcile([window.clone()]);
+    let held = (7, 1, 1);
+    assert_eq!(
+        held_binding_action(&session, held, Some((&window, true))),
+        HeldBindingAction::Keep
+    );
+    assert_eq!(
+        held_binding_action(&session, held, Some((&window, false))),
+        HeldBindingAction::Release,
+        "令牌失效必须释放持键"
+    );
+
+    let mut resized = window.clone();
+    resized.rect.width += 200;
+    session.reconcile([resized.clone()]);
+    let item = session
+        .catalog()
+        .find(|item| item.window_id == 7)
+        .expect("窗口仍在目录");
+    assert_eq!(
+        held_binding_action(&session, held, Some((&resized, true))),
+        HeldBindingAction::Rebind {
+            stream_slot: item.stream_slot.unwrap(),
+            generation: item.generation,
+            handle: 1007,
+        }
+    );
+
+    for reason in [Pause::Minimized, Pause::Locked, Pause::UacOrSecureDesktop] {
+        let mut paused = WindowSession::default();
+        paused.reconcile([window.clone()]);
+        paused.pause(7, reason);
+        paused.reconcile([window.clone()]);
+        assert_eq!(
+            held_binding_action(&paused, held, Some((&window, true))),
+            HeldBindingAction::Release,
+            "暂停态必须释放持键"
+        );
+    }
+    let mut budget = WindowSession::default();
+    budget.reconcile([window.clone()]);
+    let others: Vec<_> = (8..=11)
+        .map(|id| {
+            let mut extra = window.clone();
+            extra.window_id = id;
+            extra.title = format!("Window {id}");
+            extra.token.handle = nndesk_application::NativeWindowHandle(1000 + id);
+            extra
+        })
+        .collect();
+    let mut all = vec![window.clone()];
+    all.extend(others.iter().cloned());
+    for id in 8..=11 {
+        budget.focus(id);
+    }
+    budget.reconcile(all);
+    let after = budget
+        .catalog()
+        .find(|item| item.window_id == 7)
+        .expect("窗口目录");
+    assert_eq!(
+        after.state,
+        nndesk_protocol::RemoteAppWindowState::PausedBudget
+    );
+    assert!(after.stream_slot.is_none());
+    assert_eq!(
+        held_binding_action(&budget, held, Some((&window, true))),
+        HeldBindingAction::Release,
+        "预算暂停丢失槽位必须释放持键"
+    );
+    session.reconcile([]);
+    assert_eq!(
+        held_binding_action(&session, held, None),
+        HeldBindingAction::Release,
+        "关闭窗口必须释放持键"
+    );
+    assert_eq!(
+        held_binding_action(&session, held, Some((&window, true))),
+        HeldBindingAction::Release,
+        "已关闭窗口不得再改绑"
+    );
+}
+
+/// 确认激活时已发布的目录不得重复补发，未发布或已取消时补发判定保持明确。
+#[test]
+fn activation_catalog_fallback_prevents_duplicate_catalog_updates() {
+    assert!(!activation_catalog_fallback(true, false));
+    assert!(!activation_catalog_fallback(true, true));
+    assert!(activation_catalog_fallback(false, false));
+    assert!(!activation_catalog_fallback(false, true));
+}
+
 /// 预算暂停窗口收到 Focus 时先校准目录分配新流，不因激活被拒绝或仍在等待而丢失槽位。
 #[test]
 fn budget_suspended_focus_allocates_stream_before_activation_result() {

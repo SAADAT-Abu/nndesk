@@ -7,7 +7,8 @@ use super::{
 };
 use nndesk_application::{
     DiscoveredWindow as Window, DiscoveredWindowKind, DiscoveredWindowRect as Rect,
-    NativeWindowHandle, WindowCaptureError as Error, WindowInstanceToken,
+    ForegroundFacts, NativeWindowHandle, WindowCaptureError as Error, WindowInstanceToken,
+    is_owned_effective_foreground,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -237,7 +238,7 @@ pub(super) fn scan(app_id: &str, root: u32) -> Result<Vec<(Window, WindowHints)>
         }
     }
     let mut processes = HashMap::new();
-    Ok(handles
+    let mut windows: Vec<_> = handles
         .into_iter()
         .enumerate()
         .filter_map(|(order, hwnd)| unsafe {
@@ -293,11 +294,80 @@ pub(super) fn scan(app_id: &str, root: u32) -> Result<Vec<(Window, WindowHints)>
                     dpi_scale_percent: ((dpi * 100 + 48) / 96) as u16,
                     minimized: IsIconic(hwnd).as_bool(),
                     maximized: IsZoomed(hwnd).as_bool(),
-                    focused: GetForegroundWindow() == hwnd,
+                    focused: false,
                     z_order: order as u32,
                 },
                 hints,
             ))
         })
-        .collect())
+        .collect();
+    let foreground = foreground_facts();
+    if let Some(foreground) = foreground.as_ref() {
+        let facts = foreground.facts();
+        for (window, _) in &mut windows {
+            window.focused =
+                is_owned_effective_foreground(window.token.handle.0, window.token.pid, &facts);
+        }
+    }
+    Ok(windows)
+}
+
+/// 一次扫描内复用的原始前台观测，持有类别字符串以便转换为不分配共享判定输入。
+struct SnapshottedForeground {
+    handle: u64,
+    owner: Option<u64>,
+    pid: u32,
+    visible: bool,
+    minimized: bool,
+    class_name: String,
+    popup_style: bool,
+    tool_or_no_activate: bool,
+}
+
+impl SnapshottedForeground {
+    /// 借用本次前台观测生成共享策略输入，供所有候选窗口执行一致的归属判定。
+    fn facts(&self) -> ForegroundFacts<'_> {
+        ForegroundFacts {
+            handle: self.handle,
+            owner: self.owner,
+            pid: self.pid,
+            visible: self.visible,
+            minimized: self.minimized,
+            class_name: &self.class_name,
+            popup_style: self.popup_style,
+            tool_or_no_activate: self.tool_or_no_activate,
+        }
+    }
+}
+
+/// 读取当前前台窗口的原始样式与归属事实，供共享前台策略统一判定并能识别归属菜单浮层。
+fn foreground_facts() -> Option<SnapshottedForeground> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        let owner = GetWindow(fg, GW_OWNER).ok();
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        let extended = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+        let mut class = [0u16; 256];
+        let len = GetClassNameW(fg, &mut class);
+        let class_name = if len > 0 {
+            String::from_utf16_lossy(&class[..len as usize])
+        } else {
+            String::new()
+        };
+        Some(SnapshottedForeground {
+            handle: fg.0 as u64,
+            owner: owner.map(|value| value.0 as u64),
+            pid,
+            visible: IsWindowVisible(fg).as_bool(),
+            minimized: IsIconic(fg).as_bool(),
+            class_name,
+            popup_style: style & WS_POPUP.0 != 0,
+            tool_or_no_activate: extended & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0,
+        })
+    }
 }

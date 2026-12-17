@@ -8,7 +8,19 @@ fn lost_focus_and_uac_release_all_edges() {
     let mut engine = WindowInputEngine::default();
     engine.keys.insert(resolve_win_key(30, None).unwrap());
     engine.buttons.insert(MouseButton::Left);
-    engine.held = Some((1, 1, 1, Some((0, 0))));
+    engine.held = Some(HeldInput {
+        window_id: 1,
+        stream_slot: 1,
+        generation: 1,
+        handle: 1001,
+        point: Some((0, 0)),
+        mapped_rect: Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        },
+    });
     let mut attempts = 0;
     assert!(
         engine
@@ -331,6 +343,166 @@ fn desktop_tail_events_never_claim_ownership() {
             text: "x".to_owned()
         }
     ));
+}
+
+/// 几何变化与被动忽略不得合成抬起；安全、遮挡、失焦和硬屏障都必须释放持键。
+#[test]
+fn geometry_change_preserves_held_input_but_security_failures_release() {
+    assert!(!outcome_requires_release(
+        WindowInputOutcome::GeometryChanged
+    ));
+    assert!(!outcome_requires_release(WindowInputOutcome::Ignored));
+    assert!(!outcome_requires_release(WindowInputOutcome::Injected));
+    for outcome in [
+        WindowInputOutcome::InputBlocked(InputBlockReason::FocusLost),
+        WindowInputOutcome::InputBlocked(InputBlockReason::Occluded),
+        WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied),
+        WindowInputOutcome::HardPause(Pause::Locked),
+        WindowInputOutcome::HardPause(Pause::UacOrSecureDesktop),
+        WindowInputOutcome::HardPause(Pause::Minimized),
+        WindowInputOutcome::HardPause(Pause::CaptureError),
+    ] {
+        assert!(
+            outcome_requires_release(outcome),
+            "{outcome:?} 必须立即释放"
+        );
+    }
+}
+
+/// 巡检优先级：安全与前台失败优先返回释放，纯几何变化只返回重扫且不做命中测试。
+#[test]
+fn inspection_prefers_security_failures_and_geometry_never_hits_or_releases() {
+    assert_eq!(
+        resolve_inspection(
+            Err(WindowInputOutcome::HardPause(Pause::Locked)),
+            Ok(()),
+            true,
+            false,
+            || panic!("安全失败后不得继续命中测试"),
+        ),
+        Err(WindowInputOutcome::HardPause(Pause::Locked))
+    );
+    assert_eq!(
+        resolve_inspection(
+            Ok(()),
+            Err(WindowInputOutcome::InputBlocked(
+                InputBlockReason::FocusLost
+            )),
+            true,
+            false,
+            || panic!("失焦后不得继续命中测试"),
+        ),
+        Err(WindowInputOutcome::InputBlocked(
+            InputBlockReason::FocusLost
+        ))
+    );
+    assert_eq!(
+        resolve_inspection(Ok(()), Ok(()), true, false, || panic!(
+            "几何变化不得用旧点命中"
+        )),
+        Err(WindowInputOutcome::GeometryChanged)
+    );
+    assert!(!outcome_requires_release(
+        WindowInputOutcome::GeometryChanged
+    ));
+    assert_eq!(
+        resolve_inspection(Ok(()), Ok(()), false, false, || {
+            Err(WindowInputOutcome::InputBlocked(
+                InputBlockReason::IntegrityDenied,
+            ))
+        }),
+        Err(WindowInputOutcome::InputBlocked(
+            InputBlockReason::IntegrityDenied
+        ))
+    );
+    assert_eq!(
+        resolve_inspection(Ok(()), Ok(()), true, true, || panic!("键盘持键不得命中")),
+        Err(WindowInputOutcome::GeometryChanged)
+    );
+}
+
+/// 同窗换代/换槽只改绑持键账本，HWND 身份变化或旧绑定不符必须拒绝改绑。
+#[test]
+fn held_drag_rebinds_only_for_same_window_identity_and_binding() {
+    let mut engine = WindowInputEngine::default();
+    let key = resolve_win_key(30, None).unwrap();
+    engine.keys.insert(key);
+    engine.buttons.insert(MouseButton::Left);
+    engine.held = Some(HeldInput {
+        window_id: 7,
+        stream_slot: 2,
+        generation: 3,
+        handle: 1001,
+        point: Some((120, 240)),
+        mapped_rect: Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+    });
+    assert!(!engine.rebind_binding(7, 2, 3, 4, 5, 2002));
+    assert_eq!(engine.held_target(), Some((7, 2, 3)));
+    assert!(!engine.rebind_binding(7, 1, 3, 4, 5, 1001));
+    assert!(engine.rebind_binding(7, 2, 3, 4, 5, 1001));
+    assert_eq!(engine.held_target(), Some((7, 4, 5)));
+    assert_eq!(engine.held.unwrap().handle, 1001);
+    assert!(engine.keys.contains(&key) && engine.buttons.contains(&MouseButton::Left));
+}
+
+/// 归属改名只接受当前会话同窗旧绑定，拒绝跨会话或身份变化的偷带持键。
+#[test]
+fn coordinator_rebind_preserves_held_input_without_transition_release() {
+    let session = SessionId::new();
+    let owner = InputOwner::AppWindow {
+        session_id: session,
+        window_id: 7,
+        generation: 3,
+    };
+    let mut coord = InputCoordinator {
+        owner: owner.clone(),
+        app: WindowInputEngine::default(),
+        desktop_held: None,
+        epoch: 0,
+    };
+    coord.app.buttons.insert(MouseButton::Left);
+    coord.app.held = Some(HeldInput {
+        window_id: 7,
+        stream_slot: 2,
+        generation: 3,
+        handle: 1001,
+        point: Some((10, 20)),
+        mapped_rect: Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+    });
+    let rebind = |handle| WindowInputRebind {
+        window_id: 7,
+        old_slot: 2,
+        old_generation: 3,
+        new_slot: 4,
+        new_generation: 5,
+        handle,
+    };
+    assert!(!coord.rebind_app_window(SessionId::new(), rebind(1001)));
+    assert!(!coord.rebind_app_window(session, rebind(2002)));
+    assert_eq!(coord.owner, owner);
+    assert_eq!(coord.app.held_target(), Some((7, 2, 3)));
+    assert!(coord.rebind_app_window(session, rebind(1001)));
+    assert_eq!(coord.app.held_target(), Some((7, 4, 5)));
+    assert_eq!(
+        coord.owner,
+        InputOwner::AppWindow {
+            session_id: session,
+            window_id: 7,
+            generation: 5
+        }
+    );
+    assert!(coord.app.buttons.contains(&MouseButton::Left));
+    assert_eq!(coord.epoch, 1);
 }
 
 /// 失败释放保留原账本供重试，成功后清空，不产生虚假抬起或遗漏。

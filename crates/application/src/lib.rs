@@ -11,6 +11,7 @@ pub mod host;
 pub mod ports;
 pub mod tools;
 pub mod viewer;
+pub mod window_foreground;
 
 pub use directory::{DeviceDirectoryService, ShareTicket};
 pub use error::{
@@ -73,3 +74,4 @@ pub use viewer::{
     OLD_TRANSPORT_MICRO_TIMEOUT, ViewerConnectRequest, ViewerSessionOrchestrator,
     ViewerSessionSnapshot,
 };
+pub use window_foreground::{ForegroundFacts, is_owned_effective_foreground, is_transient_popup};

@@ -119,6 +119,40 @@ impl WindowSession {
             self.blocked.remove(&id);
         }
     }
+
+    /// 按当前桌面状态在一轮内暂停全部实时未阻塞窗口，或在交互桌面恢复后无条件清除遗留桌面屏障。
+    ///
+    /// 返回本轮新暂停目标的原目录代次，宿主据此在发布新目录前先发送确切的硬暂停原因；
+    /// 重复扫描不会再次返回已暂停窗口，且不依赖上一次桌面状态边沿，避免两次扫描间 UAC 恢复丢失清除。
+    pub fn reconcile_desktop(&mut self, desktop: Result<(), Pause>) -> Vec<(u64, u64, Pause)> {
+        match desktop {
+            Err(reason @ (Pause::Locked | Pause::UacOrSecureDesktop)) => {
+                let paused: Vec<_> = self
+                    .catalog
+                    .values()
+                    .filter(|item| {
+                        item.state == State::Streaming
+                            && !self.blocked.contains_key(&item.window_id)
+                    })
+                    .map(|item| (item.window_id, item.generation, reason))
+                    .collect();
+                for (id, _, reason) in &paused {
+                    self.blocked.insert(*id, *reason);
+                }
+                paused
+            }
+            Ok(()) => {
+                let ids: Vec<u64> = self.catalog.keys().copied().collect();
+                for id in ids {
+                    self.clear_block_if(id, |reason| {
+                        matches!(reason, Pause::Locked | Pause::UacOrSecureDesktop)
+                    });
+                }
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
     /// 只有本次校准中仍存在且代次一致的窗口才能接受命令，包括暂停窗口。
     pub fn target(&self, id: u64, generation: u64) -> Option<&Window> {
         (self.catalog.get(&id)?.generation == generation).then(|| self.windows.get(&id))?

@@ -103,6 +103,7 @@ impl StandaloneAppWindowView {
         let mut interaction = WindowInteraction::new(snapshot, bridge);
         window.focus(&focus, cx);
         interaction.set_focused(window.is_window_active());
+        let auto_activated = interaction.consume_auto_activation();
         let mut view = Self {
             interaction,
             focus,
@@ -124,6 +125,9 @@ impl StandaloneAppWindowView {
             _subscriptions: subscriptions,
         };
         view.start_first_frame_timer(cx);
+        if auto_activated {
+            view.sync_activation_hint(cx);
+        }
         view
     }
 
