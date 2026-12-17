@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use nndesk_protocol::{
     KeyState, ModifierFlags, ReliableInputEvent,
-    hid::{self, usage},
+    hid::{self, ModifierMappingPolicy, usage},
 };
 use nndesk_ui::{InputBridge, LocalShortcutAction};
 
@@ -132,6 +132,16 @@ impl HookCaptureState {
         self.owned_down.len()
     }
 
+    /// 状态机是否仍持有需要物理抬起才能清理的账本（已转发按键、待抬起抑制键或 AltGr 伪 Ctrl 标记）。
+    ///
+    /// 设计原因：低级钩子的无锁快速通路必须在“无活跃捕获目标但账本未清”时继续处理物理抬起，
+    /// 否则失焦期间松开的 Ctrl 会永久留在账本里，回到 nnDesk 后第一次 Ctrl 被静默吞掉。
+    pub fn has_pending_hook_state(&self) -> bool {
+        !self.owned_down.is_empty()
+            || !self.suppressed_until_up.is_empty()
+            || self.pseudo_altgr_ctrl_vk.is_some()
+    }
+
     /// 仅释放指定 owner 仍按住的物理键并发送成对释放 + `ReleaseAllModifiers` 屏障。
     pub fn release_owner(&mut self, owner: u64) -> Vec<HookKeyDelivery> {
         let keys: Vec<(u32, OwnedPhysicalKey)> = self
@@ -233,9 +243,11 @@ impl HookCaptureState {
             {
                 return HookKeyRoute::default();
             }
+            // 修饰键按下也必须使用账本权威状态：被本钩子抑制的右 Alt 在异步采样里可能已经失真。
+            let effective_phys = self.effective_modifiers_input(phys);
             // AltGr 驱动常在右 Alt 按下后注入伪左 Ctrl；若左 Ctrl 尚未由物理先按持有则抑制伪事件。
             if hid_usage == usage::CONTROL_LEFT
-                && (phys.ralt || self.owned_has_hid(usage::ALT_RIGHT))
+                && effective_phys.ralt
                 && !self.owned_has_hid(usage::CONTROL_LEFT)
             {
                 self.pseudo_altgr_ctrl_vk = Some(vk_code);
@@ -247,7 +259,8 @@ impl HookCaptureState {
                     return HookKeyRoute::suppressed();
                 }
                 let mut route = self.release_single_owned(vk_code, existing);
-                let mut fresh = self.synthesize_missing_modifiers(target, phys, Some(hid_usage));
+                let mut fresh =
+                    self.synthesize_missing_modifiers(target, effective_phys, Some(hid_usage));
                 route.deliveries.append(&mut fresh.deliveries);
                 route.suppress_local = true;
                 self.push_modifier_press(
@@ -256,11 +269,12 @@ impl HookCaptureState {
                     vk_code,
                     normalized_scan,
                     hid_usage,
-                    phys,
+                    effective_phys,
                 );
                 return route;
             }
-            let mut route = self.synthesize_missing_modifiers(target, phys, Some(hid_usage));
+            let mut route =
+                self.synthesize_missing_modifiers(target, effective_phys, Some(hid_usage));
             route.suppress_local = true;
             self.push_modifier_press(
                 &mut route,
@@ -268,7 +282,7 @@ impl HookCaptureState {
                 vk_code,
                 normalized_scan,
                 hid_usage,
-                phys,
+                effective_phys,
             );
             return route;
         }
@@ -343,9 +357,9 @@ impl HookCaptureState {
         vk_code: u32,
         scancode: u32,
         hid_usage: u16,
-        phys: HookPhysicalModifiers,
+        effective_phys: HookPhysicalModifiers,
     ) {
-        let mut flags = modifier_flags_from_phys(&phys);
+        let mut flags = modifier_flags_from_phys(&effective_phys);
         let self_bit = match hid_usage {
             usage::SHIFT_LEFT | usage::SHIFT_RIGHT => Some(ModifierFlags::SHIFT),
             usage::CONTROL_LEFT | usage::CONTROL_RIGHT => Some(ModifierFlags::CTRL),
@@ -387,21 +401,16 @@ impl HookCaptureState {
         let effective = self.effective_modifiers_input(phys);
         let mut candidates = Vec::new();
         let allow_win = target.mode == KeyboardCaptureMode::Desktop && target.capture_system_combos;
-        let left_ctrl = effective.lctrl || (effective.ctrl && !effective.rctrl);
-        let left_alt = effective.lalt || (effective.alt && !effective.ralt);
-        let left_shift = effective.lshift || (effective.shift && !effective.rshift);
+        // 左右 Win 必须分别合成：只按住 Right Win 时绝不能凭空造出一个 Left Win（那个幻影键永远等不到抬起）。
         for (present, vk, hid) in [
-            (left_ctrl, 0xA2u32, usage::CONTROL_LEFT),
+            (effective.lctrl, 0xA2u32, usage::CONTROL_LEFT),
             (effective.rctrl, 0xA3, usage::CONTROL_RIGHT),
-            (left_alt, 0xA4, usage::ALT_LEFT),
+            (effective.lalt, 0xA4, usage::ALT_LEFT),
             (effective.ralt, 0xA5, usage::ALT_RIGHT),
-            (left_shift, 0xA0, usage::SHIFT_LEFT),
+            (effective.lshift, 0xA0, usage::SHIFT_LEFT),
             (effective.rshift, 0xA1, usage::SHIFT_RIGHT),
-            (
-                allow_win && (effective.lwin || effective.rwin),
-                0x5B,
-                usage::META_LEFT,
-            ),
+            (allow_win && effective.lwin, 0x5B, usage::META_LEFT),
+            (allow_win && effective.rwin, 0x5C, usage::META_RIGHT),
         ] {
             if !present || exclude_hid == Some(hid) {
                 continue;
@@ -415,17 +424,6 @@ impl HookCaptureState {
                 continue;
             }
             candidates.push((vk, hid));
-        }
-        if allow_win
-            && effective.rwin
-            && !effective.lwin
-            && exclude_hid != Some(usage::META_RIGHT)
-            && !self.suppressed_until_up.contains(&0x5C)
-            && !self.owned_down.values().any(|key| {
-                key.owner == target.registration_id && key.hid_usage == usage::META_RIGHT
-            })
-        {
-            candidates.push((0x5C, usage::META_RIGHT));
         }
         let mut route = HookKeyRoute::default();
         for (vk, hid) in candidates {
@@ -534,14 +532,48 @@ impl HookCaptureState {
             .any(|key| key.hid_usage == hid_usage)
     }
 
-    /// 屏蔽异常 AltGr 伪 Ctrl 对组合键判定的干扰。
-    fn effective_modifiers_input(&self, mut phys: HookPhysicalModifiers) -> HookPhysicalModifiers {
+    /// 以钩子自有物理键账本为权威重建修饰键状态，最后统一清除 AltGr 伪 Ctrl。
+    ///
+    /// 设计原因：`WH_KEYBOARD_LL` 在 Windows 更新异步键盘状态**之前**被调用，钩子一旦抑制修饰键按下，
+    /// `GetAsyncKeyState` 可能持续报 `false`；若直接采信采样值，被抑制的 Ctrl 会让后续
+    /// `1`/`C`/`V`/`M` 全部退化成普通字符输入。因此：
+    /// - 已由本钩子转发（`owned_down`）的修饰键一侧一律视为按下；
+    /// - 已抑制并等待物理抬起（`suppressed_until_up`）的一侧一律视为未按下；
+    /// - 只有钩子从未观测过的修饰键一侧才沿用异步采样，兼容捕获激活前就已按住的修饰键。
+    fn effective_modifiers_input(&self, sampled: HookPhysicalModifiers) -> HookPhysicalModifiers {
+        let side = |hid_usage: u16, vk_code: u32| self.observed_modifier_side(hid_usage, vk_code);
+        let mut phys = HookPhysicalModifiers {
+            lctrl: side(usage::CONTROL_LEFT, 0xA2).unwrap_or(sampled.lctrl),
+            rctrl: side(usage::CONTROL_RIGHT, 0xA3).unwrap_or(sampled.rctrl),
+            lalt: side(usage::ALT_LEFT, 0xA4).unwrap_or(sampled.lalt),
+            ralt: side(usage::ALT_RIGHT, 0xA5).unwrap_or(sampled.ralt),
+            lshift: side(usage::SHIFT_LEFT, 0xA0).unwrap_or(sampled.lshift),
+            rshift: side(usage::SHIFT_RIGHT, 0xA1).unwrap_or(sampled.rshift),
+            lwin: side(usage::META_LEFT, 0x5B).unwrap_or(sampled.lwin),
+            rwin: side(usage::META_RIGHT, 0x5C).unwrap_or(sampled.rwin),
+            ..HookPhysicalModifiers::default()
+        };
+        // 通用位一律由左右两侧推导，不再直接采信可能陈旧的合并采样位。
+        phys.ctrl = phys.lctrl || phys.rctrl;
+        phys.alt = phys.lalt || phys.ralt;
+        phys.shift = phys.lshift || phys.rshift;
         if self.pseudo_altgr_ctrl_vk.is_some() {
             phys.ctrl = false;
             phys.lctrl = false;
             phys.rctrl = false;
         }
         phys
+    }
+
+    /// 返回单侧修饰键的权威按下态：`Some(true)` 已转发按下，`Some(false)` 已抑制待抬起，`None` 未观测。
+    fn observed_modifier_side(&self, hid_usage: u16, vk_code: u32) -> Option<bool> {
+        if self.owned_has_hid(hid_usage) {
+            Some(true)
+        } else if self.suppressed_until_up.contains(&vk_code) {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     /// 计算当前有效修饰键位图。
@@ -763,7 +795,50 @@ pub const fn is_paste_key_hid(hid_usage: u16) -> bool {
 }
 
 /// 判断可靠输入事件是否为粘贴组合键按下（触发控制器 pre-paste 同步）。
+///
+/// 保持原签名向后兼容：等价于 `Identity` 映射策略，供尚不知道对端 OS 的调用方使用。
 pub fn is_paste_forward_event(event: &ReliableInputEvent) -> bool {
+    is_paste_forward_event_for_policy(event, ModifierMappingPolicy::Identity)
+}
+
+/// 选择性地按本机→远端修饰键映射重写单个钩子捕获事件（只改写键事件的 HID 与修饰位图）。
+///
+/// 设计原因：钩子产出的可靠输入直接上行到被控端，如果不在这里应用与 GPUI 同源的
+/// `ModifierMappingPolicy`，Windows 主控访问 macOS 时 `Ctrl→Command` 配置会被绕过。
+pub fn remap_hook_event_for_policy(
+    event: ReliableInputEvent,
+    policy: ModifierMappingPolicy,
+) -> ReliableInputEvent {
+    match event {
+        ReliableInputEvent::Key {
+            scancode,
+            hid_usage,
+            state,
+            modifiers,
+        } => {
+            let mapped_hid = hid_usage.map(|hid| policy.remap_hid_usage(hid));
+            ReliableInputEvent::Key {
+                // 仅在 HID 真的被改写时才重算线上扫描码：`Identity` 必须是逐字无操作的透传。
+                scancode: match (hid_usage, mapped_hid) {
+                    (Some(raw), Some(mapped)) if raw != mapped => {
+                        nndesk_ui::hid_to_wire_scancode(mapped)
+                    }
+                    _ => scancode,
+                },
+                hid_usage: mapped_hid,
+                state,
+                modifiers: policy.remap_modifier_flags(modifiers),
+            }
+        }
+        other => other,
+    }
+}
+
+/// 判断事件在指定修饰键映射策略下是否仍是“粘贴”组合键按下。
+pub fn is_paste_forward_event_for_policy(
+    event: &ReliableInputEvent,
+    policy: ModifierMappingPolicy,
+) -> bool {
     matches!(
         event,
         ReliableInputEvent::Key {
@@ -772,6 +847,9 @@ pub fn is_paste_forward_event(event: &ReliableInputEvent) -> bool {
             modifiers,
             ..
         } if is_paste_key_hid(*hid)
-            && (modifiers.contains(ModifierFlags::CTRL) || modifiers.contains(ModifierFlags::META))
+            && {
+                let mapped = policy.remap_modifier_flags(*modifiers);
+                mapped.contains(ModifierFlags::CTRL) || mapped.contains(ModifierFlags::META)
+            }
     )
 }

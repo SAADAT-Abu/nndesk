@@ -7,12 +7,18 @@ use nndesk_desktop::{
     session_bridge::ReliableInputSequenceGate,
     win_key_hook::{
         HookCaptureDecision, HookCaptureState, HookLocalAction, HookPhysicalModifiers,
-        KeyboardCaptureMode, KeyboardCaptureTarget, classify_captured_key, is_paste_forward_event,
-        normalize_hook_scancode,
+        KeyboardCaptureMode, KeyboardCaptureTarget, classify_captured_key,
+        hook_processing_required, is_paste_forward_event, is_paste_forward_event_for_policy,
+        normalize_hook_scancode, register_keyboard_capture_hook, remap_hook_event_for_policy,
+        route_physical_key,
     },
 };
-use nndesk_protocol::{KeyState, ModifierFlags, ReliableInputEvent, hid::usage};
+use nndesk_protocol::{
+    KeyState, ModifierFlags, ReliableInputEvent, hid::MacKeyMapping, hid::ModifierMappingPolicy,
+    hid::usage,
+};
 use nndesk_ui::LocalShortcutAction;
+use std::sync::{Arc, Mutex};
 
 fn desktop_target() -> KeyboardCaptureTarget {
     KeyboardCaptureTarget {
@@ -68,6 +74,23 @@ fn key_events(route: &nndesk_desktop::win_key_hook::HookKeyRoute) -> Vec<(u16, K
             _ => None,
         })
         .collect()
+}
+
+/// 取首个键事件的 `(hid, state, modifiers)`，用于断言修饰位图而非仅断言键序列。
+fn first_key(route: &nndesk_desktop::win_key_hook::HookKeyRoute) -> (u16, KeyState, ModifierFlags) {
+    route
+        .deliveries
+        .iter()
+        .find_map(|delivery| match &delivery.event {
+            ReliableInputEvent::Key {
+                hid_usage: Some(hid),
+                state,
+                modifiers,
+                ..
+            } => Some((*hid, *state, *modifiers)),
+            _ => None,
+        })
+        .expect("期望至少一个键事件")
 }
 
 /// 核心回归：`Ctrl+1` 在捕获目标激活时由钩子拦截，按 `Ctrl down → 1 down → 1 up → Ctrl up`
@@ -695,4 +718,424 @@ fn hook_captured_ctrl_v_preserves_pre_paste_detection() {
         modifiers: ModifierFlags(ModifierFlags::META),
     };
     assert!(is_paste_forward_event(&meta_v));
+}
+
+/// 核心回归（P0-03）：钩子抑制修饰键后 Windows 异步键盘状态可能仍报 `false`，
+/// `owned_down` 必须是权威来源，否则被抑制的 Ctrl 会让 `Ctrl+1`/`Ctrl+C`/`Ctrl+V`/`Ctrl+Alt+M`
+/// 全部退化成普通输入，本地保留快捷键也会失效。
+#[test]
+fn suppressed_modifier_ledger_is_authoritative_for_shortcut_classification() {
+    let target = desktop_target();
+    let mut state = HookCaptureState::default();
+    // 最坏采样：Ctrl 已被钩子吞掉，`GetAsyncKeyState` 全程报 false。
+    let blind = HookPhysicalModifiers::default();
+
+    let ctrl_down = state.route(Some(&target), 0xA2, 0x1D, false, true, blind);
+    assert!(ctrl_down.suppress_local);
+    assert_eq!(
+        key_events(&ctrl_down),
+        vec![(usage::CONTROL_LEFT, KeyState::Pressed)]
+    );
+
+    // Ctrl+1：必须仍被归为远控组合键并带上 CTRL 修饰位。
+    let digit_down = state.route(Some(&target), 0x31, 0x02, false, true, blind);
+    assert!(digit_down.suppress_local);
+    let (hid, st, modifiers) = first_key(&digit_down);
+    assert_eq!((hid, st), (0x1E, KeyState::Pressed));
+    assert!(modifiers.contains(ModifierFlags::CTRL));
+    assert!(
+        state
+            .route(Some(&target), 0x31, 0x02, false, false, blind)
+            .suppress_local
+    );
+
+    // Ctrl+C：同上，必须发给远端而不是泄漏成本地输入。
+    let c_down = state.route(Some(&target), 0x43, 0x2E, false, true, blind);
+    assert!(c_down.suppress_local && c_down.local_action.is_none());
+    let (c_hid, c_state, c_modifiers) = first_key(&c_down);
+    assert_eq!((c_hid, c_state), (0x06, KeyState::Pressed));
+    assert!(c_modifiers.contains(ModifierFlags::CTRL));
+    let _ = state.route(Some(&target), 0x43, 0x2E, false, false, blind);
+
+    // Ctrl+V：必须同时保持粘贴前同步判定。
+    let v_down = state.route(Some(&target), 0x56, 0x2F, false, true, blind);
+    assert!(v_down.suppress_local);
+    let (v_hid, _, v_modifiers) = first_key(&v_down);
+    assert_eq!(v_hid, 0x19);
+    assert!(v_modifiers.contains(ModifierFlags::CTRL));
+    assert!(
+        is_paste_forward_event(&v_down.deliveries[0].event),
+        "被抑制的 Ctrl 不得让 Ctrl+V 丢失 pre-paste 判定"
+    );
+    let _ = state.route(Some(&target), 0x56, 0x2F, false, false, blind);
+
+    // Ctrl+Alt+M：本地保留快捷键必须在同样失真的采样下仍然生效。
+    let alt_down = state.route(Some(&target), 0xA4, 0x38, false, true, blind);
+    assert!(alt_down.suppress_local);
+    let m_down = state.route(Some(&target), 0x4D, 0x32, false, true, blind);
+    assert_eq!(
+        m_down.local_action,
+        Some(HookLocalAction::LocalShortcut(
+            LocalShortcutAction::ToggleControlCenter
+        ))
+    );
+    assert!(
+        m_down
+            .deliveries
+            .iter()
+            .any(|delivery| matches!(delivery.event, ReliableInputEvent::ReleaseAllModifiers))
+    );
+
+    // 释放阶段全部吞掉，账本最终清空。
+    for (vk, scan) in [(0x4Du32, 0x32u32), (0xA4, 0x38), (0xA2, 0x1D)] {
+        let up = state.route(Some(&target), vk, scan, false, false, blind);
+        assert!(up.suppress_local && up.deliveries.is_empty());
+    }
+    assert!(!state.has_pending_hook_state());
+}
+
+/// 回归：捕获激活前就已物理按住的修饰键仍必须通过异步采样补入（账本不得过度否定采样）。
+#[test]
+fn modifiers_held_before_capture_are_synthesized_from_sampled_state() {
+    let target = desktop_target();
+    let mut state = HookCaptureState::default();
+    let pre_held = HookPhysicalModifiers {
+        ctrl: true,
+        lctrl: true,
+        ..Default::default()
+    };
+    let x_down = state.route(Some(&target), 0x58, 0x2D, false, true, pre_held);
+    assert!(x_down.suppress_local);
+    assert_eq!(
+        key_events(&x_down),
+        vec![
+            (usage::CONTROL_LEFT, KeyState::Pressed),
+            (0x1B, KeyState::Pressed)
+        ]
+    );
+    let (_, _, modifiers) = first_key(&x_down);
+    assert!(modifiers.contains(ModifierFlags::CTRL));
+}
+
+/// 核心回归（P1-04）：只按住 Right Win 时绝不能凭空合成 Left Win，否则远端会永久残留幻影修饰位。
+#[test]
+fn right_win_never_synthesizes_phantom_left_win() {
+    let target = desktop_target();
+    let mut state = HookCaptureState::default();
+    let right_win = HookPhysicalModifiers {
+        rwin: true,
+        ..Default::default()
+    };
+    let space = state.route(Some(&target), 0x20, 0x39, false, true, right_win);
+    assert!(space.suppress_local);
+    let events = key_events(&space);
+    assert!(
+        events.contains(&(usage::META_RIGHT, KeyState::Pressed)),
+        "实际事件：{events:?}"
+    );
+    assert!(
+        !events.iter().any(|(hid, _)| *hid == usage::META_LEFT),
+        "只按住 Right Win 不得合成 Left Win：{events:?}"
+    );
+    let (_, _, modifiers) = first_key(&space);
+    assert!(modifiers.contains(ModifierFlags::META));
+
+    // 右 Win 物理抬起必须精确释放合成的右 Win，不留任何残留修饰键。
+    let space_up = state.route(Some(&target), 0x20, 0x39, false, false, right_win);
+    assert_eq!(key_events(&space_up), vec![(0x2C, KeyState::Released)]);
+    let right_win_up = state.route(
+        Some(&target),
+        0x5C,
+        0x5B,
+        true,
+        false,
+        HookPhysicalModifiers::default(),
+    );
+    assert_eq!(
+        key_events(&right_win_up),
+        vec![(usage::META_RIGHT, KeyState::Released)]
+    );
+    assert_eq!(state.owned_count(), 0);
+
+    // 对称校验：只按住 Left Win 时只合成 Left Win。
+    let mut state = HookCaptureState::default();
+    let left_win = HookPhysicalModifiers {
+        lwin: true,
+        ..Default::default()
+    };
+    let space = state.route(Some(&target), 0x20, 0x39, false, true, left_win);
+    let events = key_events(&space);
+    assert!(events.contains(&(usage::META_LEFT, KeyState::Pressed)));
+    assert!(!events.iter().any(|(hid, _)| *hid == usage::META_RIGHT));
+}
+
+/// 回归（P1-05）：钩子转发前必须能应用与 GPUI 同源的 `ModifierMappingPolicy`，
+/// 否则 Windows → macOS 的 `Ctrl→Command` 映射会被绕过。
+#[test]
+fn hook_events_apply_modifier_mapping_policy() {
+    let ctrl_v = ReliableInputEvent::Key {
+        scancode: 0x2F,
+        hid_usage: Some(usage::CONTROL_LEFT),
+        state: KeyState::Pressed,
+        modifiers: ModifierFlags(ModifierFlags::CTRL),
+    };
+    let policy = ModifierMappingPolicy::ToMacOs(MacKeyMapping::ctrl_command_swap());
+    let remapped = remap_hook_event_for_policy(ctrl_v.clone(), policy);
+    let ReliableInputEvent::Key {
+        scancode,
+        hid_usage,
+        state,
+        modifiers,
+    } = remapped
+    else {
+        panic!("键事件重映射后仍必须是键事件");
+    };
+    assert_eq!(hid_usage, Some(usage::META_LEFT), "Ctrl 必须映射为 Command");
+    assert_eq!(state, KeyState::Pressed);
+    assert!(modifiers.contains(ModifierFlags::META));
+    assert!(!modifiers.contains(ModifierFlags::CTRL));
+    assert_eq!(
+        scancode,
+        nndesk_ui::hid_to_wire_scancode(usage::META_LEFT),
+        "线上扫描码必须跟随重映射后的 HID"
+    );
+    // `Identity` 必须逐字保留原事件，供同构平台直接上行。
+    assert_eq!(
+        remap_hook_event_for_policy(ctrl_v.clone(), ModifierMappingPolicy::Identity),
+        ctrl_v
+    );
+    // 非键事件不得被改写。
+    assert_eq!(
+        remap_hook_event_for_policy(ReliableInputEvent::ReleaseAllModifiers, policy),
+        ReliableInputEvent::ReleaseAllModifiers
+    );
+
+    let v_after_remap = ReliableInputEvent::Key {
+        scancode: 0x2F,
+        hid_usage: Some(0x19),
+        state: KeyState::Pressed,
+        modifiers: modifiers.with(0),
+    };
+    assert!(
+        is_paste_forward_event_for_policy(&v_after_remap, policy),
+        "Ctrl→Command 后 `Cmd+V` 仍必须触发 pre-paste 同步"
+    );
+    assert!(is_paste_forward_event(&v_after_remap));
+    assert!(!is_paste_forward_event_for_policy(
+        &ReliableInputEvent::Key {
+            scancode: 0x2F,
+            hid_usage: Some(0x19),
+            state: KeyState::Released,
+            modifiers,
+        },
+        policy
+    ));
+}
+
+/// 注册表测试串行锁：`hook_processing_required()` 等标志是进程级全局状态，
+/// 并行执行会互相污染断言。
+static HOOK_REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// 测试接收器捕获的事件列表。
+type HookEventLog = Arc<Mutex<Vec<ReliableInputEvent>>>;
+/// 与 `register_keyboard_capture_hook` 对齐的钩子发送器回调类型。
+type HookInputSender = Arc<dyn Fn(ReliableInputEvent) + Send + Sync>;
+
+/// 收集钩子转发事件的测试接收器。
+fn recording_sender() -> (HookEventLog, HookInputSender) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let sender: HookInputSender = Arc::new(move |event| {
+        sink.lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(event);
+    });
+    (events, sender)
+}
+
+/// 核心回归（P0-04）：失焦后物理松开 Ctrl 必须仍然被处理并清理账本，
+/// 否则回到 nnDesk 后第一次 `Ctrl+V` 会被陈旧抑制吞掉。
+#[test]
+fn unfocused_physical_release_clears_suppression_before_reactivation() {
+    let _serial = HOOK_REGISTRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let (events, sender) = recording_sender();
+    let handle = register_keyboard_capture_hook(
+        nndesk_domain::SessionId::new(),
+        KeyboardCaptureMode::Desktop,
+        sender,
+        Arc::new(|_| {}),
+    );
+    handle.update_capture_target(0x100, KeyboardCaptureMode::Desktop, 1, true, true);
+    assert!(hook_processing_required());
+
+    // 聚焦时按下 Ctrl：由钩子转发并记入账本。
+    assert_eq!(
+        route_physical_key(
+            0xA2,
+            0x1D,
+            false,
+            true,
+            HookPhysicalModifiers::default(),
+            Some(0x100)
+        ),
+        Some(true)
+    );
+
+    // 失焦（等价于画布失活）：Ctrl 被移入 `suppressed_until_up`，此时已无活跃捕获目标。
+    handle.update_state(false, false);
+    assert!(
+        hook_processing_required(),
+        "失焦后低级钩子仍必须处理物理抬起，否则抑制会永久残留"
+    );
+
+    // 失焦状态下松开 Ctrl：必须被路由（快路不得吞掉）并清空账本。
+    assert_eq!(
+        route_physical_key(
+            0xA2,
+            0x1D,
+            false,
+            false,
+            HookPhysicalModifiers::default(),
+            Some(0x100)
+        ),
+        Some(true)
+    );
+    assert!(
+        !hook_processing_required(),
+        "物理抬起后账本必须清空，不得继续阻塞快路"
+    );
+
+    // 回到 nnDesk 重新按下 Ctrl+V：必须正常转发且识别为粘贴。
+    handle.update_capture_target(0x100, KeyboardCaptureMode::Desktop, 2, true, true);
+    events
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+    assert_eq!(
+        route_physical_key(
+            0xA2,
+            0x1D,
+            false,
+            true,
+            HookPhysicalModifiers::default(),
+            Some(0x100)
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        route_physical_key(
+            0x56,
+            0x2F,
+            false,
+            true,
+            HookPhysicalModifiers::default(),
+            Some(0x100)
+        ),
+        Some(true)
+    );
+    let captured = events
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert_eq!(
+        captured
+            .iter()
+            .filter_map(|event| match event {
+                ReliableInputEvent::Key {
+                    hid_usage: Some(hid),
+                    state,
+                    ..
+                } => Some((*hid, *state)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![
+            (usage::CONTROL_LEFT, KeyState::Pressed),
+            (0x19, KeyState::Pressed)
+        ],
+        "失焦回归后第一次 Ctrl+V 必须完整转发"
+    );
+    assert!(
+        is_paste_forward_event(captured.last().expect("V Pressed")),
+        "回归后的 Ctrl+V 仍必须触发 pre-paste 同步"
+    );
+
+    // 收尾：释放物理键并注销句柄，让进程级标志归零。
+    for (vk, scan) in [(0x56u32, 0x2Fu32), (0xA2, 0x1D)] {
+        let _ = route_physical_key(
+            vk,
+            scan,
+            false,
+            false,
+            HookPhysicalModifiers::default(),
+            Some(0x100),
+        );
+    }
+    drop(handle);
+    assert!(!hook_processing_required());
+}
+
+/// 核心回归（P1-06）：句柄销毁必须先派发释放事件、再注销会话，
+/// 否则异常窗口销毁时释放事件会因找不到发送器而全部丢弃，远端永久卡键。
+#[test]
+fn dropped_handle_dispatches_pending_release_before_unregistering() {
+    let _serial = HOOK_REGISTRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let (events, sender) = recording_sender();
+    let handle = register_keyboard_capture_hook(
+        nndesk_domain::SessionId::new(),
+        KeyboardCaptureMode::Desktop,
+        sender,
+        Arc::new(|_| {}),
+    );
+    handle.update_capture_target(0x100, KeyboardCaptureMode::Desktop, 1, true, true);
+    assert_eq!(
+        route_physical_key(
+            0xA2,
+            0x1D,
+            false,
+            true,
+            HookPhysicalModifiers::default(),
+            Some(0x100)
+        ),
+        Some(true)
+    );
+
+    drop(handle);
+    let captured = events
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert!(
+        captured.iter().any(|event| matches!(
+            event,
+            ReliableInputEvent::Key {
+                hid_usage: Some(usage::CONTROL_LEFT),
+                state: KeyState::Released,
+                ..
+            }
+        )),
+        "句柄销毁必须释放仍按住的 Ctrl：{captured:?}"
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|event| matches!(event, ReliableInputEvent::ReleaseAllModifiers)),
+        "句柄销毁必须补发 ReleaseAllModifiers 屏障：{captured:?}"
+    );
+
+    // 注册已移除但抑制账本仍在：物理抬起仍要被处理并清理，不得永久占用快路。
+    assert!(hook_processing_required());
+    let _ = route_physical_key(
+        0xA2,
+        0x1D,
+        false,
+        false,
+        HookPhysicalModifiers::default(),
+        None,
+    );
+    assert!(!hook_processing_required());
 }

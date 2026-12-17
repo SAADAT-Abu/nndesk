@@ -25,8 +25,9 @@ mod capture;
 pub use capture::{
     HookCaptureDecision, HookCaptureState, HookKeyDelivery, HookKeyRoute, HookLocalAction,
     KeyboardCaptureMode, KeyboardCaptureTarget, classify_captured_key, is_modifier_hid,
-    is_paste_forward_event, is_paste_key_hid, is_win_modifier, modifier_flags_from_phys,
-    normalize_hook_scancode, vk_code_to_hid_usage,
+    is_paste_forward_event, is_paste_forward_event_for_policy, is_paste_key_hid, is_win_modifier,
+    modifier_flags_from_phys, normalize_hook_scancode, remap_hook_event_for_policy,
+    vk_code_to_hid_usage,
 };
 
 /// 供 `win_key_hook` 转发拦截到的可靠键盘事件的回调类型。
@@ -55,6 +56,12 @@ static NEXT_HOOK_REGISTRATION_ID: AtomicU64 = AtomicU64::new(1);
 static REGISTRY: OnceLock<Mutex<HookRegistry>> = OnceLock::new();
 /// 无锁快速通路标志：无任何启用的捕获目标时钩子回调单次原子读即刻透传。
 static ANY_ACTIVE_CAPTURE: AtomicBool = AtomicBool::new(false);
+/// 无锁快速通路标志：捕获状态机仍持有待释放/待清理的物理键账本（`owned_down`、
+/// `suppressed_until_up` 或 AltGr 伪 Ctrl 标记非空）。
+///
+/// 设计原因：失焦后 `ANY_ACTIVE_CAPTURE` 变为 `false`，但账本里可能还有待物理抬起的修饰键；
+/// 若快路直接透传，失焦期间松开的 Ctrl 永远不会被清除，回到 nnDesk 后第一次 Ctrl 被静默吞掉。
+static HAS_PENDING_HOOK_STATE: AtomicBool = AtomicBool::new(false);
 
 /// 获取或初始化进程级钩子注册表。
 fn registry() -> &'static Mutex<HookRegistry> {
@@ -70,6 +77,18 @@ fn registry() -> &'static Mutex<HookRegistry> {
 fn refresh_active_flag(reg: &HookRegistry) {
     let any_active = reg.sessions.values().any(|entry| entry.target.enabled);
     ANY_ACTIVE_CAPTURE.store(any_active, Ordering::Release);
+}
+
+/// 重新计算“仍有待物理释放清理的账本”标志，必须与 `refresh_active_flag` 在同一临界区内调用。
+fn refresh_pending_flag(reg: &HookRegistry) {
+    HAS_PENDING_HOOK_STATE.store(reg.capture.has_pending_hook_state(), Ordering::Release);
+}
+
+/// 低级钩子是否需要进入统一路由：任一捕获目标启用，或状态机仍有待物理释放清理的账本。
+///
+/// 该判定必须无锁且极快（钩子线程每键调用），但结论必须覆盖“失焦后仍需清理”的场景。
+pub fn hook_processing_required() -> bool {
+    ANY_ACTIVE_CAPTURE.load(Ordering::Acquire) || HAS_PENDING_HOOK_STATE.load(Ordering::Acquire)
 }
 
 /// 收集路由结果对应的发送器与本地动作处理器，保证调用外部回调前已释放注册表锁。
@@ -110,6 +129,69 @@ impl PendingHookDispatch {
             handler(action);
         }
     }
+}
+
+/// 在注册表锁内执行统一捕获路由，锁外派发远端事件与本地保留动作；返回是否应抑制本地投递。
+///
+/// 设计原因：低级钩子回调与回归测试必须走**同一条**路径，否则“失焦清理”“精确 HWND 绑定”
+/// 这些关键语义只能在真机上碰运气验证。因此把采样后的物理状态与前台窗口作为参数传入，
+/// Win32 采样本身留在钩子线程。
+pub fn route_physical_key(
+    vk_code: u32,
+    scan_code: u32,
+    extended: bool,
+    is_key_down: bool,
+    phys: HookPhysicalModifiers,
+    foreground_hwnd: Option<isize>,
+) -> Option<bool> {
+    let mut reg = lock_registry_bounded()?;
+    let target = foreground_hwnd.and_then(|hwnd| {
+        reg.sessions
+            .values()
+            .find(|entry| entry.target.matches_foreground(hwnd))
+            .map(|entry| entry.target)
+    });
+    let route = reg.capture.route(
+        target.as_ref(),
+        vk_code,
+        scan_code,
+        extended,
+        is_key_down,
+        phys,
+    );
+    // 账本发生变化后必须刷新待清理标志，确保下一次物理抬起不会因快路被跳过。
+    refresh_pending_flag(&reg);
+    if !route.suppress_local && route.deliveries.is_empty() && route.local_action.is_none() {
+        return None;
+    }
+    let dispatch = PendingHookDispatch::from_deliveries(
+        &reg,
+        &route.deliveries,
+        route.local_action_owner,
+        route.local_action,
+    );
+    let suppress_local = route.suppress_local;
+    drop(reg);
+    dispatch.dispatch();
+    Some(suppress_local)
+}
+
+/// 有界短重试获取注册表锁：低级钩子绝不能长时间阻塞 Windows 输入，
+/// 但键抬起一旦被 `try_lock` 丢弃，钩子账本就会永久卡住（远端卡键）。
+/// 注册表临界区只做纯内存读写，因此先自旋/让出若干次，最后才短路到阻塞锁。
+fn lock_registry_bounded() -> Option<std::sync::MutexGuard<'static, HookRegistry>> {
+    const SPIN_ATTEMPTS: u32 = 64;
+    for attempt in 0..SPIN_ATTEMPTS {
+        if let Ok(guard) = registry().try_lock() {
+            return Some(guard);
+        }
+        if attempt % 8 == 7 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    registry().lock().ok()
 }
 
 /// 将钩子停用、切换会话或销毁前残留的已拦截按键列表转换为远端非修饰键释放事件：
@@ -204,6 +286,7 @@ impl KeyboardHookHandle {
                 }
             }
             refresh_active_flag(&reg);
+            refresh_pending_flag(&reg);
         }
         for dispatch in pending {
             dispatch.dispatch();
@@ -213,18 +296,21 @@ impl KeyboardHookHandle {
 
 impl Drop for KeyboardHookHandle {
     /// 销毁句柄时立即注销会话并清理活跃标志；释放该会话仍按住的物理键并发送屏障防远端卡键。
+    ///
+    /// 设计约束：必须**先**释放按键并解析发送器回调、**再**移除会话条目，否则释放事件会因为
+    /// 找不到注册而全部被丢弃（异常窗口销毁、实体意外不存在的场景下就再没有保底释放）。
     fn drop(&mut self) {
         let mut pending: Vec<PendingHookDispatch> = Vec::new();
         if let Ok(mut reg) = registry().lock() {
-            let removed = reg.sessions.remove(&self.registration_id);
             let drained = reg.capture.release_owner(self.registration_id);
             if !drained.is_empty() {
                 pending.push(PendingHookDispatch::from_deliveries(
                     &reg, &drained, None, None,
                 ));
             }
-            let _ = removed;
+            reg.sessions.remove(&self.registration_id);
             refresh_active_flag(&reg);
+            refresh_pending_flag(&reg);
         }
         for dispatch in pending {
             dispatch.dispatch();
@@ -274,6 +360,7 @@ pub fn register_keyboard_capture_hook(
             },
         );
         refresh_active_flag(&reg);
+        refresh_pending_flag(&reg);
     }
 
     KeyboardHookHandle { registration_id }
