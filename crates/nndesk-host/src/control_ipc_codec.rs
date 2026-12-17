@@ -172,6 +172,8 @@ pub(crate) async fn reprobe_hardware_codecs_and_refresh(
             };
         }
         if loopback_only {
+            // 显式重测前清除旧临时探测不可用门控，使本轮重测真正尝试探测；若仍失败会重新置位。
+            nndesk_media::clear_hardware_codec_probe_unavailable();
             let report = nndesk_media::probe_local_codecs();
             let guard_state = guard_state_from_probe_report(&report);
             return IsolatedCodecProbeOutcome {

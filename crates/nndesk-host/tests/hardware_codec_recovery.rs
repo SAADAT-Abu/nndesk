@@ -20,7 +20,7 @@ use nndesk_media::{
     build_capabilities_from_descriptors, clear_admitted_native_nvenc_codecs,
     clear_hardware_codec_probe_unavailable, current_gpu_driver_fingerprint,
     set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
-    set_hardware_codec_user_enabled,
+    set_hardware_codec_probe_unavailable, set_hardware_codec_user_enabled,
 };
 use tempfile::TempDir;
 
@@ -194,6 +194,51 @@ async fn explicit_vram_disable_survives_reprobe() -> TestResult {
     shutdown_host(&host).await?;
     set_hardware_codec_driver_fault(None);
     clear_admitted_native_nvenc_codecs();
+    Ok(())
+}
+
+/// 回归：临时 ProbeUnavailable 降级后，权威恢复报告必须同步恢复下一条会话的硬件编码与显存零拷贝能力。
+#[tokio::test]
+async fn probe_unavailable_recovery_restores_effective_session_hardware_and_vram() -> TestResult {
+    let _lock = HOST_RECOVERY_TEST_LOCK.lock().await;
+    let _reset = HostGuardResetOnDrop;
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_disabled_by_cli(false);
+    set_hardware_codec_user_enabled(true);
+    clear_hardware_codec_probe_unavailable();
+    clear_admitted_native_nvenc_codecs();
+    set_hardware_codec_probe_unavailable(
+        "hardware_encoder_admission".to_owned(),
+        "模拟临时探测超时".to_owned(),
+    );
+
+    let temp = TempDir::new()?;
+    let layout = DataDirLayout::from_root(temp.path().to_path_buf())?;
+    let cfg = isolated_config(layout, true, true);
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg).await?;
+    assert!(
+        !host.effective_session_prefer_hardware_encoder(),
+        "ProbeUnavailable 期间必须强制关闭下一条会话硬件编码"
+    );
+    assert!(
+        !host.effective_session_prefer_vram_zero_copy(),
+        "ProbeUnavailable 期间必须同步关闭显存零拷贝"
+    );
+
+    // 模拟临时故障消除后的权威恢复报告（不依赖本机真实 GPU 硬件）。
+    clear_hardware_codec_probe_unavailable();
+    let report = hardware_probe_report();
+    apply_hardware_codec_reprobe_report(&host, &report);
+    assert!(
+        host.effective_session_prefer_hardware_encoder(),
+        "恢复报告发布后必须恢复下一条会话硬件编码"
+    );
+    assert!(
+        host.effective_session_prefer_vram_zero_copy(),
+        "恢复报告发布后必须恢复配置启用的显存零拷贝"
+    );
+
+    shutdown_host(&host).await?;
     Ok(())
 }
 

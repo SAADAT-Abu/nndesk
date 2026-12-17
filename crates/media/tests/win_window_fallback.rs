@@ -4,7 +4,10 @@
 #![cfg(feature = "desktop")]
 #![cfg(windows)]
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use nndesk_application::{
     AppError, WindowCaptureError, WindowCaptureTarget, WindowDiscoveryPort,
@@ -15,12 +18,14 @@ use nndesk_application::{
 };
 use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 use nndesk_media::{
-    CodecBackendKind, EffectiveVideoFormat, EncoderBackendChoice, EncoderSelectionOverride,
-    EncoderSelectionRequest,
+    CodecBackendKind, CodecDescriptor, CodecProbeReport, EffectiveVideoFormat,
+    EncoderBackendChoice, EncoderSelectionOverride, EncoderSelectionRequest,
+    build_capabilities_from_descriptors, clear_admitted_native_nvenc_codecs,
     pipeline::win_window_host::{
         MAX_WINDOW_MEDIA_RETRIES, WindowMediaSpec, WindowMediaStatus, select_window_encoder_cpu,
-        window_media_retry_allowed, window_video_frame_header,
+        try_build_window_gpu_backend, window_media_retry_allowed, window_video_frame_header,
     },
+    should_try_native_nvenc, update_admitted_native_nvenc_codecs_from_report,
 };
 
 struct UnusedDiscovery;
@@ -214,6 +219,66 @@ fn standalone_fallback_header_matches_actual_payload() {
     };
     let hdr_header = window_video_frame_header(9, 333, 2, VideoCodecKind::Hevc, &hevc_hdr, meta, 6);
     assert!(hdr_header.frame_flags().unwrap().is_hdr10());
+}
+
+/// M6 回归：单应用 GPU 路径在原生 NVENC 准入拒绝时零构造并独立回退 MF，原生构造失败也不阻断 MF。
+#[test]
+fn single_app_gpu_path_respects_native_nvenc_admission_and_falls_back_to_mf() {
+    clear_admitted_native_nvenc_codecs();
+    let native_desc = CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::NvencNative,
+        friendly_name: "NVIDIA Native NVENC H.264".to_owned(),
+        is_hardware: true,
+        score: CodecBackendKind::NvencNative.priority_score(),
+    };
+    let capabilities = build_capabilities_from_descriptors(std::slice::from_ref(&native_desc), &[]);
+    update_admitted_native_nvenc_codecs_from_report(&CodecProbeReport {
+        encoders: vec![native_desc],
+        decoders: Vec::new(),
+        capabilities,
+        preprobed_format_support: None,
+    });
+    assert!(!should_try_native_nvenc(VideoCodecKind::Hevc));
+
+    let native_attempts = AtomicUsize::new(0);
+    let mf_attempts = AtomicUsize::new(0);
+    let selected = try_build_window_gpu_backend(
+        VideoCodecKind::Hevc,
+        should_try_native_nvenc,
+        || {
+            native_attempts.fetch_add(1, Ordering::SeqCst);
+            Some("native")
+        },
+        || {
+            mf_attempts.fetch_add(1, Ordering::SeqCst);
+            Some("mf")
+        },
+    );
+    assert_eq!(selected, Some("mf"));
+    assert_eq!(
+        native_attempts.load(Ordering::SeqCst),
+        0,
+        "未准入的编码标准不得尝试构造原生 NVENC"
+    );
+    assert_eq!(
+        mf_attempts.load(Ordering::SeqCst),
+        1,
+        "原生未准入后必须独立继续尝试 MF 硬件编码器"
+    );
+
+    // 准入放行但原生构造失败时仍必须回退 MF。
+    let fallback_after_native_failure = try_build_window_gpu_backend(
+        VideoCodecKind::Hevc,
+        |_| true,
+        || None,
+        || Some("mf-after-native-failure"),
+    );
+    assert_eq!(
+        fallback_after_native_failure,
+        Some("mf-after-native-failure")
+    );
+    clear_admitted_native_nvenc_codecs();
 }
 
 /// 窗口媒体失败后的自动重试严格有界，且非 Failed 状态（取消/关闭/最小化）不触发重试。

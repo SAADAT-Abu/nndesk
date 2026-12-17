@@ -657,7 +657,7 @@ fn nonwinning_mf_backend_is_not_advertised() {
             .any(|d| d.backend == CodecBackendKind::MfAmf)
     );
 
-    // 实际构造出的后端不在枚举描述中时，不得把任何不一致的枚举后端冒充胜出者。
+    // 实际构造出的胜出后端不在枚举描述中时，必须直接以真实胜出后端构造准入描述，绝不静默丢弃。
     let unmatched = admit_validated_hardware_encoders_dedup(
         descriptors,
         |_| false,
@@ -668,7 +668,97 @@ fn nonwinning_mf_backend_is_not_advertised() {
             ))
         },
     );
-    assert!(unmatched.is_empty());
+    assert_eq!(unmatched.len(), 1);
+    assert_eq!(unmatched[0].codec, VideoCodecKind::Hevc);
+    assert_eq!(unmatched[0].backend, CodecBackendKind::MfGenericHardware);
+    assert_eq!(unmatched[0].friendly_name, "Unexpected Backend");
+    assert_eq!(
+        unmatched[0].score,
+        CodecBackendKind::MfGenericHardware.priority_score()
+    );
+    assert!(unmatched[0].is_hardware);
+}
+
+/// S1 回归：实际 MF 胜出后端未出现在前序枚举切片中也必须直接准入为唯一真实硬件描述。
+#[test]
+fn mf_admission_admits_actual_winner_even_when_enumerated_backends_differ() {
+    let descriptors = vec![
+        CodecDescriptor {
+            codec: VideoCodecKind::Hevc,
+            backend: CodecBackendKind::MfNvenc,
+            friendly_name: "Enumerated NVIDIA MF HEVC".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfNvenc.priority_score(),
+        },
+        CodecDescriptor {
+            codec: VideoCodecKind::Hevc,
+            backend: CodecBackendKind::MfAmf,
+            friendly_name: "Enumerated AMD MF HEVC".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfAmf.priority_score(),
+        },
+    ];
+    let mut mf_probe_calls = 0usize;
+    let admitted = admit_validated_hardware_encoders_dedup(
+        descriptors,
+        |_| false,
+        |codec| {
+            mf_probe_calls += 1;
+            (codec == VideoCodecKind::Hevc)
+                .then(|| AdmittedMfEncoderInfo::new(CodecBackendKind::MfQsv, "Actual QSV Winner"))
+        },
+    );
+    assert_eq!(mf_probe_calls, 1);
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].codec, VideoCodecKind::Hevc);
+    assert_eq!(admitted[0].backend, CodecBackendKind::MfQsv);
+    assert_eq!(admitted[0].friendly_name, "Actual QSV Winner");
+    assert_eq!(admitted[0].score, CodecBackendKind::MfQsv.priority_score());
+    assert!(admitted[0].is_hardware);
+}
+
+/// S1 回归：同编码标准重复的同后端候选只触发一次 MF 构造并仅保留唯一准入描述。
+#[test]
+fn mf_admission_deduplicates_duplicate_same_backend_candidates() {
+    let duplicate = |friendly_name: &str| CodecDescriptor {
+        codec: VideoCodecKind::Hevc,
+        backend: CodecBackendKind::MfNvenc,
+        friendly_name: friendly_name.to_owned(),
+        is_hardware: true,
+        score: CodecBackendKind::MfNvenc.priority_score(),
+    };
+    let descriptors = vec![
+        duplicate("NVIDIA MF HEVC A"),
+        duplicate("NVIDIA MF HEVC B"),
+        CodecDescriptor {
+            codec: VideoCodecKind::Hevc,
+            backend: CodecBackendKind::MfNvenc,
+            friendly_name: "NVIDIA MF HEVC C".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfNvenc.priority_score(),
+        },
+    ];
+    let mut mf_probe_calls = 0usize;
+    let admitted = admit_validated_hardware_encoders_dedup(
+        descriptors,
+        |_| false,
+        |_| {
+            mf_probe_calls += 1;
+            Some(AdmittedMfEncoderInfo::new(
+                CodecBackendKind::MfNvenc,
+                "NVIDIA Winner",
+            ))
+        },
+    );
+    assert_eq!(mf_probe_calls, 1, "重复同后端候选不得重复构造 MF 编码器");
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].backend, CodecBackendKind::MfNvenc);
+    assert_eq!(admitted[0].friendly_name, "NVIDIA Winner");
+    assert_eq!(
+        admitted[0].score,
+        CodecBackendKind::MfNvenc.priority_score()
+    );
+    assert!(admitted[0].is_hardware);
 }
 
 /// 验证跨平台 `CodecBackendKind` 优先级分值单调序与 H.264 软解 `prefers_constrained_baseline` 治本规则。

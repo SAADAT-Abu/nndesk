@@ -43,14 +43,19 @@ pub(super) fn try_spawn_zero_copy_host_runner(
     #[cfg(windows)]
     if !nndesk_media::is_windows_remote_session() {
         let mut skip_mf_vram = false;
-        if nndesk_media::is_native_nvenc_dll_available()
-            && nndesk_media::is_native_nvenc_admitted_for(codec)
-        {
-            match nndesk_media::NvencNativeEncoder::new_with_profile_hint(
-                codec,
-                enc_cfg.clone(),
-                h264_hint,
-            ) {
+        // 先检验全局护盾与编码标准准入，通过后才惰性加载 NVENC DLL 并构造编码器。
+        if let Some(created) = nndesk_media::try_native_nvenc_if_admitted(
+            codec,
+            nndesk_media::is_native_nvenc_dll_available,
+            || {
+                nndesk_media::NvencNativeEncoder::new_with_profile_hint(
+                    codec,
+                    enc_cfg.clone(),
+                    h264_hint,
+                )
+            },
+        ) {
+            match created {
                 Ok(native_encoder) => {
                     match HostMediaRunner::spawn_native_nvenc_zero_copy(
                         native_encoder,

@@ -97,11 +97,24 @@ static HW_CODEC_DISABLED_BY_CLI: AtomicBool = AtomicBool::new(false);
 static HW_CODEC_USER_ENABLED: AtomicBool = AtomicBool::new(true);
 static HW_CODEC_DRIVER_FAULT_TRIPPED: AtomicBool = AtomicBool::new(false);
 static HW_CODEC_PROBE_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
-static GUARD_STATE_SNAPSHOT: OnceLock<Mutex<HardwareCodecGuardState>> = OnceLock::new();
+static UNDERLYING_GUARD_STATE: OnceLock<Mutex<HardwareCodecGuardState>> = OnceLock::new();
 
-/// 访问进程级最近一次裁决/探测写入的硬件编解码护盾状态槽。
+/// 访问进程级底层探测/故障状态槽（不包含环境、CLI 与用户开关等策略覆盖）。
 fn guard_state_slot() -> &'static Mutex<HardwareCodecGuardState> {
-    GUARD_STATE_SNAPSHOT.get_or_init(|| Mutex::new(HardwareCodecGuardState::SoftwareOnlyNoHardware))
+    UNDERLYING_GUARD_STATE
+        .get_or_init(|| Mutex::new(HardwareCodecGuardState::SoftwareOnlyNoHardware))
+}
+
+/// 原子写入底层探测/故障状态并同步对应门控标志，确保策略覆盖切换时底层诊断不丢失。
+fn set_underlying_guard_state(state: HardwareCodecGuardState) {
+    let (fault_tripped, probe_unavailable) = match &state {
+        HardwareCodecGuardState::TrippedByDriverFault(_) => (true, false),
+        HardwareCodecGuardState::ProbeUnavailable { .. } => (false, true),
+        _ => (false, false),
+    };
+    HW_CODEC_DRIVER_FAULT_TRIPPED.store(fault_tripped, Ordering::SeqCst);
+    HW_CODEC_PROBE_UNAVAILABLE.store(probe_unavailable, Ordering::SeqCst);
+    *guard_state_slot().lock().unwrap_or_else(|p| p.into_inner()) = state;
 }
 
 /// 纯函数解析布尔型环境变量值（`1`/`true`/`yes`/`on` 视为开启禁用）。
@@ -120,11 +133,9 @@ pub fn is_hardware_codec_disabled_by_env() -> bool {
 }
 
 /// 设置命令行 `--disable-hw-codec` 强制禁用标记（启动入口早退前或参数解析后立即写入）。
+/// 设计约束：策略覆盖只更新独立标志位，绝不覆盖底层探测/故障槽，恢复后仍可呈现真实诊断。
 pub fn set_hardware_codec_disabled_by_cli(disabled: bool) {
     HW_CODEC_DISABLED_BY_CLI.store(disabled, Ordering::SeqCst);
-    if disabled {
-        set_guard_state_snapshot(HardwareCodecGuardState::DisabledByCli);
-    }
 }
 
 /// 返回当前进程是否由命令行 `--disable-hw-codec` 强制禁用硬件编解码。
@@ -133,11 +144,9 @@ pub fn is_hardware_codec_disabled_by_cli() -> bool {
 }
 
 /// 更新用户持久化的「硬件编解码加速」开关状态，即时对后续编解码探测与工厂创建生效。
+/// 设计约束：用户策略覆盖与底层探测/故障态分离，重新开启后可立即恢复原有 ProbeUnavailable 诊断。
 pub fn set_hardware_codec_user_enabled(enabled: bool) {
     HW_CODEC_USER_ENABLED.store(enabled, Ordering::SeqCst);
-    if !enabled && !is_hardware_codec_disabled_by_env() && !is_hardware_codec_disabled_by_cli() {
-        set_guard_state_snapshot(HardwareCodecGuardState::DisabledByUser);
-    }
 }
 
 /// 返回当前用户偏好的「硬件编解码加速」开关值（默认为 `true`）。
@@ -149,26 +158,43 @@ pub fn is_hardware_codec_user_enabled() -> bool {
 pub fn set_hardware_codec_driver_fault(record: Option<HardwareCodecFaultRecord>) {
     match record {
         Some(fault) => {
-            HW_CODEC_DRIVER_FAULT_TRIPPED.store(true, Ordering::SeqCst);
-            HW_CODEC_PROBE_UNAVAILABLE.store(false, Ordering::SeqCst);
-            set_guard_state_snapshot(HardwareCodecGuardState::TrippedByDriverFault(fault));
+            set_underlying_guard_state(HardwareCodecGuardState::TrippedByDriverFault(fault));
         }
         None => {
             HW_CODEC_DRIVER_FAULT_TRIPPED.store(false, Ordering::SeqCst);
             HW_CODEC_PROBE_UNAVAILABLE.store(false, Ordering::SeqCst);
+            let mut slot = guard_state_slot().lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(
+                *slot,
+                HardwareCodecGuardState::TrippedByDriverFault(_)
+                    | HardwareCodecGuardState::ProbeUnavailable { .. }
+            ) {
+                *slot = HardwareCodecGuardState::SoftwareOnlyNoHardware;
+            }
         }
     }
 }
 
 /// 标记当前进程因临时探测失败而暂时禁用硬件编解码（不写 `hw_codec_guard.json`，成功重测即解除）。
 pub fn set_hardware_codec_probe_unavailable(stage: String, reason: String) {
-    HW_CODEC_PROBE_UNAVAILABLE.store(true, Ordering::SeqCst);
-    set_guard_state_snapshot(HardwareCodecGuardState::ProbeUnavailable { stage, reason });
+    set_underlying_guard_state(HardwareCodecGuardState::ProbeUnavailable { stage, reason });
 }
 
 /// 清除当前进程的临时探测不可用门控；后续硬件编解码是否可用仍由持久熔断与环境/用户开关决定。
 pub fn clear_hardware_codec_probe_unavailable() {
     HW_CODEC_PROBE_UNAVAILABLE.store(false, Ordering::SeqCst);
+    let mut slot = guard_state_slot().lock().unwrap_or_else(|p| p.into_inner());
+    if matches!(*slot, HardwareCodecGuardState::ProbeUnavailable { .. }) {
+        *slot = HardwareCodecGuardState::SoftwareOnlyNoHardware;
+    }
+}
+
+/// 返回当前进程内仍处于熔断态的底层驱动异常记录（供强制重测在磁盘持久化失败时仍保留保护）。
+pub(crate) fn in_memory_driver_fault_record() -> Option<HardwareCodecFaultRecord> {
+    match &*guard_state_slot().lock().unwrap_or_else(|p| p.into_inner()) {
+        HardwareCodecGuardState::TrippedByDriverFault(record) => Some(record.clone()),
+        _ => None,
+    }
 }
 
 /// 返回当前进程是否处于临时探测不可用门控态。
@@ -226,12 +252,18 @@ pub fn hardware_codec_block_reason() -> Option<String> {
     }
 }
 
-/// 更新进程级硬件编解码护盾运行态快照，供桌面端设置页与诊断面板直接读取。
+/// 更新进程级底层探测/故障状态快照，供桌面端设置页与诊断面板直接读取。
+/// 设计约束：策略覆盖态（环境/CLI/用户禁用）不写入底层槽，避免覆盖后丢失真实探测诊断。
 pub fn set_guard_state_snapshot(state: HardwareCodecGuardState) {
-    *guard_state_slot().lock().unwrap_or_else(|p| p.into_inner()) = state;
+    match state {
+        HardwareCodecGuardState::DisabledByEnv
+        | HardwareCodecGuardState::DisabledByCli
+        | HardwareCodecGuardState::DisabledByUser => {}
+        underlying => set_underlying_guard_state(underlying),
+    }
 }
 
-/// 读取当前进程级硬件编解码护盾运行态快照（实时优先反映环境变量/CLI/用户禁用覆盖）。
+/// 读取当前进程级硬件编解码护盾运行态快照（按环境变量/CLI/用户策略覆盖优先于底层探测/故障态实时派生）。
 pub fn current_guard_state_snapshot() -> HardwareCodecGuardState {
     if is_hardware_codec_disabled_by_env() {
         return HardwareCodecGuardState::DisabledByEnv;
@@ -283,15 +315,27 @@ pub fn is_genuine_native_crash_exit_code(exit_code: Option<i32>) -> bool {
     #[cfg(windows)]
     {
         let unsigned = code as u32;
-        // Windows NTSTATUS 硬件异常区间、断点异常、C++ 异常及负退出码视为真实原生崩溃。
-        matches!(unsigned, 0x8000_0003 | 0xE06D_7363)
-            || (0xC000_0000..=0xC000_FFFF).contains(&unsigned)
-            || code < 0
+        // 仅匹配明确的 Windows 原生硬件/运行时异常码，避免将 exit(-1)、缺 DLL、DLL 初始化失败、
+        // Ctrl-C 或普通错误退出误判为永久驱动崩溃；历史误判记录因此可在同指纹下自动清理自愈。
+        matches!(
+            unsigned,
+            0xC000_0005 // STATUS_ACCESS_VIOLATION
+                | 0xC000_001D // STATUS_ILLEGAL_INSTRUCTION
+                | 0xC000_008C
+                ..=0xC000_0096 // 算术/浮点/整数除零等硬件异常区间
+                | 0xC000_00FD // STATUS_STACK_OVERFLOW
+                | 0xC000_0409 // STATUS_STACK_BUFFER_OVERRUN / FAST_FAIL
+                | 0xC000_0374 // STATUS_HEAP_CORRUPTION
+                | 0x8000_0003 // STATUS_BREAKPOINT
+                | 0x8000_0004 // STATUS_SINGLE_STEP
+                | 0xE06D_7363 // MSVC C++ 未处理异常
+        )
     }
     #[cfg(not(windows))]
     {
-        // Unix 负值编码信号终止或 shell 风格 128+sig；127 表示命令找不到，不视为崩溃。
-        code < 0 || ((128..=255).contains(&code) && code != 127)
+        // `run_probe_subprocess` 将 Unix 信号终止编码为 `-(sig as i32)`；仅负值代表真实原生崩溃，
+        // 普通数字退出码（含 shell 风格 128+sig）不作为永久熔断依据。
+        code < 0
     }
 }
 

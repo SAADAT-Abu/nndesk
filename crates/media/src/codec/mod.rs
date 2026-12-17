@@ -111,8 +111,8 @@ pub use probe::{
 pub use probe_admission::{
     AdmittedMfEncoderInfo, admit_validated_hardware_encoders_dedup,
     clear_admitted_native_nvenc_codecs, is_mf_hardware_backend, is_native_nvenc_admitted_for,
-    should_attempt_native_nvenc, try_create_native_nvenc_if_admitted,
-    update_admitted_native_nvenc_codecs_from_report,
+    should_attempt_native_nvenc, should_try_native_nvenc, try_create_native_nvenc_if_admitted,
+    try_native_nvenc_if_admitted, update_admitted_native_nvenc_codecs_from_report,
 };
 #[cfg(feature = "desktop")]
 pub use probe_isolated::{

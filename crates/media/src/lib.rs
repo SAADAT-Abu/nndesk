@@ -116,9 +116,9 @@ pub use codec::{
     score_dxgi_hardware_adapter_candidate, select_encoder, set_guard_state_snapshot,
     set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
     set_hardware_codec_probe_unavailable, set_hardware_codec_user_enabled,
-    should_attempt_native_nvenc, should_reuse_driver_fault_record,
+    should_attempt_native_nvenc, should_reuse_driver_fault_record, should_try_native_nvenc,
     software_only_codec_probe_report, try_create_native_nvenc_if_admitted,
-    update_admitted_native_nvenc_codecs_from_report,
+    try_native_nvenc_if_admitted, update_admitted_native_nvenc_codecs_from_report,
 };
 #[cfg(all(feature = "desktop", windows))]
 pub use codec::{

@@ -13,8 +13,8 @@ use nndesk_media::{
     AdmittedMfEncoderInfo, CodecBackendKind, CodecDescriptor, CodecProbeReport,
     admit_validated_hardware_encoders_dedup, build_capabilities_from_descriptors,
     clear_admitted_native_nvenc_codecs, is_native_nvenc_admitted_for, should_attempt_native_nvenc,
-    software_only_codec_probe_report, try_create_native_nvenc_if_admitted,
-    update_admitted_native_nvenc_codecs_from_report,
+    should_try_native_nvenc, software_only_codec_probe_report, try_create_native_nvenc_if_admitted,
+    try_native_nvenc_if_admitted, update_admitted_native_nvenc_codecs_from_report,
 };
 
 static ADMISSION_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -129,6 +129,69 @@ fn reprobe_replaces_native_admission() {
     clear_admitted_native_nvenc_codecs();
     assert!(is_native_nvenc_admitted_for(VideoCodecKind::H264));
     assert!(is_native_nvenc_admitted_for(VideoCodecKind::Hevc));
+}
+
+/// M6 回归：准入拒绝时必须在加载 NVENC DLL 与构造编码器之前短路，两者均零次调用。
+#[test]
+fn rejected_admission_skips_both_dll_loader_and_constructor() {
+    let _lock = ADMISSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _reset = AdmissionResetOnDrop;
+    clear_admitted_native_nvenc_codecs();
+    update_admitted_native_nvenc_codecs_from_report(&report_with_native_codecs(&[
+        VideoCodecKind::H264,
+    ]));
+    assert!(!is_native_nvenc_admitted_for(VideoCodecKind::Hevc));
+    assert!(!should_try_native_nvenc(VideoCodecKind::Hevc));
+
+    let mut dll_probe_calls = 0usize;
+    let mut constructor_calls = 0usize;
+    let rejected = try_native_nvenc_if_admitted(
+        VideoCodecKind::Hevc,
+        || {
+            dll_probe_calls += 1;
+            true
+        },
+        || {
+            constructor_calls += 1;
+            "native"
+        },
+    );
+    assert_eq!(rejected, None);
+    assert_eq!(dll_probe_calls, 0, "准入拒绝时不得调用 NVENC DLL 加载器");
+    assert_eq!(constructor_calls, 0, "准入拒绝时不得调用原生 NVENC 构造器");
+
+    // 已准入编码标准仍需经过 DLL 可用性检查，DLL 不可用时同样跳过构造器。
+    let dll_missing = try_native_nvenc_if_admitted(
+        VideoCodecKind::H264,
+        || {
+            dll_probe_calls += 1;
+            false
+        },
+        || {
+            constructor_calls += 1;
+            "native"
+        },
+    );
+    assert_eq!(dll_missing, None);
+    assert_eq!(dll_probe_calls, 1);
+    assert_eq!(constructor_calls, 0);
+
+    let admitted = try_native_nvenc_if_admitted(
+        VideoCodecKind::H264,
+        || {
+            dll_probe_calls += 1;
+            true
+        },
+        || {
+            constructor_calls += 1;
+            "native"
+        },
+    );
+    assert_eq!(admitted, Some("native"));
+    assert_eq!(dll_probe_calls, 2);
+    assert_eq!(constructor_calls, 1);
 }
 
 /// 原生 NVENC 准入失败或运行期失败后，MF 硬件与 OpenH264 软件回退路径保持完整可用。

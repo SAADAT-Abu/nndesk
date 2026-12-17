@@ -327,12 +327,9 @@ async fn apply_config_patch(
     host: &Arc<HeadlessHostRuntime>,
     patch: HostServiceConfigPatch,
 ) -> Result<(), String> {
-    // 涉及硬件编解码开关的配置变更必须与强制重测串行，防止并发重测用旧偏好覆盖新状态。
-    let _codec_guard = if patch.hardware_codec_enabled.is_some() {
-        Some(host.codec_mutation_lock.lock().await)
-    } else {
-        None
-    };
+    // 所有配置与运行时偏好写入统一串行，防止无关补丁与硬编补丁并发读-改-写同一偏好快照或争用临时文件；
+    // GetSnapshot 仅读已发布快照缓存，不获取此锁，保持非阻塞。
+    let _mutation_guard = host.codec_mutation_lock.lock().await;
     apply_config_patch_inner(host, patch).await
 }
 
@@ -389,81 +386,119 @@ async fn apply_config_patch_inner(
     }
 
     // 持久化不在 `settings.toml` 中的安全开关与驱动偏好，确保重启或未登录开机态策略不回退。
+    // 先在候选快照上暂存全部修改，落盘成功后才提交内存态与外部运行态，避免保存失败后重试误判已持久化。
     let mut prefs_dirty = false;
     let mut hw_pref_changed = false;
-    let prefs_snapshot = {
+    let mut pending_allow_file_transfer: Option<bool> = None;
+    let mut pending_assist_auth_mode = None;
+    let mut pending_preferred_virtual_display: Option<Option<String>> = None;
+    let mut pending_preferred_virtual_audio: Option<Option<String>> = None;
+    let mut pending_keep_virtual_displays: Option<bool> = None;
+    {
         let mut prefs = host.runtime_prefs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut candidate = prefs.clone();
         if let Some(allow_ft) = patch.allow_file_transfer {
-            host.allow_file_transfer.store(allow_ft, Ordering::Relaxed);
-            if prefs.allow_file_transfer != allow_ft {
-                prefs.allow_file_transfer = allow_ft;
+            pending_allow_file_transfer = Some(allow_ft);
+            if candidate.allow_file_transfer != allow_ft {
+                candidate.allow_file_transfer = allow_ft;
                 prefs_dirty = true;
             }
         }
         if let Some(mode) = patch.assist_auth_mode {
-            host.orchestrator
-                .set_assist_auth_mode(map_dto_auth_mode(mode));
-            if prefs.assist_auth_mode != Some(mode) {
-                prefs.assist_auth_mode = Some(mode);
+            pending_assist_auth_mode = Some(mode);
+            if candidate.assist_auth_mode != Some(mode) {
+                candidate.assist_auth_mode = Some(mode);
                 prefs_dirty = true;
             }
         }
         if let Some(allow_same) = patch.allow_same_account
-            && prefs.allow_same_account != allow_same
+            && candidate.allow_same_account != allow_same
         {
-            prefs.allow_same_account = allow_same;
+            candidate.allow_same_account = allow_same;
             prefs_dirty = true;
         }
-        if let Some(pref_disp) = patch.preferred_virtual_display {
-            if let Some(ref sys_vdisp) = host.system_virtual_display {
-                sys_vdisp.set_preferred_driver(pref_disp.clone());
-            }
-            if prefs.preferred_virtual_display != pref_disp {
-                prefs.preferred_virtual_display = pref_disp;
+        if let Some(pref_disp) = patch.preferred_virtual_display.clone() {
+            pending_preferred_virtual_display = Some(pref_disp.clone());
+            if candidate.preferred_virtual_display != pref_disp {
+                candidate.preferred_virtual_display = pref_disp;
                 prefs_dirty = true;
             }
         }
-        if let Some(pref_audio) = patch.preferred_virtual_audio {
+        if let Some(pref_audio) = patch.preferred_virtual_audio.clone() {
             let normalized = pref_audio
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
-            *host
-                .preferred_virtual_mic
-                .write()
-                .unwrap_or_else(|p| p.into_inner()) = normalized.clone();
-            if prefs.preferred_virtual_audio != normalized {
-                prefs.preferred_virtual_audio = normalized;
+            pending_preferred_virtual_audio = Some(normalized.clone());
+            if candidate.preferred_virtual_audio != normalized {
+                candidate.preferred_virtual_audio = normalized;
                 prefs_dirty = true;
             }
         }
         if let Some(hw_enabled) = patch.hardware_codec_enabled
-            && prefs.hardware_codec_enabled != hw_enabled
+            && candidate.hardware_codec_enabled != hw_enabled
         {
-            prefs.hardware_codec_enabled = hw_enabled;
+            candidate.hardware_codec_enabled = hw_enabled;
             prefs_dirty = true;
             hw_pref_changed = true;
         }
         if let Some(keep_vdd) = patch.keep_virtual_displays_on_disconnect {
-            host.orchestrator
-                .set_keep_virtual_displays_on_disconnect(keep_vdd);
-            if !keep_vdd {
-                let _ = host.reclaim_deferred_headless_display_if_idle();
-            }
-            if prefs.keep_virtual_displays_on_disconnect != keep_vdd {
-                prefs.keep_virtual_displays_on_disconnect = keep_vdd;
+            pending_keep_virtual_displays = Some(keep_vdd);
+            if candidate.keep_virtual_displays_on_disconnect != keep_vdd {
+                candidate.keep_virtual_displays_on_disconnect = keep_vdd;
                 prefs_dirty = true;
             }
         }
-        prefs.clone()
-    };
-    if prefs_dirty {
-        prefs_snapshot.save_atomic(host.layout.root())?;
-    }
-    if hw_pref_changed && let Some(hw_enabled) = patch.hardware_codec_enabled {
-        if !host.loopback_only {
-            nndesk_media::set_hardware_codec_user_enabled(hw_enabled);
+        if prefs_dirty {
+            candidate.save_atomic(host.layout.root())?;
+            *prefs = candidate;
         }
-        codec::reprobe_hardware_codecs_and_refresh(host, false).await?;
+    }
+    // 仅在偏好落盘成功后同步外部运行态，确保保存失败时当前运行行为保持不变。
+    if let Some(allow_ft) = pending_allow_file_transfer {
+        host.allow_file_transfer.store(allow_ft, Ordering::Relaxed);
+    }
+    if let Some(mode) = pending_assist_auth_mode {
+        host.orchestrator
+            .set_assist_auth_mode(map_dto_auth_mode(mode));
+    }
+    if let Some(pref_disp) = pending_preferred_virtual_display
+        && let Some(ref sys_vdisp) = host.system_virtual_display
+    {
+        sys_vdisp.set_preferred_driver(pref_disp);
+    }
+    if let Some(normalized) = pending_preferred_virtual_audio {
+        *host
+            .preferred_virtual_mic
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = normalized;
+    }
+    if let Some(keep_vdd) = pending_keep_virtual_displays {
+        host.orchestrator
+            .set_keep_virtual_displays_on_disconnect(keep_vdd);
+        if !keep_vdd {
+            let _ = host.reclaim_deferred_headless_display_if_idle();
+        }
+    }
+    if let Some(hw_enabled) = patch.hardware_codec_enabled {
+        let published = host
+            .hardware_codec_status
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let unpublished_divergence = published.user_enabled != hw_enabled;
+        // 用户显式重新开启时，若已发布状态仍是临时探测不可用，执行一次非强制恢复探测；
+        // 不绕过真实驱动崩溃熔断（DriverFaultFallback 只能由显式 ReprobeHardwareCodecs 强制突破）。
+        let probe_unavailable_recovery = hw_enabled
+            && matches!(
+                published.mode,
+                nndesk_infrastructure::HostHardwareCodecModeDto::ProbeUnavailable
+            );
+        if hw_pref_changed || unpublished_divergence || probe_unavailable_recovery {
+            if !host.loopback_only {
+                nndesk_media::set_hardware_codec_user_enabled(hw_enabled);
+            }
+            codec::reprobe_hardware_codecs_and_refresh(host, false).await?;
+        }
     }
 
     host.orchestrator.update_host_name(&settings.device_name);

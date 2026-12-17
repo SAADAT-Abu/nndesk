@@ -3,7 +3,10 @@
 //!
 //! @author kongweiguang
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use nndesk_application::{AssistAuthMode, ShutdownDeadline};
 use nndesk_host::{
@@ -17,8 +20,12 @@ use nndesk_infrastructure::{
 };
 use tempfile::tempdir;
 
+static CONTROL_IPC_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 #[tokio::test]
 async fn control_ipc_handles_snapshot_rotate_pin_update_config_and_adopt_restart() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
     let dir = tempdir().expect("tempdir");
     let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
     let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
@@ -117,6 +124,7 @@ async fn control_ipc_handles_snapshot_rotate_pin_update_config_and_adopt_restart
 
 #[tokio::test]
 async fn control_ipc_preserves_security_prefs_across_partial_patches_and_cold_restart() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
     use nndesk_host::host_prefs::HostRuntimePrefs;
 
     let dir = tempdir().expect("tempdir");
@@ -221,6 +229,7 @@ async fn receive_snapshot(
 
 #[tokio::test]
 async fn control_ipc_publishes_hardware_codec_dto_across_toggle_and_reprobe() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
     let dir = tempdir().expect("tempdir");
     let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
     let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
@@ -311,6 +320,7 @@ async fn control_ipc_publishes_hardware_codec_dto_across_toggle_and_reprobe() {
 
 #[tokio::test]
 async fn control_ipc_preserves_configured_hardware_disable_in_dto_and_reprobe() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
     let dir = tempdir().expect("tempdir");
     let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
     let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
@@ -384,6 +394,7 @@ async fn control_ipc_preserves_configured_hardware_disable_in_dto_and_reprobe() 
 
 #[tokio::test]
 async fn control_ipc_serializes_concurrent_codec_mutations_and_never_resurrects_disabled_state() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
     let dir = tempdir().expect("tempdir");
     let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
     let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
@@ -422,9 +433,212 @@ async fn control_ipc_serializes_concurrent_codec_mutations_and_never_resurrects_
         .expect("shutdown host");
 }
 
+/// M2 回归：偏好落盘失败时内存、运行时偏好与外部行为均保持不变，解除阻塞后相同补丁可成功重试。
+#[tokio::test]
+async fn failed_prefs_persistence_leaves_runtime_unchanged_and_identical_retry_succeeds() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    use nndesk_host::host_prefs::HostRuntimePrefs;
+
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
+    cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+        layout.local_vault_key_path(),
+    )));
+    cfg.displays_override = Some(Vec::new());
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host");
+
+    let startup = receive_snapshot(&host).await;
+    let startup_hw = startup
+        .hardware_codec
+        .clone()
+        .expect("启动快照应包含硬件编解码状态");
+
+    // 将偏好目标路径占为目录以稳定阻断原子替换。
+    let prefs_path = HostRuntimePrefs::file_path(dir.path());
+    if prefs_path.is_file() {
+        std::fs::remove_file(&prefs_path).expect("remove existing prefs file");
+    }
+    std::fs::create_dir_all(&prefs_path).expect("create blocking directory");
+
+    let patch = HostServiceConfigPatch {
+        allow_file_transfer: Some(false),
+        hardware_codec_enabled: Some(false),
+        ..HostServiceConfigPatch::default()
+    };
+    let (failed, _) =
+        execute_control_request(&host, HostServiceRequest::UpdateConfig(patch.clone())).await;
+    assert!(
+        matches!(failed, HostServiceResponse::Error { .. }),
+        "偏好写入失败必须如实返回错误，实际为 {failed:?}"
+    );
+
+    let after_fail = receive_snapshot(&host).await;
+    assert_eq!(after_fail.allow_file_transfer, startup.allow_file_transfer);
+    let after_fail_hw = after_fail
+        .hardware_codec
+        .expect("失败后快照应包含硬件编解码状态");
+    assert_eq!(after_fail_hw.user_enabled, startup_hw.user_enabled);
+    assert_eq!(after_fail_hw.mode, startup_hw.mode);
+    assert_eq!(after_fail_hw.hw_encoder, startup_hw.hw_encoder);
+    assert_eq!(
+        host.effective_session_prefer_hardware_encoder(),
+        startup_hw.hw_encoder
+    );
+
+    std::fs::remove_dir(&prefs_path).expect("remove blocking directory");
+    let (retried, _) =
+        execute_control_request(&host, HostServiceRequest::UpdateConfig(patch)).await;
+    assert_eq!(retried, HostServiceResponse::Ok);
+    let retry_snap = receive_snapshot(&host).await;
+    assert!(!retry_snap.allow_file_transfer);
+    let retry_hw = retry_snap
+        .hardware_codec
+        .expect("重试成功快照应包含硬件编解码状态");
+    assert!(!retry_hw.user_enabled);
+    assert_eq!(retry_hw.mode, HostHardwareCodecModeDto::DisabledByUser);
+    assert!(!host.effective_session_prefer_hardware_encoder());
+    let saved = HostRuntimePrefs::load_from_root(dir.path());
+    assert!(!saved.allow_file_transfer);
+    assert!(!saved.hardware_codec_enabled);
+    let leftover_tmp = std::fs::read_dir(dir.path())
+        .expect("list root")
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"));
+    assert!(!leftover_tmp, "成功或失败后不得残留偏好临时文件");
+
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
+}
+
+/// M2 回归：无关偏好补丁与硬编开关补丁并发执行时，不得因共享临时文件竞争或丢失任一修改。
+#[tokio::test]
+async fn concurrent_unrelated_and_codec_prefs_patches_do_not_race_on_temp_file() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    use nndesk_host::host_prefs::HostRuntimePrefs;
+
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
+    cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+        layout.local_vault_key_path(),
+    )));
+    cfg.displays_override = Some(Vec::new());
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host");
+
+    let unrelated = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            allow_file_transfer: Some(false),
+            allow_same_account: Some(false),
+            ..HostServiceConfigPatch::default()
+        }),
+    );
+    let codec = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            hardware_codec_enabled: Some(false),
+            ..HostServiceConfigPatch::default()
+        }),
+    );
+    let ((unrelated_resp, _), (codec_resp, _)) = tokio::join!(unrelated, codec);
+    assert_eq!(unrelated_resp, HostServiceResponse::Ok);
+    assert_eq!(codec_resp, HostServiceResponse::Ok);
+
+    let saved = HostRuntimePrefs::load_from_root(dir.path());
+    assert!(!saved.allow_file_transfer);
+    assert!(!saved.allow_same_account);
+    assert!(!saved.hardware_codec_enabled);
+    let snap = receive_snapshot(&host).await;
+    assert!(!snap.allow_file_transfer);
+    assert!(!snap.hardware_codec.expect("快照应含硬件状态").user_enabled);
+    let leftover_tmp = std::fs::read_dir(dir.path())
+        .expect("list root")
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"));
+    assert!(!leftover_tmp, "并发保存后不得残留临时文件");
+
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
+}
+
+/// M4 回归：服务已处于 ProbeUnavailable 且用户偏好本为 true 时，显式 UpdateConfig(true) 仍必须触发一次非强制恢复探测。
+#[tokio::test]
+async fn explicit_enable_on_already_enabled_probe_unavailable_service_triggers_recovery_probe() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    nndesk_media::set_hardware_codec_driver_fault(None);
+    nndesk_media::set_hardware_codec_disabled_by_cli(false);
+    nndesk_media::set_hardware_codec_user_enabled(true);
+    nndesk_media::clear_hardware_codec_probe_unavailable();
+    nndesk_media::clear_admitted_native_nvenc_codecs();
+
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
+    cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+        layout.local_vault_key_path(),
+    )));
+    cfg.displays_override = Some(Vec::new());
+    nndesk_media::set_hardware_codec_probe_unavailable(
+        "hardware_encoder_admission".to_owned(),
+        "模拟临时探测超时".to_owned(),
+    );
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host");
+
+    let startup_hw = receive_snapshot(&host)
+        .await
+        .hardware_codec
+        .expect("启动快照应含硬件状态");
+    assert!(startup_hw.user_enabled);
+    assert_eq!(startup_hw.mode, HostHardwareCodecModeDto::ProbeUnavailable);
+    assert!(!host.effective_session_prefer_hardware_encoder());
+
+    // 模拟临时故障已消除但尚未重新探测；已发布状态仍为 ProbeUnavailable。
+    nndesk_media::clear_hardware_codec_probe_unavailable();
+    let (resp, _) = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            hardware_codec_enabled: Some(true),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(resp, HostServiceResponse::Ok);
+    let recovered_hw = receive_snapshot(&host)
+        .await
+        .hardware_codec
+        .expect("恢复后快照应含硬件状态");
+    assert!(recovered_hw.user_enabled);
+    assert_ne!(
+        recovered_hw.mode,
+        HostHardwareCodecModeDto::ProbeUnavailable,
+        "显式开启必须触发恢复探测并刷新已发布状态"
+    );
+    assert_eq!(
+        host.effective_session_prefer_hardware_encoder(),
+        recovered_hw.hw_encoder
+    );
+
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
+    nndesk_media::set_hardware_codec_driver_fault(None);
+    nndesk_media::clear_hardware_codec_probe_unavailable();
+    nndesk_media::clear_admitted_native_nvenc_codecs();
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn control_ipc_named_pipe_end_to_end_triggers_restart_cancel() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
     use nndesk_host::control_ipc::run_host_control_pipe_server;
     use nndesk_infrastructure::send_host_control_request;
     use tokio_util::sync::CancellationToken;

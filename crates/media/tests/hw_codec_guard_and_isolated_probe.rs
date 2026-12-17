@@ -6,7 +6,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use nndesk_application::{AppError, ports::media::EncoderConfig};
@@ -15,14 +15,17 @@ use nndesk_media::{
     CODEC_PROBE_CLI_FLAG, CODEC_PROBE_STAGE_PREFIX, CodecBackendKind, CodecDescriptor,
     CodecProbeReport, DecoderFactory, EncoderFactory, EncoderSelectionOverride,
     EncoderSelectionRequest, HardwareCodecFaultRecord, HardwareCodecGuardState,
-    PreprobedFormatSupport, build_capabilities_from_descriptors, current_gpu_driver_fingerprint,
-    describe_probe_exit_code, driver_fault_guard_path, format_exit_code_hex,
-    hardware_codec_block_reason, is_codec_probe_child_args, is_hardware_codec_allowed,
+    PreprobedFormatSupport, build_capabilities_from_descriptors,
+    clear_hardware_codec_probe_unavailable, current_gpu_driver_fingerprint,
+    current_guard_state_snapshot, describe_probe_exit_code, driver_fault_guard_path,
+    format_exit_code_hex, hardware_codec_block_reason, is_codec_probe_child_args,
+    is_genuine_native_crash_exit_code, is_hardware_codec_allowed,
     is_hardware_codec_driver_fault_tripped, load_driver_fault_record, parse_last_probe_stage,
     parse_truthy_env_flag, probe_local_codecs_isolated_with_executable, save_driver_fault_record,
     score_dxgi_hardware_adapter_candidate, select_encoder, set_hardware_codec_disabled_by_cli,
-    set_hardware_codec_driver_fault, set_hardware_codec_user_enabled,
-    should_reuse_driver_fault_record, software_only_codec_probe_report,
+    set_hardware_codec_driver_fault, set_hardware_codec_probe_unavailable,
+    set_hardware_codec_user_enabled, should_reuse_driver_fault_record,
+    software_only_codec_probe_report,
 };
 
 static GLOBAL_GUARD_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -35,6 +38,7 @@ impl Drop for GuardResetOnDrop {
         set_hardware_codec_disabled_by_cli(false);
         set_hardware_codec_user_enabled(true);
         set_hardware_codec_driver_fault(None);
+        clear_hardware_codec_probe_unavailable();
     }
 }
 
@@ -169,6 +173,251 @@ fn exit_code_hex_stage_parsing_and_flags_are_exact() {
     assert!(!parse_truthy_env_flag("0"));
     assert!(!parse_truthy_env_flag("false"));
     assert!(!parse_truthy_env_flag(""));
+}
+
+/// M7 回归：通用负退出码、缺 DLL、DLL 初始化失败、Ctrl-C 与普通退出码不得误判为原生崩溃；
+/// 仅明确 Windows 硬件/运行时异常码（Unix 仅负值信号）视为真实崩溃。
+#[test]
+fn genuine_crash_classifier_rejects_generic_negative_loader_and_ctrl_c_exits() {
+    assert!(!is_genuine_native_crash_exit_code(None));
+    assert!(!is_genuine_native_crash_exit_code(Some(0)));
+    assert!(!is_genuine_native_crash_exit_code(Some(1)));
+    #[cfg(windows)]
+    {
+        let rejected = [
+            -1,
+            0xFFFF_FFFFu32 as i32,
+            0xC000_0135u32 as i32,
+            0xC000_0142u32 as i32,
+            0xC000_013Au32 as i32,
+            2,
+            127,
+        ];
+        for code in rejected {
+            assert!(
+                !is_genuine_native_crash_exit_code(Some(code)),
+                "通用/配置/控制台退出码 {code:#x} 不得误判为原生崩溃"
+            );
+        }
+        let genuine = [
+            0xC000_0005u32 as i32,
+            0xC000_001Du32 as i32,
+            0xC000_008Cu32 as i32,
+            0xC000_0094u32 as i32,
+            0xC000_0096u32 as i32,
+            0xC000_00FDu32 as i32,
+            0xC000_0409u32 as i32,
+            0xC000_0374u32 as i32,
+            0x8000_0003u32 as i32,
+            0x8000_0004u32 as i32,
+            0xE06D_7363u32 as i32,
+        ];
+        for code in genuine {
+            assert!(
+                is_genuine_native_crash_exit_code(Some(code)),
+                "明确的原生硬件/运行时异常码 {code:#x} 必须判定为真实崩溃"
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(is_genuine_native_crash_exit_code(Some(-9)));
+        for code in [2, 127, 128, 130, 136, 137, 255] {
+            assert!(
+                !is_genuine_native_crash_exit_code(Some(code)),
+                "Unix 普通数字退出码 {code} 不得误判为信号崩溃"
+            );
+        }
+    }
+}
+
+/// S2 回归：用户/CLI 策略覆盖切换不得抹除底层探测不可用或内存驱动熔断诊断。
+#[test]
+fn raw_off_then_on_preserves_underlying_probe_unavailable_diagnostic() {
+    let _lock = GLOBAL_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _reset = GuardResetOnDrop;
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_user_enabled(true);
+    set_hardware_codec_disabled_by_cli(false);
+    set_hardware_codec_probe_unavailable(
+        "hardware_encoder_admission".to_owned(),
+        "模拟临时超时".to_owned(),
+    );
+    let expected_probe_unavailable = HardwareCodecGuardState::ProbeUnavailable {
+        stage: "hardware_encoder_admission".to_owned(),
+        reason: "模拟临时超时".to_owned(),
+    };
+    assert_eq!(current_guard_state_snapshot(), expected_probe_unavailable);
+
+    set_hardware_codec_user_enabled(false);
+    assert_eq!(
+        current_guard_state_snapshot(),
+        HardwareCodecGuardState::DisabledByUser
+    );
+    set_hardware_codec_user_enabled(true);
+    assert_eq!(
+        current_guard_state_snapshot(),
+        expected_probe_unavailable,
+        "重新开启后必须恢复底层 ProbeUnavailable 诊断而非残留 DisabledByUser"
+    );
+
+    set_hardware_codec_disabled_by_cli(true);
+    assert_eq!(
+        current_guard_state_snapshot(),
+        HardwareCodecGuardState::DisabledByCli
+    );
+    set_hardware_codec_disabled_by_cli(false);
+    assert_eq!(current_guard_state_snapshot(), expected_probe_unavailable);
+
+    let record = HardwareCodecFaultRecord {
+        exit_code: Some(0xC000_0005u32 as i32),
+        exit_code_hex: Some("0xC0000005".to_owned()),
+        stage: "host_encoder_format_probe".to_owned(),
+        reason: "模拟访问违例".to_owned(),
+        gpu_fingerprint: current_gpu_driver_fingerprint(),
+        recorded_at_unix: 17,
+    };
+    set_hardware_codec_driver_fault(Some(record.clone()));
+    set_hardware_codec_user_enabled(false);
+    assert_eq!(
+        current_guard_state_snapshot(),
+        HardwareCodecGuardState::DisabledByUser
+    );
+    set_hardware_codec_user_enabled(true);
+    assert_eq!(
+        current_guard_state_snapshot(),
+        HardwareCodecGuardState::TrippedByDriverFault(record)
+    );
+}
+
+/// M7/S2 回归：缺失可执行文件路径走与临时失败一致的路径，且强制重测时保留磁盘或内存有效崩溃熔断。
+#[test]
+fn missing_executable_uses_transient_guard_and_preserves_prior_crash_guard() {
+    let _lock = GLOBAL_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _reset = GuardResetOnDrop;
+    let temp = TempTestDir::create("hw_guard_missing_exe");
+    let state_dir = temp.path();
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_user_enabled(true);
+    set_hardware_codec_disabled_by_cli(false);
+    clear_hardware_codec_probe_unavailable();
+
+    let transient = probe_local_codecs_isolated_with_executable(
+        None,
+        &[],
+        Some(state_dir),
+        false,
+        Duration::from_secs(1),
+    );
+    assert!(!transient.freshly_tripped_fault);
+    assert!(!transient.guard_state.is_driver_fault_tripped());
+    assert!(matches!(
+        &transient.guard_state,
+        HardwareCodecGuardState::ProbeUnavailable { stage, .. }
+            if stage == "resolve_probe_executable"
+    ));
+    assert!(!is_hardware_codec_allowed());
+    assert!(
+        !driver_fault_guard_path(state_dir).exists(),
+        "缺失可执行文件属于临时失败，绝不能写入熔断文件"
+    );
+
+    let prior = HardwareCodecFaultRecord {
+        exit_code: Some(0xC000_0005u32 as i32),
+        exit_code_hex: Some("0xC0000005".to_owned()),
+        stage: "hardware_encoder_admission".to_owned(),
+        reason: "模拟访问违例".to_owned(),
+        gpu_fingerprint: current_gpu_driver_fingerprint(),
+        recorded_at_unix: 7,
+    };
+    assert!(should_reuse_driver_fault_record(
+        &prior,
+        &current_gpu_driver_fingerprint()
+    ));
+    // 仅内存生效、磁盘尚未落盘的真实崩溃保护在强制重测缺可执行文件时也必须保留。
+    set_hardware_codec_driver_fault(Some(prior.clone()));
+    let preserved_memory = probe_local_codecs_isolated_with_executable(
+        None,
+        &[],
+        Some(state_dir),
+        true,
+        Duration::from_secs(1),
+    );
+    assert!(!preserved_memory.freshly_tripped_fault);
+    assert_eq!(
+        preserved_memory.guard_state,
+        HardwareCodecGuardState::TrippedByDriverFault(prior.clone())
+    );
+    assert!(!driver_fault_guard_path(state_dir).exists());
+
+    // 磁盘已有有效崩溃记录时同样原样保留。
+    set_hardware_codec_driver_fault(None);
+    save_driver_fault_record(state_dir, &prior).expect("write prior guard");
+    let preserved_disk = probe_local_codecs_isolated_with_executable(
+        None,
+        &[],
+        Some(state_dir),
+        true,
+        Duration::from_secs(1),
+    );
+    assert!(!preserved_disk.freshly_tripped_fault);
+    assert_eq!(
+        preserved_disk.guard_state,
+        HardwareCodecGuardState::TrippedByDriverFault(prior)
+    );
+    assert!(driver_fault_guard_path(state_dir).is_file());
+}
+
+/// S4 回归：子进程派生继承 stdout/stderr 管道的长寿命后代时，超时仍须在有界宽限内返回。
+#[test]
+fn timeout_completes_within_bound_even_with_inherited_pipe_descendant() {
+    let _lock = GLOBAL_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _reset = GuardResetOnDrop;
+    let temp = TempTestDir::create("hw_guard_pipe_descendant");
+    let state_dir = temp.path();
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_user_enabled(true);
+    set_hardware_codec_disabled_by_cli(false);
+    clear_hardware_codec_probe_unavailable();
+
+    let timeout = Duration::from_millis(300);
+    let started = Instant::now();
+    #[cfg(windows)]
+    let outcome = probe_local_codecs_isolated_with_executable(
+        Some(Path::new("cmd.exe")),
+        &[
+            "/C",
+            "start \"\" /B ping -n 4 127.0.0.1 >NUL & ping -n 6 127.0.0.1 >NUL",
+        ],
+        Some(state_dir),
+        false,
+        timeout,
+    );
+    #[cfg(not(windows))]
+    let outcome = probe_local_codecs_isolated_with_executable(
+        Some(Path::new("/bin/sh")),
+        &["-c", "sleep 3 & sleep 5"],
+        Some(state_dir),
+        false,
+        timeout,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < timeout + Duration::from_millis(900),
+        "后代继承管道时探针仍须在有界时间内返回，实际耗时 {elapsed:?}"
+    );
+    assert!(!outcome.freshly_tripped_fault);
+    assert!(matches!(
+        outcome.guard_state,
+        HardwareCodecGuardState::ProbeUnavailable { .. }
+    ));
+    assert!(!driver_fault_guard_path(state_dir).exists());
 }
 
 /// 构造带 `PreprobedFormatSupport` 的模拟硬件报告 JSON（供子进程成功路径测试使用）。

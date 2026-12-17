@@ -92,7 +92,7 @@ pub struct HeadlessHostRuntime {
     pub(crate) configured_prefer_hardware_encoder: bool,
     /// 最近一次权威探测/热切换发布的硬件编解码状态缓存，供 `GetSnapshot` 0ms 非阻塞克隆。
     pub(crate) hardware_codec_status: Arc<StdRwLock<HostHardwareCodecDto>>,
-    /// 串行化硬件编解码开关变更与强制重测，避免并发修改互相覆盖状态与准入快照。
+    /// 串行化全部配置/运行时偏好写入与硬件编解码重测，避免并发修改互相覆盖状态、偏好快照或临时文件。
     pub(crate) codec_mutation_lock: Arc<AsyncMutex<()>>,
     pub(crate) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
     pub(crate) runtime_prefs: std::sync::Mutex<HostRuntimePrefs>,

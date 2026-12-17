@@ -178,13 +178,17 @@ impl CodecProbeReport {
             }
             // 双卡环境下若原生 NVENC 已是对应格式首选硬件编码器，不再额外激活低优先级核显 MFT（如 AMD 核显），
             // 既避免核显能力误混入主独显声明，也彻底消除闲置核显老驱动拖崩主独显路径的隐患。
-            let hevc_uses_mf = self.best_encoder(VideoCodecKind::Hevc).is_some_and(|best| {
+            let best_hevc = self.best_encoder(VideoCodecKind::Hevc);
+            let hevc_uses_mf = best_hevc.is_some_and(|best| {
                 best.is_hardware && best.backend != CodecBackendKind::NvencNative
             });
             if hevc_uses_mf {
-                let mf_hevc = crate::codec::win_mf_tuning::probe_hardware_encoder_format_support(
-                    VideoCodecKind::Hevc,
-                );
+                // 将格式证据绑定到实际准入的 MF 后端，避免多 GPU 主机把另一块显卡的 HDR/4:4:4 能力混入声明。
+                let mf_hevc =
+                    crate::codec::win_mf_probe::probe_hardware_encoder_format_support_for_backend(
+                        VideoCodecKind::Hevc,
+                        best_hevc.map(|best| best.backend),
+                    );
                 caps.supports_hdr10 |= mf_hevc.supports_p010;
                 caps.supports_yuv444 |= mf_hevc.supports_ayuv;
             }

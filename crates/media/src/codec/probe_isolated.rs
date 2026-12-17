@@ -18,6 +18,7 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     process::{Command, ExitCode, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -28,11 +29,11 @@ use crate::codec::{
     hw_guard::{
         HardwareCodecFaultRecord, HardwareCodecGuardState, clear_driver_fault_record,
         current_gpu_driver_fingerprint, current_unix_secs, describe_probe_exit_code,
-        format_exit_code_hex, is_genuine_native_crash_exit_code, is_hardware_codec_disabled_by_cli,
-        is_hardware_codec_disabled_by_env, is_hardware_codec_user_enabled,
-        load_driver_fault_record, save_driver_fault_record, set_guard_state_snapshot,
-        set_hardware_codec_driver_fault, set_hardware_codec_probe_unavailable,
-        should_reuse_driver_fault_record,
+        format_exit_code_hex, in_memory_driver_fault_record, is_genuine_native_crash_exit_code,
+        is_hardware_codec_disabled_by_cli, is_hardware_codec_disabled_by_env,
+        is_hardware_codec_user_enabled, load_driver_fault_record, save_driver_fault_record,
+        set_guard_state_snapshot, set_hardware_codec_driver_fault,
+        set_hardware_codec_probe_unavailable, should_reuse_driver_fault_record,
     },
     probe::{CodecProbeReport, probe_local_codecs_with_stages, software_only_codec_probe_report},
     probe_admission::update_admitted_native_nvenc_codecs_from_report,
@@ -222,8 +223,11 @@ pub fn probe_local_codecs_isolated_with_executable(
 
     let current_fp = current_gpu_driver_fingerprint();
     // 强制重测前先快照既有有效崩溃熔断记录；替换探针成功前绝不删除文件，临时失败时原样保留保护。
+    // 同时保留进程内已生效但可能因落盘失败而不在磁盘上的有效熔断记录。
     let prior_valid_crash_guard = if force_reprobe {
-        match state_dir.and_then(load_driver_fault_record) {
+        let in_memory_prior = in_memory_driver_fault_record()
+            .filter(|saved| should_reuse_driver_fault_record(saved, &current_fp));
+        let disk_prior = match state_dir.and_then(load_driver_fault_record) {
             Some(saved) if should_reuse_driver_fault_record(&saved, &current_fp) => Some(saved),
             Some(_) => {
                 if let Some(dir) = state_dir {
@@ -232,7 +236,8 @@ pub fn probe_local_codecs_isolated_with_executable(
                 None
             }
             None => None,
-        }
+        };
+        in_memory_prior.or(disk_prior)
     } else {
         None
     };
@@ -244,14 +249,16 @@ pub fn probe_local_codecs_isolated_with_executable(
         return finish_outcome(report, guard_state, false);
     }
 
-    let Some(exe) = executable else {
-        warn!("无法定位当前可执行文件路径，回退软件编解码兜底以保障稳定启动");
-        let report = software_only_codec_probe_report();
-        let guard_state = HardwareCodecGuardState::SoftwareOnlyNoHardware;
-        return finish_outcome(report, guard_state, false);
+    let probe_result = match executable {
+        Some(exe) => run_probe_subprocess(exe, probe_args, timeout),
+        None => Err(SubprocessProbeFailure {
+            exit_code: None,
+            stage: "resolve_probe_executable".to_owned(),
+            reason: "无法定位当前可执行文件路径以启动隔离探针".to_owned(),
+        }),
     };
 
-    match run_probe_subprocess(exe, probe_args, timeout) {
+    match probe_result {
         Ok(report) => {
             set_hardware_codec_driver_fault(None);
             if let Some(dir) = state_dir {
@@ -352,16 +359,43 @@ fn evaluate_policy_short_circuit(
         ));
     }
 
-    if !force_reprobe
-        && let Some(dir) = state_dir
-        && let Some(saved) = load_driver_fault_record(dir)
-    {
+    if !force_reprobe {
         let current_fp = current_gpu_driver_fingerprint();
-        if should_reuse_driver_fault_record(&saved, &current_fp) {
+        let mut disk_record_present = false;
+        if let Some(dir) = state_dir
+            && let Some(saved) = load_driver_fault_record(dir)
+        {
+            disk_record_present = true;
+            if should_reuse_driver_fault_record(&saved, &current_fp) {
+                warn!(
+                    exit_code = ?saved.exit_code_hex,
+                    stage = %saved.stage,
+                    "命中同版本显卡驱动真实崩溃熔断记录，跳过硬件探测并安全使用 OpenH264 软件编解码"
+                );
+                set_hardware_codec_driver_fault(Some(saved.clone()));
+                return Some(finish_outcome(
+                    software_only_codec_probe_report(),
+                    HardwareCodecGuardState::TrippedByDriverFault(saved),
+                    false,
+                ));
+            }
+            info!(
+                exit_code = ?saved.exit_code,
+                stage = %saved.stage,
+                "检测到过期或非原生崩溃的历史熔断记录，自动清理后重新执行隔离硬件编解码探测"
+            );
+            clear_driver_fault_record(dir);
+            set_hardware_codec_driver_fault(None);
+        }
+        // 磁盘无记录（如持久化曾失败）时仍复用进程内有效原生崩溃熔断，避免普通重测绕过真实崩溃保护。
+        if !disk_record_present
+            && let Some(saved) = in_memory_driver_fault_record()
+            && should_reuse_driver_fault_record(&saved, &current_fp)
+        {
             warn!(
                 exit_code = ?saved.exit_code_hex,
                 stage = %saved.stage,
-                "命中同版本显卡驱动真实崩溃熔断记录，跳过硬件探测并安全使用 OpenH264 软件编解码"
+                "命中进程内同版本显卡驱动真实崩溃熔断记录，跳过硬件探测并安全使用 OpenH264 软件编解码"
             );
             set_hardware_codec_driver_fault(Some(saved.clone()));
             return Some(finish_outcome(
@@ -370,13 +404,6 @@ fn evaluate_policy_short_circuit(
                 false,
             ));
         }
-        info!(
-            exit_code = ?saved.exit_code,
-            stage = %saved.stage,
-            "检测到过期或非原生崩溃的历史熔断记录，自动清理后重新执行隔离硬件编解码探测"
-        );
-        clear_driver_fault_record(dir);
-        set_hardware_codec_driver_fault(None);
     }
 
     None
@@ -402,7 +429,175 @@ struct SubprocessProbeFailure {
     reason: String,
 }
 
-/// 启动隔离探针子进程，并行排空 stdout/stderr 管道防死锁，并在超时后强制回收。
+/// 探针子进程退出或被强杀后等待 stdout/stderr 管道排空的最长宽限，防止后代进程
+/// 继承了管道写端句柄时阻塞父进程无限等待。
+const PROBE_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+/// 启动后台管道读取线程并通过通道回传读取结果，使父进程可对有界等待超时后安全放弃。
+fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+/// 在统一截止时间前收取管道内容；超时或断连时返回空缓冲并保留已读取阶段信息不被阻塞。
+fn recv_pipe_until(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Vec::new();
+    }
+    rx.recv_timeout(remaining).unwrap_or_default()
+}
+
+#[cfg(windows)]
+mod probe_child_job {
+    use std::{
+        ffi::c_void,
+        mem::{size_of, zeroed},
+        os::windows::io::AsRawHandle,
+        process::Child,
+    };
+
+    type Handle = *mut c_void;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            info_class: i32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    /// 将隔离探针子进程绑定到随句柄关闭自动终止全树的 Job Object，确保后代进程不会泄漏管道写端。
+    pub(super) struct ProbeChildJob {
+        handle: Handle,
+    }
+
+    impl ProbeChildJob {
+        /// 尝试创建 Job Object 并绑定刚启动的子进程；任一步失败时安全降级为仅终止直接子进程。
+        pub(super) fn attach(child: &Child) -> Self {
+            // SAFETY: 传入空安全属性与空名称创建匿名 Job Object，句柄在 Drop 中关闭。
+            let raw = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if raw.is_null() {
+                return Self {
+                    handle: std::ptr::null_mut(),
+                };
+            }
+            // SAFETY: 仅设置基础限制结构体中的 KILL_ON_JOB_CLOSE 标志，结构体完整初始化为零后填充。
+            let ok = unsafe {
+                let mut limits: JobObjectExtendedLimitInformation = zeroed();
+                limits.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(
+                    raw,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&limits as *const JobObjectExtendedLimitInformation).cast(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                ) != 0
+            } && unsafe {
+                // SAFETY: 子进程刚 spawn 仍持有有效进程句柄，绑定到已配置的 Job Object。
+                AssignProcessToJobObject(raw, child.as_raw_handle() as Handle) != 0
+            };
+            if !ok {
+                // SAFETY: 释放未成功绑定子进程的 Job Object 句柄。
+                unsafe {
+                    let _ = CloseHandle(raw);
+                }
+                return Self {
+                    handle: std::ptr::null_mut(),
+                };
+            }
+            Self { handle: raw }
+        }
+
+        /// 在超时路径立即终止 Job Object 内的全部进程树，随后由调用方回收直接子进程。
+        pub(super) fn terminate(&self) {
+            if !self.handle.is_null() {
+                // SAFETY: 句柄有效且由本实例独占，TerminateJobObject 终止其中全部进程。
+                unsafe {
+                    let _ = TerminateJobObject(self.handle, 1);
+                }
+            }
+        }
+    }
+
+    impl Drop for ProbeChildJob {
+        /// 关闭 Job Object 句柄；配置了 KILL_ON_JOB_CLOSE 时同时兜底清除残留后代进程。
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: 仅关闭本实例创建的 Job Object 句柄一次。
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+use probe_child_job::ProbeChildJob;
+
+#[cfg(not(windows))]
+struct ProbeChildJob;
+
+#[cfg(not(windows))]
+impl ProbeChildJob {
+    /// 非 Windows 平台无 Job Object 树杀机制，返回空守卫并依赖有界管道排空兜底。
+    fn attach(_child: &std::process::Child) -> Self {
+        Self
+    }
+
+    /// 非 Windows 平台仅终止直接子进程，后代进程由有界管道等待超时脱离。
+    fn terminate(&self) {}
+}
+
+/// 启动隔离探针子进程，并行排空 stdout/stderr 管道防死锁，超时后终止进程树并在有界宽限内回收管道。
 fn run_probe_subprocess(
     exe: &Path,
     probe_args: &[&str],
@@ -427,23 +622,10 @@ fn run_probe_subprocess(
         stage: "spawn_probe_child".to_owned(),
         reason: format!("启动硬件编解码探针子进程失败：{err}"),
     })?;
+    let child_job = ProbeChildJob::attach(&child);
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let stdout_rx = spawn_pipe_reader(child.stdout.take());
+    let stderr_rx = spawn_pipe_reader(child.stderr.take());
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -451,6 +633,7 @@ fn run_probe_subprocess(
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    child_job.terminate();
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -458,15 +641,18 @@ fn run_probe_subprocess(
                 thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
+                child_job.terminate();
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
             }
         }
     };
-
-    let stdout_bytes = stdout_reader.join().unwrap_or_default();
-    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    // 先关闭 Job 句柄（KILL_ON_JOB_CLOSE 清理任何残留后代），再在统一短宽限内收取管道，避免死等。
+    drop(child_job);
+    let drain_deadline = Instant::now() + PROBE_PIPE_DRAIN_GRACE;
+    let stdout_bytes = recv_pipe_until(&stdout_rx, drain_deadline);
+    let stderr_bytes = recv_pipe_until(&stderr_rx, drain_deadline);
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
     let last_stage = parse_last_probe_stage(&stderr_text);
 

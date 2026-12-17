@@ -96,14 +96,20 @@ pub(crate) async fn start_host_media_runner_with_request(
         #[cfg(windows)]
         if prefer_vram && prefer_hw && !nndesk_media::is_windows_remote_session() {
             let mut skip_mf_vram = false;
-            if nndesk_media::is_native_nvenc_dll_available()
-                && nndesk_media::is_native_nvenc_admitted_for(codec)
-            {
-                match nndesk_media::NvencNativeEncoder::new_with_profile_hint(
-                    codec,
-                    enc_cfg.clone(),
-                    h264_profile_hint,
-                ) {
+            // 原生 NVENC 必须经统一延迟门控先校验护盾与编码标准准入，再惰性探测 DLL 并构造，
+            // 被拒时零驱动加载并保持后续 MF 零拷贝独立回退路径可用。
+            if let Some(created) = nndesk_media::try_native_nvenc_if_admitted(
+                codec,
+                nndesk_media::is_native_nvenc_dll_available,
+                || {
+                    nndesk_media::NvencNativeEncoder::new_with_profile_hint(
+                        codec,
+                        enc_cfg.clone(),
+                        h264_profile_hint,
+                    )
+                },
+            ) {
+                match created {
                     Ok(native_encoder) => {
                         match HostMediaRunner::spawn_native_nvenc_zero_copy(
                             native_encoder,

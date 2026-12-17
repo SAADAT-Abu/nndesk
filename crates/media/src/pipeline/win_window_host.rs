@@ -7,7 +7,7 @@ use crate::{
     codec::{
         EffectiveVideoFormat, EncoderBackendChoice, EncoderCandidate, EncoderFactory,
         EncoderSelectionOverride, EncoderSelectionRequest, hw_guard, plan_encoder_candidates,
-        win_mf_enc::MfHardwareEncoder, win_mf_enc_vram::VramEncoderBackend,
+        probe_admission, win_mf_enc::MfHardwareEncoder, win_mf_enc_vram::VramEncoderBackend,
         win_nvenc_native::NvencNativeEncoder,
     },
 };
@@ -302,6 +302,22 @@ impl WindowEncoderPicker {
     }
 }
 
+/// 单应用窗口 GPU 路径的统一构造顺序：原生 NVENC 仅在全局护盾、编码标准准入与 DLL 可用性均放行时才尝试，
+/// 未准入或构造失败时独立回退 MF 硬件编码器，绝不因原生拒绝而丢弃 MF 路径。
+pub fn try_build_window_gpu_backend<T>(
+    codec: VideoCodecKind,
+    native_admitter: impl FnOnce(VideoCodecKind) -> bool,
+    create_native: impl FnOnce() -> Option<T>,
+    create_mf: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if native_admitter(codec)
+        && let Some(native) = create_native()
+    {
+        return Some(native);
+    }
+    create_mf()
+}
+
 /// 尝试构造显存零拷贝硬件后端，失败后由调用方继续同编码标准的 CPU 输入硬件候选。
 fn build_gpu_encoder(
     candidate: &EncoderCandidate,
@@ -314,28 +330,37 @@ fn build_gpu_encoder(
     }
     let mut effective = EffectiveVideoFormat::baseline_for(candidate.codec, &candidate.config);
     effective.hw_accelerated = true;
-    if let Ok(native) = NvencNativeEncoder::new_with_profile_hint(
+    try_build_window_gpu_backend(
         candidate.codec,
-        candidate.config.clone(),
-        profile_hint,
-    ) {
-        return Some(BuiltWindowEncoder {
-            encoder: Encoder::Gpu(VramEncoderBackend::NativeNvenc(Box::new(native))),
-            effective,
-        });
-    }
-    if let Ok(media) = MfHardwareEncoder::new_with_profile_hint(
-        candidate.codec,
-        candidate.config.clone(),
-        profile_hint,
-    ) && media.supports_vram_input()
-    {
-        return Some(BuiltWindowEncoder {
-            encoder: Encoder::Gpu(VramEncoderBackend::Mf(Box::new(media))),
-            effective,
-        });
-    }
-    None
+        probe_admission::should_try_native_nvenc,
+        || {
+            probe_admission::try_create_native_nvenc_if_admitted(candidate.codec, || {
+                NvencNativeEncoder::new_with_profile_hint(
+                    candidate.codec,
+                    candidate.config.clone(),
+                    profile_hint,
+                )
+            })
+            .and_then(Result::ok)
+            .map(|native| BuiltWindowEncoder {
+                encoder: Encoder::Gpu(VramEncoderBackend::NativeNvenc(Box::new(native))),
+                effective,
+            })
+        },
+        || {
+            MfHardwareEncoder::new_with_profile_hint(
+                candidate.codec,
+                candidate.config.clone(),
+                profile_hint,
+            )
+            .ok()
+            .filter(|media| media.supports_vram_input())
+            .map(|media| BuiltWindowEncoder {
+                encoder: Encoder::Gpu(VramEncoderBackend::Mf(Box::new(media))),
+                effective,
+            })
+        },
+    )
 }
 
 /// 构造窗口实际发送的视频帧头：codec 与实际编码器完全一致，H.264 永不输出 HDR/4:4:4 标志。

@@ -9,7 +9,10 @@
 //!
 //! @author kongweiguang
 
-use std::{mem::size_of, sync::OnceLock};
+use std::{
+    mem::size_of,
+    sync::{Mutex, OnceLock},
+};
 
 use nndesk_application::ports::media::EncoderConfig;
 use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
@@ -59,15 +62,36 @@ pub struct HardwareFormatSupport {
     pub supports_ayuv: bool,
 }
 
-/// 汇总探测指定视频标准下本机硬件编码器 MFT 真实可协商的 P010（10-bit）与 AYUV（4:4:4）能力。
+type EncoderFormatCacheKey = (VideoCodecKind, Option<CodecBackendKind>);
+type EncoderFormatCache = Mutex<Vec<(EncoderFormatCacheKey, HardwareFormatSupport)>>;
+
+/// 汇总探测指定视频标准下本机最高优先级硬件编码器 MFT 真实可协商的 P010（10-bit）与 AYUV（4:4:4）能力。
 pub fn probe_hardware_encoder_format_support(codec: VideoCodecKind) -> HardwareFormatSupport {
-    static H264_ENC_CACHE: OnceLock<HardwareFormatSupport> = OnceLock::new();
-    static HEVC_ENC_CACHE: OnceLock<HardwareFormatSupport> = OnceLock::new();
-    match codec {
-        VideoCodecKind::H264 => *H264_ENC_CACHE.get_or_init(|| probe_encoder_mfts_live(codec)),
-        VideoCodecKind::Hevc => *HEVC_ENC_CACHE.get_or_init(|| probe_encoder_mfts_live(codec)),
-        VideoCodecKind::Av1 => HardwareFormatSupport::default(),
+    probe_hardware_encoder_format_support_for_backend(codec, None)
+}
+
+/// 按真实准入的 MF 后端定向探测编码器高保真格式能力并按 `(codec, preferred_backend)` 缓存：
+/// 多 GPU 宿主机上避免把 NVIDIA/AMD 不同 GPU 的 HDR10/4:4:4 能力混写进另一个已准入后端。
+pub fn probe_hardware_encoder_format_support_for_backend(
+    codec: VideoCodecKind,
+    preferred_backend: Option<CodecBackendKind>,
+) -> HardwareFormatSupport {
+    if codec == VideoCodecKind::Av1 {
+        return HardwareFormatSupport::default();
     }
+    static ENCODER_FORMAT_CACHE: OnceLock<EncoderFormatCache> = OnceLock::new();
+    let cache = ENCODER_FORMAT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, cached)) = guard.iter().find(|((cached_codec, cached_backend), _)| {
+        *cached_codec == codec && *cached_backend == preferred_backend
+    }) {
+        return *cached;
+    }
+    let support = probe_encoder_mfts_live(codec, preferred_backend);
+    guard.push(((codec, preferred_backend), support));
+    support
 }
 
 /// 汇总探测指定视频标准下本机硬件解码器 MFT 与 D3D11VA 真实可输出的 P010（10-bit）与 AYUV（4:4:4）能力。
@@ -86,14 +110,28 @@ pub fn probe_mft_input_format_support(activate: &IMFActivate) -> HardwareFormatS
     probe_mft_format_support_attr(activate, &MFT_INPUT_TYPES_Attributes)
 }
 
-/// 对硬件编码 MFT 候选执行短暂媒体类型协商实测，验证真实 Main10/P010 与 4:4:4 AYUV 支持并立即释放会话。
-fn probe_encoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
+/// 对硬件编码 MFT 候选执行短暂媒体类型协商实测，验证真实 Main10/P010 与 4:4:4 AYUV 支持并立即释放会话；
+/// 指定 `preferred_backend` 时仅实测已准入后端的 MFT，缺失则返回默认能力而不混用其他 GPU 证据。
+fn probe_encoder_mfts_live(
+    codec: VideoCodecKind,
+    preferred_backend: Option<CodecBackendKind>,
+) -> HardwareFormatSupport {
     let Ok(_rt) = MfRuntimeGuard::acquire() else {
         return HardwareFormatSupport::default();
     };
     let Ok(candidates) = find_hardware_mfts(codec, true) else {
         return HardwareFormatSupport::default();
     };
+    let candidates: Vec<_> = match preferred_backend {
+        Some(preferred) => candidates
+            .into_iter()
+            .filter(|cand| cand.descriptor.backend == preferred)
+            .collect(),
+        None => candidates,
+    };
+    if candidates.is_empty() {
+        return HardwareFormatSupport::default();
+    }
     let Ok(subtype) = codec_to_mf_subtype(codec) else {
         return HardwareFormatSupport::default();
     };

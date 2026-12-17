@@ -5,7 +5,10 @@
 //!
 //! @author kongweiguang
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use nndesk_application::AssistAuthMode;
 use nndesk_infrastructure::HostAssistAuthModeDto;
@@ -73,21 +76,30 @@ impl HostRuntimePrefs {
         }
     }
 
-    /// 通过临时文件写入再替换的方式原子落盘偏好，防止掉电或重启截断。
+    /// 通过同目录唯一临时文件写入再替换的方式原子落盘偏好，防止掉电、重启截断与并发写入争用同一临时文件。
     pub fn save_atomic(&self, root: &Path) -> Result<(), String> {
+        static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
         let path = Self::file_path(root);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("创建服务偏好目录失败：{err}"))?;
-        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|err| format!("创建服务偏好目录失败：{err}"))?;
         let json = serde_json::to_vec_pretty(self)
             .map_err(|err| format!("编码服务运行时偏好失败：{err}"))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &json).map_err(|err| format!("写入服务偏好临时文件失败：{err}"))?;
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(HOST_RUNTIME_PREFS_FILENAME);
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp, &json) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写入服务偏好临时文件失败：{err}"));
+        }
         if let Err(err) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&path);
-            std::fs::rename(&tmp, &path)
-                .map_err(|err2| format!("原子替换服务偏好文件失败：{err} / {err2}"))?;
+            if let Err(err2) = std::fs::rename(&tmp, &path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("原子替换服务偏好文件失败：{err} / {err2}"));
+            }
         }
         Ok(())
     }

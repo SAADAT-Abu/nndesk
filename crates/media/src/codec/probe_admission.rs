@@ -15,7 +15,10 @@ use std::sync::{Mutex, OnceLock};
 
 use nndesk_domain::VideoCodecKind;
 
-use crate::codec::probe::{CodecBackendKind, CodecDescriptor, CodecProbeReport};
+use crate::codec::{
+    hw_guard::is_hardware_codec_allowed,
+    probe::{CodecBackendKind, CodecDescriptor, CodecProbeReport},
+};
 
 /// MF 硬件编码器构造成功后返回的真实后端与友好名称（作为该编码标准唯一胜出 MF 描述）。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,7 +70,7 @@ pub fn admit_validated_hardware_encoders_dedup(
     let mut states: Vec<(VideoCodecKind, CodecAdmissionState)> = Vec::new();
     let mut admitted = Vec::with_capacity(descriptors.len());
 
-    for mut descriptor in descriptors {
+    for descriptor in descriptors {
         if !descriptor.is_hardware {
             admitted.push(descriptor);
             continue;
@@ -101,18 +104,21 @@ pub fn admit_validated_hardware_encoders_dedup(
                     state.mf_probed = true;
                     state.mf_info = probe_mf_hardware(descriptor.codec);
                 }
+                if state.mf_admitted_once {
+                    continue;
+                }
                 let Some(info) = state.mf_info.as_ref() else {
                     continue;
                 };
-                if state.mf_admitted_once || info.backend != backend {
-                    continue;
-                }
-                descriptor.backend = info.backend;
-                descriptor.friendly_name = info.friendly_name.clone();
-                descriptor.is_hardware = true;
-                descriptor.score = info.backend.priority_score();
+                // 以真实构造胜出的后端直接生成唯一准入描述，即使其未出现在前序枚举列表中也不得静默丢弃。
                 state.mf_admitted_once = true;
-                admitted.push(descriptor);
+                admitted.push(CodecDescriptor {
+                    codec: descriptor.codec,
+                    backend: info.backend,
+                    friendly_name: info.friendly_name.clone(),
+                    is_hardware: true,
+                    score: info.backend.priority_score(),
+                });
             }
             // 其他平台原生硬件后端在各自平台探针流程中处理，此处保持原样避免跨平台回归。
             _ => admitted.push(descriptor),
@@ -193,4 +199,38 @@ pub fn try_create_native_nvenc_if_admitted<T>(
     create: impl FnOnce() -> T,
 ) -> Option<T> {
     is_native_nvenc_admitted_for(codec).then(create)
+}
+
+/// 组合执行原生 NVENC 延迟门控：先校验全局硬件护盾与编码标准准入，均放行后才惰性探测 DLL 可用性，
+/// 最后才调用构造闭包。
+/// 设计原因：未准入显卡（如无 NVENC 的 MX 系列或受限标准）必须在加载 `nvEncodeAPI64.dll` 前短路，
+/// 通过闭包注入可确定性验证被拒时 DLL 探测与构造器均零调用。
+pub fn try_native_nvenc_if_admitted<T>(
+    codec: VideoCodecKind,
+    probe_dll_available: impl FnOnce() -> bool,
+    create: impl FnOnce() -> T,
+) -> Option<T> {
+    if !is_hardware_codec_allowed() || !is_native_nvenc_admitted_for(codec) {
+        return None;
+    }
+    probe_dll_available().then(create)
+}
+
+/// 判断单应用窗口与系统服务零拷贝路径是否应尝试原生 NVENC：先做零 DLL 加载的护盾与准入判断，
+/// 仅在通过后才惰性加载 NVENC DLL，避免每次编码尝试都无谓触碰显卡驱动。
+#[cfg(windows)]
+pub fn should_try_native_nvenc(codec: VideoCodecKind) -> bool {
+    try_native_nvenc_if_admitted(
+        codec,
+        crate::codec::win_nvenc_ffi::is_native_nvenc_dll_available,
+        || (),
+    )
+    .is_some()
+}
+
+/// 非 Windows 平台不存在原生 NVENC DLL 路径，始终拒绝尝试。
+#[cfg(not(windows))]
+pub fn should_try_native_nvenc(codec: VideoCodecKind) -> bool {
+    let _ = codec;
+    false
 }
