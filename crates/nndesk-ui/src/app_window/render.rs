@@ -4,7 +4,7 @@
 use gpui_kit::{Context, IntoElement, Render, Window, div, prelude::*};
 
 use super::{StandaloneAppWindowView, canvas, menu, overlays, topbar};
-use crate::ThemeTokens;
+use crate::{REMOTE_APP_CAPTURED_KEY_CONTEXT, REMOTE_APP_KEY_CONTEXT, ThemeTokens};
 
 impl Render for StandaloneAppWindowView {
     /// 每次绘制读取当前主题，以便系统外观或偏好变化无需重建窗口。
@@ -22,6 +22,11 @@ impl Render for StandaloneAppWindowView {
             .text_color(theme.foreground)
             .text_size(theme.text_body)
             .track_focus(&self.focus)
+            .key_context(if self.interaction.accepts_input() {
+                REMOTE_APP_CAPTURED_KEY_CONTEXT
+            } else {
+                REMOTE_APP_KEY_CONTEXT
+            })
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers))

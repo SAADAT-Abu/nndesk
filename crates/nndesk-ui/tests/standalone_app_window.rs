@@ -314,6 +314,42 @@ fn suppresses_remote_echo_and_initial_layout() {
     assert_eq!(resize.commit(), None);
 }
 
+/// 捕获许可观察者必须随焦点、菜单、首帧呈现与关闭同步，供 RemoteApp 原生键盘钩子精确启用。
+#[test]
+fn capture_observer_tracks_accepts_input_transitions() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let recorder = Arc::new(Recorder::default());
+    let mut view = WindowInteraction::new(Snapshot::default(), recorder);
+    let observed = Rc::new(RefCell::new(Vec::<bool>::new()));
+    let sink = Rc::clone(&observed);
+    view.set_capture_observer(Rc::new(move |allowed| {
+        sink.borrow_mut().push(allowed);
+    }));
+    assert_eq!(&*observed.borrow(), &[false]);
+
+    view.set_focused(true);
+    view.apply_snapshot(snapshot(Status::Streaming));
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(false),
+        "首帧未呈现前禁止捕获"
+    );
+    view.presentation().unwrap().mark_painted();
+    view.sync_capture_observer();
+    assert_eq!(observed.borrow().last().copied(), Some(true));
+
+    view.set_menu_open(true);
+    assert_eq!(observed.borrow().last().copied(), Some(false));
+    view.set_menu_open(false);
+    assert_eq!(observed.borrow().last().copied(), Some(true));
+    view.set_focused(false);
+    assert_eq!(observed.borrow().last().copied(), Some(false));
+    view.close();
+    assert_eq!(observed.borrow().last().copied(), Some(false));
+}
+
 /// 自绘标签栏首行必须可点击，黑边和右下开边界不得被夹到图像内。
 #[test]
 fn fit_preserves_titlebar_and_excludes_padding() {

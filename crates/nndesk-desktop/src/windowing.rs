@@ -29,6 +29,7 @@ use gpui_kit::{
     WindowOptions, component::TitleBar, px, size,
 };
 use nndesk_domain::{AccessMode, DeviceId, SessionId, StreamProfile};
+use nndesk_ui::LocalShortcutAction;
 use nndesk_ui::{
     FileTransferView, HostControlledBannerView, MainConsoleView, RemoteSessionView,
     SessionLaunchRequest, TerminalView, application_title,
@@ -499,6 +500,13 @@ fn handle_window_command(
                 },
             );
         }
+        WindowCommand::SessionLocalShortcut {
+            session_id,
+            secondary_display_id,
+            action,
+        } => {
+            dispatch_session_local_shortcut(registry, session_id, secondary_display_id, action, cx);
+        }
         WindowCommand::QuitApplication => {
             if let Some(h) = single_instance_shutdown {
                 h.begin_shutdown();
@@ -507,6 +515,34 @@ fn handle_window_command(
             cx.quit();
         }
     }
+}
+
+/// 将底层钩子捕获的本地保留快捷键派发到精确的会话/副屏视图并在 GPUI 主线程执行。
+fn dispatch_session_local_shortcut(
+    registry: &Rc<RefCell<WindowRegistry>>,
+    session_id: SessionId,
+    secondary_display_id: Option<u16>,
+    action: LocalShortcutAction,
+    cx: &mut App,
+) {
+    let entry = {
+        let reg = registry.borrow();
+        match secondary_display_id {
+            Some(display_id) => reg
+                .secondary_sessions
+                .get(&(session_id, display_id))
+                .cloned(),
+            None => reg.sessions.get(&session_id).cloned(),
+        }
+    };
+    let Some((handle, weak_view)) = entry else {
+        return;
+    };
+    let _ = handle.update(cx, |_, window, cx| {
+        let _ = weak_view.update(cx, |view, cx| {
+            view.apply_local_shortcut_from_hook(action, window, cx);
+        });
+    });
 }
 
 /// 激活并前置主控制台窗口后在视图上下文中执行一次命令回调。

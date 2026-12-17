@@ -19,6 +19,10 @@ pub const LOCAL_CAPTURE_KEY_CONTEXT: &str = "NndeskRemoteCaptured";
 pub const REMOTE_CANVAS_KEY_CONTEXT: &str = "NndeskRemoteCanvas";
 /// 捕获态同时匹配透传与本地快捷键，静态组合避免渲染时拼接字符串。
 pub const REMOTE_CANVAS_CAPTURED_KEY_CONTEXT: &str = "NndeskRemoteCanvas NndeskRemoteCaptured";
+/// 独立远程应用画布基础键盘上下文。
+pub const REMOTE_APP_KEY_CONTEXT: &str = "NndeskRemoteAppCanvas";
+/// 独立远程应用捕获态上下文（包含 `NndeskRemoteCaptured` 标记）。
+pub const REMOTE_APP_CAPTURED_KEY_CONTEXT: &str = "NndeskRemoteAppCanvas NndeskRemoteCaptured";
 /// 终端仅在正常输入时屏蔽 Root，让重命名和菜单保留本地行为。
 pub const REMOTE_TERMINAL_KEY_CONTEXT: &str = "NndeskRemoteTerminal";
 
@@ -29,12 +33,16 @@ pub fn remote_passthrough_key_bindings() -> Vec<gpui_pre::KeyBinding> {
     let copy_key = "cmd-c";
     #[cfg(not(target_os = "macos"))]
     let copy_key = "ctrl-c";
-    [REMOTE_CANVAS_KEY_CONTEXT, REMOTE_TERMINAL_KEY_CONTEXT]
-        .into_iter()
-        .flat_map(|context| {
-            ["tab", "shift-tab", copy_key].map(|key| KeyBinding::new(key, NoAction, Some(context)))
-        })
-        .collect()
+    [
+        REMOTE_CANVAS_KEY_CONTEXT,
+        REMOTE_TERMINAL_KEY_CONTEXT,
+        REMOTE_APP_KEY_CONTEXT,
+    ]
+    .into_iter()
+    .flat_map(|context| {
+        ["tab", "shift-tab", copy_key].map(|key| KeyBinding::new(key, NoAction, Some(context)))
+    })
+    .collect()
 }
 
 /// 在 gpui-kit 初始化后注册，使远程上下文能覆盖已安装的 Root 默认绑定。

@@ -36,6 +36,8 @@ pub struct AppScanDirInputs {
     pub process_local_appdata: Option<PathBuf>,
     /// 当前进程解析到的桌面目录。
     pub process_desktop: Option<PathBuf>,
+    /// 当前已核实交互用户的 SID；ProfileList 兜底仅允许命中该 SID，避免跳入其他用户目录。
+    pub expected_user_sid: Option<String>,
     /// 注册表 `ProfileList` 中采集到的 `(SID, ProfileImagePath)` 候选，仅在服务上下文拿不到控制台令牌时兜底。
     pub profile_sid_entries: Vec<(String, PathBuf)>,
 }
@@ -136,10 +138,13 @@ pub fn decide_app_scan_dirs(inputs: &AppScanDirInputs) -> Vec<PathBuf> {
     }
 
     // 仅当既未拿到活动控制台用户令牌，又处于 `LocalSystem`（进程目录缺失或指向 `systemprofile`）时，
-    // 才按真实用户 Profile SID 兜底扫描。
-    if !has_real_user_dir {
+    // 才按预期交互用户 SID 精确兜底；未知预期 SID 或跨用户条目严禁纳入候选。
+    if !has_real_user_dir && let Some(expected) = inputs.expected_user_sid.as_deref() {
         for (sid, profile_path) in &inputs.profile_sid_entries {
-            if is_real_user_profile_sid(sid) && !is_system_profile_path(profile_path) {
+            if sid.eq_ignore_ascii_case(expected)
+                && is_real_user_profile_sid(sid)
+                && !is_system_profile_path(profile_path)
+            {
                 candidates.push(user_start_menu_from_profile(profile_path));
                 candidates.push(join_win_path(profile_path, &["Desktop"]));
             }
@@ -179,10 +184,15 @@ pub fn decide_user_local_appdata(inputs: &AppScanDirInputs) -> Option<PathBuf> {
     if is_usable_user_path(&inputs.process_local_appdata) {
         return inputs.process_local_appdata.clone();
     }
+    let expected = inputs.expected_user_sid.as_deref()?;
     inputs
         .profile_sid_entries
         .iter()
-        .find(|(sid, path)| is_real_user_profile_sid(sid) && !is_system_profile_path(path))
+        .find(|(sid, path)| {
+            sid.eq_ignore_ascii_case(expected)
+                && is_real_user_profile_sid(sid)
+                && !is_system_profile_path(path)
+        })
         .map(|(_, profile)| join_win_path(profile, &["AppData", "Local"]))
 }
 
@@ -193,18 +203,27 @@ pub fn collect_app_scan_dir_inputs() -> AppScanDirInputs {
             .map(|drive| PathBuf::from(format!("{}\\Users\\Public", drive.to_string_lossy())))
     });
     let console_user = resolve_active_console_user_known_dirs();
+    let expected_user_sid = console_user
+        .as_ref()
+        .and_then(|u| u.user_sid.clone())
+        .or_else(crate::platform::win_session::current_process_non_system_user_sid);
     let process_appdata = std::env::var_os("APPDATA").map(PathBuf::from);
     let process_local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let process_desktop = dirs::desktop_dir();
 
-    let need_sid_fallback = console_user
-        .as_ref()
-        .is_none_or(|u| !is_usable_user_path(&u.profile) && !is_usable_user_path(&u.desktop))
+    let need_sid_fallback = expected_user_sid.is_some()
+        && console_user
+            .as_ref()
+            .is_none_or(|u| !is_usable_user_path(&u.profile) && !is_usable_user_path(&u.desktop))
         && !is_usable_user_path(&process_appdata)
         && !is_usable_user_path(&process_desktop);
 
     let profile_sid_entries = if need_sid_fallback {
-        read_windows_profile_list_sids()
+        let mut entries = read_windows_profile_list_sids();
+        if let Some(expected) = expected_user_sid.as_deref() {
+            entries.retain(|(sid, _)| sid.eq_ignore_ascii_case(expected));
+        }
+        entries
     } else {
         Vec::new()
     };
@@ -216,6 +235,7 @@ pub fn collect_app_scan_dir_inputs() -> AppScanDirInputs {
         process_appdata,
         process_local_appdata,
         process_desktop,
+        expected_user_sid,
         profile_sid_entries,
     }
 }

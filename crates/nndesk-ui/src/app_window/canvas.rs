@@ -108,6 +108,7 @@ pub(super) fn render(
                                     }) {
                                         presentation.mark_painted();
                                         view.first_frame_timer = None;
+                                        view.sync_capture_observer();
                                         cx.notify();
                                     }
                                 });

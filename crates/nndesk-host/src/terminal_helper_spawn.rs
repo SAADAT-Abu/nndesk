@@ -83,7 +83,8 @@ pub(super) fn extract_token_user_sid(
 }
 
 /// 仅在 `WTSQueryUserToken(session_id)` 成功且 SID 严格匹配非 `SYSTEM` 预期登录用户时，
-/// 在该用户交互桌面（`winsta0\default`）无窗口派生常驻 `--terminal-helper` 守护进程。
+/// 在该用户交互桌面（`winsta0\default`）无窗口派生常驻 `--terminal-helper` 守护进程；
+/// 复用基础设施交互用户启动器构建真实用户环境块与用户目录工作目录（绝不传 `null` 继承服务环境）。
 #[cfg(windows)]
 pub(super) fn spawn_strict_user_terminal_helper(
     session_id: u32,
@@ -95,12 +96,7 @@ pub(super) fn spawn_strict_user_terminal_helper(
     use windows_sys::Win32::{
         Foundation::HANDLE,
         Security::{DuplicateTokenEx, SecurityIdentification, TOKEN_ALL_ACCESS, TokenPrimary},
-        System::{
-            RemoteDesktop::WTSQueryUserToken,
-            Threading::{
-                CREATE_NO_WINDOW, CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW,
-            },
-        },
+        System::RemoteDesktop::WTSQueryUserToken,
     };
 
     let mut raw_user_token: HANDLE = core::ptr::null_mut();
@@ -151,43 +147,29 @@ pub(super) fn spawn_strict_user_terminal_helper(
         "--config-root".to_owned(),
         config_root.to_string_lossy().into_owned(),
     ];
-    let cmd_line = build_worker_command_line(exe_path, &args)?;
-    let mut desktop_wide: Vec<u16> = WINDOWS_DEFAULT_DESKTOP
-        .encode_utf16()
-        .chain(core::iter::once(0))
-        .collect();
-    let mut cmd_wide: Vec<u16> = cmd_line.encode_utf16().chain(core::iter::once(0)).collect();
-    let mut startup_info: STARTUPINFOW = unsafe { core::mem::zeroed() };
-    startup_info.cb = core::mem::size_of::<STARTUPINFOW>() as u32;
-    startup_info.lpDesktop = desktop_wide.as_mut_ptr();
-    let mut proc_info: PROCESS_INFORMATION = unsafe { core::mem::zeroed() };
-
-    // SAFETY: 使用经严格核验的非 SYSTEM 用户主令牌在 `winsta0\default` 无窗口派生 `--terminal-helper`。
-    let spawned = unsafe {
-        CreateProcessAsUserW(
+    let _ = build_worker_command_line(exe_path, &args)?;
+    // 由基础设施层统一创建登录用户环境块、解析用户 Profile 工作目录与 `CREATE_UNICODE_ENVIRONMENT` 启动，
+    // 保留上方严格非 SYSTEM SID 校验与一次性令牌复制边界。
+    let launched =
+        nndesk_infrastructure::platform::win_user_process::spawn_process_with_primary_token(
             primary_token.0,
-            core::ptr::null(),
-            cmd_wide.as_mut_ptr(),
-            core::ptr::null(),
-            core::ptr::null(),
-            0,
-            CREATE_NO_WINDOW,
-            core::ptr::null(),
-            core::ptr::null(),
-            &startup_info,
-            &mut proc_info,
+            exe_path,
+            &args,
+            None,
+            true,
+            false,
         )
-    };
-    if spawned == 0 {
-        return Err(AppError::Internal(format!(
-            "在用户会话 {session_id} 派生 --terminal-helper 失败"
-        )));
-    }
-    let _thread_guard = WinHandleGuard(proc_info.hThread);
+        .map_err(|err| {
+            AppError::Internal(format!(
+                "在用户会话 {session_id} 派生 --terminal-helper 失败：{err}"
+            ))
+        })?;
+    let (pid, process_raw, thread_raw) = launched.into_raw_handles();
+    let _thread_guard = WinHandleGuard(thread_raw);
     Ok(Box::new(HelperProcessHandle {
-        pid: proc_info.dwProcessId,
+        pid,
         session_id,
-        process_handle: WinHandleGuard(proc_info.hProcess),
+        process_handle: WinHandleGuard(process_raw),
     }))
 }
 

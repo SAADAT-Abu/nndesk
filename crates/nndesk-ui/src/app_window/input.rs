@@ -5,8 +5,8 @@ use gpui_kit::{Context, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, Window}
 use nndesk_application::ReliableInputEvent;
 use nndesk_domain::AccessMode;
 
-use super::{AppWindowInputEvent, StandaloneAppWindowView, menu::Action};
-use crate::KeyDispatchOutcome;
+use super::{AppWindowInputEvent, StandaloneAppLocalAction, StandaloneAppWindowView, menu::Action};
+use crate::{InputBridge, KeyDispatchOutcome, LocalShortcutAction};
 
 /// 键盘只激活当前可见动作，按住回车或空格不得重复提交。
 pub(super) fn keyboard_activation(
@@ -53,17 +53,29 @@ impl StandaloneAppWindowView {
         let key = stroke.key.as_str();
         let mods = stroke.modifiers;
         cx.stop_propagation();
-        if mods.alt && key == "f4" {
-            self.close(window);
-            window.remove_window();
-        } else if mods.control
-            && mods.alt
-            && key == "m"
-            && self.interaction.streaming()
-            && !self.waiting_for_frame()
-        {
+        if mods.alt && key == "f4" && !mods.control && !mods.shift && !mods.platform {
             if !event.is_held {
-                self.toggle_menu(window, cx);
+                self.handle_local_action(StandaloneAppLocalAction::DetachWindow, window, cx);
+            }
+        } else if let Some(action) = InputBridge::match_remote_app_local_shortcut(stroke) {
+            if !event.is_held {
+                let pre_events = self.keyboard.release_for_local_shortcut(
+                    AccessMode::FullControl,
+                    self.interaction.streaming(),
+                );
+                pre_events
+                    .into_iter()
+                    .for_each(|event| self.send_key(event));
+                let local = match action {
+                    LocalShortcutAction::ToggleControlCenter => {
+                        StandaloneAppLocalAction::ToggleMenu
+                    }
+                    LocalShortcutAction::ToggleFullscreen => {
+                        StandaloneAppLocalAction::ToggleFullscreen
+                    }
+                    _ => return,
+                };
+                self.handle_local_action(local, window, cx);
             }
         } else if self.interaction.menu_open
             || !self.interaction.streaming()
@@ -92,7 +104,7 @@ impl StandaloneAppWindowView {
         } else if self.interaction.accepts_input() {
             match self
                 .keyboard
-                .on_key_down(stroke, AccessMode::FullControl, true, false)
+                .on_key_down_remote_app(stroke, AccessMode::FullControl, true, false)
             {
                 KeyDispatchOutcome::RemoteEvents(events) => {
                     events.into_iter().for_each(|event| self.send_key(event))

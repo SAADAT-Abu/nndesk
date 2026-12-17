@@ -132,6 +132,8 @@ pub mod win_service;
 #[cfg(feature = "desktop")]
 pub mod win_session;
 #[cfg(feature = "desktop")]
+pub mod win_user_process;
+#[cfg(feature = "desktop")]
 pub mod win_virtual_file_drop;
 #[cfg(feature = "desktop")]
 pub mod win_window_discovery;
@@ -269,6 +271,8 @@ pub use win_privacy_curtain::*;
 pub use win_service::*;
 #[cfg(feature = "desktop")]
 pub use win_session::*;
+#[cfg(feature = "desktop")]
+pub use win_user_process::*;
 #[cfg(feature = "desktop")]
 pub use win_virtual_file_drop::{
     DragOutCompleteCallback, VirtualFileClipboardSession, VirtualFileDragHandle,

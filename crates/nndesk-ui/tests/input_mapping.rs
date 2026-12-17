@@ -229,6 +229,67 @@ fn non_streaming_keys_never_pollute_tracked_keys_and_keep_local_shortcuts() {
     assert_eq!(bridge.tracked_key_count(), 0);
 }
 
+/// RemoteApp 回退键盘路径：桌面专属保留键 `Ctrl+Alt+T` 完整发往远端，本地菜单/全屏保留动作仍可识别。
+#[test]
+fn remote_app_forwards_desktop_only_reserved_shortcut_and_keeps_local_controls() {
+    let ctrl_alt_t = Keystroke {
+        modifiers: Modifiers {
+            control: true,
+            alt: true,
+            ..Modifiers::none()
+        },
+        key: "t".to_owned(),
+        key_char: None,
+    };
+    // 桌面模式仍为本地保留动作
+    let mut desktop = InputBridge::new();
+    match desktop.on_key_down(&ctrl_alt_t, AccessMode::FullControl, true, false) {
+        KeyDispatchOutcome::LocalShortcut { action, pre_events } => {
+            assert_eq!(action, LocalShortcutAction::OpenRemoteTerminal);
+            assert!(pre_events.contains(&ReliableInputEvent::ReleaseAllModifiers));
+        }
+        other => panic!("桌面 Ctrl+Alt+T 应为本地保留动作，收到 {other:?}"),
+    }
+    // RemoteApp 模式不吞桌面专属保留键，而是带 CTRL|ALT 发往远端
+    let mut app = InputBridge::new();
+    let outcome = app.on_key_down_remote_app(&ctrl_alt_t, AccessMode::FullControl, true, false);
+    match outcome {
+        KeyDispatchOutcome::RemoteEvents(events) => {
+            assert!(events.iter().any(|event| matches!(
+                event,
+                ReliableInputEvent::Key {
+                    hid_usage: Some(0x17),
+                    state: KeyState::Pressed,
+                    modifiers,
+                    ..
+                } if modifiers.contains(ModifierFlags::CTRL) && modifiers.contains(ModifierFlags::ALT)
+            )));
+        }
+        other => panic!("RemoteApp Ctrl+Alt+T 应发往远端，收到 {other:?}"),
+    }
+
+    let ctrl_alt_m = Keystroke {
+        key: "m".to_owned(),
+        ..ctrl_alt_t.clone()
+    };
+    assert_eq!(
+        InputBridge::match_remote_app_local_shortcut(&ctrl_alt_m),
+        Some(LocalShortcutAction::ToggleControlCenter)
+    );
+    assert_eq!(
+        InputBridge::match_remote_app_local_shortcut(&ctrl_alt_t),
+        None
+    );
+    let ctrl_alt_f11 = Keystroke {
+        key: "F11".to_owned(),
+        ..ctrl_alt_t
+    };
+    assert_eq!(
+        InputBridge::match_remote_app_local_shortcut(&ctrl_alt_f11),
+        Some(LocalShortcutAction::ToggleFullscreen)
+    );
+}
+
 #[test]
 fn focus_loss_releases_tracked_keys_and_emits_release_all_modifiers() {
     let mut bridge = InputBridge::new();

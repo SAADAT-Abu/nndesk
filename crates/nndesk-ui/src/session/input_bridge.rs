@@ -19,11 +19,12 @@ mod gesture;
 mod keymap;
 pub use gesture::{MAX_PINCH_STEPS_PER_EVENT, PINCH_MICRO_STEPS_PER_UNIT};
 pub use keymap::{
-    LOCAL_CAPTURE_KEY_CONTEXT, REMOTE_CANVAS_CAPTURED_KEY_CONTEXT, REMOTE_CANVAS_KEY_CONTEXT,
-    REMOTE_TERMINAL_KEY_CONTEXT, bind_remote_passthrough_keys, current_local_os,
-    format_local_shortcut, format_shortcut_for_os, hid_to_wire_scancode, is_modifier_hid,
-    key_name_to_scancode, map_mouse_button, remote_passthrough_key_bindings,
-    resolve_key_name_to_hid, settings_shortcut_labels_for_os, to_modifier_flags,
+    LOCAL_CAPTURE_KEY_CONTEXT, REMOTE_APP_CAPTURED_KEY_CONTEXT, REMOTE_APP_KEY_CONTEXT,
+    REMOTE_CANVAS_CAPTURED_KEY_CONTEXT, REMOTE_CANVAS_KEY_CONTEXT, REMOTE_TERMINAL_KEY_CONTEXT,
+    bind_remote_passthrough_keys, current_local_os, format_local_shortcut, format_shortcut_for_os,
+    hid_to_wire_scancode, is_modifier_hid, key_name_to_scancode, map_mouse_button,
+    remote_passthrough_key_bindings, resolve_key_name_to_hid, settings_shortcut_labels_for_os,
+    to_modifier_flags,
 };
 
 /// 最高优先级本地保留组合键动作，命中后绝不向远端透传按键并强制先释放已按下键与修饰键。
@@ -228,6 +229,35 @@ impl InputBridge {
         }
     }
 
+    /// 识别 RemoteApp 模式保留的本地组合键（菜单 `Ctrl+Alt+M` 与全屏 `Ctrl+Alt+F/F11`）。
+    /// 桌面专属保留键（如 `Ctrl+Alt+T`）不属于 RemoteApp 本地动作，必须发往远端应用。
+    pub fn match_remote_app_local_shortcut(keystroke: &Keystroke) -> Option<LocalShortcutAction> {
+        let m = keystroke.modifiers;
+        if !(m.control && m.alt && !m.shift && !m.platform && !m.function) {
+            return None;
+        }
+        let raw_hid = resolve_key_name_to_hid(&keystroke.key)?;
+        match raw_hid {
+            0x10 => Some(LocalShortcutAction::ToggleControlCenter),
+            0x09 | 0x44 => Some(LocalShortcutAction::ToggleFullscreen),
+            _ => None,
+        }
+    }
+
+    /// 在 GPUI 回退路径手动执行本地保留快捷键前，生成与正式本地动作路径一致的远端防卡键释放序列。
+    pub fn release_for_local_shortcut(
+        &mut self,
+        access_mode: AccessMode,
+        streaming: bool,
+    ) -> Vec<ReliableInputEvent> {
+        if streaming && access_mode == AccessMode::FullControl {
+            self.release_all_for_guard()
+        } else {
+            self.clear_local_tracking();
+            Vec::new()
+        }
+    }
+
     /// 处理按键按下事件：
     /// 1. 最高优先级检查本地保留组合键（**严格先于 `MacKeyMapping` 映射**）；
     /// 2. 非推流或观看模式绝不污染 `pressed_keys`；
@@ -239,13 +269,43 @@ impl InputBridge {
         streaming: bool,
         prefer_character_input: bool,
     ) -> KeyDispatchOutcome {
-        if let Some(action) = Self::match_local_shortcut(keystroke) {
-            let pre_events = if streaming && access_mode == AccessMode::FullControl {
-                self.release_all_for_guard()
-            } else {
-                self.clear_local_tracking();
-                Vec::new()
-            };
+        self.on_key_down_inner(
+            keystroke,
+            access_mode,
+            streaming,
+            prefer_character_input,
+            true,
+        )
+    }
+
+    /// RemoteApp 按键按下：跳过桌面专属本地保留动作，仅由窗口层自行处理菜单/全屏/关闭，其余完整发往远端。
+    pub fn on_key_down_remote_app(
+        &mut self,
+        keystroke: &Keystroke,
+        access_mode: AccessMode,
+        streaming: bool,
+        prefer_character_input: bool,
+    ) -> KeyDispatchOutcome {
+        self.on_key_down_inner(
+            keystroke,
+            access_mode,
+            streaming,
+            prefer_character_input,
+            false,
+        )
+    }
+
+    fn on_key_down_inner(
+        &mut self,
+        keystroke: &Keystroke,
+        access_mode: AccessMode,
+        streaming: bool,
+        prefer_character_input: bool,
+        allow_desktop_local_shortcuts: bool,
+    ) -> KeyDispatchOutcome {
+        if allow_desktop_local_shortcuts && let Some(action) = Self::match_local_shortcut(keystroke)
+        {
+            let pre_events = self.release_for_local_shortcut(access_mode, streaming);
             return KeyDispatchOutcome::LocalShortcut { action, pre_events };
         }
 

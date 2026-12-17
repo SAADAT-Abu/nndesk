@@ -10,6 +10,8 @@ use gpui_kit::{
 use nndesk_application::KeyState;
 use nndesk_domain::{AccessMode, CursorMode};
 
+use crate::LocalShortcutAction;
+
 use crate::session::{
     RemoteSessionView, WAITING_FIRST_FRAME_DISCONNECT_REASON, WaitingOverlayKeyAction,
     capture_policy::{
@@ -293,6 +295,17 @@ impl RemoteSessionView {
             }
             KeyDispatchOutcome::Ignored => {}
         }
+    }
+
+    /// Windows 低级键盘钩子捕获本地保留快捷键后，在 GPUI 主线程派发同一本地动作（钩子已释放远端按键状态）。
+    pub fn apply_local_shortcut_from_hook(
+        &mut self,
+        action: LocalShortcutAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.execute_local_shortcut(action, window, cx);
+        cx.notify();
     }
 
     /// 处理键盘抬起并透传可靠释放事件，同时调用 `window.prevent_default()` 防止 `Tab`/`Alt` 触发本地菜单导航。

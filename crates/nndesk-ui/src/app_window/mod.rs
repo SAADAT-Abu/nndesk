@@ -11,7 +11,7 @@ mod resize;
 pub mod state;
 mod topbar;
 
-use std::{sync::Arc, time::Duration};
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
     Bounds, Context, FocusHandle, Pixels, RenderImage, ScrollHandle, Subscription, Task, Window,
@@ -149,6 +149,40 @@ impl StandaloneAppWindowView {
     /// 组合根持有原生资源，所有本地关窗路径都应在 HWND 销毁前通知它。
     pub fn set_close_hook(&mut self, cleanup: impl FnOnce() + 'static) {
         self.on_close = Some(Box::new(cleanup));
+    }
+
+    /// 将原生键盘钩子目标与窗口捕获门禁绑定：仅在 `accepts_input()` 为真时允许底层接管物理键盘。
+    pub fn set_capture_observer(&mut self, observer: impl Fn(bool) + 'static) {
+        self.interaction.set_capture_observer(Rc::new(observer));
+    }
+
+    /// 首帧绘制完成后同步捕获观察者，确保新代次画面呈现后立即允许输入。
+    pub(super) fn sync_capture_observer(&self) {
+        self.interaction.sync_capture_observer();
+    }
+
+    /// 执行本地保留动作：菜单/全屏/关闭只影响本地窗口，不发往远端应用。
+    pub fn handle_local_action(
+        &mut self,
+        action: StandaloneAppLocalAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            StandaloneAppLocalAction::ToggleMenu => {
+                if self.interaction.streaming() && !self.waiting_for_frame() {
+                    self.toggle_menu(window, cx);
+                }
+            }
+            StandaloneAppLocalAction::DetachWindow => {
+                self.close(window);
+                window.remove_window();
+            }
+            StandaloneAppLocalAction::ToggleFullscreen => {
+                window.toggle_fullscreen();
+                cx.notify();
+            }
+        }
     }
 
     /// 快照跨流或离开推流时立即清空视频，安全桌面和锁屏不得残留上一张画面。

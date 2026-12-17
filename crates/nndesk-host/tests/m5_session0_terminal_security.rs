@@ -389,3 +389,62 @@ async fn supervisor_preserves_terminal_helper_across_uac_restarts_blocks_system_
     sup_task.await??;
     Ok(())
 }
+
+/// 验证 terminal-helper 依赖的用户环境块与工作目录诚实指向真实用户而非 `systemprofile`，
+/// 且锁屏态查询失败（Unknown）不得被当成已解锁放行。
+#[test]
+fn terminal_helper_user_environment_rejects_systemprofile_and_unknown_lock_state() {
+    use nndesk_infrastructure::platform::{
+        win_session::{SessionLockState, parse_session_lock_state},
+        win_user_process::{
+            UserEnvironmentSnapshot, ensure_session_unlocked_for_launch,
+            resolve_user_working_directory, validate_user_environment,
+        },
+    };
+
+    let good = UserEnvironmentSnapshot::from_entries(vec![
+        ("USERPROFILE".to_owned(), r"C:\Users\alice".to_owned()),
+        (
+            "APPDATA".to_owned(),
+            r"C:\Users\alice\AppData\Roaming".to_owned(),
+        ),
+        (
+            "LOCALAPPDATA".to_owned(),
+            r"C:\Users\alice\AppData\Local".to_owned(),
+        ),
+        (
+            "TEMP".to_owned(),
+            r"C:\Users\alice\AppData\Local\Temp".to_owned(),
+        ),
+    ]);
+    assert!(validate_user_environment(&good).is_ok());
+    assert_eq!(
+        resolve_user_working_directory(
+            None,
+            std::path::Path::new(r"C:\Windows\System32\cmd.exe"),
+            &good,
+        )
+        .expect("真实用户目录兜底工作目录"),
+        std::path::PathBuf::from(r"C:\Users\alice")
+    );
+
+    let bad = UserEnvironmentSnapshot::from_entries(vec![
+        (
+            "USERPROFILE".to_owned(),
+            r"C:\Windows\System32\config\systemprofile".to_owned(),
+        ),
+        (
+            "APPDATA".to_owned(),
+            r"C:\Windows\System32\config\systemprofile\AppData\Roaming".to_owned(),
+        ),
+        (
+            "LOCALAPPDATA".to_owned(),
+            r"C:\Windows\System32\config\systemprofile\AppData\Local".to_owned(),
+        ),
+    ]);
+    assert!(validate_user_environment(&bad).is_err());
+
+    assert_eq!(parse_session_lock_state(0, 0), SessionLockState::Unknown);
+    assert!(ensure_session_unlocked_for_launch(SessionLockState::Unknown).is_err());
+    assert!(ensure_session_unlocked_for_launch(SessionLockState::Unlocked).is_ok());
+}
