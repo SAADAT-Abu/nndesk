@@ -61,7 +61,7 @@ pub fn format_privacy_mode_hint(
                 .to_owned()
         }
         (PrivacyScreenMode::BlackoutCurtain, Some(DeviceOs::MacOs)) => {
-            "已开启防捕获隐私黑屏，仅你可见桌面；本机按 ⌃⌥P 可紧急退出并锁屏".to_owned()
+            "已开启防捕获隐私黑屏，仅你可见桌面；本机按 ⌃⌥P 可紧急退出防窥".to_owned()
         }
         (PrivacyScreenMode::BlackoutCurtain, _) => {
             "已开启防捕获隐私黑屏，仅你可见桌面；本机按 Ctrl+Alt+P 可紧急退出并锁屏".to_owned()

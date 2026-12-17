@@ -273,6 +273,8 @@ pub use win_mtt_settings::*;
 pub use win_power::*;
 #[cfg(feature = "desktop")]
 pub use win_privacy_curtain::*;
+#[cfg(all(feature = "desktop", windows))]
+pub use win_privacy_curtain_render::{curtain_layout_for_test, render_blackout_curtain_to_bgra};
 #[cfg(feature = "desktop")]
 pub use win_service::*;
 #[cfg(feature = "desktop")]

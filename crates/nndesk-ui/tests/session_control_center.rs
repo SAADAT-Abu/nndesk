@@ -16,6 +16,7 @@ use nndesk_ui::{
     session::{
         BitrateChoice,
         capabilities::{SYSTEM_CONTROL_ACK_TIMEOUT, compute_adaptive_resolution_target},
+        format_privacy_mode_hint,
     },
 };
 
@@ -658,4 +659,26 @@ fn unsolicited_success_acks_for_other_switches_never_invert_state() {
     assert!(!tracker.remote_input_locked);
     assert!(!tracker.host_muted);
     assert!(tracker.hardware_codec_enabled);
+}
+
+/// 回归：macOS 物理 `⌃⌥P` 仅解除防窥屏而不执行远端锁屏，说明文案不得虚假承诺「并锁屏」。
+#[test]
+fn macos_blackout_hint_never_promises_workstation_locking() {
+    let hint = format_privacy_mode_hint(
+        PrivacyScreenMode::BlackoutCurtain,
+        Some(DeviceOs::MacOs),
+        true,
+        true,
+        false,
+        None,
+    );
+    assert!(hint.contains("⌃⌥P"), "必须保留 macOS 物理紧急退出键提示");
+    assert!(
+        hint.contains("紧急退出防窥"),
+        "应准确描述仅紧急退出防窥状态"
+    );
+    assert!(
+        !hint.contains("锁屏"),
+        "macOS ⌃⌥P 不锁定远端桌面，文案不得虚假承诺锁屏"
+    );
 }

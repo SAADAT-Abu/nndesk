@@ -341,29 +341,111 @@ pub fn detect_input_desktop() -> DesktopKind {
     DesktopKind::InteractiveDefault
 }
 
+// Windows 桌面句柄相关的原始 Win32 定义，供线程桌面守卫与附着同步共用。
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
+    fn SetThreadDesktop(h_desktop: isize) -> i32;
+    fn CloseDesktop(h_desktop: isize) -> i32;
+    fn GetThreadDesktop(thread_id: u32) -> isize;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
+}
+
+/// 当前 OS 线程持有的唯一 `HDESK` 所有权记录。
+///
+/// Windows 规定：`CloseDesktop` 仅在该桌面不再被任何线程附着时才能成功；若线程仍附着于
+/// `owned`，`CloseDesktop` 会返回 `ERROR_BUSY (170)` 并导致句柄泄漏。因此这里保留原始桌面
+/// 句柄 `original`（由系统拥有，绝不关闭）与当前自打开句柄 `owned`，仅在 `SetThreadDesktop`
+/// 切换到新桌面成功后关闭旧句柄，并在线程退出 `Drop` 时先切回 `original` 再关闭 `owned`。
+#[cfg(windows)]
+struct ThreadInputDesktopGuard {
+    original: isize,
+    owned: isize,
+}
+
+#[cfg(windows)]
+impl Drop for ThreadInputDesktopGuard {
+    /// 线程退出时先脱离 `owned` 再关闭，避免 `CloseDesktop` 因线程仍附着而 `ERROR_BUSY` 泄漏。
+    fn drop(&mut self) {
+        // SAFETY: `original` 为 `GetThreadDesktop` 返回的系统拥有句柄（仅用于切换，绝不关闭）；
+        // `owned` 为本线程独占打开且已不再附着后释放一次。
+        unsafe {
+            if self.original != 0 {
+                let _ = SetThreadDesktop(self.original);
+            }
+            if self.owned != 0 {
+                let _ = CloseDesktop(self.owned);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static THREAD_INPUT_DESKTOP: std::cell::RefCell<Option<ThreadInputDesktopGuard>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// 将当前调用 OS 线程动态附着至最新活动输入桌面（`OpenInputDesktop` + `SetThreadDesktop`），
 /// 供剪贴板工作线程、隐私幕布线程等长期存活线程在 `Winlogon` ↔ `Default` 切换后实时跟随当前桌面。
+///
+/// 通过线程局部守卫延迟关闭此前打开的 `HDESK`：新桌面附着成功后才关闭旧句柄（此时旧句柄已
+/// 脱离线程，`CloseDesktop` 才能成功），线程退出时先切回原始桌面再关闭最后持有的句柄。
 #[cfg(windows)]
 pub fn sync_current_thread_to_active_input_desktop() -> bool {
     const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
 
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
-        fn SetThreadDesktop(h_desktop: isize) -> i32;
-        fn CloseDesktop(h_desktop: isize) -> i32;
+    // SAFETY: 打开当前活动输入桌面句柄；所有权随后转移至线程局部守卫或失败时立即关闭。
+    let hdesk = unsafe { OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS) };
+    if hdesk == 0 {
+        return false;
     }
 
-    // SAFETY: 打开当前活动输入桌面句柄并在同步后立即配对关闭，绝不泄漏内核对象。
-    unsafe {
-        let hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
-        if hdesk == 0 {
+    THREAD_INPUT_DESKTOP.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let original = match guard.as_ref() {
+            Some(existing) => existing.original,
+            // SAFETY: `GetThreadDesktop` 返回系统拥有的桌面句柄，仅记录用于线程退出时切回。
+            None => unsafe { GetThreadDesktop(GetCurrentThreadId()) },
+        };
+        // SAFETY: 新线程桌面无窗口/钩子，附着失败时由下方立即关闭 `hdesk`。
+        let attached = unsafe { SetThreadDesktop(hdesk) } != 0;
+        if !attached {
+            // SAFETY: `hdesk` 未被附着，立即关闭不泄漏，且不触碰已有 `owned`。
+            unsafe {
+                let _ = CloseDesktop(hdesk);
+            }
             return false;
         }
-        let ok = SetThreadDesktop(hdesk) != 0;
-        let _ = CloseDesktop(hdesk);
-        ok
-    }
+
+        let previous_owned = match guard.as_mut() {
+            Some(existing) => {
+                let old = existing.owned;
+                existing.owned = hdesk;
+                old
+            }
+            None => {
+                *guard = Some(ThreadInputDesktopGuard {
+                    original,
+                    owned: hdesk,
+                });
+                0
+            }
+        };
+        if previous_owned != 0 {
+            // SAFETY: 线程已切换到 `hdesk`，`previous_owned` 已脱离，`CloseDesktop` 可干净关闭。
+            unsafe {
+                let _ = CloseDesktop(previous_owned);
+            }
+        }
+        true
+    })
 }
 
 /// 非 Windows 平台空操作返回 `false`。
