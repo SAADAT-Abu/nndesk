@@ -33,6 +33,8 @@ pub enum UserLaunchErrorKind {
     IdentityMismatch,
     /// 提升的拆分管理员令牌缺少同用户同会话的受限关联令牌。
     ElevationRequired,
+    /// 无法确认令牌提升类型，绝不以不可验证的身份启动用户应用。
+    ElevationUnknown,
     /// 用户环境块创建或校验失败（例如仍指向 `systemprofile`）。
     UserEnvironmentUnavailable,
     /// 启动目标路径非法或无法解析为可执行目标。
@@ -52,6 +54,7 @@ impl UserLaunchErrorKind {
             Self::UserTokenUnavailable => "UserTokenUnavailable",
             Self::IdentityMismatch => "IdentityMismatch",
             Self::ElevationRequired => "ElevationRequired",
+            Self::ElevationUnknown => "ElevationUnknown",
             Self::UserEnvironmentUnavailable => "UserEnvironmentUnavailable",
             Self::InvalidLaunchTarget => "InvalidLaunchTarget",
             Self::ProcessCreationFailed => "ProcessCreationFailed",
@@ -104,7 +107,8 @@ impl From<UserLaunchError> for InfraError {
             | UserLaunchErrorKind::SessionLockUnknown
             | UserLaunchErrorKind::UserTokenUnavailable
             | UserLaunchErrorKind::IdentityMismatch
-            | UserLaunchErrorKind::ElevationRequired => InfraError::PermissionDenied {
+            | UserLaunchErrorKind::ElevationRequired
+            | UserLaunchErrorKind::ElevationUnknown => InfraError::PermissionDenied {
                 action: "launch_user_process",
                 reason: error.detail,
             },
@@ -211,7 +215,8 @@ pub fn is_interactive_user_sid(sid: &str) -> bool {
 /// 设计约束：
 /// - `SYSTEM`/服务账户、非交互 SID 与预期 SID 不一致一律拒绝；
 /// - 拆分管理员提升令牌（`Full`）必须存在同用户、同会话的受限关联令牌（`Limited`），否则拒绝启动，
-///   避免远程应用继承管理员高完整性令牌。
+///   避免远程应用继承管理员高完整性令牌；
+/// - 提升类型不可读（`Unknown`）时必须 fail-closed：无法证明令牌不是高完整性身份就绝不启动。
 pub fn choose_interactive_user_token(
     elevation: UserElevationType,
     token_sid: &str,
@@ -258,7 +263,11 @@ pub fn choose_interactive_user_token(
             }
             Ok(InteractiveTokenChoice::UseLinkedLimited)
         }
-        UserElevationType::Limited | UserElevationType::Default | UserElevationType::Unknown => {
+        UserElevationType::Unknown => Err(UserLaunchError::new(
+            UserLaunchErrorKind::ElevationUnknown,
+            "无法读取令牌提升类型，无法排除高完整性身份，拒绝启动用户应用",
+        )),
+        UserElevationType::Limited | UserElevationType::Default => {
             Ok(InteractiveTokenChoice::UseDirect)
         }
     }
@@ -419,6 +428,10 @@ pub fn validate_user_environment(
 }
 
 /// 解析用户进程工作目录：快捷方式工作目录 → 可执行文件父目录 → 用户 Profile 目录，绝不落入系统服务目录。
+///
+/// 设计约束：快捷方式的 `Start in` 可能已经过期（目录被删除、盘符失效或写成相对路径），
+/// 直接把陈旧目录交给 `CreateProcessAsUserW` 会让一个完好的可执行文件启动失败，
+/// 因此仅在“绝对路径 + 磁盘上确实存在为目录 + 非系统服务目录”三项同时成立时才采用请求目录。
 pub fn resolve_user_working_directory(
     requested: Option<&Path>,
     executable: &Path,
@@ -427,6 +440,8 @@ pub fn resolve_user_working_directory(
     if let Some(dir) = requested
         .map(Path::new)
         .filter(|p| !p.as_os_str().is_empty())
+        && dir.is_absolute()
+        && dir.is_dir()
         && !is_system_or_profile_dir(dir)
     {
         return Ok(dir.to_path_buf());
@@ -456,7 +471,11 @@ pub fn resolve_user_working_directory(
     Ok(PathBuf::from(profile))
 }
 
-/// 解析 Windows 命令行参数串（`.lnk` 的 `COMMAND_LINE_ARGUMENTS` 或 `cmd /c start` 参数）。
+/// 解析 Windows 命令行**参数片段**（`.lnk` 的 `COMMAND_LINE_ARGUMENTS` 或 `start` 参数）。
+///
+/// 设计原因：`CommandLineToArgvW` 对 `argv[0]` 采用与普通参数不同的解析规则（不剥离引号、
+/// 反斜杠不参与转义），直接把参数片段当完整命令行解析会把带引号/转义的首个参数拆坏。
+/// 因此先补一个占位可执行文件 token，解析后丢弃 `argv[0]`，只保留真实参数。
 #[cfg(windows)]
 pub fn split_windows_command_line(command_line: &str) -> Vec<String> {
     use windows::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};
@@ -466,7 +485,10 @@ pub fn split_windows_command_line(command_line: &str) -> Vec<String> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+    // 占位 argv[0] 让首个真实参数落入普通参数解析分支，避免首参数引号被当成可执行文件路径解析。
+    const DUMMY_EXECUTABLE: &str = "nndesk.exe";
+    let full = format!("{DUMMY_EXECUTABLE} {trimmed}");
+    let wide: Vec<u16> = full.encode_utf16().chain(std::iter::once(0)).collect();
     let mut count = 0i32;
     // SAFETY: 输入为有效 NUL 结尾 UTF-16 字符串，`CommandLineToArgvW` 返回由 `LocalFree` 释放的数组。
     let argv = unsafe { CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count) };
@@ -474,11 +496,10 @@ pub fn split_windows_command_line(command_line: &str) -> Vec<String> {
         return trimmed.split_whitespace().map(str::to_owned).collect();
     }
     let mut args = Vec::with_capacity(count as usize);
-    // SAFETY: 返回数组包含 `count` 个有效宽字符串指针。
-    for idx in 0..count as usize {
+    // SAFETY: 返回数组包含 `count` 个有效宽字符串指针；`0` 为占位可执行文件 token。
+    for idx in 1..count as usize {
         let ptr = unsafe { *argv.add(idx) };
-        let text = unsafe { ptr.to_string() }.unwrap_or_default();
-        args.push(text);
+        args.push(unsafe { ptr.to_string() }.unwrap_or_default());
     }
     // SAFETY: 释放 `CommandLineToArgvW` 分配的本地堆内存。
     unsafe {
@@ -493,35 +514,103 @@ pub fn split_windows_command_line(command_line: &str) -> Vec<String> {
     command_line.split_whitespace().map(str::to_owned).collect()
 }
 
-/// 构造 `.lnk`/壳层激活通过 `cmd /d /s /c start` 完成时的参数列表。
-pub fn build_shell_activation_args(
+/// 校验待交给 `cmd.exe` 的片段：命令解释器无法在不失真的前提下处理引号、百分号与换行，
+/// 遇到这类字符一律拒绝，绝不拼接出一个“看起来对、实际指向另一个目标”的命令行。
+fn validate_cmd_token(kind: &str, value: &str) -> Result<(), UserLaunchError> {
+    if value
+        .chars()
+        .any(|ch| matches!(ch, '"' | '%' | '\0' | '\r' | '\n' | '\u{1a}'))
+    {
+        return Err(UserLaunchError::new(
+            UserLaunchErrorKind::InvalidLaunchTarget,
+            format!("{kind} 含有无法安全交给 cmd.exe 的字符（引号/百分号/控制符）：{value}"),
+        ));
+    }
+    Ok(())
+}
+
+/// 判断参数是否必须加引号才能保持 `cmd.exe` 语义（空白或命令解释器元字符）。
+///
+/// 设计取舍：不需要保护的参数（如 `cmd.exe` 的 `/c` 开关）绝不能多余地加引号，
+/// 否则子进程会把 `"/c"` 当成要执行的命令字面量而不是开关。
+fn cmd_arg_needs_quotes(value: &str) -> bool {
+    value.is_empty()
+        || value.chars().any(|ch| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '&' | '|' | '<' | '>' | '^' | '(' | ')' | ';' | ',' | '=' | '!'
+                )
+        })
+}
+
+/// 构造 `cmd.exe /d /s /c start` 壳层激活的**完整命令行**（含 `cmd.exe` 本体路径）。
+///
+/// 设计原因：`cmd.exe` 只按命令解释器规则解释 `/c` 之后的尾部，绝不经过 CRT
+/// `CommandLineToArgvW` 转义。若先把目标与工作目录手工加引号再交给 `build_worker_command_line`，
+/// 双引号会被转义成 `\"`，`start` 最终收到的是非法路径（带空格的目录或 `.lnk` 必失败）。
+/// 因此这里直接拼接原始尾部，并用最外层一对引号配合 `/s` 让解释器精确剥掉这对引号，
+/// 从而完整保留路径中的空格与 Unicode。
+pub fn build_shell_activation_command_line(
+    comspec: &str,
     target: &str,
     args: &[String],
     working_directory: Option<&Path>,
-) -> Vec<String> {
-    let mut cmd_args = vec![
-        "/d".to_owned(),
-        "/s".to_owned(),
-        "/c".to_owned(),
-        "start".to_owned(),
-        "".to_owned(),
-    ];
-    if let Some(dir) = working_directory.filter(|p| !p.as_os_str().is_empty()) {
-        cmd_args.push("/D".to_owned());
-        cmd_args.push(format!("\"{}\"", dir.to_string_lossy()));
+) -> Result<String, UserLaunchError> {
+    let comspec = comspec.trim();
+    if comspec.is_empty() || !Path::new(comspec).is_absolute() {
+        return Err(UserLaunchError::new(
+            UserLaunchErrorKind::InvalidLaunchTarget,
+            format!("ComSpec 必须为绝对路径：{comspec}"),
+        ));
     }
-    cmd_args.push(format!("\"{}\"", target.replace('"', "\\\"")));
+    validate_cmd_token("ComSpec", comspec)?;
+
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(UserLaunchError::new(
+            UserLaunchErrorKind::InvalidLaunchTarget,
+            "壳层激活目标不能为空",
+        ));
+    }
+    validate_cmd_token("壳层激活目标", target)?;
+
+    // `start` 的第一个参数是窗口标题，必须显式给空标题，否则带引号的目标会被当成标题吞掉。
+    let mut tail = String::from("start \"\"");
+    if let Some(dir) = working_directory.filter(|p| !p.as_os_str().is_empty()) {
+        let dir = dir.to_string_lossy();
+        validate_cmd_token("工作目录", &dir)?;
+        tail.push_str(" /D \"");
+        tail.push_str(&dir);
+        tail.push('"');
+    }
+    tail.push_str(" \"");
+    tail.push_str(target);
+    tail.push('"');
     for arg in args {
-        if arg
-            .chars()
-            .any(|ch| matches!(ch, ' ' | '\t' | '"' | '&' | '|' | '<' | '>'))
-        {
-            cmd_args.push(format!("\"{}\"", arg.replace('"', "\\\"")));
+        validate_cmd_token("壳层激活参数", arg)?;
+        tail.push(' ');
+        if cmd_arg_needs_quotes(arg) {
+            tail.push('"');
+            tail.push_str(arg);
+            tail.push('"');
         } else {
-            cmd_args.push(arg.clone());
+            tail.push_str(arg);
         }
     }
-    cmd_args
+
+    // 仅 `cmd.exe` 自身路径使用 CRT 引号规则；`/c` 尾部保持原始文本，由解释器按 `/s` 语义剥掉最外层引号。
+    let mut command_line = crate::platform::win_session::quote_windows_command_arg(comspec, true)
+        .map_err(|err| {
+        UserLaunchError::new(
+            UserLaunchErrorKind::InvalidLaunchTarget,
+            format!("构造 cmd.exe 命令行失败：{err}"),
+        )
+    })?;
+    command_line.push_str(" /d /s /c \"");
+    command_line.push_str(&tail);
+    command_line.push('"');
+    Ok(command_line)
 }
 
 /// 已启动交互用户进程的 RAII 句柄集合；未显式 `into_raw_handles` 时析构自动关闭内核句柄。
@@ -649,14 +738,16 @@ impl InteractiveUserContext {
         }
     }
 
-    /// 通过 `cmd /d /s /c start` 在用户令牌与环境上下文中执行壳层激活（替代 SYSTEM 下直接 `ShellExecuteW`）。
+    /// 通过 `cmd.exe /d /s /c start` 在用户令牌与环境上下文中执行壳层激活（替代 SYSTEM 下直接 `ShellExecuteW`）。
+    ///
+    /// 设计约束：
+    /// - `/c` 尾部按命令解释器语义直接拼接，绝不再经 CRT 转义，否则带空格的目录或 `.lnk` 会收到非法路径；
+    /// - 壳层激活就是一个中转控制台，固定 `CREATE_NO_WINDOW` + 独立进程组，既不闪现黑窗也不与宿主生命周期耦合。
     pub fn launch_shell_activation(
         &self,
         target: &str,
         args: &[String],
         working_dir: Option<&Path>,
-        create_no_window: bool,
-        new_process_group: bool,
     ) -> Result<LaunchedUserProcess, UserLaunchError> {
         let trimmed = target.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
@@ -672,16 +763,26 @@ impl InteractiveUserContext {
             .get("ComSpec")
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
-        let cmd_args = build_shell_activation_args(trimmed, args, Some(&resolved_dir));
-        self.launch(
-            &comspec,
-            &cmd_args,
-            Some(&resolved_dir),
-            create_no_window,
-            new_process_group,
-        )
+            .unwrap_or(r"C:\Windows\System32\cmd.exe");
+        let command_line =
+            build_shell_activation_command_line(comspec, trimmed, args, Some(&resolved_dir))?;
+        #[cfg(windows)]
+        {
+            win_impl::launch_command_line_with_context(
+                self,
+                Path::new(comspec),
+                &command_line,
+                Some(&resolved_dir),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&command_line, resolved_dir);
+            Err(UserLaunchError::new(
+                UserLaunchErrorKind::ProcessCreationFailed,
+                "当前平台非 Windows，不支持 cmd.exe 壳层激活",
+            ))
+        }
     }
 }
 
@@ -721,7 +822,7 @@ pub fn spawn_process_with_primary_token(
     win_impl::launch_with_primary_token(
         token,
         executable,
-        args,
+        win_impl::CommandLineSource::Args(args),
         working_dir,
         create_no_window,
         new_process_group,
@@ -801,9 +902,10 @@ mod win_impl {
         Foundation::{GetLastError, HANDLE, HLOCAL, LocalFree},
         Security::{
             Authorization::ConvertSidToStringSidW, DuplicateTokenEx, GetTokenInformation,
-            SecurityIdentification, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
-            TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TOKEN_USER, TokenElevationType,
-            TokenLinkedToken, TokenPrimary, TokenSessionId, TokenUIAccess, TokenUser,
+            SecurityIdentification, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+            TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TOKEN_USER,
+            TokenElevationType, TokenLinkedToken, TokenPrimary, TokenSessionId, TokenUIAccess,
+            TokenUser,
         },
         System::{
             Environment::CreateEnvironmentBlock,
@@ -830,6 +932,66 @@ mod win_impl {
     struct ProcessCreateFlags {
         create_no_window: bool,
         new_process_group: bool,
+    }
+
+    /// 命令行来源：普通启动按 CRT 规则转义；壳层激活插入已按 `cmd.exe` 语义构造的原始尾部。
+    ///
+    /// 设计原因：`cmd.exe` 的 `/c` 尾部由命令解释器自己的规则解析，绝不能二次经过
+    /// `CommandLineToArgvW` 转义，因此两条路径必须在命令行构造阶段就分开。
+    #[derive(Clone, Copy)]
+    pub(super) enum CommandLineSource<'a> {
+        /// 可执行文件 + 参数列表。
+        Args(&'a [String]),
+        /// 已构造完成的原始参数尾部（例如 `cmd.exe` 的 `/d /s /c "..."`）。
+        RawTail(&'a str),
+    }
+
+    /// 清除继承的 `TokenUIAccess` 并回读确认。
+    ///
+    /// 设计理由：`TokenUIAccess` 会赋予用户应用跨 UIPI 自动化注入权限，属于敏感令牌属性；
+    /// 写入或回读任一环节失败都必须 fail-closed，绝不能在“无法证明 UIAccess 已关闭”的情况下继续启动。
+    fn disable_token_ui_access(token: HANDLE) -> Result<(), UserLaunchError> {
+        let disabled = 0u32;
+        // SAFETY: 对主令牌写入 4 字节 `TokenUIAccess=0`。
+        unsafe {
+            SetTokenInformation(
+                token,
+                TokenUIAccess,
+                (&disabled as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .map_err(|err| {
+            UserLaunchError::new(
+                UserLaunchErrorKind::UserTokenUnavailable,
+                format!("清除交互用户令牌 TokenUIAccess 失败：{err}"),
+            )
+        })?;
+        let mut current = u32::MAX;
+        let mut returned = 0u32;
+        // SAFETY: 回读 4 字节 `TokenUIAccess` 到有效输出缓冲区。
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUIAccess,
+                Some((&mut current as *mut u32).cast()),
+                std::mem::size_of::<u32>() as u32,
+                &mut returned,
+            )
+        }
+        .map_err(|err| {
+            UserLaunchError::new(
+                UserLaunchErrorKind::UserTokenUnavailable,
+                format!("回读交互用户令牌 TokenUIAccess 失败：{err}"),
+            )
+        })?;
+        if current != 0 {
+            return Err(UserLaunchError::new(
+                UserLaunchErrorKind::UserTokenUnavailable,
+                "交互用户令牌仍携带 TokenUIAccess，拒绝以可跨 UIPI 注入的身份启动应用",
+            ));
+        }
+        Ok(())
     }
 
     fn process_creation_flags(flags: ProcessCreateFlags) -> PROCESS_CREATION_FLAGS {
@@ -1000,13 +1162,22 @@ mod win_impl {
         Ok(OwnedRawHandle(raw))
     }
 
+    /// `CreateProcessAsUserW` / `CreateProcessWithTokenW` 所需的最小令牌访问权限：
+    /// 复制主令牌、指定会话主令牌、回读校验，并允许清除 `TokenUIAccess`（需要 `TOKEN_ADJUST_DEFAULT`）。
+    ///
+    /// 设计取舍：不再申请 `TOKEN_ALL_ACCESS`。普通用户非 SYSTEM 启动路径上多余的高权限申请
+    /// 会被受限令牌 DACL 或加固桌面拒绝，反而在离 `CreateProcessW` 最近的一步失败。
+    fn primary_token_access() -> windows::Win32::Security::TOKEN_ACCESS_MASK {
+        TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT
+    }
+
     fn duplicate_primary_token(token: HANDLE) -> Result<OwnedRawHandle, UserLaunchError> {
         let mut raw = HANDLE::default();
         // SAFETY: 复制用户令牌为主令牌，供 `CreateProcessAsUserW` 使用。
         unsafe {
             DuplicateTokenEx(
                 token,
-                TOKEN_ALL_ACCESS,
+                primary_token_access(),
                 None,
                 SecurityIdentification,
                 TokenPrimary,
@@ -1020,17 +1191,8 @@ mod win_impl {
             )
         })?;
         let guard = OwnedRawHandle(raw);
-        // 显式清除继承的 `TokenUIAccess`，确保用户应用不具备跨 UIPI 自动化注入权限。
-        let disabled = 0u32;
-        // SAFETY: 对主令牌写入 4 字节 `TokenUIAccess=0`；失败不影响普通用户启动但不得保留 UIAccess。
-        let _ = unsafe {
-            SetTokenInformation(
-                guard.raw(),
-                TokenUIAccess,
-                (&disabled as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            )
-        };
+        // 显式清除继承的 `TokenUIAccess` 并回读确认，确保用户应用不具备跨 UIPI 自动化注入权限。
+        disable_token_ui_access(guard.raw())?;
         Ok(guard)
     }
 
@@ -1082,10 +1244,12 @@ mod win_impl {
         Ok(UserEnvironmentSnapshot::parse_unicode_block(&units))
     }
 
-    fn build_command_line(
+    /// 按来源渲染完整命令行：`Args` 走 CRT `CommandLineToArgvW` 转义，
+    /// `RawTail` 只前置带引号的可执行文件路径，尾部逐字保留给命令解释器。
+    fn render_command_line(
         executable: &Path,
-        args: &[String],
-    ) -> Result<(Vec<u16>, Vec<u16>), UserLaunchError> {
+        source: CommandLineSource<'_>,
+    ) -> Result<String, UserLaunchError> {
         let exe = executable.to_str().ok_or_else(|| {
             UserLaunchError::new(
                 UserLaunchErrorKind::InvalidLaunchTarget,
@@ -1104,14 +1268,38 @@ mod win_impl {
                 format!("可执行文件必须为绝对路径：{exe}"),
             ));
         }
-        let cmd_line = crate::platform::win_session::build_worker_command_line(executable, args)
-            .map_err(|err| {
-                UserLaunchError::new(
-                    UserLaunchErrorKind::InvalidLaunchTarget,
-                    format!("构造命令行失败：{err}"),
+        let rendered = match source {
+            CommandLineSource::Args(args) => {
+                crate::platform::win_session::build_worker_command_line(executable, args)
+            }
+            CommandLineSource::RawTail(tail) => {
+                crate::platform::win_session::quote_windows_command_arg(exe, true).map(
+                    |mut head| {
+                        head.push(' ');
+                        head.push_str(tail);
+                        head
+                    },
                 )
-            })?;
-        Ok((wide_null(exe), wide_null(&cmd_line)))
+            }
+        };
+        rendered.map_err(|err| {
+            UserLaunchError::new(
+                UserLaunchErrorKind::InvalidLaunchTarget,
+                format!("构造命令行失败：{err}"),
+            )
+        })
+    }
+
+    fn build_command_line(
+        executable: &Path,
+        source: CommandLineSource<'_>,
+    ) -> Result<(Vec<u16>, Vec<u16>), UserLaunchError> {
+        let cmd_line = render_command_line(executable, source)?;
+        // `lpApplicationName` 已显式传入可执行文件路径，这里只需与之保持一致的 UTF-16 副本。
+        Ok((
+            wide_null(&executable.to_string_lossy()),
+            wide_null(&cmd_line),
+        ))
     }
 
     pub(super) fn resolve_context(
@@ -1128,7 +1316,12 @@ mod win_impl {
         })?;
         let own_session = token_session_id(own_token.raw())
             .or_else(current_process_session_id)
-            .unwrap_or(0);
+            .ok_or_else(|| {
+                UserLaunchError::new(
+                    UserLaunchErrorKind::UserTokenUnavailable,
+                    "无法读取当前进程令牌会话 ID，身份一致性不可验证",
+                )
+            })?;
 
         // 普通桌面用户进程无需 `SE_TCB_NAME`；直接复用当前普通用户上下文派生，避免 `WTSQueryUserToken` 权限失败。
         if is_interactive_user_sid(&own_sid)
@@ -1175,7 +1368,13 @@ mod win_impl {
                 format!("会话 {target_session} 的用户令牌缺少有效 SID"),
             )
         })?;
-        let token_session = token_session_id(user_token.raw()).unwrap_or(target_session);
+        // 令牌会话 ID 必须可读：默认成目标会话会把“无法验证”伪装成“身份一致”。
+        let token_session = token_session_id(user_token.raw()).ok_or_else(|| {
+            UserLaunchError::new(
+                UserLaunchErrorKind::UserTokenUnavailable,
+                format!("无法读取会话 {target_session} 用户令牌的会话 ID，身份一致性不可验证"),
+            )
+        })?;
         if token_session != target_session {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::IdentityMismatch,
@@ -1250,12 +1449,21 @@ mod win_impl {
     pub(super) fn launch_with_primary_token(
         primary_token: HANDLE,
         executable: &Path,
-        args: &[String],
+        source: CommandLineSource<'_>,
         working_dir: Option<&Path>,
         create_no_window: bool,
         new_process_group: bool,
     ) -> Result<LaunchedUserProcess, UserLaunchError> {
-        let (exe_wide, mut cmd_wide) = build_command_line(executable, args)?;
+        // 锁屏/会话复核必须紧贴 `CreateProcessAsUserW`：快捷方式解析、参数展开与环境块构建期间
+        // 用户可能已锁屏或切换会话，解析阶段的结论不能再当作创建阶段的授权依据。
+        let token_session = token_session_id(primary_token).ok_or_else(|| {
+            UserLaunchError::new(
+                UserLaunchErrorKind::UserTokenUnavailable,
+                "无法读取目标用户主令牌的会话 ID，拒绝创建进程",
+            )
+        })?;
+        ensure_session_unlocked_for_launch(query_session_lock_state(token_session))?;
+        let (exe_wide, mut cmd_wide) = build_command_line(executable, source)?;
         let (environment_block, environment) = build_environment_block(primary_token)?;
         let resolved_dir = resolve_user_working_directory(working_dir, executable, &environment)?;
         let mut dir_wide = wide_null(&resolved_dir.to_string_lossy());
@@ -1314,23 +1522,59 @@ mod win_impl {
         create_no_window: bool,
         new_process_group: bool,
     ) -> Result<LaunchedUserProcess, UserLaunchError> {
+        launch_with_context_source(
+            context,
+            executable,
+            CommandLineSource::Args(args),
+            working_dir,
+            create_no_window,
+            new_process_group,
+        )
+    }
+
+    /// 以已按 `cmd.exe` 语义构造好的原始命令行在用户上下文中启动进程（壳层激活专用）。
+    pub(super) fn launch_command_line_with_context(
+        context: &InteractiveUserContext,
+        executable: &Path,
+        command_line: &str,
+        working_dir: Option<&Path>,
+    ) -> Result<LaunchedUserProcess, UserLaunchError> {
+        launch_with_context_source(
+            context,
+            executable,
+            CommandLineSource::RawTail(command_line),
+            working_dir,
+            true,
+            true,
+        )
+    }
+
+    fn launch_with_context_source(
+        context: &InteractiveUserContext,
+        executable: &Path,
+        source: CommandLineSource<'_>,
+        working_dir: Option<&Path>,
+        create_no_window: bool,
+        new_process_group: bool,
+    ) -> Result<LaunchedUserProcess, UserLaunchError> {
         // 若当前进程本身已是已验证的普通交互用户且令牌与上下文一致，可直接 `CreateProcessW`；
         // 否则（SYSTEM 服务上下文或降权受限令牌）统一走 `CreateProcessAsUserW`。
         let own_token = current_process_token()?;
         let own_sid = token_sid_string(own_token.raw());
         let own_elevation = token_elevation_type(own_token.raw());
-        let own_session = token_session_id(own_token.raw())
-            .or_else(current_process_session_id)
-            .unwrap_or(0);
+        let own_session = token_session_id(own_token.raw()).or_else(current_process_session_id);
         let direct_own_user = own_sid
             .as_deref()
             .is_some_and(|sid| sid.eq_ignore_ascii_case(&context.user_sid))
-            && own_session == context.session_id
-            && !matches!(own_elevation, UserElevationType::Full);
+            && own_session == Some(context.session_id)
+            && !matches!(
+                own_elevation,
+                UserElevationType::Full | UserElevationType::Unknown
+            );
         if direct_own_user {
             return launch_direct_process(
                 executable,
-                args,
+                source,
                 working_dir,
                 &context.environment,
                 &context.environment_block,
@@ -1343,7 +1587,7 @@ mod win_impl {
         let result = launch_with_primary_token(
             context.primary_token.raw(),
             executable,
-            args,
+            source,
             working_dir,
             create_no_window,
             new_process_group,
@@ -1359,7 +1603,7 @@ mod win_impl {
                     launch_with_token_fallback(
                         context.primary_token.raw(),
                         executable,
-                        args,
+                        source,
                         working_dir,
                         &context.environment,
                         &context.environment_block,
@@ -1377,13 +1621,13 @@ mod win_impl {
 
     fn launch_direct_process(
         executable: &Path,
-        args: &[String],
+        source: CommandLineSource<'_>,
         working_dir: Option<&Path>,
         environment: &UserEnvironmentSnapshot,
         environment_block: &OwnedEnvironmentBlock,
         flags_in: ProcessCreateFlags,
     ) -> Result<LaunchedUserProcess, UserLaunchError> {
-        let (exe_wide, mut cmd_wide) = build_command_line(executable, args)?;
+        let (exe_wide, mut cmd_wide) = build_command_line(executable, source)?;
         validate_user_environment(environment)?;
         let resolved_dir = resolve_user_working_directory(working_dir, executable, environment)?;
         let mut dir_wide = wide_null(&resolved_dir.to_string_lossy());
@@ -1427,13 +1671,13 @@ mod win_impl {
     fn launch_with_token_fallback(
         primary_token: HANDLE,
         executable: &Path,
-        args: &[String],
+        source: CommandLineSource<'_>,
         working_dir: Option<&Path>,
         environment: &UserEnvironmentSnapshot,
         environment_block: &OwnedEnvironmentBlock,
         flags_in: ProcessCreateFlags,
     ) -> Result<LaunchedUserProcess, UserLaunchError> {
-        let (exe_wide, mut cmd_wide) = build_command_line(executable, args)?;
+        let (exe_wide, mut cmd_wide) = build_command_line(executable, source)?;
         let resolved_dir = resolve_user_working_directory(working_dir, executable, environment)?;
         let mut dir_wide = wide_null(&resolved_dir.to_string_lossy());
         let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };

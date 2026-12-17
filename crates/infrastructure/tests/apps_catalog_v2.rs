@@ -143,6 +143,10 @@ fn windows_scan_dirs_reject_systemprofile_and_prefer_active_console_user() {
     assert!(is_real_user_profile_sid(
         "S-1-5-21-3623811015-3361044348-30300820-1001"
     ));
+    // Entra ID 云账户必须与本地账户一致地进入 Profile 兜底，否则 SID 谓词会互相矛盾。
+    assert!(is_real_user_profile_sid(
+        "S-1-12-1-24819283-99182736-11223344-1001"
+    ));
     for sid in ["S-1-5-18", "S-1-5-19", "S-1-5-20"] {
         assert!(!is_real_user_profile_sid(sid));
     }
@@ -519,4 +523,42 @@ fn standalone_catalog_rejects_unresolvable_targets() {
     ] {
         assert!(standalone_target_path(path).is_none());
     }
+}
+
+/// 发现阶段必须与启动器用同一套交互用户环境展开 `%VAR%`：
+/// 否则 `%LOCALAPPDATA%\Programs\...\app.exe` 这类快捷方式会在目录枚举后被误判为不可附着。
+#[cfg(windows)]
+#[test]
+fn standalone_target_path_expands_interactive_user_environment() -> TestResult {
+    use nndesk_infrastructure::platform::{
+        win_apps::standalone_target_path, win_session::current_process_non_system_user_sid,
+        win_user_process::InteractiveUserContext,
+    };
+
+    if current_process_non_system_user_sid().is_none() {
+        // 服务/SYSTEM 测试执行环境没有可解析的交互用户上下文，由服务端真机验证覆盖。
+        return Ok(());
+    }
+    let local_app_data = InteractiveUserContext::resolve(None, None)?
+        .environment()
+        .get("LOCALAPPDATA")
+        .ok_or("用户环境缺少 LOCALAPPDATA")?
+        .to_owned();
+    let temp = tempfile::tempdir()?;
+    let lnk = temp.path().join("环境变量 快捷方式.lnk");
+    fs::write(
+        &lnk,
+        build_synthetic_lnk(r"%LOCALAPPDATA%\Programs\Demo\", "demo.exe", false, true),
+    )?;
+    let resolved =
+        standalone_target_path(lnk.to_str().ok_or("lnk path")?).ok_or("快捷方式目标未展开")?;
+    assert!(
+        resolved.ends_with(r"\programs\demo\demo.exe"),
+        "展开结果异常：{resolved}"
+    );
+    assert!(
+        resolved.starts_with(&local_app_data.to_ascii_lowercase()),
+        "未使用交互用户 LOCALAPPDATA（{local_app_data}）：{resolved}"
+    );
+    Ok(())
 }

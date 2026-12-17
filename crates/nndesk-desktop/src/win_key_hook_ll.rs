@@ -2,7 +2,7 @@
 //!
 //! @author kongweiguang
 
-use std::sync::{Once, atomic::Ordering};
+use std::sync::Once;
 
 use tracing::warn;
 use windows_sys::Win32::{
@@ -21,7 +21,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{ANY_ACTIVE_CAPTURE, HookPhysicalModifiers, PendingHookDispatch, registry};
+use super::{HookPhysicalModifiers, hook_processing_required, route_physical_key};
 
 static HOOK_THREAD_ONCE: Once = Once::new();
 
@@ -90,7 +90,7 @@ fn sample_physical_modifiers() -> HookPhysicalModifiers {
     }
 }
 
-/// 注册表锁内执行统一捕获路由，锁外派发远端事件与本地保留动作；返回是否应抑制本地投递。
+/// 采样当前物理修饰键与前台窗口后转交统一路由；Win32 采样留在钩子线程，路由逻辑可与真机解耦验证。
 fn try_route_hook_event(
     vk_code: u32,
     scan_code: u32,
@@ -99,39 +99,11 @@ fn try_route_hook_event(
 ) -> Option<bool> {
     let phys = sample_physical_modifiers();
     let foreground = foreground_window_in_current_process();
-    let (suppress_local, dispatch) = {
-        let mut reg = registry().try_lock().ok()?;
-        let target = foreground.and_then(|hwnd| {
-            reg.sessions
-                .values()
-                .find(|entry| entry.target.matches_foreground(hwnd))
-                .map(|entry| entry.target)
-        });
-        let route = reg.capture.route(
-            target.as_ref(),
-            vk_code,
-            scan_code,
-            extended,
-            is_key_down,
-            phys,
-        );
-        if !route.suppress_local && route.deliveries.is_empty() && route.local_action.is_none() {
-            return None;
-        }
-        let dispatch = PendingHookDispatch::from_deliveries(
-            &reg,
-            &route.deliveries,
-            route.local_action_owner,
-            route.local_action,
-        );
-        (route.suppress_local, dispatch)
-    };
-    dispatch.dispatch();
-    Some(suppress_local)
+    route_physical_key(vk_code, scan_code, extended, is_key_down, phys, foreground)
 }
 
 /// Windows `WH_KEYBOARD_LL` 低级键盘钩子回调：
-/// - 必须极速无阻塞返回，跳过 `nCode < 0`、非活跃捕获状态与自注入按键；
+/// - 必须极速无阻塞返回，跳过 `nCode < 0`、无活跃捕获且无待清理账本、以及自注入按键；
 /// - 双重防自环回过滤：同时拦截系统 `LLKHF_INJECTED` 标志与 NNDesk 自注入标记 `dwExtraInfo == 0x4E4E_4453`（`"NNDS"`）；
 /// - 仅在精确匹配已注册查看器前台 HWND 时捕获普通组合键，其余本地窗口交互全部透传。
 unsafe extern "system" fn low_level_keyboard_proc(
@@ -139,7 +111,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if ncode < 0 || !ANY_ACTIVE_CAPTURE.load(Ordering::Acquire) {
+    // 快路必须同时检查待清理账本：失焦后仍需处理物理抬起，否则陈旧抑制会吞掉下一次按键。
+    if ncode < 0 || !hook_processing_required() {
         // SAFETY: 未拦截时必须透传给下一个钩子链节点。
         return unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) };
     }

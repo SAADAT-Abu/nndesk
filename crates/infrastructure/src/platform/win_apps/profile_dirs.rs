@@ -51,24 +51,12 @@ pub fn is_system_profile_path(path: &Path) -> bool {
     normalized.contains("\\systemprofile\\") || normalized.ends_with("\\systemprofile")
 }
 
-/// 判断 Windows SID 是否为真实交互式用户 Profile（`S-1-5-21-...`，排除 SYSTEM/LocalService/NetworkService 等内置 SID）。
+/// 判断 Windows SID 是否为真实交互式用户 Profile（`S-1-5-21-...` 本地/域账户或 `S-1-12-1-...` Entra ID 账户）。
+///
+/// 设计取舍：与 `win_user_process::is_interactive_user_sid` 共用同一套谓词，避免 ProfileList 兜底
+/// 与令牌校验对同一用户给出相反结论（如 Entra ID 用户被目录兜底排除却又能正常启动）。
 pub fn is_real_user_profile_sid(sid: &str) -> bool {
-    let trimmed = sid.trim();
-    let Some(rest) = trimmed
-        .strip_prefix("S-1-5-21-")
-        .or_else(|| trimmed.strip_prefix("s-1-5-21-"))
-    else {
-        return false;
-    };
-    let mut count = 0usize;
-    for part in rest.split('-') {
-        if part.is_empty() || !part.chars().all(|ch| ch.is_ascii_digit()) {
-            return false;
-        }
-        count += 1;
-    }
-    // 标准域/本机用户 SID 形如 `S-1-5-21-<d1>-<d2>-<d3>-<rid>`，至少包含 4 段数字。
-    count >= 4
+    crate::platform::win_user_process::is_interactive_user_sid(sid)
 }
 
 /// 按 Windows 反斜杠 `\` 语义拼接子路径段，确保在 macOS/Linux 上运行纯路径决策单测时也产出确定性 Windows 路径。

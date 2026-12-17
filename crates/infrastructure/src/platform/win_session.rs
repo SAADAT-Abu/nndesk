@@ -194,18 +194,27 @@ pub enum SessionLockState {
     Unknown,
 }
 
+/// Windows SDK `WtsApi32.h` 的会话锁屏标志：`WTS_SESSIONSTATE_LOCK = 0x00000000` 表示**已锁定**，
+/// `WTS_SESSIONSTATE_UNLOCK = 0x00000001` 表示**已解锁**（两者语义与数值方向相反，极易写反）。
+/// Windows 构建直接引用 `windows` crate 的 SDK 常量，非 Windows 构建使用同一镜像值保证纯逻辑可测。
+#[cfg(windows)]
+use windows::Win32::System::RemoteDesktop::{WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK};
+#[cfg(not(windows))]
+const WTS_SESSIONSTATE_LOCK: u32 = 0x0000_0000;
+#[cfg(not(windows))]
+const WTS_SESSIONSTATE_UNLOCK: u32 = 0x0000_0001;
+
 /// 将 WTS `WTSSessionInfoEx` 的 Level 与 SessionFlags 纯函数归类为显式锁屏态。
-/// 仅识别 `Level == 1` 且 flags 为 0（解锁）或 1（锁定），其余一律 Unknown。
+/// 仅识别 `Level == 1` 且 `SessionFlags` 恰为 `WTS_SESSIONSTATE_LOCK`（锁定）或
+/// `WTS_SESSIONSTATE_UNLOCK`（解锁），其余（含 `WTS_SESSIONSTATE_UNKNOWN`）一律 `Unknown`。
 pub const fn parse_session_lock_state(level: u32, session_flags: i32) -> SessionLockState {
     if level != 1 {
         return SessionLockState::Unknown;
     }
-    if session_flags == 0 {
-        SessionLockState::Unlocked
-    } else if session_flags == 1 {
-        SessionLockState::Locked
-    } else {
-        SessionLockState::Unknown
+    match session_flags as u32 {
+        WTS_SESSIONSTATE_LOCK => SessionLockState::Locked,
+        WTS_SESSIONSTATE_UNLOCK => SessionLockState::Unlocked,
+        _ => SessionLockState::Unknown,
     }
 }
 

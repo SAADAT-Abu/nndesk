@@ -40,18 +40,33 @@ pub use running::{
     try_collect_windows_running_snapshot,
 };
 
-use crate::error::InfraError;
+use crate::{error::InfraError, platform::win_user_process};
 
 /// 被控端快速启动应用列表单次返回上限，兼顾常用软件覆盖与控制端弹窗浏览体验。
 pub const MAX_DISCOVERED_APPS: usize = 500;
 
 /// 目录筛选和实际附着共用目标解析，快捷方式仍保留原入口用于稳定身份核验。
+///
+/// 设计原因：启动器会按交互用户环境展开 `%VAR%`，发现阶段必须用同一规则看到同一个目标，
+/// 否则 `%LOCALAPPDATA%\Programs\...\app.exe` 这类快捷方式会在目录枚举后被误判为不可附着。
 pub fn standalone_target_path(path: &str) -> Option<String> {
-    let image = lnk::read_lnk(Path::new(path))
-        .and_then(|parsed| parsed.target_path)
-        .unwrap_or_else(|| path.to_owned());
+    let entry = expand_interactive_template(path);
+    let image = match lnk::read_lnk(Path::new(&entry)).and_then(|parsed| parsed.target_path) {
+        Some(target) => expand_interactive_template(&target),
+        None => entry,
+    };
     let image = normalize_win_path(&image);
     (image.ends_with(".exe") && Path::new(&image).is_absolute()).then_some(image)
+}
+
+/// 按交互登录用户环境展开 `%VAR%` 模板；无需展开时不做任何令牌解析（目录扫描不为每个条目复制令牌）。
+fn expand_interactive_template(text: &str) -> String {
+    if !text.contains('%') {
+        return text.to_owned();
+    }
+    win_user_process::InteractiveUserContext::resolve(None, None)
+        .map(|context| context.environment().expand_template(text))
+        .unwrap_or_else(|_| text.to_owned())
 }
 
 /// 开始菜单子目录递归扫描最大深度，避免符号链接环或深层目录拖慢枚举。
@@ -418,20 +433,14 @@ mod win_launch_impl {
                             .map_err(|err| map_launch_error(name, &target, err));
                     }
                     return context
-                        .launch_shell_activation(
-                            &target,
-                            &combined_args,
-                            working_dir.as_deref(),
-                            true,
-                            true,
-                        )
+                        .launch_shell_activation(&target, &combined_args, working_dir.as_deref())
                         .map(|_| ())
                         .map_err(|err| map_launch_error(name, &target, err));
                 }
             }
             // 无法离线解析的 UWP/环境变量型快捷方式交由用户上下文的 cmd start 打开，绝不以 SYSTEM 执行。
             return context
-                .launch_shell_activation(&expanded_path, args, None, true, true)
+                .launch_shell_activation(&expanded_path, args, None)
                 .map(|_| ())
                 .map_err(|err| map_launch_error(name, &expanded_path, err));
         }
@@ -447,7 +456,7 @@ mod win_launch_impl {
                 .map_err(|err| map_launch_error(name, &expanded_path, err));
         }
         context
-            .launch_shell_activation(&expanded_path, args, None, true, true)
+            .launch_shell_activation(&expanded_path, args, None)
             .map(|_| ())
             .map_err(|err| map_launch_error(name, &expanded_path, err))
     }
