@@ -205,7 +205,9 @@ pub async fn spawn_session_pumps(
         );
         tasks.push(video_bridge);
         tasks.push(cursor_bridge);
-        let inj = Arc::new(Mutex::new((deps.injector_factory)(deps.displays.clone())?));
+        let mut injector = (deps.injector_factory)(deps.displays.clone())?;
+        injector.set_input_owner_session(record.session_id, record.session_generation);
+        let inj = Arc::new(Mutex::new(injector));
         *media_runner.lock().unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
         (inj, started.hw_encode, started.capture_backend)
     };
@@ -303,6 +305,7 @@ pub async fn spawn_session_pumps(
         app::AppPump::start(app::Start {
             peer: peer.clone(),
             record: record.clone(),
+            orchestrator: Arc::clone(&deps.orchestrator),
             system: deps.system_control.clone(),
             viewport: deps.viewport_fit.clone(),
             hardware: deps.prefer_hardware_encoder,

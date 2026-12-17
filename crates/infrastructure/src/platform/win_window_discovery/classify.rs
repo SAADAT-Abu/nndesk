@@ -105,28 +105,50 @@ fn anchor(child: &Window, hints: WindowHints, windows: &[(Window, WindowHints)])
         .map(|(_, _, id)| id)
 }
 
+/// 单次快照遗漏可能来自暂时隐藏、DWM 查询失败或重渲染，超过宽限窗口才视为新实例。
+pub const WINDOW_ID_MISS_GRACE_SCANS: u32 = 8;
+
 #[derive(Default)]
 pub struct WindowIndex {
     next: u64,
     ids: HashMap<WindowInstanceToken, u64>,
+    misses: HashMap<WindowInstanceToken, u32>,
     main: Option<u64>,
 }
 
 impl WindowIndex {
-    /// 只延续连续快照里的完整实例；消失后重现即使类名相同也重新分配编号。
-    pub fn reconcile(
+    /// 延续宽限期内重现的完整实例，重复遗漏超过上限后才重新分配编号，避免瞬间遗漏扰动父子索引。
+    pub fn reconcile(&mut self, windows: Vec<(Window, WindowHints)>, root_pid: u32) -> Vec<Window> {
+        self.reconcile_with_grace(windows, root_pid, WINDOW_ID_MISS_GRACE_SCANS)
+    }
+
+    /// 可注入宽限次数的对账入口，供确定性回归验证暂隐保留与最终换代。
+    pub fn reconcile_with_grace(
         &mut self,
         mut windows: Vec<(Window, WindowHints)>,
         root_pid: u32,
+        grace_scans: u32,
     ) -> Vec<Window> {
         let mut previous = std::mem::take(&mut self.ids);
+        let mut previous_misses = std::mem::take(&mut self.misses);
         for (window, hints) in &mut windows {
             window.kind = classify(window, *hints);
             window.window_id = previous.remove(&window.token).unwrap_or_else(|| {
                 self.next += 1;
                 self.next
             });
+            previous_misses.remove(&window.token);
             self.ids.insert(window.token.clone(), window.window_id);
+        }
+        for (token, id) in previous {
+            let misses = previous_misses
+                .remove(&token)
+                .unwrap_or(0)
+                .saturating_add(1);
+            if misses <= grace_scans {
+                self.ids.insert(token.clone(), id);
+                self.misses.insert(token, misses);
+            }
         }
         self.main = windows
             .iter()

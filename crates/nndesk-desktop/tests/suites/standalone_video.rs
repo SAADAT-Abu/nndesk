@@ -89,7 +89,7 @@ fn dispatch_isolates_slots_and_discards_retired_generation() {
     let mut state = State::default();
     let first = add_decoder(&mut state, 10, 1, 1);
     let second = add_decoder(&mut state, 20, 2, 2);
-    let (idr, _requests) = mpsc::channel(16);
+    let idr = IdrQueue::default();
     let cancel = CancellationToken::new();
     state.dispatch(frame(99, 0, true), 1, &idr, &cancel);
     state.dispatch(frame(1, 0, true), 1, &idr, &cancel);
@@ -113,7 +113,7 @@ fn loss_and_reset_keep_each_decoder_independent() {
     let mut state = State::default();
     let first = add_decoder(&mut state, 10, 1, 1);
     let second = add_decoder(&mut state, 20, 2, 2);
-    let (idr, mut requests) = mpsc::channel(16);
+    let idr = IdrQueue::default();
     let cancel = CancellationToken::new();
     state.dispatch(frame(1, 0, true), 1, &idr, &cancel);
     state.dispatch(frame(2, 0, true), 1, &idr, &cancel);
@@ -121,7 +121,7 @@ fn loss_and_reset_keep_each_decoder_independent() {
     assert_eq!(second.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
     state.dispatch(frame(1, 2, false), 1, &idr, &cancel);
     state.dispatch(frame(2, 1, false), 1, &idr, &cancel);
-    assert_eq!(requests.try_recv().unwrap().window_id, 10);
+    assert_eq!(idr.pending.lock().unwrap().get(&1).unwrap().window_id, 10);
     assert_eq!(second.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
     state.dispatch(
         VideoRecvEvent::StreamReset {
@@ -136,22 +136,34 @@ fn loss_and_reset_keep_each_decoder_independent() {
     assert!(first.recv_timeout(Duration::from_millis(50)).is_err());
 }
 
-/// 可靠控制队列不可用时撤销连接，避免漏掉恢复请求后窗口永久黑屏。
+/// 关键帧请求突发只按槽位覆盖最新绑定，绝不因旧 64 槽队列填满而取消共享会话。
 #[test]
-fn unavailable_control_queue_cancels_session() {
-    let (sender, receiver) = mpsc::channel(1);
-    drop(receiver);
+fn idr_burst_coalesces_per_binding_without_cancelling_session() {
+    let queue = IdrQueue::default();
     let cancel = CancellationToken::new();
-    request_idr(
-        &sender,
-        Binding {
-            window_id: 1,
-            stream_slot: 1,
-            generation: 1,
-        },
-        &cancel,
-    );
-    assert!(cancel.is_cancelled());
+    for generation in 1..=2000u64 {
+        request_idr(
+            &queue,
+            Binding {
+                window_id: 1,
+                stream_slot: 1,
+                generation,
+            },
+        );
+        request_idr(
+            &queue,
+            Binding {
+                window_id: 2,
+                stream_slot: 2,
+                generation,
+            },
+        );
+    }
+    assert!(!cancel.is_cancelled());
+    let pending = queue.pending.lock().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending.get(&1).unwrap().generation, 2000);
+    assert_eq!(pending.get(&2).unwrap().window_id, 2);
 }
 
 /// 流重置仍可恢复；流结束或接收失败必须唤醒持有共享令牌的会话管理器。

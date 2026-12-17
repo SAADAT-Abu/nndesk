@@ -157,7 +157,8 @@ pub(super) fn dispatch_authorized_control_side_effects(
         }
         ControlMessage::ClipboardUpdate(payload)
             if ctx.granted_mode == AccessMode::FullControl
-                && ctx.clipboard_sync_enabled.load(Ordering::SeqCst) =>
+                && ctx.clipboard_sync_enabled.load(Ordering::SeqCst)
+                && ctx.orchestrator.owns_clipboard_sync(ctx.session_id) =>
         {
             ctx.vclip_mount.withdraw();
             if let Some(writer) = clip_writer {
@@ -171,6 +172,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
             ..
         } if ctx.granted_mode == AccessMode::FullControl
             && ctx.clipboard_sync_enabled.load(Ordering::SeqCst)
+            && ctx.orchestrator.owns_clipboard_sync(ctx.session_id)
             && (ctx.app.is_none()
                 || ctx
                     .orchestrator

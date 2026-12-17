@@ -148,7 +148,6 @@ impl StandaloneClipboard {
             shelf.clone(),
             self.features.clone(),
             token.clone(),
-            self.cancel.clone(),
         );
         *active = Some(ActiveClipboard {
             cancel: token,
@@ -187,14 +186,13 @@ impl Drop for StandaloneClipboard {
         self.set_enabled(false);
     }
 }
-/// 文件读取失败不影响文本同步；发送失败则中断会话，避免保留已失效的供给状态。
+/// 文件读取或发送失败只停用本轮剪贴板同步，绝不取消共享 RemoteApp 会话；用户切回可重建启用周期。
 fn spawn_poll(
     runtime: Arc<DesktopRuntime>,
     transport: Arc<dyn PeerTransport>,
     shelf: Arc<VirtualClipboardShelf>,
     features: Arc<AtomicU64>,
     cancel: CancellationToken,
-    session: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
@@ -232,7 +230,7 @@ fn spawn_poll(
                 .await;
                 match result {
                     Ok(Some(message)) => {
-                        if !send_clipboard_control(&transport, &message, &cancel, &session).await {
+                        if !send_clipboard_control(&transport, &message, &cancel).await {
                             break;
                         }
                         continue;
@@ -248,7 +246,6 @@ fn spawn_poll(
                         &transport,
                         &ControlMessage::ClipboardUpdate(payload),
                         &cancel,
-                        &session,
                     )
                     .await
                     {
@@ -262,12 +259,11 @@ fn spawn_poll(
     })
 }
 
-/// 同时限制写入时间并响应启用周期取消，避免拥塞阻止关闭或发送撤销后的旧内容。
+/// 同时限制写入时间并响应启用周期取消，避免拥塞阻止关闭；剪贴板失败仅停用本功能，不取消整条会话。
 async fn send_clipboard_control(
     transport: &Arc<dyn PeerTransport>,
     message: &ControlMessage,
     cancel: &CancellationToken,
-    session: &CancellationToken,
 ) -> bool {
     tokio::select! {
         biased;
@@ -275,10 +271,13 @@ async fn send_clipboard_control(
         result = super::send_control(transport, message) => match result {
             Ok(()) => true,
             Err(error) => {
-                tracing::warn!(%error, "单应用剪贴板发送失败，结束当前连接");
-                session.cancel();
+                tracing::warn!(%error, "单应用剪贴板发送失败，停用本轮同步而不中断会话");
                 false
             }
         },
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/suites/standalone_clipboard.rs"]
+mod tests;

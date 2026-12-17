@@ -4,14 +4,17 @@
 use super::*;
 use nndesk_application::{
     DiscoveredWindow as Window, DiscoveredWindowKind as Kind, WindowCaptureTarget,
-    WindowDiscoveryPort,
-    host::standalone_app::{LaunchBook, LaunchPermit, WindowSession},
+    WindowDiscoveryPort, WindowInstanceToken,
+    host::standalone_app::{LaunchBook, LaunchPermit, ReattachContinuity, WindowSession},
 };
 use nndesk_infrastructure::platform::{
     DesktopKind, query_host_session_snapshot, win_window_discovery::WinWindowDiscoveryAdapter,
 };
 use nndesk_media::{
-    input::win_window_input::{InputTarget, WindowInputEngine, acquire_window_input, activate},
+    input::win_window_input::{
+        InputOwner, InputTarget, activate, held_window_input, inject_window_input,
+        inspect_window_input, release_window_input,
+    },
     pipeline::win_window_host::{WindowMediaRunner, WindowMediaSpec, WindowMediaStatus as Status},
 };
 use nndesk_protocol::{
@@ -19,9 +22,50 @@ use nndesk_protocol::{
 };
 use nndesk_transport::AbrController;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
+
+/// 目录变空后仍需持续确认的额外宽限，避免首次瞬时遗漏立即拆链。
+const SESSION_CLOSE_CONFIRM_GRACE: Duration = Duration::from_millis(750);
+/// 待发送控制消息硬上限；目录与同窗暂停通告可合并，只有持续不可写才会触及上限。
+const PENDING_CONTROL_LIMIT: usize = 512;
+/// 最近窗口连续性记忆条数，按已验证对端+逻辑会话+应用隔离。
+const RESUME_MEMORY_LIMIT: usize = 256;
+
+static RESUME_MEMORY: OnceLock<Mutex<VecDeque<(String, WindowInstanceToken)>>> = OnceLock::new();
+
+/// 连续性键必须包含已验证对端身份与逻辑会话，禁止仅凭设备名或同应用跨对端续接。
+fn resume_key(record: &HostSessionRecord, app: &str) -> String {
+    format!(
+        "{}:{}:{app}",
+        record.peer_endpoint, record.logical_session_id
+    )
+}
+
+fn remember_resume_window(record: &HostSessionRecord, app: &str, token: WindowInstanceToken) {
+    let memory = RESUME_MEMORY.get_or_init(|| Mutex::new(VecDeque::new()));
+    let key = resume_key(record, app);
+    let mut entries = memory.lock().unwrap_or_else(|error| error.into_inner());
+    entries.retain(|(existing, _)| existing != &key);
+    entries.push_back((key, token));
+    while entries.len() > RESUME_MEMORY_LIMIT {
+        entries.pop_front();
+    }
+}
+
+fn lookup_resume_window(record: &HostSessionRecord, app: &str) -> Option<WindowInstanceToken> {
+    let memory = RESUME_MEMORY.get_or_init(|| Mutex::new(VecDeque::new()));
+    let key = resume_key(record, app);
+    memory
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .rev()
+        .find(|(existing, _)| existing == &key)
+        .map(|(_, token)| token.clone())
+}
 
 #[path = "standalone_discovery.rs"]
 mod discovery;
@@ -65,7 +109,6 @@ struct Session {
     resolving: BTreeMap<u64, u64>,
     launches: BTreeMap<u64, Arc<LaunchPermit>>,
     session: WindowSession,
-    input: Option<std::sync::RwLockWriteGuard<'static, WindowInputEngine>>,
     runners: BTreeMap<u16, WindowMediaRunner>,
     events: mpsc::Sender<Event>,
     abr: AbrController,
@@ -76,21 +119,19 @@ struct Session {
     viewport_intents: viewport::PendingIntents,
     cpu: HashSet<u64>,
     attached: bool,
+    empty_since: Option<Instant>,
+    pending_control: VecDeque<Message>,
     clean: Arc<AtomicBool>,
     flush: bool,
 }
 
 /// 共享事件钩子并定时校准，清理回执与改窗权限都只在本次连接内有效。
-pub(super) fn run(start: Start, receiver: mpsc::Receiver<Message>, clean: Arc<AtomicBool>) {
-    let input = match acquire_window_input() {
-        Ok(input) => input,
-        Err(error) => {
-            tracing::error!(%error, "窗口输入交接失败");
-            start.cancel.cancel();
-            (start.withdraw)();
-            return;
-        }
-    };
+pub(super) fn run(
+    start: Start,
+    receiver: mpsc::Receiver<Message>,
+    clean: Arc<AtomicBool>,
+    input: InputPumpState,
+) {
     let (events, incoming) = mpsc::channel();
     let requests = events.clone();
     start.peer.set_on_display_idr_needed(Arc::new(move |slot| {
@@ -115,7 +156,6 @@ pub(super) fn run(start: Start, receiver: mpsc::Receiver<Message>, clean: Arc<At
         resolving: BTreeMap::new(),
         launches: BTreeMap::new(),
         session: WindowSession::default(),
-        input: Some(input),
         runners: BTreeMap::new(),
         events,
         abr,
@@ -126,6 +166,8 @@ pub(super) fn run(start: Start, receiver: mpsc::Receiver<Message>, clean: Arc<At
         viewport_intents: viewport::PendingIntents::default(),
         cpu: HashSet::new(),
         attached: false,
+        empty_since: None,
+        pending_control: VecDeque::new(),
         clean,
         flush: false,
     };
@@ -147,15 +189,18 @@ pub(super) fn run(start: Start, receiver: mpsc::Receiver<Message>, clean: Arc<At
                 }
             }
         }
-        if let Some((id, slot, generation)) = state.input.as_ref().unwrap().held_target() {
+        if let Some((id, slot, generation)) = held_window_input(state.start.record.session_id) {
             let target = state
                 .session
                 .bound(id, slot, generation)
                 .and_then(|_| state.discovery.input(id, &state.start.cancel));
-            if let Err(reason) = state.input.as_mut().unwrap().inspect(target.as_ref()) {
+            if let Err(reason) =
+                inspect_window_input(state.start.record.session_id, target.as_ref())
+            {
                 state.notice(id, generation, reason);
             }
         }
+        state.flush_control();
         for event in incoming.try_iter().take(32) {
             refresh |= state.event(event);
         }
@@ -167,6 +212,7 @@ pub(super) fn run(start: Start, receiver: mpsc::Receiver<Message>, clean: Arc<At
             state.budget();
             next_abr = Instant::now() + Duration::from_millis(250);
         }
+        state.flush_control();
         if state.flush {
             state.flush = false;
             for message in receiver.try_iter().take(256) {
@@ -189,17 +235,19 @@ pub(super) fn run(start: Start, receiver: mpsc::Receiver<Message>, clean: Arc<At
                     tracing::warn!(%error,"请求窗口校准失败");
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                for message in input.take_pointers() {
+                    if !state.start.cancel.is_cancelled() {
+                        state.command(message);
+                    }
+                }
+            }
             _ => break,
         }
     }
-    state.start.cancel.cancel();
+    state.cancel_session("SessionLoopEnded", None, "run_loop_exit");
     state.session = WindowSession::default();
-    if let Some(mut input) = state.input.take()
-        && let Err(error) = input.release_all_modifiers()
-    {
-        tracing::error!(%error,"窗口持键释放失败");
-    }
+    release_window_input(state.start.record.session_id);
     (state.start.withdraw)();
     state.sync();
     if let Some(mut source) = hook
@@ -213,10 +261,75 @@ pub(super) fn run(start: Start, receiver: mpsc::Receiver<Message>, clean: Arc<At
 }
 
 impl Session {
-    /// 目录与换代通知必须有序可靠；拥塞时失败关闭，不能保留不可见的输入授权。
-    fn emit(&self, message: Message) {
-        if !self.start.peer.try_enqueue_control(message) {
-            self.start.cancel.cancel();
+    /// 统一撤销入口记录结构化原因，诊断可区分瞬时缺失、队列耗尽与远端撤权。
+    fn cancel_session(&self, reason: &str, window_id: Option<u64>, observation: &str) {
+        if reason == "SessionLoopEnded" {
+            tracing::info!(
+                logical_session_id = %self.start.record.logical_session_id,
+                connection_generation = self.start.record.session_generation,
+                session_id = %self.start.record.session_id,
+                window_id = ?window_id,
+                cancellation_reason = reason,
+                discovery_observation = observation,
+                queue_depth = self.pending_control.len(),
+                "单应用会话结束"
+            );
+        } else {
+            tracing::warn!(
+                logical_session_id = %self.start.record.logical_session_id,
+                connection_generation = self.start.record.session_generation,
+                session_id = %self.start.record.session_id,
+                window_id = ?window_id,
+                cancellation_reason = reason,
+                discovery_observation = observation,
+                queue_depth = self.pending_control.len(),
+                "取消单应用会话"
+            );
+        }
+        self.start.cancel.cancel();
+    }
+
+    /// 目录与换代通知必须有序可靠；瞬时拥塞进入有界待发队列并合并可覆盖状态，不立即拆链。
+    fn emit(&mut self, message: Message) {
+        if self.start.cancel.is_cancelled() {
+            return;
+        }
+        if self.pending_control.is_empty() && self.start.peer.try_enqueue_control(message.clone()) {
+            return;
+        }
+        match &message {
+            Message::AppWindowCatalogUpdate { .. } => {
+                self.pending_control
+                    .retain(|pending| !matches!(pending, Message::AppWindowCatalogUpdate { .. }));
+            }
+            Message::AppWindowPauseNotice { window_id, .. } => {
+                self.pending_control.retain(|pending| {
+                    !matches!(
+                        pending,
+                        Message::AppWindowPauseNotice {
+                            window_id: existing,
+                            ..
+                        } if existing == window_id
+                    )
+                });
+            }
+            _ => {}
+        }
+        if self.pending_control.len() >= PENDING_CONTROL_LIMIT {
+            self.cancel_session("ControlQueueFull", None, "pending_control_overflow");
+            return;
+        }
+        self.pending_control.push_back(message);
+    }
+
+    /// 逐帧尝试冲刷待发控制队列；只有持续不可写触及硬上限才撤销会话。
+    fn flush_control(&mut self) {
+        while let Some(front) = self.pending_control.front() {
+            if self.start.peer.try_enqueue_control(front.clone()) {
+                self.pending_control.pop_front();
+            } else {
+                break;
+            }
         }
     }
 
@@ -286,15 +399,25 @@ impl Session {
                     .bound(window_id, stream_slot, generation)
                     .is_some()
                     && let Some(target) = self.discovery.input(window_id, &self.start.cancel)
-                    && let Err(reason) = self.input.as_mut().unwrap().inject(
+                {
+                    self.start
+                        .orchestrator
+                        .set_clipboard_owner(self.start.record.session_id);
+                    let owner = InputOwner::AppWindow {
+                        session_id: self.start.record.session_id,
+                        window_id,
+                        generation,
+                    };
+                    if let Err(reason) = inject_window_input(
+                        owner,
                         &self.session,
                         target,
                         stream_slot,
                         generation,
                         event,
-                    )
-                {
-                    self.notice(window_id, generation, reason);
+                    ) {
+                        self.notice(window_id, generation, reason);
+                    }
                 }
             }
             Message::AppWindowCommand {
@@ -382,7 +505,12 @@ impl Session {
                     return false;
                 }
                 if reattach {
-                    self.book.begin_reattach(id, &app, started);
+                    let continuity = ReattachContinuity {
+                        previous_token: lookup_resume_window(&self.start.record, &app),
+                        single_instance: self.discovery.single_instance(&app),
+                    };
+                    self.book
+                        .begin_reattach_with_continuity(id, &app, started, continuity);
                     return true;
                 }
                 if self.book.begin(
@@ -470,7 +598,11 @@ impl Session {
                 && !self.book.has_waiters()
             {
                 self.clean.store(true, Ordering::Release);
-                self.start.cancel.cancel();
+                self.cancel_session(
+                    "ExplicitLastWindowDetached",
+                    Some(id),
+                    "user_detached_last_window",
+                );
             }
             return;
         }
@@ -499,6 +631,9 @@ impl Session {
             return;
         }
         if matches!(command, Command::Focus | Command::Restore) {
+            self.start
+                .orchestrator
+                .set_clipboard_owner(self.start.record.session_id);
             activate(&window.token, command == Command::Restore);
             self.session.focus(id);
             self.scan();
@@ -531,7 +666,11 @@ impl Session {
             token: window.token.clone(),
             kind,
         }) {
-            self.start.cancel.cancel();
+            self.cancel_session(
+                "ViewportIntentQueueFull",
+                Some(id),
+                "viewport_intent_queue_full",
+            );
             return;
         }
         self.scan();
@@ -551,7 +690,11 @@ impl Session {
                 Ok(queue) => self.viewport = queue,
                 Err(error) => {
                     tracing::error!(%error, "启动窗口账本工作者失败");
-                    self.start.cancel.cancel();
+                    self.cancel_session(
+                        "ViewportWorkerUnavailable",
+                        None,
+                        "viewport_worker_start_failed",
+                    );
                 }
             }
         }
@@ -629,6 +772,9 @@ impl Session {
                     } else {
                         self.discovery.attach(id);
                     }
+                    if let Some((window, _)) = self.discovery.windows.get(&id) {
+                        remember_resume_window(&self.start.record, &app, window.token.clone());
+                    }
                     self.session.attach(id);
                     self.attached = true;
                 }
@@ -646,13 +792,32 @@ impl Session {
             });
         }
         self.publish();
-        if self.attached
+        let awaiting_files = self.attached
             && self.session.catalog().next().is_none()
             && self.resolving.is_empty()
-            && !self.book.has_waiters()
-        {
-            self.clean.store(true, Ordering::Release);
-            self.start.cancel.cancel();
+            && !self.book.has_waiters();
+        if awaiting_files {
+            let since = *self.empty_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= SESSION_CLOSE_CONFIRM_GRACE {
+                self.clean.store(true, Ordering::Release);
+                self.cancel_session(
+                    "LastWindowConfirmedClosed",
+                    None,
+                    "window_catalog_empty_past_grace",
+                );
+            } else {
+                tracing::info!(
+                    logical_session_id = %self.start.record.logical_session_id,
+                    connection_generation = self.start.record.session_generation,
+                    window_id = ?None::<u64>,
+                    cancellation_reason = "Pending",
+                    discovery_observation = "last_window_temporarily_missing",
+                    queue_depth = self.pending_control.len(),
+                    "等待最后窗口关闭确认"
+                );
+            }
+        } else {
+            self.empty_since = None;
         }
     }
 
@@ -668,17 +833,17 @@ impl Session {
         if let Some(viewport) = &mut self.viewport {
             viewport.reconcile(&self.session);
         }
-        if let Some((id, slot, generation)) = self.input.as_ref().unwrap().held_target()
+        let session_id = self.start.record.session_id;
+        if let Some((id, slot, generation)) = held_window_input(session_id)
             && self.session.bound(id, slot, generation).is_none()
-            && let Err(error) = self.input.as_mut().unwrap().release_all_modifiers()
         {
-            tracing::error!(%error,"旧代次持键释放失败");
+            release_window_input(session_id);
         }
         for message in changes {
             self.emit(message);
         }
         if self.session.exhausted() {
-            self.start.cancel.cancel();
+            self.cancel_session("AppVideoSlotExhausted", None, "stream_slot_exhausted");
         }
         if !self.start.cancel.is_cancelled() {
             self.restore_detached();

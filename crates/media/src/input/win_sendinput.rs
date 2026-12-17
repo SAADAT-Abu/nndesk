@@ -14,6 +14,7 @@ use nndesk_application::{
     AppError,
     ports::media::{DisplayInfo, InputInjector},
 };
+use nndesk_domain::SessionId;
 use nndesk_protocol::{
     KeyState, MouseButton, ReliableInputEvent,
     hid::{hid_to_win_scancode, usage as hid_usage},
@@ -279,17 +280,17 @@ pub struct WinSendInputInjector {
     pressed_mouse_buttons: HashSet<MouseButton>,
     uipi_probe: UipiTargetProbe,
     worker: WinSendInputWorker,
+    owner: super::win_window_input::InputOwner,
 }
 
 impl Drop for WinSendInputInjector {
-    /// 关闭时释放失败仍需保留账本，交由下个输入所有者补发。
+    /// 仅在仍持有当前归属时释放其持键；RemoteApp 前台时关闭桌面不影响其输入。
     fn drop(&mut self) {
-        if !self.pressed_keys.is_empty() || !self.pressed_mouse_buttons.is_empty() {
-            super::win_window_input::retain_desktop_inputs(
-                std::mem::take(&mut self.pressed_keys),
-                std::mem::take(&mut self.pressed_mouse_buttons),
-            );
-        }
+        super::win_window_input::release_desktop_input(
+            &self.owner,
+            &self.pressed_keys,
+            &self.pressed_mouse_buttons,
+        );
     }
 }
 
@@ -303,9 +304,25 @@ impl WinSendInputInjector {
             pressed_mouse_buttons: HashSet::new(),
             uipi_probe: UipiTargetProbe::new(),
             worker: WinSendInputWorker::new(),
+            owner: super::win_window_input::desktop_input_owner(),
         };
         injector.apply_display_topology(displays);
         injector
+    }
+
+    /// 单次桌面注入在协调器锁内完成归属确认、执行与账本同步，绝不在会话寿命期间占锁。
+    fn with_owner<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let mut guard = super::win_window_input::enter_desktop_input(&self.owner)?;
+        if guard.reset_local() {
+            self.pressed_keys.clear();
+            self.pressed_mouse_buttons.clear();
+        }
+        let result = operation(self);
+        guard.sync_held(&self.pressed_keys, &self.pressed_mouse_buttons);
+        result
     }
 
     /// 返回关联的专用零窗口工作线程控制器引用（供外置测试探测线程隔离与生命周期）。
@@ -375,9 +392,7 @@ impl InputInjector for WinSendInputInjector {
         if matches!(event, ReliableInputEvent::ReleaseAllModifiers) {
             return self.release_all_modifiers();
         }
-        let input_guard = super::win_window_input::acquire_desktop_input()?;
-        let had_inputs = !self.pressed_keys.is_empty() || !self.pressed_mouse_buttons.is_empty();
-        let result = (|| match event {
+        self.with_owner(|this| match event {
             ReliableInputEvent::Key {
                 scancode,
                 hid_usage,
@@ -388,17 +403,17 @@ impl InputInjector for WinSendInputInjector {
                     return Ok(());
                 };
                 let pressed = *state == KeyState::Pressed;
-                let result = self
+                let result = this
                     .send_resolved_key(resolved, pressed)
-                    .and_then(|()| self.uipi_probe.check_foreground());
-                held::commit(&mut self.pressed_keys, resolved, pressed, result)
+                    .and_then(|()| this.uipi_probe.check_foreground());
+                held::commit(&mut this.pressed_keys, resolved, pressed, result)
             }
             ReliableInputEvent::UnicodeText { text } => {
-                self.send_unicode_text(text)?;
+                this.send_unicode_text(text)?;
                 if text.is_empty() {
                     Ok(())
                 } else {
-                    self.uipi_probe.check_foreground()
+                    this.uipi_probe.check_foreground()
                 }
             }
             ReliableInputEvent::MouseButton {
@@ -412,11 +427,11 @@ impl InputInjector for WinSendInputInjector {
                     PointerIntent::Press
                 } else {
                     PointerIntent::Release {
-                        held: self.pressed_mouse_buttons.contains(button),
+                        held: this.pressed_mouse_buttons.contains(button),
                     }
                 };
                 let mut batch = Vec::with_capacity(2);
-                let target_screen_pt = match self.checked_pointer(*display_id, intent) {
+                let target_screen_pt = match this.checked_pointer(*display_id, intent) {
                     (PointerPlan::Skip, _) => return Ok(()),
                     (PointerPlan::ReleaseOnly, _) => None,
                     (PointerPlan::Target(rect), vdesk) => match pos {
@@ -431,13 +446,13 @@ impl InputInjector for WinSendInputInjector {
                 let (flags, mouse_data) = encode_mouse_button_flags(*button, pressed);
                 batch.push(build_mouse_input(0, 0, mouse_data, flags));
                 let result =
-                    self.worker
+                    this.worker
                         .dispatch_inputs(batch)
                         .and_then(|()| match target_screen_pt {
-                            Some((sx, sy)) => self.uipi_probe.check_point(sx, sy),
-                            None => self.uipi_probe.check_cursor_point(),
+                            Some((sx, sy)) => this.uipi_probe.check_point(sx, sy),
+                            None => this.uipi_probe.check_cursor_point(),
                         });
-                held::commit(&mut self.pressed_mouse_buttons, *button, pressed, result)
+                held::commit(&mut this.pressed_mouse_buttons, *button, pressed, result)
             }
             ReliableInputEvent::MouseWheel {
                 delta_x,
@@ -454,18 +469,13 @@ impl InputInjector for WinSendInputInjector {
                     batch.push(build_mouse_input(0, 0, amount as u32, MOUSEEVENTF_HWHEEL));
                 }
                 if !batch.is_empty() {
-                    self.worker.dispatch_inputs(batch)?;
-                    self.uipi_probe.check_cursor_point()?;
+                    this.worker.dispatch_inputs(batch)?;
+                    this.uipi_probe.check_cursor_point()?;
                 }
                 Ok(())
             }
             ReliableInputEvent::ReleaseAllModifiers => unreachable!(),
-        })();
-        input_guard.update_desktop_ownership(
-            had_inputs,
-            !self.pressed_keys.is_empty() || !self.pressed_mouse_buttons.is_empty(),
-        );
-        result
+        })
     }
 
     /// 普通移动与按住按钮的拖动都走目标设备实时核验，避免冷却期内首条拖动落到替换屏。
@@ -475,27 +485,29 @@ impl InputInjector for WinSendInputInjector {
         x_norm: u16,
         y_norm: u16,
     ) -> Result<(), AppError> {
-        let _input_guard = super::win_window_input::acquire_desktop_input()?;
-        let (PointerPlan::Target(rect), vdesk) =
-            self.checked_pointer(display_id, PointerIntent::Move)
-        else {
-            return Ok(());
-        };
-        self.worker
-            .dispatch_inputs(vec![pointer::absolute_move(rect, vdesk, x_norm, y_norm)])?;
-        let (screen_x, screen_y) = map_normalized_to_screen_pixel(rect, x_norm, y_norm);
-        self.uipi_probe.check_point(screen_x, screen_y)
+        self.with_owner(|this| {
+            let (PointerPlan::Target(rect), vdesk) =
+                this.checked_pointer(display_id, PointerIntent::Move)
+            else {
+                return Ok(());
+            };
+            this.worker
+                .dispatch_inputs(vec![pointer::absolute_move(rect, vdesk, x_norm, y_norm)])?;
+            let (screen_x, screen_y) = map_normalized_to_screen_pixel(rect, x_norm, y_norm);
+            this.uipi_probe.check_point(screen_x, screen_y)
+        })
     }
 
     /// 相对鼠标与可靠消息共享输入代次，避免绕过窗口交接。
     fn inject_mouse_relative(&mut self, dx: i16, dy: i16) -> Result<(), AppError> {
-        let _input_guard = super::win_window_input::acquire_desktop_input()?;
-        if dx == 0 && dy == 0 {
-            return Ok(());
-        }
-        let input = build_mouse_input(i32::from(dx), i32::from(dy), 0, MOUSEEVENTF_MOVE);
-        self.worker.dispatch_inputs(vec![input])?;
-        self.uipi_probe.check_foreground()
+        self.with_owner(|this| {
+            if dx == 0 && dy == 0 {
+                return Ok(());
+            }
+            let input = build_mouse_input(i32::from(dx), i32::from(dy), 0, MOUSEEVENTF_MOVE);
+            this.worker.dispatch_inputs(vec![input])?;
+            this.uipi_probe.check_foreground()
+        })
     }
 
     fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
@@ -506,22 +518,33 @@ impl InputInjector for WinSendInputInjector {
         self.topology.take_needs_resync()
     }
 
-    /// 批量释放与前台检查共同成功才清空快照，失败时仍能补发。
+    /// 注入器创建后立即绑定真实会话身份，避免所有桌面连接共享占位归属。
+    fn set_input_owner_session(&mut self, session_id: SessionId, generation: u64) {
+        self.owner = super::win_window_input::InputOwner::Desktop {
+            session_id,
+            generation,
+        };
+    }
+
+    /// 批量释放与前台检查共同成功才清空快照，失败时仍能补发；非当前归属只清旧本地账本，不抢 RemoteApp 输入。
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
-        let input_guard = super::win_window_input::acquire_desktop_input()?;
-        let had_inputs = !self.pressed_keys.is_empty() || !self.pressed_mouse_buttons.is_empty();
+        let Some(mut guard) = super::win_window_input::enter_desktop_input_if_owner(&self.owner)
+        else {
+            self.pressed_keys.clear();
+            self.pressed_mouse_buttons.clear();
+            return Ok(());
+        };
+        let worker = &self.worker;
+        let probe = &mut self.uipi_probe;
         let result = held::release(
             &mut self.pressed_keys,
             &mut self.pressed_mouse_buttons,
             |batch| {
-                self.worker.dispatch_inputs(batch)?;
-                self.uipi_probe.check_foreground()
+                worker.dispatch_inputs(batch)?;
+                probe.check_foreground()
             },
         );
-        input_guard.update_desktop_ownership(
-            had_inputs,
-            !self.pressed_keys.is_empty() || !self.pressed_mouse_buttons.is_empty(),
-        );
+        guard.sync_held(&self.pressed_keys, &self.pressed_mouse_buttons);
         result
     }
 }

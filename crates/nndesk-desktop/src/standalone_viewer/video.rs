@@ -16,12 +16,12 @@ use nndesk_media::{
 use nndesk_protocol::{FrameFlags, RemoteAppWindowCommand};
 use nndesk_transport::{IrohPeerTransport, VideoRecvEvent};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::mpsc,
+    sync::Notify,
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -51,8 +51,8 @@ impl State {
         &mut self,
         event: VideoRecvEvent,
         rtt: u64,
-        idr: &mpsc::Sender<Binding>,
-        cancel: &CancellationToken,
+        idr: &IdrQueue,
+        _cancel: &CancellationToken,
     ) {
         match event {
             VideoRecvEvent::Frame(frame) => {
@@ -75,7 +75,7 @@ impl State {
                         request |= decoder.gate.on_submit_dropped(rtt, now);
                     }
                     if request {
-                        request_idr(idr, decoder.binding, cancel);
+                        request_idr(idr, decoder.binding);
                     }
                 }
             }
@@ -85,19 +85,53 @@ impl State {
                 }) {
                     decoder.runner.request_flush();
                     decoder.gate.reset_awaiting_idr();
-                    request_idr(idr, decoder.binding, cancel);
+                    request_idr(idr, decoder.binding);
                 }
             }
         }
     }
 }
 
-/// 拥塞或后台发送器消失时主动终止会话，不能静默丢掉恢复关键帧的请求。
-fn request_idr(sender: &mpsc::Sender<Binding>, binding: Binding, cancel: &CancellationToken) {
-    if let Err(error) = sender.try_send(binding) {
-        tracing::error!(%error, "应用窗口关键帧请求队列不可用");
-        cancel.cancel();
+/// 每个槽位只保留最新一次关键帧请求；重复请求/队列满不得升级为整条连接取消。
+#[derive(Default)]
+struct IdrQueue {
+    pending: Mutex<BTreeMap<u16, Binding>>,
+    notify: Notify,
+}
+
+impl IdrQueue {
+    /// 按槽位覆盖旧请求，保证连续丢包或流重置期间内存有界。
+    fn request(&self, binding: Binding) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(binding.stream_slot, binding);
+        self.notify.notify_one();
     }
+
+    /// 异步取出一个待发送请求，取消后不再继续投递。
+    async fn next(&self, cancel: &CancellationToken) -> Option<Binding> {
+        loop {
+            if let Some((_, binding)) = self
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pop_first()
+            {
+                return Some(binding);
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                _ = self.notify.notified() => {}
+            }
+        }
+    }
+}
+
+/// 关键帧请求改为可合并投递，任何瞬时压力都不取消共享连接。
+fn request_idr(queue: &IdrQueue, binding: Binding) {
+    queue.request(binding);
 }
 
 /// 视频流终止必须撤销共享会话令牌，确保控制管理器及时启动重连。
@@ -126,7 +160,7 @@ pub(crate) struct Video {
     prefer_hardware: bool,
     cancel: CancellationToken,
     state: Arc<Mutex<State>>,
-    idr: mpsc::Sender<Binding>,
+    idr: Arc<IdrQueue>,
     worker: Option<JoinHandle<()>>,
     control: JoinHandle<()>,
     retired: JoinSet<()>,
@@ -166,13 +200,13 @@ impl Video {
         cancel: CancellationToken,
     ) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
-        let (idr, mut requests) = mpsc::channel::<Binding>(64);
+        let idr = Arc::new(IdrQueue::default());
         let control_state = Arc::clone(&state);
         let control_transport = Arc::clone(&transport);
         let control_cancel = cancel.clone();
+        let control_idr = Arc::clone(&idr);
         let control = tokio::spawn(async move {
-            while let Some(binding) = tokio::select! { _ = control_cancel.cancelled() => None, item = requests.recv() => item }
-            {
+            while let Some(binding) = control_idr.next(&control_cancel).await {
                 let current = control_state
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -254,10 +288,9 @@ impl Video {
         })
         .await
         .map_err(|error| AppError::Media(format!("初始化应用解码器失败：{error}")))??;
-        let sender = self.idr.clone();
-        let callback_cancel = self.cancel.clone();
+        let sender = Arc::clone(&self.idr);
         runner.set_on_idr_needed(Arc::new(move || {
-            request_idr(&sender, binding, &callback_cancel);
+            request_idr(&sender, binding);
         }));
         let slot = runner.latest_frame_slot();
         let mut gate = ViewerFrameRecoveryGate::new();
@@ -293,7 +326,7 @@ impl Video {
         if let Some(old) = removed {
             retire(&mut self.retired, old);
         }
-        request_idr(&self.idr, binding, &self.cancel);
+        request_idr(&self.idr, binding);
         Ok(slot)
     }
 

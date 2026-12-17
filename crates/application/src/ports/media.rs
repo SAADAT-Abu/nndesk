@@ -473,6 +473,10 @@ pub trait InputInjector: Send {
 
     /// 强制释放所有可能卡住的修饰键（Shift/Ctrl/Alt/Win）。
     fn release_all_modifiers(&mut self) -> Result<(), AppError>;
+
+    /// 绑定桌面连接的唯一会话归属标识，供共享输入协调器区分并发桌面与单应用连接。
+    fn set_input_owner_session(&mut self, _session_id: nndesk_domain::SessionId, _generation: u64) {
+    }
 }
 
 /// 多槽位虚拟显示器（扩展虚拟屏与超级屏）生命周期管理端口。

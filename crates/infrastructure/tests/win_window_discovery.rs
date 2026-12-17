@@ -105,9 +105,9 @@ fn filters_noise_and_cloaked_or_empty_windows() {
     assert!(!eligible("App", true, false, Rect { width: 0, ..rect }));
 }
 
-/// 复用相同数值的句柄也不能继承旧授权或协议编号。
+/// 复用相同数值的句柄也不能继承旧授权或协议编号；短期遗漏在宽限内保持编号，超限后才换代。
 #[test]
-fn recycled_handle_gets_new_id() {
+fn recycled_handle_gets_new_id_and_transient_omission_keeps_grace_id() {
     let mut index = WindowIndex::default();
     let original = candidate(10, "App", 0);
     let first = index.reconcile(vec![original.clone()], 42);
@@ -119,11 +119,17 @@ fn recycled_handle_gets_new_id() {
     assert!(!original.0.token.matches(&reused.0.token));
     let next = index.reconcile(vec![reused.clone()], 42);
     assert_ne!(next[0].window_id, first[0].window_id);
-    index.reconcile(Vec::new(), 42);
-    assert_ne!(
-        index.reconcile(vec![reused], 42)[0].window_id,
-        next[0].window_id
-    );
+
+    let mut grace = WindowIndex::default();
+    let kept = grace.reconcile_with_grace(vec![candidate(10, "App", 0)], 42, 2);
+    assert!(grace.reconcile_with_grace(Vec::new(), 42, 2).is_empty());
+    let returned = grace.reconcile_with_grace(vec![candidate(10, "App", 0)], 42, 2);
+    assert_eq!(returned[0].window_id, kept[0].window_id);
+    assert!(grace.reconcile_with_grace(Vec::new(), 42, 2).is_empty());
+    assert!(grace.reconcile_with_grace(Vec::new(), 42, 2).is_empty());
+    assert_eq!(grace.reconcile_with_grace(Vec::new(), 42, 2).len(), 0);
+    let fresh = grace.reconcile_with_grace(vec![candidate(10, "App", 0)], 42, 2);
+    assert_ne!(fresh[0].window_id, kept[0].window_id);
 }
 
 /// 在独立消息线程验证真实注册、主动唤醒与幂等退出，不需要创建可见窗口。
@@ -144,4 +150,19 @@ fn hooks_start_rescan_and_join() {
     assert!(subscription.request_rescan().is_err());
     discovery.subscribe().unwrap().shutdown().unwrap();
     discovery.enumerate("self", std::process::id()).unwrap();
+}
+
+/// 进程快照必须区分系统枚举失败与真实空集，成功时包含当前进程供宿主校验真实快照格式。
+#[cfg(windows)]
+#[test]
+fn running_snapshot_reports_process_enumeration_result() {
+    let snapshot =
+        nndesk_infrastructure::platform::win_apps::running::try_collect_windows_running_snapshot()
+            .expect("EnumProcesses 快照应成功");
+    assert!(
+        snapshot
+            .processes
+            .iter()
+            .any(|process| process.pid == std::process::id())
+    );
 }

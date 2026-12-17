@@ -60,6 +60,12 @@ impl HostSessionOrchestrator {
 
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let state = &mut *guard;
+        if matches!(message, ControlMessage::InputReliable(_))
+            && let Some(session) = state.sessions.get(&session_id)
+        {
+            let peer = session.record.peer_endpoint.clone();
+            state.clipboard_owners.insert(peer, session_id);
+        }
         let (detach_target, detach_owned_by_other_session) = match message {
             ControlMessage::DetachVirtualDisplay { display_id } => {
                 let target = state

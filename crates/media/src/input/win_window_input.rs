@@ -13,16 +13,14 @@ use nndesk_application::{
     AppError, DiscoveredWindow as Window, DiscoveredWindowRect as Rect, WindowDiscoveryPort,
     WindowInstanceToken, host::standalone_app::WindowSession,
 };
+use nndesk_domain::SessionId;
 use nndesk_protocol::{
     AppWindowInputEvent as Event, AppWindowPauseReason as Pause, KeyState, ModifierFlags as Mods,
     MouseButton, NormalizedCoord,
 };
 use std::{
     collections::HashSet,
-    sync::{
-        Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 use windows::Win32::{
     Foundation::{HWND, POINT},
@@ -148,6 +146,34 @@ impl InputTarget {
 
 type HeldTarget = (u64, u16, u64, Option<(i32, i32)>);
 
+/// 当前唯一的前台输入归属；同一时刻只有该归属允许注入并持有按键/鼠标按下账本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputOwner {
+    None,
+    Desktop {
+        session_id: SessionId,
+        generation: u64,
+    },
+    AppWindow {
+        session_id: SessionId,
+        window_id: u64,
+        generation: u64,
+    },
+}
+
+impl InputOwner {
+    /// 单应用会话回收与巡检只影响属于该连接的窗口归属，不扰动并存桌面。
+    pub fn is_app_window_of(&self, session_id: SessionId) -> bool {
+        matches!(
+            self,
+            Self::AppWindow {
+                session_id: owner,
+                ..
+            } if *owner == session_id
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct WindowInputEngine {
     worker: WinSendInputWorker,
@@ -155,123 +181,246 @@ pub struct WindowInputEngine {
     buttons: HashSet<MouseButton>,
     held: Option<HeldTarget>,
     retry: bool,
-    desktop_owners: AtomicUsize,
-    pending_desktop: Mutex<Vec<(HashSet<ResolvedWinKey>, HashSet<MouseButton>)>>,
 }
 
-static SHARED_INPUT: OnceLock<RwLock<WindowInputEngine>> = OnceLock::new();
-
-/// 按账本逐项补释放，失败时保留未完成项以便下次接手继续重试。
-fn release_pending_desktop(
-    pending: &mut Vec<(HashSet<ResolvedWinKey>, HashSet<MouseButton>)>,
-    mut release: impl FnMut(
-        &mut HashSet<ResolvedWinKey>,
-        &mut HashSet<MouseButton>,
-    ) -> Result<(), AppError>,
-) -> Result<(), AppError> {
-    while let Some((keys, buttons)) = pending.last_mut() {
-        release(keys, buttons)?;
-        pending.pop();
-    }
-    Ok(())
+/// 全局串行输入归属与注入协调器；锁只跨越单次同步状态转换/注入，绝不跨 `.await` 或会话寿命持有。
+struct InputCoordinator {
+    owner: InputOwner,
+    app: WindowInputEngine,
+    desktop_held: Option<(InputOwner, HashSet<ResolvedWinKey>, HashSet<MouseButton>)>,
+    epoch: u64,
 }
 
-/// 独立应用独占输入代次，旧账本释放失败时不交出新的窗口输入许可。
-fn acquire_window(
-    shared: &RwLock<WindowInputEngine>,
-    release: impl FnOnce(&mut WindowInputEngine) -> Result<(), AppError>,
-) -> Result<RwLockWriteGuard<'_, WindowInputEngine>, AppError> {
-    let mut engine = shared
-        .try_write()
-        .map_err(|_| AppError::PermissionDenied("输入交接尚未完成，请重试".into()))?;
-    if engine.desktop_owners.load(Ordering::Acquire) != 0 {
-        return Err(AppError::PermissionDenied(
-            "桌面持键尚未释放，请重试".into(),
-        ));
-    }
-    release(&mut engine)?;
-    Ok(engine)
-}
+static SHARED_INPUT: OnceLock<Mutex<InputCoordinator>> = OnceLock::new();
 
-/// 桌面输入只共享读锁；存在窗口遗留按键时先独占补释放，再允许任何桌面注入。
-fn acquire_desktop(
-    shared: &RwLock<WindowInputEngine>,
-    release: impl FnOnce(&mut WindowInputEngine) -> Result<(), AppError>,
-) -> Result<RwLockReadGuard<'_, WindowInputEngine>, AppError> {
-    let engine = shared
-        .try_read()
-        .map_err(|_| AppError::PermissionDenied("输入交接尚未完成，请重试".into()))?;
-    let pending = !engine
-        .pending_desktop
+fn coordinator() -> MutexGuard<'static, InputCoordinator> {
+    SHARED_INPUT
+        .get_or_init(|| {
+            Mutex::new(InputCoordinator {
+                owner: InputOwner::None,
+                app: WindowInputEngine::default(),
+                desktop_held: None,
+                epoch: 0,
+            })
+        })
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .is_empty();
-    if engine.keys.is_empty()
-        && engine.buttons.is_empty()
-        && (!pending || engine.desktop_owners.load(Ordering::Acquire) != 0)
+}
+
+/// 为桌面注入器分配唯一会话归属；同一进程内多个桌面连接互不冒领。
+pub(super) fn desktop_input_owner() -> InputOwner {
+    InputOwner::Desktop {
+        session_id: SessionId::new(),
+        generation: 1,
+    }
+}
+
+impl InputCoordinator {
+    /// 切换归属前完整释放前任持键/按钮，失败则保持原归属阻塞新注入，防止残留按键跨会话卡住。
+    fn transition_locked(&mut self, next: &InputOwner) -> Result<bool, AppError> {
+        self.transition_with(
+            next,
+            |app| app.release_all_modifiers(),
+            |app, keys, buttons| app.release_snapshot(keys, buttons),
+        )
+    }
+
+    /// 可注入释放操作的归属切换内核，供回归测试验证失败保留与释放顺序而不触碰真实系统输入。
+    fn transition_with(
+        &mut self,
+        next: &InputOwner,
+        mut release_app: impl FnMut(&mut WindowInputEngine) -> Result<(), AppError>,
+        mut release_desktop: impl FnMut(
+            &mut WindowInputEngine,
+            &mut HashSet<ResolvedWinKey>,
+            &mut HashSet<MouseButton>,
+        ) -> Result<(), AppError>,
+    ) -> Result<bool, AppError> {
+        if self.owner == *next {
+            return Ok(false);
+        }
+        match &self.owner {
+            InputOwner::None => {}
+            InputOwner::AppWindow { .. } => release_app(&mut self.app)?,
+            InputOwner::Desktop { .. } => {
+                if let Some((held_owner, mut keys, mut buttons)) = self.desktop_held.take()
+                    && held_owner == self.owner
+                    && let Err(error) = release_desktop(&mut self.app, &mut keys, &mut buttons)
+                {
+                    self.desktop_held = Some((held_owner, keys, buttons));
+                    return Err(error);
+                }
+            }
+        }
+        self.owner = next.clone();
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(true)
+    }
+
+    /// 仅释放属于指定应用会话的当前归属；可注入释放操作便于测试确认桌面归属不受影响。
+    fn release_app_session_with(
+        &mut self,
+        session_id: SessionId,
+        release_app: impl FnOnce(&mut WindowInputEngine) -> Result<(), AppError>,
+    ) -> Result<bool, AppError> {
+        if !self.owner.is_app_window_of(session_id) {
+            return Ok(false);
+        }
+        release_app(&mut self.app)?;
+        self.owner = InputOwner::None;
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(true)
+    }
+
+    /// 仅在当前归属仍为调用方时同步桌面持键快照，供下次切换释放。
+    fn sync_desktop_held(
+        &mut self,
+        owner: &InputOwner,
+        keys: &HashSet<ResolvedWinKey>,
+        buttons: &HashSet<MouseButton>,
+    ) {
+        if self.owner != *owner {
+            return;
+        }
+        if keys.is_empty() && buttons.is_empty() {
+            self.desktop_held = None;
+        } else {
+            self.desktop_held = Some((owner.clone(), keys.clone(), buttons.clone()));
+        }
+    }
+}
+
+/// 桌面注入守卫：进入时确保当前归属并返回是否需要清理本地陈旧账本。
+pub(super) struct DesktopInputGuard {
+    inner: MutexGuard<'static, InputCoordinator>,
+    reset: bool,
+}
+
+impl DesktopInputGuard {
+    /// 当另一归属曾介入并释放旧持键后，注入器必须清空本地陈旧按下集再处理新事件。
+    pub(super) fn reset_local(&self) -> bool {
+        self.reset
+    }
+
+    /// 单次同步注入结束后提交当前持键快照，供归属切换时释放。
+    pub(super) fn sync_held(
+        &mut self,
+        keys: &HashSet<ResolvedWinKey>,
+        buttons: &HashSet<MouseButton>,
+    ) {
+        let owner = self.inner.owner.clone();
+        self.inner.sync_desktop_held(&owner, keys, buttons);
+    }
+}
+
+/// 桌面注入操作进入当前归属；释放失败时拒绝注入并保留原归属等待重试。
+pub(super) fn enter_desktop_input(owner: &InputOwner) -> Result<DesktopInputGuard, AppError> {
+    let mut inner = coordinator();
+    let reset = inner.transition_locked(owner)?;
+    Ok(DesktopInputGuard { inner, reset })
+}
+
+/// 仅在调用方已是当前归属时取得释放守卫，避免非前台桌面断开时抢走 RemoteApp 输入。
+pub(super) fn enter_desktop_input_if_owner(owner: &InputOwner) -> Option<DesktopInputGuard> {
+    let inner = coordinator();
+    (inner.owner == *owner).then_some(DesktopInputGuard {
+        inner,
+        reset: false,
+    })
+}
+
+/// 桌面注入器销毁时仅释放自己持有的归属，绝不影响正在使用的 RemoteApp 归属。
+pub(super) fn release_desktop_input(
+    owner: &InputOwner,
+    keys: &HashSet<ResolvedWinKey>,
+    buttons: &HashSet<MouseButton>,
+) {
+    let mut inner = coordinator();
+    if inner.owner != *owner {
+        return;
+    }
+    if !keys.is_empty() || !buttons.is_empty() {
+        let mut keys = keys.clone();
+        let mut buttons = buttons.clone();
+        if let Err(error) = inner.app.release_snapshot(&mut keys, &mut buttons) {
+            tracing::warn!(%error, "释放桌面持键失败，保留归属等待下次交接重试");
+            inner.desktop_held = Some((owner.clone(), keys, buttons));
+            return;
+        }
+    }
+    inner.desktop_held = None;
+    inner.owner = InputOwner::None;
+    inner.epoch = inner.epoch.wrapping_add(1);
+}
+
+/// 应用窗口输入按当前事件窗口原子进入归属；同一会话切换到另一窗口也先释放旧窗口持键。
+pub fn inject_window_input(
+    owner: InputOwner,
+    session: &WindowSession,
+    target: InputTarget,
+    slot: u16,
+    generation: u64,
+    event: Event,
+) -> Result<(), Pause> {
+    let mut inner = coordinator();
+    if inner.owner != owner {
+        inner
+            .transition_locked(&owner)
+            .map_err(|_| Pause::UacOrSecureDesktop)?;
+    }
+    inner.app.inject(session, target, slot, generation, event)
+}
+
+/// 仅当当前归属属于该单应用会话时巡检其持键；桌面控制期间不干扰远程桌面。
+pub fn inspect_window_input(
+    session_id: SessionId,
+    target: Option<&InputTarget>,
+) -> Result<(), Pause> {
+    let mut inner = coordinator();
+    if !inner.owner.is_app_window_of(session_id) {
+        return Ok(());
+    }
+    inner.app.inspect(target)
+}
+
+/// 返回当前属于该单应用会话的持键绑定三元组，其他归属持键不会泄漏给本会话。
+pub fn held_window_input(session_id: SessionId) -> Option<(u64, u16, u64)> {
+    let inner = coordinator();
+    inner
+        .owner
+        .is_app_window_of(session_id)
+        .then(|| inner.app.held_target())
+        .flatten()
+}
+
+/// 关闭单应用仅撤销并释放自己的持键归属；若当前正由桌面持有则保持不动。
+pub fn release_window_input(session_id: SessionId) {
+    let mut inner = coordinator();
+    if let Err(error) =
+        inner.release_app_session_with(session_id, |app| app.release_all_modifiers())
     {
-        return Ok(engine);
+        tracing::error!(%error, %session_id, "窗口持键释放失败，保留归属等待下次切换重试");
     }
-    drop(engine);
-    Ok(RwLockWriteGuard::downgrade(acquire_window(
-        shared, release,
-    )?))
-}
-
-/// 窗口会话在整个工作期持有写锁，避免旧回调跨入新的输入代次。
-pub fn acquire_window_input() -> Result<RwLockWriteGuard<'static, WindowInputEngine>, AppError> {
-    acquire_window(SHARED_INPUT.get_or_init(RwLock::default), |engine| {
-        engine.recover_desktop_inputs()?;
-        engine.release_all_modifiers()
-    })
-}
-
-/// 仅在实际投递期间持有读锁，不改变多个合法桌面注入器之间的并发。
-pub(super) fn acquire_desktop_input()
--> Result<RwLockReadGuard<'static, WindowInputEngine>, AppError> {
-    acquire_desktop(SHARED_INPUT.get_or_init(RwLock::default), |engine| {
-        engine.recover_desktop_inputs()?;
-        engine.release_all_modifiers()
-    })
-}
-
-/// 注入器销毁前转移未释放账本，避免失败导致永久占用或遗漏后续重试。
-pub(super) fn retain_desktop_inputs(keys: HashSet<ResolvedWinKey>, buttons: HashSet<MouseButton>) {
-    let shared = SHARED_INPUT.get_or_init(RwLock::default);
-    let engine = shared.read().unwrap_or_else(|error| error.into_inner());
-    engine
-        .pending_desktop
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push((keys, buttons));
-    engine.update_desktop_ownership(true, false);
 }
 
 impl WindowInputEngine {
-    /// 接手前重试销毁注入器留下的账本；失败时保留当前和后续账本。
-    fn recover_desktop_inputs(&mut self) -> Result<(), AppError> {
-        let pending = self
-            .pending_desktop
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner());
-        release_pending_desktop(pending, |keys, buttons| {
-            super::win_sendinput::held::release(keys, buttons, |batch| {
-                self.worker.dispatch_inputs(batch)?;
-                UipiTargetProbe::new().check_foreground()
-            })
-        })
-    }
-    /// 桌面账本在读锁保护下改变所有权，确保窗口接手不会抢在旧桌面释放之前。
-    pub(super) fn update_desktop_ownership(&self, had_inputs: bool, has_inputs: bool) {
-        match (had_inputs, has_inputs) {
-            (false, true) => {
-                self.desktop_owners.fetch_add(1, Ordering::AcqRel);
-            }
-            (true, false) => {
-                self.desktop_owners.fetch_sub(1, Ordering::AcqRel);
-            }
-            _ => {}
+    /// 从独立快照批次释放旧归属持键，部分投递后仍可幂等重试。
+    fn release_snapshot(
+        &mut self,
+        keys: &mut HashSet<ResolvedWinKey>,
+        buttons: &mut HashSet<MouseButton>,
+    ) -> Result<(), AppError> {
+        if keys.is_empty() && buttons.is_empty() {
+            return Ok(());
         }
+        for attempt in 1..=3 {
+            match held::release(keys, buttons, |batch| self.worker.dispatch_inputs(batch)) {
+                Ok(()) => return Ok(()),
+                Err(error) if attempt == 3 => return Err(error),
+                Err(error) => tracing::warn!(%error, "重试释放交接前输入"),
+            }
+        }
+        unreachable!()
     }
     /// 即使没有后续输入，也必须对拖动和长按进行失焦巡检。
     pub fn held_target(&self) -> Option<(u64, u16, u64)> {

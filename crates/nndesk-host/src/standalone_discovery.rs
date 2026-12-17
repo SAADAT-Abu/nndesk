@@ -2,11 +2,14 @@
 //! @author kongweiguang
 
 use super::*;
-use nndesk_application::ports::system::stable_app_id;
+use nndesk_application::{
+    WindowCaptureError as CaptureError, WindowInstanceToken, ports::system::stable_app_id,
+};
 use nndesk_infrastructure::platform::win_apps::{
-    running::{collect_windows_running_snapshot, normalize_win_path},
+    running::{normalize_win_path, try_collect_windows_running_snapshot},
     standalone_target_path,
 };
+use std::collections::HashMap;
 
 const NOTEPAD_PACKAGE: &str = "Microsoft.WindowsNotepad_8wekyb3d8bbwe";
 
@@ -166,13 +169,49 @@ fn selected_descendants(roots: &HashSet<u64>, edges: &[(u64, Option<u64>)]) -> H
     }
 }
 
+/// 单次发现遗漏（隐藏、cloak、DWM/几何读取失败等）的宽限扫描次数；约 2 秒（250ms 周期）。
+const DISCOVERY_MISS_GRACE_SCANS: u32 = 8;
+
+/// 已跟踪窗口在本次扫描缺失时的生命周期决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MissingWindowDecision {
+    /// 暂隐或枚举故障，保留逻辑归属与稳定编号。
+    Retain { misses: u32 },
+    /// 已确认原生实例失效或超过宽限，允许摘除并回收编号。
+    Remove,
+}
+
+/// 区分瞬时不可见/枚举失败与确认关闭：实例令牌失效立即摘除，进程快照错误不累计遗漏，正常暂隐限次保留。
+pub(super) fn decide_missing_window(
+    still_valid: bool,
+    enumeration_failed: bool,
+    previous_misses: u32,
+) -> MissingWindowDecision {
+    if !still_valid {
+        return MissingWindowDecision::Remove;
+    }
+    let misses = if enumeration_failed {
+        previous_misses
+    } else {
+        previous_misses.saturating_add(1)
+    };
+    if misses <= DISCOVERY_MISS_GRACE_SCANS {
+        MissingWindowDecision::Retain { misses }
+    } else {
+        MissingWindowDecision::Remove
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Discovery {
     pub apps: BTreeMap<String, String>,
     roots: BTreeMap<(String, u32), Root>,
+    window_ids: HashMap<(String, WindowInstanceToken), u64>,
+    window_misses: HashMap<u64, u32>,
     next: u64,
     pub windows: BTreeMap<u64, (Window, Arc<dyn WindowDiscoveryPort>)>,
     pub selected: HashSet<u64>,
+    selected_tokens: HashSet<(String, WindowInstanceToken)>,
     selected_roots: HashSet<u64>,
     selected_tree: HashSet<u64>,
     failed: HashSet<String>,
@@ -181,9 +220,14 @@ pub(super) struct Discovery {
 #[derive(Default)]
 struct Root {
     adapter: Arc<WinWindowDiscoveryAdapter>,
-    ids: BTreeMap<u64, u64>,
     attached: bool,
     process_create_time_100ns: u64,
+    window_tokens: HashSet<WindowInstanceToken>,
+}
+
+struct PendingWindow {
+    window: Window,
+    parent_local: Option<u64>,
 }
 
 /// 同 PID 不等于同进程，窗口令牌必须对应已验证的创建时间。
@@ -252,18 +296,27 @@ pub(super) fn duplicate_image(apps: &BTreeMap<String, String>, app: &str, image:
 
 impl Discovery {
     /// 仅允许完整镜像路径或经系统验证的记事本包，禁止按标题或任意 PID 授权。
+    ///
+    /// 设计原因：窗口编号与附着归属按已验证的原生窗口令牌持久保存，不随临时返回窗口的根进程变化而迁移；
+    /// 进程快照失败直接保留既有所有权，短期枚举失败/遗漏按宽限保留，只有确认实例失效或超过宽限才摘除。
     pub fn scan(&mut self) {
         if self.apps.is_empty() {
             return;
         }
-        let snapshot = collect_windows_running_snapshot();
+        let snapshot = match try_collect_windows_running_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(%error, "枚举系统进程快照失败，保留既有窗口归属");
+                return;
+            }
+        };
         let images: BTreeMap<_, _> = snapshot
             .processes
             .iter()
             .map(|process| (process.pid, normalize_win_path(&process.image_path)))
             .collect();
         let system_notepad = system_notepad_path();
-        let mut failed = HashSet::new();
+        let mut failed_evidence = HashSet::new();
         let mut allowed = BTreeMap::new();
         let mut owners = BTreeMap::new();
         for attached in [true, false] {
@@ -282,7 +335,7 @@ impl Discovery {
                 && system_notepad.is_none()
                 && path.rsplit('\\').next() == Some("notepad.exe")
             {
-                failed.insert(app.clone());
+                failed_evidence.insert(app.clone());
             }
             for (&pid, image) in &images {
                 let package = system_entry
@@ -299,25 +352,18 @@ impl Discovery {
                         if claim_process_owner(&mut owners, pid, time, app) {
                             candidates.push((app.clone(), pid, time));
                         } else {
-                            failed.insert(app.clone());
+                            failed_evidence.insert(app.clone());
                         }
                     }
                     Some(_) => {}
                     None => {
-                        failed.insert(app.clone());
+                        // 短生命周期 Electron 辅助进程校验失败不能毒化同应用健康主窗口。
+                        failed_evidence.insert(app.clone());
                     }
                 }
             }
         }
         for (app, pid, time) in candidates {
-            if failed.contains(&app)
-                && !self
-                    .roots
-                    .get(&(app.clone(), pid))
-                    .is_some_and(|root| root.process_create_time_100ns == time)
-            {
-                continue;
-            }
             allowed.insert((app.clone(), pid), time);
             let root = self.roots.entry((app, pid)).or_default();
             if root.process_create_time_100ns != time {
@@ -327,24 +373,33 @@ impl Discovery {
                 };
             }
         }
-        let mut next = BTreeMap::new();
-        let mut seen = HashSet::new();
         self.roots.retain(|(app, pid), root| {
-            if !identity_matches(
+            identity_matches(
                 allowed.get(&(app.clone(), *pid)),
                 root.process_create_time_100ns,
-            ) {
-                return false;
-            }
-            let windows = match root.adapter.enumerate(app, *pid) {
+            )
+        });
+
+        let mut next = BTreeMap::new();
+        let mut seen_tokens: HashSet<(String, WindowInstanceToken)> = HashSet::new();
+        let mut enum_errors = HashSet::new();
+        let mut pending_roots = Vec::new();
+        let root_keys: Vec<_> = allowed.keys().cloned().collect();
+        for (app, pid) in root_keys {
+            let Some(root) = self.roots.get_mut(&(app.clone(), pid)) else {
+                continue;
+            };
+            let adapter = Arc::clone(&root.adapter);
+            let windows = match adapter.enumerate(&app, pid) {
                 Ok(windows) => windows,
+                Err(CaptureError::InvalidTarget) => {
+                    root.window_tokens.clear();
+                    continue;
+                }
                 Err(error) => {
-                    failed.insert(app.clone());
-                    if matches!(error, nndesk_application::WindowCaptureError::InvalidTarget) {
-                        return false;
-                    }
-                    tracing::warn!(%error,"应用窗口发现失败");
-                    return true;
+                    tracing::warn!(%error, app = %app, pid, "应用窗口发现失败，保留既有归属");
+                    enum_errors.insert(app.clone());
+                    continue;
                 }
             };
             let app_windows: HashSet<_> = windows
@@ -357,10 +412,12 @@ impl Discovery {
                 })
                 .map(|window| window.window_id)
                 .collect();
-            let mut live = Vec::new();
-            for window in windows {
+            let mut local_tokens = HashMap::new();
+            let mut pending = Vec::new();
+            let mut root_tokens = HashSet::new();
+            for mut window in windows {
                 let verified = allowed.get(&(app.clone(), window.token.pid));
-                if (window.token.pid == *pid || verified.is_some())
+                if (window.token.pid == pid || verified.is_some())
                     && !identity_matches(verified, window.token.process_create_time_100ns)
                 {
                     continue;
@@ -373,67 +430,172 @@ impl Discovery {
                 {
                     continue;
                 }
-                if !root.adapter.validate(&window.token) || !seen.insert(window.token.clone()) {
+                if !adapter.validate(&window.token) {
                     continue;
                 }
-                root.ids.entry(window.window_id).or_insert_with(|| {
-                    self.next += 1;
-                    self.next
+                local_tokens.insert(window.window_id, window.token.clone());
+                root_tokens.insert(window.token.clone());
+                let parent_local = window.parent_window_id;
+                window.app_id = app.clone();
+                pending.push(PendingWindow {
+                    window,
+                    parent_local,
                 });
-                live.push(window);
             }
-            if !live.iter().any(|window| window.kind == Kind::Main)
-                && let Some(main) = live
-                    .iter_mut()
-                    .find(|window| window.kind == Kind::Secondary && window.token.pid == *pid)
+            if !pending.iter().any(|item| item.window.kind == Kind::Main)
+                && let Some(main) = pending.iter_mut().find(|item| {
+                    item.window.kind == Kind::Secondary && item.window.token.pid == pid
+                })
             {
-                main.kind = Kind::Main;
+                main.window.kind = Kind::Main;
             }
-            let mut ids = HashSet::new();
-            for mut window in live {
-                ids.insert(window.window_id);
-                window.window_id = root.ids[&window.window_id];
-                window.parent_window_id = window
-                    .parent_window_id
-                    .and_then(|parent| root.ids.get(&parent).copied());
-                if root.attached {
-                    self.selected.insert(window.window_id);
+            root.window_tokens = root_tokens.clone();
+            if root.attached {
+                for token in root_tokens {
+                    self.selected_tokens.insert((app.clone(), token));
                 }
-                let adapter: Arc<dyn WindowDiscoveryPort> = root.adapter.clone();
-                next.insert(window.window_id, (window, adapter));
             }
-            root.ids.retain(|local, _| ids.contains(local));
-            true
-        });
-        for id in self.selected_tree.drain() {
-            if !self
-                .roots
-                .values()
-                .any(|root| root.attached && root.ids.values().any(|value| *value == id))
-            {
-                self.selected.remove(&id);
+            let typed_adapter: Arc<dyn WindowDiscoveryPort> = adapter;
+            pending_roots.push((app, typed_adapter, local_tokens, pending));
+        }
+
+        for (app, adapter, local_tokens, pending) in pending_roots {
+            let mut local_to_global = HashMap::with_capacity(pending.len());
+            for item in &pending {
+                let token = local_tokens
+                    .get(&item.window.window_id)
+                    .cloned()
+                    .unwrap_or_else(|| item.window.token.clone());
+                let key = (app.clone(), token);
+                let global = if let Some(&id) = self.window_ids.get(&key) {
+                    id
+                } else {
+                    self.next = self.next.saturating_add(1);
+                    let id = self.next;
+                    self.window_ids.insert(key, id);
+                    id
+                };
+                local_to_global.insert(item.window.window_id, global);
+            }
+            for mut item in pending {
+                let global = local_to_global[&item.window.window_id];
+                let key = (app.clone(), item.window.token.clone());
+                if !seen_tokens.insert(key) {
+                    continue;
+                }
+                item.window.window_id = global;
+                item.window.parent_window_id = item
+                    .parent_local
+                    .and_then(|local| local_to_global.get(&local).copied())
+                    .filter(|parent| *parent != global);
+                self.window_misses.remove(&global);
+                next.insert(global, (item.window, adapter.clone()));
             }
         }
-        self.selected.retain(|id| next.contains_key(id));
+
+        let old_windows = std::mem::take(&mut self.windows);
+        for (id, (window, adapter)) in old_windows {
+            if next.contains_key(&id) {
+                continue;
+            }
+            let key = (window.app_id.clone(), window.token.clone());
+            let still_valid = adapter.validate(&window.token);
+            let previous_misses = self.window_misses.get(&id).copied().unwrap_or(0);
+            match decide_missing_window(
+                still_valid,
+                enum_errors.contains(&window.app_id),
+                previous_misses,
+            ) {
+                MissingWindowDecision::Retain { misses } => {
+                    if misses != previous_misses {
+                        self.window_misses.insert(id, misses);
+                    }
+                    next.insert(id, (window, adapter));
+                }
+                MissingWindowDecision::Remove => {
+                    self.window_misses.remove(&id);
+                    self.window_ids.remove(&key);
+                }
+            }
+        }
+        // 父窗口可能属于被剔除的瞬态实例，最终快照中不保留悬空父子编号。
+        let live_ids: HashSet<u64> = next.keys().copied().collect();
+        for (window, _) in next.values_mut() {
+            if window
+                .parent_window_id
+                .is_some_and(|parent| !live_ids.contains(&parent))
+            {
+                window.parent_window_id = None;
+            }
+        }
+
+        let live_tokens: HashSet<_> = next
+            .values()
+            .map(|(window, _)| (window.app_id.clone(), window.token.clone()))
+            .collect();
+        self.selected_tokens.retain(|key| live_tokens.contains(key));
+        let mut selected = HashSet::new();
+        for (id, (window, _)) in &next {
+            if self
+                .selected_tokens
+                .contains(&(window.app_id.clone(), window.token.clone()))
+            {
+                selected.insert(*id);
+            }
+        }
         self.selected_roots.retain(|id| next.contains_key(id));
         let edges = next
             .iter()
             .map(|(id, (window, _))| (*id, window.parent_window_id))
             .collect::<Vec<_>>();
         self.selected_tree = selected_descendants(&self.selected_roots, &edges);
-        self.selected.extend(self.selected_tree.iter().copied());
+        selected.extend(self.selected_tree.iter().copied());
+        self.selected = selected;
+
+        let app_has_windows: HashSet<_> = next
+            .values()
+            .map(|(window, _)| window.app_id.clone())
+            .collect();
+        let mut failed = HashSet::new();
+        for (app, path) in &self.apps {
+            if cfg!(windows)
+                && system_notepad.is_none()
+                && path.rsplit('\\').next() == Some("notepad.exe")
+            {
+                failed.insert(app.clone());
+            }
+        }
+        for app in failed_evidence.into_iter().chain(enum_errors) {
+            if !app_has_windows.contains(&app) {
+                failed.insert(app);
+            }
+        }
         self.windows = next;
         self.failed = failed;
     }
 
-    /// 多实例选择只授予选中进程树，其他候选不进入视频目录。
+    /// 多实例选择只授予选中进程树，其他候选不进入视频目录；授权落在稳定逻辑窗口令牌上，不绑死临时根进程。
     pub fn attach(&mut self, id: u64) {
-        for root in self.roots.values_mut() {
-            if root.ids.values().any(|candidate| *candidate == id) {
+        let Some((window, _)) = self.windows.get(&id) else {
+            return;
+        };
+        let app = window.app_id.clone();
+        let token = window.token.clone();
+        let mut selected = Vec::new();
+        for ((root_app, _), root) in self.roots.iter_mut() {
+            if *root_app == app && root.window_tokens.contains(&token) {
                 root.attached = true;
-                self.selected.extend(root.ids.values().copied());
+                selected.extend(
+                    root.window_tokens
+                        .iter()
+                        .cloned()
+                        .map(|item| (app.clone(), item)),
+                );
             }
         }
+        self.selected_tokens.extend(selected);
+        self.selected_tokens.insert((app, token));
+        self.selected.insert(id);
     }
 
     /// 重连只恢复用户确认的窗口及后代，避免重新暴露已关闭的祖先窗口。
@@ -454,6 +616,21 @@ impl Discovery {
     /// 窗口枚举或包身份读取失败时，不能把未知状态视为没有窗口。
     pub fn discovery_failed(&self, app: &str) -> bool {
         self.failed.contains(app)
+    }
+
+    /// 应用级逻辑状态：当前是否只有唯一可交互已验证窗口且无竞争实例，供重连单候选自动恢复判定。
+    pub fn single_instance(&self, app: &str) -> bool {
+        let mut count = 0usize;
+        for (window, _) in self.windows.values() {
+            if window.app_id != app || window.kind == Kind::TransientPopup {
+                continue;
+            }
+            count += 1;
+            if count > 1 {
+                return false;
+            }
+        }
+        count == 1
     }
 
     /// 模态框和弹出层只能通过发现器的归属关系进入点击白名单。

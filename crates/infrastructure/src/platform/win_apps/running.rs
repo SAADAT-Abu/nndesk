@@ -152,15 +152,26 @@ pub fn match_windows_running_app(
     (is_running, titles)
 }
 
-/// 采集当前 Windows 桌面的运行进程与可见顶层窗口快照；非 Windows 平台返回空快照。
-pub fn collect_windows_running_snapshot() -> WinRunningSnapshot {
+/// 采集当前 Windows 桌面的运行进程与可见顶层窗口快照；枚举失败时返回 Err，绝不伪装成空快照。
+pub fn try_collect_windows_running_snapshot() -> std::io::Result<WinRunningSnapshot> {
     #[cfg(windows)]
     {
         win32_impl::collect_snapshot()
     }
     #[cfg(not(windows))]
     {
-        WinRunningSnapshot::default()
+        Ok(WinRunningSnapshot::default())
+    }
+}
+
+/// 兼容既有目录扫描调用：失败记录告警并回退空快照，宿主发现路径必须使用 `try_` 版本保留旧授权。
+pub fn collect_windows_running_snapshot() -> WinRunningSnapshot {
+    match try_collect_windows_running_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::warn!(%error, "枚举系统进程失败，返回空运行快照");
+            WinRunningSnapshot::default()
+        }
     }
 }
 
@@ -210,12 +221,12 @@ mod win32_impl {
         cloaked: HashSet<u32>,
     }
 
-    /// 仅有隐藏窗口的 PID 不计入运行态，保留有其他可见窗口或无窗口的普通进程。
-    pub(super) fn collect_snapshot() -> WinRunningSnapshot {
+    /// 仅有隐藏窗口的 PID 不计入运行态，保留有其他可见窗口或无窗口的普通进程；枚举失败必须上报调用方。
+    pub(super) fn collect_snapshot() -> std::io::Result<WinRunningSnapshot> {
         let mut pid_paths: HashMap<u32, Option<String>> = HashMap::new();
         let mut processes = Vec::new();
 
-        for pid in enumerate_pids() {
+        for pid in enumerate_pids()? {
             if pid == 0 {
                 continue;
             }
@@ -242,11 +253,11 @@ mod win32_impl {
         }
 
         processes.retain(|proc| !scan.cloaked.contains(&proc.pid));
-        WinRunningSnapshot { processes, windows }
+        Ok(WinRunningSnapshot { processes, windows })
     }
 
-    /// 通过 `EnumProcesses` 枚举当前系统全部进程 PID，缓冲区满时自动扩容（上限 16384 项）。
-    fn enumerate_pids() -> Vec<u32> {
+    /// 通过 `EnumProcesses` 枚举当前系统全部进程 PID，缓冲区满时自动扩容（上限 16384 项）；系统调用失败显式上报。
+    fn enumerate_pids() -> std::io::Result<Vec<u32>> {
         let mut capacity = 1024usize;
         for _ in 0..5 {
             let mut pids = vec![0u32; capacity];
@@ -254,17 +265,20 @@ mod win32_impl {
             let mut bytes_returned = 0u32;
             // SAFETY: `pids` 可写字节长度等于 `cb`，`bytes_returned` 接收实际写入字节数。
             let ok = unsafe { EnumProcesses(pids.as_mut_ptr(), cb, &mut bytes_returned) };
-            if ok.is_err() {
-                return Vec::new();
+            if let Err(error) = ok {
+                return Err(std::io::Error::from_raw_os_error(error.code().0));
             }
             let count = (bytes_returned as usize) / size_of::<u32>();
             if count < capacity || capacity >= 16_384 {
                 pids.truncate(count);
-                return pids;
+                return Ok(pids);
             }
             capacity *= 2;
         }
-        Vec::new()
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "系统进程数量超过枚举上限",
+        ))
     }
 
     /// 带缓存查询进程完整 Win32 映像路径，避免对同一 PID 重复 `OpenProcess`。

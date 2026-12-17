@@ -127,6 +127,7 @@ pub(crate) struct HostInternalState {
     pub retained_virtual_displays: Vec<VirtualDisplayHandle>,
     pub discarded_retained_displays: Vec<VirtualDisplayHandle>,
     pub sessions: HashMap<SessionId, ActiveHostSession>,
+    pub clipboard_owners: HashMap<EndpointIdentity, SessionId>,
     pub revoked_app_claims: VecDeque<(EndpointIdentity, uuid::Uuid)>,
     pub replaced_app_sessions: VecDeque<(SessionId, EndpointIdentity, uuid::Uuid)>,
 }
@@ -141,6 +142,8 @@ impl HostInternalState {
     /// 保留最近的单应用物理编号供主动踢出定位；普通断线本身不撤权。
     pub(crate) fn remove_session(&mut self, session_id: SessionId) -> Option<ActiveHostSession> {
         let session = self.sessions.remove(&session_id)?;
+        self.clipboard_owners
+            .retain(|_, owner| *owner != session_id);
         if session.record.connection_purpose
             == crate::ports::transport::ConnectionPurpose::StandaloneApp
         {
@@ -200,6 +203,7 @@ impl HostSessionOrchestrator {
                 retained_virtual_displays: Vec::new(),
                 discarded_retained_displays: Vec::new(),
                 sessions: HashMap::new(),
+                clipboard_owners: HashMap::new(),
                 revoked_app_claims: VecDeque::new(),
                 replaced_app_sessions: VecDeque::new(),
             }),
@@ -803,6 +807,41 @@ impl HostSessionOrchestrator {
             .get(&session_id)
             .map(|entry| entry.display_slots.subscribed_displays().clone())
             .unwrap_or_default()
+    }
+
+    /// 记录最近获得前台输入/焦点活动的会话为同对端共享剪贴板唯一所有者，避免桌面与单应用互写抢焦点。
+    pub fn set_clipboard_owner(&self, session_id: SessionId) {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let Some(peer) = guard
+            .sessions
+            .get(&session_id)
+            .map(|entry| entry.record.peer_endpoint.clone())
+        else {
+            return;
+        };
+        guard.clipboard_owners.insert(peer, session_id);
+    }
+
+    /// 仅同已验证对端当前获授前台活动的会话拥有剪贴板同步权；无有效归属时由首个调用会话原子认领。
+    pub fn owns_clipboard_sync(&self, session_id: SessionId) -> bool {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let Some(peer) = guard
+            .sessions
+            .get(&session_id)
+            .map(|entry| entry.record.peer_endpoint.clone())
+        else {
+            return false;
+        };
+        if let Some(owner) = guard.clipboard_owners.get(&peer).copied() {
+            if owner == session_id {
+                return true;
+            }
+            if guard.sessions.contains_key(&owner) {
+                return false;
+            }
+        }
+        guard.clipboard_owners.insert(peer, session_id);
+        true
     }
 
     /// 返回当前所有活跃入站会话快照。
