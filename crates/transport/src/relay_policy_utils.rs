@@ -2,7 +2,7 @@
 //!
 //! @author kongweiguang
 
-use std::str::FromStr;
+use std::{collections::BTreeMap, net::IpAddr, str::FromStr, time::Duration};
 
 use crate::{
     net_env::{is_cloudflare_no_qad_relay, is_unusable_direct_ip},
@@ -13,6 +13,7 @@ use nndesk_application::{
     AppError,
     ports::transport::{PeerAddress, RelayPolicy},
 };
+use tracing::warn;
 
 /// 经严格校验后的中继运行模式，确保 `Custom` 与 `Disabled` 绝不隐式连接公共 N0 基础设施。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,10 +78,38 @@ pub fn parse_relay_policy_urls(raw_entries: &[String]) -> Result<Vec<RelayUrl>, 
     Ok(urls)
 }
 
-/// 自定义中继附加连接提示：指定非默认 QUIC QAD UDP 端口及自建服下发的精确固定证书（DER）。
+/// 自定义中继附加连接提示：逐中继 QUIC QAD 状态、NAT 发现站点与自建服固定证书（DER）。
 /// DNS 站点数与解析后地址数硬上限，避免恶意/异常服务通告拖慢端点启动。
 const MAX_STUN_HOSTS: usize = 8;
 const MAX_STUN_ADDRS: usize = 16;
+/// 单轮站点 DNS 预算：只取消未完成的查询，已完成结果必须在超时后继续生效。
+const STUN_DNS_BUDGET: Duration = Duration::from_millis(350);
+
+/// 单条中继 URL 的 QUIC 地址发现（QAD）状态。
+///
+/// 设计原因：`relay_quic_port: Option<u16>` 无法区分「服务器没通告」与「服务器明确关闭」，
+/// 前者可以沿用 Iroh 默认 7842，后者必须映射为 `RelayConfig::new(url, None)`，
+/// 否则会把 UDP 7842 探针打到明确关闭 QAD 的服务器上（审计 P1-10）。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum QadState {
+    /// 服务器未通告任何 QAD 信息（旧服务器或字段缺失），允许 Iroh 默认端口与 Cloudflare 探测参与判定。
+    #[default]
+    Unknown,
+    /// 服务器显式关闭 QAD：严禁任何默认值重新打开。
+    Disabled,
+    /// 服务器显式通告 QAD 主机与端口；端口只作用于该条规范化中继 URL。
+    Configured { host: String, port: u16 },
+}
+
+/// 规范化中继 URL 作为逐中继状态键：忽略大小写、首尾空白与尾部斜杠。
+pub fn normalize_relay_key(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// 提取 URL 主机（去方括号、小写），用于判断 QAD 是否与中继同一主机。
+fn normalized_host(host: &str) -> String {
+    host.trim().trim_matches(['[', ']']).to_ascii_lowercase()
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CustomRelayHint {
@@ -89,14 +118,62 @@ pub struct CustomRelayHint {
     /// NAT 发现 v2 多站点域名列表；与 `stun_host` 共存以保持旧会话反序列化兼容。
     pub stun_hosts: Vec<(String, [u16; 2])>,
     /// 自建 STUN 双端口直接寻址，避免云端地址发现依赖公共 DNS。
+    /// 始终排序去重，DNS 完成顺序绝不改变端点复用比较结果。
     pub stun_addrs: Vec<std::net::SocketAddr>,
-    /// 自定义 QUIC 地址发现（QAD）UDP 端口；`None` 时沿用默认端口 `7842`（`Some(0)` 显式关闭 QAD）。
-    pub quic_port: Option<u16>,
+    /// 规范化中继 URL -> QAD 状态；`BTreeMap` 保证遍历顺序稳定且逐中继隔离。
+    qad: BTreeMap<String, QadState>,
     /// 额外信任的 X.509 证书 DER 字节列表（与内置 Mozilla 根证书合并，绝不跳过 TLS 校验）。
     pub extra_root_certs_der: Vec<Vec<u8>>,
 }
 
 impl CustomRelayHint {
+    /// 记录指定中继的 QAD 状态；端口 0 视为服务器显式关闭。
+    pub fn set_qad(&mut self, relay_url: &str, state: QadState) {
+        let state = match state {
+            QadState::Configured { port: 0, .. } => QadState::Disabled,
+            other => other,
+        };
+        self.qad.insert(normalize_relay_key(relay_url), state);
+    }
+
+    /// 记录指定中继的显式 QAD 主机与端口。
+    pub fn set_qad_configured(&mut self, relay_url: &str, host: &str, port: u16) {
+        self.set_qad(
+            relay_url,
+            QadState::Configured {
+                host: host.trim().to_owned(),
+                port,
+            },
+        );
+    }
+
+    /// 记录指定中继显式关闭 QAD。
+    pub fn set_qad_disabled(&mut self, relay_url: &str) {
+        self.set_qad(relay_url, QadState::Disabled);
+    }
+
+    /// 返回指定中继的 QAD 状态；未通告时严格为 `Unknown`。
+    pub fn qad_state(&self, relay_url: &str) -> QadState {
+        self.qad
+            .get(&normalize_relay_key(relay_url))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 返回仍需 Cloudflare 无 QAD 嗅探的中继：只有 `Unknown` 才允许被探测结果关闭。
+    pub fn qad_urls_needing_probe(&self, urls: &[RelayUrl]) -> Vec<RelayUrl> {
+        urls.iter()
+            .filter(|url| matches!(self.qad_state(url.as_str()), QadState::Unknown))
+            .cloned()
+            .collect()
+    }
+
+    /// 清空全部逐中继 QAD 与证书提示，只保留与中继无关的 NAT 发现信息。
+    pub fn clear_relay_scoped(&mut self) {
+        self.qad.clear();
+        self.extra_root_certs_der.clear();
+    }
+
     /// 字面地址立即可用，保留域名以便在重新绑定时刷新 DNS。
     pub fn from_stun_ports(url: Option<&str>, ports: Option<[u16; 2]>) -> Self {
         let mut hint = Self::default();
@@ -142,6 +219,26 @@ impl CustomRelayHint {
         }
     }
 
+    /// 将解析结果写入站点列表：先全量合并，再按 `(IP, 端口)` 排序去重并截断。
+    ///
+    /// 关键约束：**不能**在合并阶段按完成顺序截断，否则同一组地址在 DNS 返回顺序不同时会得出
+    /// 不同子集，从而触发不必要的端点重建（审计 P1-04）。
+    pub(crate) fn merge_resolved_stun_sites(&mut self, resolved: Vec<(Vec<IpAddr>, [u16; 2])>) {
+        for (ips, ports) in resolved {
+            for ip in ips {
+                for port in ports {
+                    let addr = std::net::SocketAddr::new(ip, port);
+                    if port != 0 && !self.stun_addrs.contains(&addr) {
+                        self.stun_addrs.push(addr);
+                    }
+                }
+            }
+        }
+        self.stun_addrs.sort_unstable();
+        self.stun_addrs.dedup();
+        self.stun_addrs.truncate(MAX_STUN_ADDRS);
+    }
+
     /// 对端点绑定施加独立 DNS 预算，离线时沿用国内 STUN 回退；多站点域名并发解析并使用总预算。
     pub(crate) async fn resolve_stun_host(&mut self) {
         let mut entries = self.stun_hosts.clone();
@@ -154,52 +251,86 @@ impl CustomRelayHint {
         if entries.is_empty() {
             return;
         }
-        let mut tasks = tokio::task::JoinSet::new();
-        for (host, ports) in entries {
-            tasks.spawn(async move {
-                let addrs = tokio::net::lookup_host((host.as_str(), 0)).await.ok()?;
-                Some((addrs.map(|addr| addr.ip()).collect::<Vec<_>>(), ports))
-            });
-        }
-        let resolved = tokio::time::timeout(std::time::Duration::from_millis(350), async {
-            let mut resolved = Vec::new();
-            while let Some(result) = tasks.join_next().await {
-                if let Ok(Some(value)) = result {
-                    resolved.push(value);
-                }
-            }
-            resolved
+        let resolved = resolve_hosts_with_budget(entries, STUN_DNS_BUDGET, |host| async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0)).await.ok()?;
+            Some(addrs.map(|addr| addr.ip()).collect::<Vec<_>>())
         })
-        .await
-        .unwrap_or_default();
-        tasks.abort_all();
-        for (ips, ports) in resolved {
-            for ip in ips {
-                self.add_ports(ip, ports);
-            }
-        }
+        .await;
+        self.merge_resolved_stun_sites(resolved);
     }
 }
 
-/// 按 Cloudflare 无 QAD 识别结果与 `CustomRelayHint` 构造单条 `RelayConfig`。
+/// 在总预算内并发解析全部站点，并**在超时之外**累积已完成结果。
+///
+/// 设计原因：把累积向量放进 `timeout` 内部会让一个挂起的解析器丢弃其余已成功结果（审计 P1-03），
+/// 因此每个完成的查询立即写入返回值，只有未完成的任务在截止时刻被取消。
+pub(crate) async fn resolve_hosts_with_budget<F, Fut>(
+    entries: Vec<(String, [u16; 2])>,
+    budget: Duration,
+    lookup: F,
+) -> Vec<(Vec<IpAddr>, [u16; 2])>
+where
+    F: Fn(String) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = Option<Vec<IpAddr>>> + Send,
+{
+    let mut tasks = tokio::task::JoinSet::new();
+    for (host, ports) in entries {
+        let lookup = lookup.clone();
+        tasks.spawn(async move { lookup(host).await.map(|ips| (ips, ports)) });
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut resolved = Vec::new();
+    while !tasks.is_empty() {
+        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+            Ok(Some(Ok(Some(value)))) => resolved.push(value),
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    tasks.abort_all();
+    resolved
+}
+
+/// 按逐中继 QAD 状态与 Cloudflare 无 QAD 识别结果构造单条 `RelayConfig`。
+///
+/// 设计原因：QAD 端口只属于通告它的中继；`Unknown` 才允许 Iroh 默认端口，
+/// `Disabled` 必须彻底关闭，`Configured` 只在主机一致时应用（Iroh 1.5 的 `RelayQuicConfig`
+/// 只有端口字段，无法把 QAD 发往独立的 UDP 域名，因此拆分子域时宁可关闭也不打到错误主机）。
 pub fn build_custom_relay_config(
     url: RelayUrl,
     hint: &CustomRelayHint,
     probed_no_qad: bool,
 ) -> RelayConfig {
-    let disable_qad = probed_no_qad
-        || hint.quic_port == Some(0)
-        || (hint.quic_port.is_none() && is_cloudflare_no_qad_relay(&url, None, false));
-    if disable_qad {
-        RelayConfig::new(url, None)
-    } else {
-        let mut cfg = RelayConfig::from(url);
-        if let Some(port) = hint.quic_port
-            && let Some(quic) = cfg.quic.as_mut()
-        {
-            quic.port = port;
+    let relay_host = url.host_str().map(normalized_host);
+    match hint.qad_state(url.as_str()) {
+        QadState::Disabled => RelayConfig::new(url, None),
+        QadState::Configured { host, port } => {
+            if port == 0 {
+                // 端口 0 在任何构造路径上都等同“不使用 QAD”，绝不能让 Iroh 发 UDP 0 探针。
+                return RelayConfig::new(url, None);
+            }
+            let advertised = normalized_host(&host);
+            if !advertised.is_empty() && Some(&advertised) != relay_host.as_ref() {
+                warn!(
+                    relay = %url, qad_host = %advertised, port,
+                    "QAD 主机与中继主机不一致，Iroh 无法为独立 UDP 域名寻址，已关闭该中继的 QAD 以避免错发"
+                );
+                return RelayConfig::new(url, None);
+            }
+            let mut cfg = RelayConfig::from(url);
+            if let Some(quic) = cfg.quic.as_mut() {
+                quic.port = port;
+            }
+            cfg
         }
-        cfg
+        QadState::Unknown => {
+            if probed_no_qad || is_cloudflare_no_qad_relay(&url, None, false) {
+                RelayConfig::new(url, None)
+            } else {
+                RelayConfig::from(url)
+            }
+        }
     }
 }
 
@@ -326,3 +457,7 @@ fn short_relay_host(url: &str) -> &str {
         .unwrap_or(url.trim());
     stripped.trim_end_matches('/').trim_end_matches('.')
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/relay_policy_utils.rs"]
+mod tests;

@@ -146,3 +146,33 @@ fn predicted_ports_cover_stride_neighbors_within_cap() {
             .any(|addr| addr.ip().is_unspecified() || addr.port() == 0)
     );
 }
+
+/// 观测窗口必须保留**最近**四条：端口步长预测以最新分配为基准，截断保留最早者会系统性错位
+/// （pre-release 审计 P1-02）。
+#[test]
+fn sanitize_keeps_most_recent_observations_as_prediction_base() {
+    let observed: Vec<SocketAddr> = (0..6_u16)
+        .map(|index| SocketAddr::from(([61, 183, 115, 203], 40_000 + index * 8)))
+        .collect();
+    let mut profile = profile(
+        MappingBehavior::AddressPortDependent,
+        PortAllocation::Sequential {
+            stride: 8,
+            confidence: 85,
+            deviation: 0,
+        },
+        observed,
+    );
+    profile.sanitize();
+    assert_eq!(profile.observed_public_addrs.len(), 4);
+    assert_eq!(
+        profile.latest_ipv4_port(),
+        Some(40_040),
+        "预测基准必须是最后一次分配到的端口"
+    );
+    assert_eq!(
+        profile.predicted_ports(1, 0, 1),
+        vec![40_048],
+        "下一预测端口必须紧跟最新观测而不是第四个旧观测"
+    );
+}

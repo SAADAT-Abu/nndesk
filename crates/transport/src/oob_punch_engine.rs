@@ -36,6 +36,12 @@ use crate::{
 const MAX_SOCKETS: usize = 128;
 const MAX_RATE: u32 = 150;
 const GRACE: Duration = Duration::from_millis(50);
+/// 提名应答宽限期：失败方必须至少跨过一个完整提名重传周期才能离场，
+/// 否则提名 Pong 丢包时两侧会给出不一致结果（审计 P1-06）。
+const NOMINATION_GRACE_MIN: Duration = Duration::from_millis(120);
+const NOMINATION_GRACE_MAX: Duration = Duration::from_millis(400);
+/// 提名宽限覆盖的探测节拍倍数：配合 1/4 探测让位于备选扫描的调度，约覆盖 1.5 轮提名重传。
+const NOMINATION_GRACE_TICKS: u32 = 6;
 /// 单候选若在窗口内收不到可确认证据即降权，继续扫描备选，防止单向候选垄断整轮。
 const TENTATIVE_DEADLINE: Duration = Duration::from_millis(320);
 /// 已认证但对端来源不在已通告候选内的 peer-reflexive 候选上限。
@@ -177,6 +183,12 @@ fn is_expansion_ip(ip: IpAddr, allow_loopback: bool) -> bool {
 pub struct PunchSchedule {
     sequence: Vec<(usize, SocketAddr)>,
     cursor: usize,
+    /// 双侧可预测时承担逐序号预测的套接字：映射序号必须严格 = 预测序号。
+    prediction_socket: Option<usize>,
+    /// 备用套接字：直连候选、挑战与意外回复经它发出，避免多消耗一个映射序号。
+    aux_socket: Option<usize>,
+    /// 预测步骤目标集合，用于区分“序号内”与“序号外”发送。
+    prediction_targets: HashSet<SocketAddr>,
 }
 
 impl PunchSchedule {
@@ -190,6 +202,7 @@ impl PunchSchedule {
         let mut sequence = Vec::new();
         let expansion_ips = expansion_ips(config);
         let v4_socket = first_v4.or(first_v6);
+        let mut prediction_targets = HashSet::new();
 
         match strategy {
             TraversalStrategy::DirectCandidates | TraversalStrategy::RelayMaintenance => {
@@ -216,12 +229,44 @@ impl PunchSchedule {
                 }
             }
             TraversalStrategy::DualPredictable => {
+                let aux = socket_is_ipv6
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, v6)| (!*v6).then_some(index))
+                    .nth(1)
+                    .or(first_v6);
                 if let Some(socket) = v4_socket {
+                    // 双向可预测的根因修复（审计 P0-04）：预测目标按计划顺序**独占**主套接字，
+                    // 一步一条新映射；直连候选全部改由备用套接字发送，否则每条多余目的地址
+                    // 都会推进本机 NAT 的顺手分配序号，使所有后续预测端口与对端预测错位。
                     let predicted = divisible_targets(config, &expansion_ips);
-                    append_single_socket_sequence(&mut sequence, &direct_pairs, socket, &predicted);
-                } else {
-                    sequence.extend(direct_pairs);
+                    if predicted.is_empty() {
+                        // 没有可预测目标时不做序号保护，避免把所有发送都重定向到备用套接字。
+                        sequence.extend(direct_pairs);
+                        return Self {
+                            sequence,
+                            cursor: 0,
+                            prediction_socket: None,
+                            aux_socket: None,
+                            prediction_targets,
+                        };
+                    }
+                    for addr in &predicted {
+                        prediction_targets.insert(*addr);
+                    }
+                    sequence.extend(predicted.iter().map(|addr| (socket, *addr)));
+                    if let Some(aux) = aux {
+                        sequence.extend(direct_pairs.iter().map(|(_, addr)| (aux, *addr)));
+                    }
+                    return Self {
+                        sequence,
+                        cursor: 0,
+                        prediction_socket: Some(socket),
+                        aux_socket: aux,
+                        prediction_targets,
+                    };
                 }
+                sequence.extend(direct_pairs);
             }
             TraversalStrategy::AsymmetricBirthday => {
                 if role == PunchRole::Difficult {
@@ -243,6 +288,9 @@ impl PunchSchedule {
         Self {
             sequence,
             cursor: 0,
+            prediction_socket: None,
+            aux_socket: None,
+            prediction_targets,
         }
     }
 
@@ -250,6 +298,56 @@ impl PunchSchedule {
     pub fn sequence(&self) -> &[(usize, SocketAddr)] {
         &self.sequence
     }
+
+    /// 该套接字是否承担逐序号预测（映射序号敏感）。
+    pub fn is_prediction_socket(&self, socket: usize) -> bool {
+        self.prediction_socket == Some(socket)
+    }
+
+    /// 该目标是否属于计划内的预测步骤。
+    pub fn is_prediction_target(&self, target: SocketAddr) -> bool {
+        self.prediction_targets.contains(&target)
+    }
+
+    /// 备用套接字；没有备用套接字时返回 `None`。
+    pub fn aux_socket(&self) -> Option<usize> {
+        self.aux_socket
+    }
+
+    /// 预测窗口总步数：窗口内每步必须恰好消耗一条新映射。
+    pub fn prediction_window(&self) -> usize {
+        self.prediction_targets.len()
+    }
+
+    /// 把一次发送重定向到不污染预测序号的套接字。
+    ///
+    /// 约束：只要预测窗口未走完，任何非预测目标的发送都会让本机 NAT 多消耗一条顺手分配，
+    /// 使后续预测端口整体错位（审计 P0-04），所以窗口内直接返回 `None` 让调用方跳过本次发送。
+    pub fn route_off_prediction(
+        &self,
+        socket: usize,
+        target: SocketAddr,
+        window_open: bool,
+    ) -> Option<usize> {
+        if !self.is_prediction_socket(socket) || self.is_prediction_target(target) {
+            return Some(socket);
+        }
+        if window_open {
+            return None;
+        }
+        Some(
+            self.aux_socket
+                .filter(|aux| *aux != socket)
+                .unwrap_or(socket),
+        )
+    }
+}
+
+/// 提名后的离场宽限：必须跨过一个对端提名重传周期，让丢包的一侧仍能再收到一次提名。
+pub fn nomination_grace(interval: Duration) -> Duration {
+    interval
+        .saturating_mul(NOMINATION_GRACE_TICKS)
+        .clamp(NOMINATION_GRACE_MIN, NOMINATION_GRACE_MAX)
 }
 
 impl Iterator for PunchSchedule {
@@ -497,6 +595,8 @@ struct PathEvidence {
     peer_reflexive: bool,
     peer_nominated: bool,
     nomination_replied: bool,
+    /// 已应答的提名 Pong 数量，用于丢包场景下的重传收敛诊断。
+    nomination_replies: u8,
     created: Instant,
     last_challenge: Option<Instant>,
     challenge_validated: bool,
@@ -513,6 +613,7 @@ impl Default for PathEvidence {
             peer_reflexive: false,
             peer_nominated: false,
             nomination_replied: false,
+            nomination_replies: 0,
             created: Instant::now(),
             last_challenge: None,
             challenge_validated: false,
@@ -601,12 +702,13 @@ impl Attempt {
     }
 
     /// 选择下一条 Ping 路径：挑战优先于轮换，focus 占 3/4 探测但每 4 次必让出一次备选扫描。
+    /// 第四项表示该路径是否来自计划序列（用于推进预测窗口计数）。
     fn next_probe_path(
         &mut self,
         schedule: &mut PunchSchedule,
         retired: &[bool],
         now: Instant,
-    ) -> Option<(usize, SocketAddr, bool)> {
+    ) -> Option<(usize, SocketAddr, bool, bool)> {
         self.probe_counter = self.probe_counter.wrapping_add(1);
         let challenge = self
             .paths
@@ -627,7 +729,7 @@ impl Attempt {
             if let Some(ev) = self.paths.get_mut(&path) {
                 ev.last_challenge = Some(now);
             }
-            return Some((path.0, path.1, false));
+            return Some((path.0, path.1, false, false));
         }
         let focus_active = self
             .focus
@@ -637,7 +739,7 @@ impl Attempt {
             && self.probe_counter % 4 != 3
             && !retired.get(path.0).copied().unwrap_or(false)
         {
-            return Some((path.0, path.1, true));
+            return Some((path.0, path.1, true, false));
         }
         // 跳过已退役套接字的调度项，最多尝试整个序列一轮。
         let len = schedule.sequence().len();
@@ -647,7 +749,7 @@ impl Attempt {
                 continue;
             }
             let is_focus = focus_active.is_some_and(|focus| focus == (socket, addr));
-            return Some((socket, addr, is_focus));
+            return Some((socket, addr, is_focus, true));
         }
         None
     }
@@ -792,6 +894,9 @@ where
         .min(plan_rate.unwrap_or(MAX_RATE))
         .clamp(1, MAX_RATE);
     let interval = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(rate)));
+    let nomination_window = nomination_grace(interval);
+    let window_len = schedule.prediction_window();
+    let mut window_sent = 0usize;
     let mut attempt = Attempt::new(config.local_id < config.remote_id);
     let mut retired = vec![false; sockets.len()];
     let mut warmed = vec![false; sockets.len()];
@@ -825,19 +930,42 @@ where
                     None
                 };
                 if let Some((path, number)) = reply {
+                    // 预测窗口内的“序号外”回复会多消耗一条映射，必须推迟到窗口之后。
+                    let Some(reply_socket) = schedule.route_off_prediction(
+                        path.0,
+                        path.1,
+                        window_sent < window_len,
+                    ) else {
+                        next = Instant::now() + interval;
+                        continue;
+                    };
                     let packet = encode_punch_packet(PunchKind::Pong, number, config.session_nonce, &key);
-                    let result = send_with(sockets, &mut send_hook, &socket_addrs, path.0, &packet, path.1).await;
+                    let result = send_with(sockets, &mut send_hook, &socket_addrs, reply_socket, &packet, path.1).await;
                     just_replied = true;
                     match result {
                         Ok(_) => {
+                            let leader = attempt.leader;
+                            let mut nominated_answer = false;
+                            let mut routable_now = false;
                             if let Some(ev) = attempt.paths.get_mut(&path) {
                                 ev.replied = true;
                                 if number & NOMINATED != 0 {
                                     ev.nomination_replied = true;
-                                    if !attempt.leader && ev.routable && attempt.winner.is_none() {
-                                        attempt.winner = Some((path, now + GRACE));
-                                    }
+                                    ev.nomination_replies = ev.nomination_replies.saturating_add(1);
+                                    nominated_answer = true;
+                                    routable_now = ev.routable;
                                 }
+                            }
+                            if nominated_answer && !leader && routable_now {
+                                // 失败方不再“发完一个未确认 Pong 就离场”：只要对端继续重传提名，
+                                // 就继续应答并顺延离场时刻，两侧才能在各式丢包下一致收敛（审计 P1-06）。
+                                let until = now + nomination_window;
+                                attempt.winner = Some(match attempt.winner {
+                                    Some((existing, deadline)) if existing == path => {
+                                        (path, deadline.max(until))
+                                    }
+                                    other => other.unwrap_or((path, until)),
+                                });
                             }
                         }
                         Err(err) if transient_send_error(&err) => (),
@@ -851,12 +979,25 @@ where
                     next = Instant::now() + interval;
                     continue;
                 }
-                let Some((socket_index, target, focus_probe)) =
+                let Some((socket_index, target, focus_probe, from_schedule)) =
                     attempt.next_probe_path(&mut schedule, &retired, now)
                 else {
                     next = now + interval;
                     continue;
                 };
+                // 序号保护：预测套接字只允许向计划内预测步骤发送，其余全部改走备用套接字；
+                // 预测窗口内其余发送一律推迟，否则映射序号与对端预测会整体错位。
+                let Some(socket_index) = schedule.route_off_prediction(
+                    socket_index,
+                    target,
+                    window_sent < window_len,
+                ) else {
+                    next = now + interval;
+                    continue;
+                };
+                if from_schedule && window_sent < window_len {
+                    window_sent += 1;
+                }
                 seq = seq.wrapping_add(1) & !(NOMINATED | FOLLOWER);
                 let direction = if attempt.leader { 0 } else { FOLLOWER };
                 let nomination = if attempt.leader && focus_probe { NOMINATED } else { 0 };
@@ -978,8 +1119,7 @@ where
                                 && attempt.winner.is_none()
                             {
                                 follower_winner = true;
-                            }
-                        }
+                            }                        }
                         if attempt.leader {
                             if nominated_pong && attempt.winner.is_none() {
                                 attempt.winner = Some((path, now + GRACE));
@@ -993,7 +1133,7 @@ where
                                 }
                             }
                         } else if follower_winner && attempt.winner.is_none() {
-                            attempt.winner = Some((path, now + GRACE));
+                            attempt.winner = Some((path, now + nomination_window));
                         }
                         let _ = pending.target;
                     }

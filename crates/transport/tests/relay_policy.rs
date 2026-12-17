@@ -92,14 +92,20 @@ async fn apply_relay_policy_preserves_identity_and_rejects_invalid_atomically()
     assert_eq!(ep.local_endpoint_id(), initial_id);
 
     // 应用带自定义 QAD 端口与额外证书提示的策略，验证提示生效、身份不变且切出 Custom 自动清空提示。
-    let hinted = CustomRelayHint {
-        quic_port: Some(17_842),
-        ..Default::default()
-    };
+    let relay_url = "https://relay.private.internal";
+    let mut hinted = CustomRelayHint::default();
+    hinted.set_qad_configured(relay_url, "relay.private.internal", 17_842);
     ep.apply_relay_policy_with_hint(custom_policy.clone(), hinted.clone())
         .await?;
     assert_eq!(ep.relay_policy(), custom_policy);
     assert_eq!(ep.custom_relay_hint(), hinted);
+    assert_eq!(
+        ep.custom_relay_hint().qad_state(relay_url),
+        nndesk_transport::QadState::Configured {
+            host: "relay.private.internal".to_owned(),
+            port: 17_842,
+        }
+    );
     assert_eq!(ep.local_endpoint_id(), initial_id);
 
     ep.apply_relay_policy(RelayPolicy::Disabled).await?;

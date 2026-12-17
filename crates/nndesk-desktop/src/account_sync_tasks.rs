@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 
 use super::{
     ACCOUNT_SESSION_VAULT_KEY, AccountSyncManager, DiscoveredRelayInfo, HEARTBEAT_INTERVAL,
-    StoredAccountSession,
+    StoredAccountSession, relay::hint_from_health,
 };
 use crate::{
     server_client::{
@@ -25,7 +25,10 @@ use crate::{
 };
 
 impl AccountSyncManager {
-    /// 启动恢复登录态后，若当前已持久化策略指向同服自建中继，则重新挂载 QAD 端口与固定证书提示。
+    /// 启动恢复登录态后重新挂载发现提示。
+    ///
+    /// 设计原因：自建 STUN 站点与中继策略无关，纯 STUN 服务器（无 `relay_url`）也必须生效；
+    /// QAD 端口与固定证书只由 `apply_relay_policy_with_hint` 在 `Custom` 下采用。
     pub(super) async fn reapply_matching_custom_relay_hint(&self) {
         let current = match self.settings_store.load().await {
             Ok(settings) => settings,
@@ -35,16 +38,37 @@ impl AccountSyncManager {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
         };
-        if let RelayPolicy::Custom(urls) = &current.relay_policy {
-            let hint = self.custom_relay_hint_for(urls);
-            if hint != CustomRelayHint::default()
-                && let Err(err) = self
-                    .endpoint
-                    .apply_relay_policy_with_hint(current.relay_policy.clone(), hint)
-                    .await
-            {
-                warn!("启动恢复自建中继 QAD 端口与固定证书失败：{err}");
-            }
+        if matches!(current.relay_policy, RelayPolicy::Disabled) {
+            return;
+        }
+        let hint = self.nat_discovery_hint_for(&current.relay_policy);
+        if hint != CustomRelayHint::default()
+            && let Err(err) = self
+                .endpoint
+                .apply_relay_policy_with_hint(current.relay_policy.clone(), hint)
+                .await
+        {
+            warn!("启动恢复自建 STUN 站点与中继 QAD 提示失败：{err}");
+        }
+    }
+
+    /// 把最新健康响应中的 STUN 站点与 QAD 提示实时推给端点。
+    pub(super) async fn apply_health_hint(&self, health: &ServerHealthResponse) {
+        let policy = self.endpoint.relay_policy();
+        if matches!(policy, RelayPolicy::Disabled) {
+            return;
+        }
+        let urls = match &policy {
+            RelayPolicy::Custom(urls) => urls.clone(),
+            RelayPolicy::DefaultN0 | RelayPolicy::Disabled => Vec::new(),
+        };
+        let hint = hint_from_health(&urls, &policy, health);
+        if let Err(err) = self
+            .endpoint
+            .apply_relay_policy_with_hint(policy, hint)
+            .await
+        {
+            warn!("应用自建 STUN 站点与中继 QAD 提示失败：{err}");
         }
     }
 
@@ -234,6 +258,10 @@ impl AccountSyncManager {
 
         if let Some(url) = &relay_url {
             self.auto_apply_advertised_relay(url).await;
+        }
+        // 纯 STUN 服务器（无 `relay_url`）也必须把自建 STUN 站点推给端点（审计 P0-02）。
+        if let Some(health) = &health_opt {
+            self.apply_health_hint(health).await;
         }
 
         let _ = self.register_local_and_sync().await?;

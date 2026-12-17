@@ -56,3 +56,51 @@ fn full_ipv4_predictions_reserve_ipv6() {
         ["[2606:4700::1]:5000", "[2606:4700::2]:5000"]
     );
 }
+
+/// 旧协议（无 V2 计划）只能排单套接字猜测，不得再预绑生日池的 127 条套接字（审计 P1-05）。
+#[test]
+fn legacy_and_planned_socket_budgets_match_actual_scheduling() {
+    assert_eq!(
+        desired_extra_sockets(None, PunchRole::Stable),
+        0,
+        "旧协议稳定端只用一个 IPv4 套接字"
+    );
+    assert_eq!(
+        desired_extra_sockets(None, PunchRole::Difficult),
+        0,
+        "旧协议根本没有困难端角色，不应额外扩张"
+    );
+
+    let birthday = TraversalPlan {
+        strategy: TraversalStrategy::AsymmetricBirthday,
+        initiator_role: PunchRole::Stable,
+        responder_role: PunchRole::Difficult,
+        stable_guess_count: 192,
+        difficult_socket_count: 64,
+        max_packets_per_sec: 60,
+        duration_ms: 4_000,
+        max_predicted_targets: 0,
+    };
+    assert_eq!(desired_extra_sockets(Some(&birthday), PunchRole::Stable), 0);
+    assert_eq!(
+        desired_extra_sockets(Some(&birthday), PunchRole::Difficult),
+        63,
+        "困难端按预算扩容到 64 条"
+    );
+
+    let dual = TraversalPlan {
+        strategy: TraversalStrategy::DualPredictable,
+        initiator_role: PunchRole::Stable,
+        responder_role: PunchRole::Stable,
+        stable_guess_count: 64,
+        difficult_socket_count: 1,
+        max_packets_per_sec: 60,
+        duration_ms: 1_400,
+        max_predicted_targets: 64,
+    };
+    assert_eq!(
+        desired_extra_sockets(Some(&dual), PunchRole::Stable),
+        1,
+        "双侧可预测需要一条备用套接字隔离直连候选"
+    );
+}

@@ -68,6 +68,8 @@ pub struct IrohPeerTransport {
     pub(crate) abr_cursor: StdMutex<AbrMetricsCursor>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// 强制中转连接的路径监视守卫；非强制中转连接严格为 `None`。
+    pub(crate) force_relay_guard: Option<crate::force_relay::RelayOnlyGuard>,
 }
 
 impl IrohPeerTransport {
@@ -204,6 +206,7 @@ impl IrohPeerTransport {
                 dg_task,
                 read_task,
             ]),
+            force_relay_guard: None,
         })
     }
 
@@ -214,6 +217,16 @@ impl IrohPeerTransport {
             return false;
         }
         self.mux.writer.enqueue(message)
+    }
+
+    /// 附加强制中转路径守卫；只有强制中转拨号完成的连接才会携带。
+    pub(crate) fn attach_force_relay_guard(&mut self, guard: crate::force_relay::RelayOnlyGuard) {
+        self.force_relay_guard = Some(guard);
+    }
+
+    /// 返回强制中转路径真实状态；非强制中转连接为 `None`。
+    pub fn force_relay_path_state(&self) -> Option<crate::force_relay::RelayOnlyState> {
+        self.force_relay_guard.as_ref().map(|guard| guard.state())
     }
 
     /// 绑定旧版无参发送端 GoP 断链自愈回调（任一屏幕断链即触发）。

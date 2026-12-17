@@ -165,3 +165,105 @@ async fn exercise_closure(end: End) {
     .await
     .unwrap();
 }
+
+/// 纯 STUN 服务器（无 `relay_url`）的发现站点必须在 `DefaultN0` 下继续生效：
+/// 旧实现一旦中继 URL 缺失就整体丢弃提示，自建 STUN 永远到不了传输层（审计 P0-02）。
+#[test]
+fn stun_only_server_discovery_survives_default_n0_without_relay_url() {
+    let health: ServerHealthResponse = serde_json::from_value(json!({
+        "status": "ok",
+        "version": "0.1.27",
+        "relay_url": null,
+        "embedded_relay_enabled": false,
+        "registration_mode": "open",
+        "nat_discovery": {
+            "version": 2,
+            "stun_sites": [
+                {"id": "edge", "host": "203.0.113.9", "ports": [3478, 3479], "supports_rfc5780": false}
+            ],
+            "qad": []
+        }
+    }))
+    .expect("parse stun-only health");
+    let stored = json!({
+        "server_url": "https://dir.example",
+        "username": "viewer",
+        "token": "fixture",
+        "relay_url": null,
+        "nat_discovery": health.nat_discovery,
+    })
+    .to_string();
+
+    let hint = extract_startup_custom_relay_hint(Some(&stored), &RelayPolicy::DefaultN0);
+    assert_eq!(
+        hint.stun_addrs,
+        [
+            "203.0.113.9:3478".parse().unwrap(),
+            "203.0.113.9:3479".parse().unwrap()
+        ],
+        "纯 STUN 服务器在默认 N0 策略下也必须把站点交付端点"
+    );
+    assert!(
+        hint.extra_root_certs_der.is_empty() && hint.qad_urls_needing_probe(&[]).is_empty(),
+        "没有中继时不得携带任何中继级 QAD/证书提示"
+    );
+
+    // 纯局域网模式不探测 STUN，提示必须严格为空。
+    assert_eq!(
+        extract_startup_custom_relay_hint(Some(&stored), &RelayPolicy::Disabled),
+        nndesk_transport::CustomRelayHint::default()
+    );
+}
+
+/// 同一份发现信息里的逐中继 QAD 必须只作用于它通告的那条中继，且显式关闭不得被默认端口覆盖
+/// （审计 P0-03 / P1-10）。
+#[test]
+fn per_relay_qad_is_scoped_and_explicit_disable_is_preserved() {
+    let stored = json!({
+        "server_url": "https://dir.example",
+        "username": "viewer",
+        "token": "fixture",
+        "relay_url": "https://relay-a.example/relay",
+        "nat_discovery": {
+            "version": 2,
+            "stun_sites": [],
+            "qad": [
+                {"relay_url": "https://relay-a.example/relay", "host": "relay-a.example", "port": 17842}
+            ]
+        }
+    })
+    .to_string();
+    let policy = RelayPolicy::Custom(vec![
+        "https://relay-a.example/relay".to_owned(),
+        "https://relay-b.example/relay".to_owned(),
+    ]);
+    let hint = extract_startup_custom_relay_hint(Some(&stored), &policy);
+    assert_eq!(
+        hint.qad_state("https://relay-a.example/relay"),
+        nndesk_transport::QadState::Configured {
+            host: "relay-a.example".to_owned(),
+            port: 17_842,
+        }
+    );
+    assert_eq!(
+        hint.qad_state("https://relay-b.example/relay"),
+        nndesk_transport::QadState::Unknown,
+        "另一条中继绝不能被邻居的 QAD 端口污染"
+    );
+
+    // v2 已声明、本条中继无 QAD 条目且无 legacy 端口 => 服务器显式关闭。
+    let disabled = json!({
+        "server_url": "https://dir.example",
+        "username": "viewer",
+        "token": "fixture",
+        "relay_url": "https://relay-a.example/relay",
+        "nat_discovery": {"version": 2, "stun_sites": [], "qad": []}
+    })
+    .to_string();
+    let hint = extract_startup_custom_relay_hint(Some(&disabled), &policy);
+    assert_eq!(
+        hint.qad_state("https://relay-a.example/relay"),
+        nndesk_transport::QadState::Disabled,
+        "服务器显式关闭 QAD 时必须保留 Disabled 状态"
+    );
+}

@@ -341,7 +341,7 @@ async fn automatic_round_survives_silent_udp_blackhole() {
     if let Some(url) = &relay {
         config.relay_policy =
             nndesk_application::ports::transport::RelayPolicy::Custom(vec![url.clone()]);
-        config.custom_relay_hint.quic_port = Some(0);
+        config.custom_relay_hint.set_qad_disabled(url);
         config.online_timeout = Duration::from_secs(3);
         config.strict_online_check = true;
     }

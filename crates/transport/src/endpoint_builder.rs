@@ -21,9 +21,9 @@ use nndesk_protocol::{APP_PROTOCOL_ALPN, PROTOCOL_ALPN};
 use tracing::{info, warn};
 
 pub use crate::relay_policy_utils::{
-    CustomRelayHint, RelayConnectionSnapshot, ValidatedRelayMode, build_custom_relay_config,
-    diagnose_connect_failure, inspect_relay_connection, parse_relay_policy_urls,
-    validate_relay_policy,
+    CustomRelayHint, QadState, RelayConnectionSnapshot, ValidatedRelayMode,
+    build_custom_relay_config, diagnose_connect_failure, inspect_relay_connection,
+    normalize_relay_key, parse_relay_policy_urls, validate_relay_policy,
 };
 use crate::{
     discovery::NNDESK_MDNS_SERVICE_NAME,
@@ -90,16 +90,14 @@ pub(crate) async fn bind_raw_endpoint(
     #[cfg(windows)]
     ensure_process_mta()?;
     let probe_stun = should_probe_domestic_stun(mode, config);
-    let qad_probe_urls: Option<&[RelayUrl]> = match mode {
-        ValidatedRelayMode::Custom(urls)
-            if !config.bind_loopback_only && hint.quic_port.is_none() =>
-        {
-            Some(urls.as_slice())
+    let qad_probe_urls: Vec<RelayUrl> = match mode {
+        ValidatedRelayMode::Custom(urls) if !config.bind_loopback_only => {
+            hint.qad_urls_needing_probe(urls)
         }
-        _ => None,
+        _ => Vec::new(),
     };
 
-    let (held_stun, no_qad_flags) = tokio::join!(
+    let (held_stun, qad_probes) = tokio::join!(
         async {
             if probe_stun {
                 probe_stun_holding_socket_with_custom(&hint.stun_addrs).await
@@ -107,7 +105,7 @@ pub(crate) async fn bind_raw_endpoint(
                 None
             }
         },
-        probe_custom_relay_no_qad_flags(qad_probe_urls, &hint.extra_root_certs_der),
+        probe_custom_relay_no_qad_flags(&qad_probe_urls, &hint.extra_root_certs_der),
     );
 
     let (stun_socket, stun_report) = match held_stun {
@@ -123,7 +121,7 @@ pub(crate) async fn bind_raw_endpoint(
             config,
             mode,
             hint,
-            &no_qad_flags,
+            &qad_probes,
             Some((stun_report.local_port, &candidates)),
         )?;
         drop(stun_socket);
@@ -135,13 +133,12 @@ pub(crate) async fn bind_raw_endpoint(
                     error = %err,
                     "复用 STUN 探测 UDP 端口绑定失败，已自动回退随机端口继续启动"
                 );
-                let ep =
-                    build_endpoint_builder(secret_key, config, mode, hint, &no_qad_flags, None)?
-                        .bind()
-                        .await
-                        .map_err(|bind_err| {
-                            AppError::Transport(format!("绑定本地 Iroh 端点失败：{bind_err}"))
-                        })?;
+                let ep = build_endpoint_builder(secret_key, config, mode, hint, &qad_probes, None)?
+                    .bind()
+                    .await
+                    .map_err(|bind_err| {
+                        AppError::Transport(format!("绑定本地 Iroh 端点失败：{bind_err}"))
+                    })?;
                 if stun_report.port_preserved
                     && let Some(mapped) = stun_report.external_addr
                     && let Some(bound_v4) = ep.bound_sockets().into_iter().find(|s| s.is_ipv4())
@@ -154,7 +151,7 @@ pub(crate) async fn bind_raw_endpoint(
         }
     } else {
         drop(stun_socket);
-        build_endpoint_builder(secret_key, config, mode, hint, &no_qad_flags, None)?
+        build_endpoint_builder(secret_key, config, mode, hint, &qad_probes, None)?
             .bind()
             .await
             .map_err(|err| AppError::Transport(format!("绑定本地 Iroh 端点失败：{err}")))?
@@ -186,14 +183,34 @@ pub(crate) async fn bind_raw_endpoint(
     Ok((endpoint, stun_report))
 }
 
+/// 逐 URL 对齐的 Cloudflare 无 QAD 嗅探结果：只对 `Unknown` 状态的中继发起探测。
+struct QadProbeResults {
+    urls: Vec<RelayUrl>,
+    no_qad: Vec<bool>,
+}
+
+impl QadProbeResults {
+    /// 返回该中继的探测结果；未探测（显式关闭/显式配置/环回）严格为 `false`。
+    fn for_url(&self, url: &RelayUrl) -> bool {
+        self.urls
+            .iter()
+            .position(|probed| probed == url)
+            .and_then(|index| self.no_qad.get(index).copied())
+            .unwrap_or(false)
+    }
+}
+
 /// 并发嗅探自定义中继列表是否位于无 UDP 7842 QAD 的 Cloudflare 反代之后。
 async fn probe_custom_relay_no_qad_flags(
-    urls: Option<&[RelayUrl]>,
+    urls: &[RelayUrl],
     extra_root_certs_der: &[Vec<u8>],
-) -> Vec<bool> {
-    let Some(urls) = urls else {
-        return Vec::new();
-    };
+) -> QadProbeResults {
+    if urls.is_empty() {
+        return QadProbeResults {
+            urls: Vec::new(),
+            no_qad: Vec::new(),
+        };
+    }
     let mut handles = Vec::with_capacity(urls.len());
     for url in urls {
         let cloned_url = url.clone();
@@ -202,11 +219,14 @@ async fn probe_custom_relay_no_qad_flags(
             probe_relay_disables_qad(&cloned_url, &certs, RELAY_QAD_PROBE_TIMEOUT).await
         }));
     }
-    let mut flags = Vec::with_capacity(handles.len());
+    let mut no_qad = Vec::with_capacity(handles.len());
     for handle in handles {
-        flags.push(handle.await.unwrap_or(false));
+        no_qad.push(handle.await.unwrap_or(false));
     }
-    flags
+    QadProbeResults {
+        urls: urls.to_vec(),
+        no_qad,
+    }
 }
 
 /// 组装 `iroh::endpoint::Builder`，集中处理代理、自定义中继证书固定、环回与 STUN 端口复用绑定。
@@ -216,7 +236,7 @@ fn build_endpoint_builder(
     config: &EndpointConfig,
     mode: &ValidatedRelayMode,
     hint: &CustomRelayHint,
-    no_qad_flags: &[bool],
+    qad_probes: &QadProbeResults,
     stun_probe: Option<(u16, &[SocketAddr])>,
 ) -> Result<iroh::endpoint::Builder, AppError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -241,9 +261,8 @@ fn build_endpoint_builder(
             let relay_configs: Vec<RelayConfig> = urls
                 .iter()
                 .cloned()
-                .enumerate()
-                .map(|(idx, url)| {
-                    let probed_no_qad = no_qad_flags.get(idx).copied().unwrap_or(false);
+                .map(|url| {
+                    let probed_no_qad = qad_probes.for_url(&url);
                     build_custom_relay_config(url, hint, probed_no_qad)
                 })
                 .collect();

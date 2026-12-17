@@ -264,7 +264,13 @@ fn login_auto_switches_default_n0_to_custom_relay_and_apply_custom_relay_persist
     let hint = desktop_rt
         .account_sync
         .custom_relay_hint_for(&[ADVERTISED_RELAY_URL.to_owned()]);
-    assert_eq!(hint.quic_port, Some(7842));
+    assert_eq!(
+        hint.qad_state(ADVERTISED_RELAY_URL),
+        nndesk_transport::QadState::Configured {
+            host: ADVERTISED_RELAY_URL.to_owned(),
+            port: 7842,
+        }
+    );
     assert_eq!(
         hint.extra_root_certs_der,
         vec![vec![0x30, 0x82, 0x01, 0x0A]]

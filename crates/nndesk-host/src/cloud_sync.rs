@@ -204,11 +204,13 @@ impl HostCloudSyncManager {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    /// 应用中继策略并按已保存云端会话自动匹配挂载自建中继 QAD 端口与固定证书提示，避免裸 `apply_relay_policy` 清空证书提示。
+    /// 应用中继策略并按已保存云端会话自动匹配挂载自建 STUN 站点与逐中继 QAD 提示。
     pub async fn apply_relay_policy_with_matching_hint(&self, policy: &RelayPolicy) {
-        let hint = match policy {
-            RelayPolicy::Custom(urls) => self.custom_relay_hint_for(urls),
-            RelayPolicy::DefaultN0 | RelayPolicy::Disabled => CustomRelayHint::default(),
+        let hint = if matches!(policy, RelayPolicy::Disabled) {
+            CustomRelayHint::default()
+        } else {
+            // STUN 站点与中继无关，纯 STUN 服务器（无 `relay_url`）也必须生效。
+            self.nat_discovery_hint_for(policy)
         };
         if let Err(err) = self
             .endpoint

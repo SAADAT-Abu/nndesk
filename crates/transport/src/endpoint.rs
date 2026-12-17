@@ -30,18 +30,21 @@ use crate::{
     },
     endpoint_builder::{POLICY_SWAP_CLOSE_BUDGET, bind_raw_endpoint, should_probe_domestic_stun},
     external_addr_maintainer::ExternalAddrMaintainer,
-    force_relay::{build_force_relay_connect_options, build_force_relay_endpoint_addr},
+    force_relay::{
+        RelayOnlyGuard, build_force_relay_connect_options, build_force_relay_endpoint_addr,
+        classify_force_relay_connection,
+    },
     multiplexer::IrohPeerTransport,
     stun::{StunNatTopology, StunTopologyProbe},
 };
 pub use crate::{
     endpoint_builder::{
-        CustomRelayHint, RelayConnectionSnapshot, ValidatedRelayMode, build_custom_relay_config,
-        diagnose_connect_failure, inspect_relay_connection, parse_relay_policy_urls,
-        validate_relay_policy,
+        CustomRelayHint, QadState, RelayConnectionSnapshot, ValidatedRelayMode,
+        build_custom_relay_config, diagnose_connect_failure, inspect_relay_connection,
+        normalize_relay_key, parse_relay_policy_urls, validate_relay_policy,
     },
     endpoint_config::EndpointConfig,
-    force_relay::PeerConnectOptions,
+    force_relay::{ForceRelayPathVerdict, PeerConnectOptions, RelayOnlyState},
 };
 
 const PRE_DIAL_RELAY_WAIT_CAP: Duration = Duration::from_secs(5);
@@ -196,11 +199,16 @@ impl IrohTransportEndpoint {
             ));
         }
 
-        let mut effective_hint = if matches!(policy, RelayPolicy::Custom(_)) {
-            hint
-        } else {
+        let mut effective_hint = if matches!(policy, RelayPolicy::Disabled) {
+            // 纯局域网模式不探测 STUN，但仍保留提示对象的一致性。
             CustomRelayHint::default()
+        } else {
+            hint
         };
+        if !matches!(policy, RelayPolicy::Custom(_)) {
+            // QAD 与固定证书只属于自定义中继；STUN 发现站点与中继策略解耦，必须继续生效。
+            effective_hint.clear_relay_scoped();
+        }
         effective_hint.resolve_stun_host().await;
 
         {
@@ -421,6 +429,21 @@ impl IrohTransportEndpoint {
         match IrohPeerTransport::from_initiator(conn.clone(), self.config.video_queue, budget).await
         {
             Ok(mut transport) => {
+                if options.force_relay {
+                    // 拨号完成后先验一次：一旦底层已经跑在 IP 路径上，立即失败关闭而不是静默直连。
+                    if classify_force_relay_connection(&conn)
+                        == crate::force_relay::ForceRelayPathVerdict::DirectInUse
+                    {
+                        conn.close(
+                            VarInt::from_u32(crate::force_relay::FORCE_RELAY_VIOLATION_CLOSE_CODE),
+                            b"force relay: direct path in use",
+                        );
+                        return Err(AppError::Transport(
+                            "强制安全中转未生效：底层连接已使用直连路径，已立即断开".to_owned(),
+                        ));
+                    }
+                    transport.attach_force_relay_guard(RelayOnlyGuard::spawn(conn.clone()));
+                }
                 self.attach_upgrade(&mut transport, true, options.force_relay);
                 Ok(transport)
             }
@@ -467,8 +490,24 @@ impl IrohTransportEndpoint {
                 continue;
             }
 
-            let mut transport = IrohPeerTransport::from_acceptor(conn, self.config.video_queue)?;
-            self.attach_upgrade(&mut transport, false, self.is_force_relay());
+            let mut transport =
+                IrohPeerTransport::from_acceptor(conn.clone(), self.config.video_queue)?;
+            let force_relay = self.is_force_relay();
+            if force_relay {
+                // 强制中转在本代端点上全局生效时，入站连接也必须全程中继（fail-closed）。
+                if classify_force_relay_connection(&conn)
+                    == crate::force_relay::ForceRelayPathVerdict::DirectInUse
+                {
+                    conn.close(
+                        VarInt::from_u32(crate::force_relay::FORCE_RELAY_VIOLATION_CLOSE_CODE),
+                        b"force relay: direct path in use",
+                    );
+                    warn!("强制中转模式下拒绝入站直连连接");
+                    continue;
+                }
+                transport.attach_force_relay_guard(RelayOnlyGuard::spawn(conn.clone()));
+            }
+            self.attach_upgrade(&mut transport, false, force_relay);
             return Ok(transport);
         }
     }

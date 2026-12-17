@@ -139,9 +139,13 @@ pub struct NatProfile {
 pub const MAX_OBSERVED_PUBLIC_ADDRS: usize = 4;
 
 impl NatProfile {
-    /// 规范化协议输入：剔除非法端口/全零地址，按顺序去重并截断到有界长度。
+    /// 规范化协议输入：剔除非法端口/全零地址，去重后**保留最近** `MAX_OBSERVED_PUBLIC_ADDRS` 个。
+    ///
+    /// 设计原因：端口步长预测以最后一条观测为基准，若截断保留最早四条，
+    /// 多站点探测下 `next_port` 会落后于实际分配好几个序号，预测窗口全数落空（审计 P1-02）。
     pub fn sanitize(&mut self) {
-        let mut clean: Vec<SocketAddr> = Vec::with_capacity(MAX_OBSERVED_PUBLIC_ADDRS);
+        let mut clean: std::collections::VecDeque<SocketAddr> =
+            std::collections::VecDeque::with_capacity(MAX_OBSERVED_PUBLIC_ADDRS);
         for addr in self.observed_public_addrs.drain(..) {
             if addr.port() == 0
                 || addr.ip().is_unspecified()
@@ -150,14 +154,15 @@ impl NatProfile {
             {
                 continue;
             }
-            if !clean.contains(&addr) {
-                clean.push(addr);
-                if clean.len() == MAX_OBSERVED_PUBLIC_ADDRS {
-                    break;
-                }
+            if clean.contains(&addr) {
+                continue;
             }
+            if clean.len() == MAX_OBSERVED_PUBLIC_ADDRS {
+                clean.pop_front();
+            }
+            clean.push_back(addr);
         }
-        self.observed_public_addrs = clean;
+        self.observed_public_addrs = clean.into();
         if self.observed_public_addrs.is_empty() {
             self.ipv4_udp_reachable = false;
         }
@@ -211,15 +216,20 @@ impl NatProfile {
         neighbor_tolerance: u16,
         budget: usize,
     ) -> Vec<u16> {
-        let Some(last) = self
-            .observed_public_addrs
+        self.allocation.predicted_ports(
+            self.latest_ipv4_port().unwrap_or(0),
+            steps,
+            neighbor_tolerance,
+            budget,
+        )
+    }
+
+    /// 返回最近一次观测到的公网 IPv4 端口（步长预测的唯一基准）。
+    pub fn latest_ipv4_port(&self) -> Option<u16> {
+        self.observed_public_addrs
             .iter()
             .rev()
             .find(|addr| addr.is_ipv4())
-        else {
-            return Vec::new();
-        };
-        self.allocation
-            .predicted_ports(last.port(), steps, neighbor_tolerance, budget)
+            .map(SocketAddr::port)
     }
 }

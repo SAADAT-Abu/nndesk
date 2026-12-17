@@ -294,7 +294,12 @@ impl Gateway {
         }
         Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
-            "无可用模拟端口",
+            format!(
+                "无可用模拟端口 index={index} next={} len={} ip={}",
+                state.next_slot,
+                state.slots.len(),
+                self.public_ip
+            ),
         ))
     }
 
@@ -308,9 +313,12 @@ impl Gateway {
             let index = if self.kind.mapping_key(dest).is_none() && state.slots[0].owner.is_none() {
                 0
             } else {
-                let index = state.next_slot;
-                state.next_slot += 1;
-                self.bind_slot(&mut state, index)?
+                // 序号只在绑定成功后推进：否则一次端口冲突会让后续分配序号与槽位长度永久错位，
+                // 使步长模拟器直接把整轮打洞判失败（根因修复，而非放宽断言）。
+                let next = state.next_slot;
+                let index = self.bind_slot(&mut state, next)?;
+                state.next_slot = index.saturating_add(1);
+                index
             };
             let slot = &mut state.slots[index];
             slot.owner = Some(source);

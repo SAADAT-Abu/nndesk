@@ -352,3 +352,163 @@ async fn force_relay_strips_direct_addrs_falls_back_to_home_relay_and_keeps_sing
         .await
         .expect("shutdown");
 }
+
+/// 强制中转路径判定：只有中继路径满足契约，直连备用路径降级报告，直连业务必须 fail-closed。
+#[test]
+fn force_relay_path_classifier_never_accepts_business_direct_paths() {
+    use nndesk_transport::{
+        ForceRelayPathSample, ForceRelayPathVerdict, classify_force_relay_paths,
+    };
+
+    let relay = ForceRelayPathSample {
+        is_relay: true,
+        selected: true,
+        datagrams_sent: 9_000,
+    };
+    assert_eq!(
+        classify_force_relay_paths(&[relay]),
+        ForceRelayPathVerdict::RelayOnly
+    );
+    assert_eq!(
+        classify_force_relay_paths(&[]),
+        ForceRelayPathVerdict::RelayOnly,
+        "尚未建立路径不能当作违约"
+    );
+    let backup_ip = ForceRelayPathSample {
+        is_relay: false,
+        selected: false,
+        datagrams_sent: 0,
+    };
+    assert_eq!(
+        classify_force_relay_paths(&[relay, backup_ip]),
+        ForceRelayPathVerdict::BackupIpPath,
+        "仅存在备用 IP 路径时必须如实降级而不是声称纯净中转"
+    );
+    let selected_direct = ForceRelayPathSample {
+        is_relay: false,
+        selected: true,
+        datagrams_sent: 0,
+    };
+    assert_eq!(
+        classify_force_relay_paths(&[relay, selected_direct]),
+        ForceRelayPathVerdict::DirectInUse
+    );
+    let carried_direct = ForceRelayPathSample {
+        is_relay: false,
+        selected: false,
+        datagrams_sent: 1,
+    };
+    assert_eq!(
+        classify_force_relay_paths(&[relay, carried_direct]),
+        ForceRelayPathVerdict::DirectInUse,
+        "备用路径一旦真的承载过报文，就说明业务已直连"
+    );
+}
+
+/// 强制中转守卫必须在真实环回直连上断开业务路径：绝不静默跑直连（审计 P0-01）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_only_guard_tears_down_direct_business_path() {
+    use nndesk_transport::{
+        ForceRelayPathVerdict, RelayOnlyGuard, RelayOnlyState, classify_force_relay_connection,
+    };
+
+    let server_ep = Endpoint::builder(Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![PROTOCOL_ALPN.to_vec()])
+        .bind()
+        .await
+        .expect("bind raw server endpoint");
+    let client_ep = Endpoint::builder(Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .expect("bind raw client endpoint");
+    let addr = server_ep.addr();
+    let accept_task = tokio::spawn(async move {
+        server_ep
+            .accept()
+            .await
+            .expect("incoming")
+            .await
+            .expect("accepted")
+    });
+
+    let conn = client_ep
+        .connect(addr, PROTOCOL_ALPN)
+        .await
+        .expect("client connect");
+    let _server_conn = accept_task.await.expect("server accept");
+
+    // 环回端点没有任何中继，业务路径必然直连：先确认判定器看到真实直连证据。
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while classify_force_relay_connection(&conn) != ForceRelayPathVerdict::DirectInUse {
+        assert!(
+            Instant::now() < deadline,
+            "环回直连连接必须被判定为 DirectInUse"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let guard = RelayOnlyGuard::spawn(conn.clone());
+    tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("强制中转守卫必须在时限内断开直连业务");
+    assert_eq!(guard.state(), RelayOnlyState::Violated);
+    client_ep.close().await;
+}
+
+/// 先建立过原生直连，再对同一身份发起强制中转：绝不允许返回一个跑在直连上的传输
+/// （审计 P0-01 的关键复现场景）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_relay_after_prior_direct_connection_never_returns_direct_transport() {
+    let host = IrohTransportEndpoint::bind(EndpointConfig::loopback())
+        .await
+        .expect("bind host endpoint");
+    let viewer = IrohTransportEndpoint::bind(EndpointConfig::loopback())
+        .await
+        .expect("bind viewer endpoint");
+    let target = host.local_peer_address().expect("host address");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (direct, accepted) = tokio::join!(
+        viewer.connect_peer(target.clone(), deadline),
+        host.accept_peer()
+    );
+    let direct = direct.expect("原生直连建立失败");
+    let accepted = accepted.expect("宿主接受失败");
+    assert_eq!(
+        direct.stats().path_kind,
+        nndesk_domain::TransportPathKind::DirectLan,
+        "回归前提：先确有一条真实直连"
+    );
+
+    // 同一身份上的强制中转：本机没有可用中继，必须失败关闭而不是回落到直连。
+    let err = viewer
+        .connect_peer_with_options(
+            target,
+            PeerConnectOptions::force_relay(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .expect("无中继时强制中转必须失败关闭");
+    let message = err.to_string();
+    assert!(
+        message.contains("中继") || message.contains("强制安全中转"),
+        "失败原因必须向用户说明中继不可用：{message}"
+    );
+
+    let _ = direct
+        .close("done", Instant::now() + Duration::from_secs(1))
+        .await;
+    let _ = accepted
+        .close("done", Instant::now() + Duration::from_secs(1))
+        .await;
+    viewer
+        .shutdown(Instant::now() + Duration::from_secs(2))
+        .await
+        .expect("viewer shutdown");
+    host.shutdown(Instant::now() + Duration::from_secs(2))
+        .await
+        .expect("host shutdown");
+}

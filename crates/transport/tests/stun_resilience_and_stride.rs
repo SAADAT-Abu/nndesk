@@ -2,6 +2,7 @@
 //!
 //! @author kongweiguang
 
+use nndesk_domain::{MappingBehavior, PortAllocation};
 use nndesk_transport::{
     StunNatTopology, StunServerObservation, StunTopologyProbe, classify_stun_topology,
     external_addr_maintainer::{
@@ -343,4 +344,52 @@ async fn maintainer_generation_triggers_on_public_ip_change_only() {
         .unwrap()
         .unwrap();
     endpoint.close().await;
+}
+
+/// 单台自建双端口 STUN 在两个端口回送**完全相同**的外部 IP:端口时，绝不能判成对称 NAT。
+///
+/// 旧实现只看 `observations.len() >= 2 && single_external_ip` 就落到 Symmetric + Randomized，
+/// 会把稳定 NAT 误标为地址端口相关型并让双方选到 `RelayMaintenance`（pre-release 审计 P1-01）。
+#[test]
+fn identical_mapping_from_one_dual_port_stun_site_stays_unknown() {
+    let mapped: SocketAddr = "61.183.115.203:40400".parse().unwrap();
+    let dual_port = [
+        StunServerObservation {
+            server_ip: Ipv4Addr::new(203, 0, 113, 7).into(),
+            mapped_addr: mapped,
+        },
+        StunServerObservation {
+            server_ip: Ipv4Addr::new(203, 0, 113, 7).into(),
+            mapped_addr: mapped,
+        },
+    ];
+    let probe = classify_stun_topology(40400, &dual_port);
+    assert_eq!(probe.topology, StunNatTopology::Unknown);
+    assert_eq!(probe.mapping, MappingBehavior::Unknown);
+    assert_eq!(probe.allocation, PortAllocation::Unknown);
+    assert!(!probe.confirmed_cone);
+    assert_eq!(
+        probe.external_addr,
+        Some(mapped),
+        "仍须保留实测 Reflexive 候选，走谨慎直连优先"
+    );
+    assert!(
+        probe.predicted_external_addrs().is_empty(),
+        "没有分歧证据时不得生成端口预测"
+    );
+
+    // 同一外部 IP 但端口确实分歧：这才是 APDM 证据，仍应判为对称。
+    let diverging = [
+        StunServerObservation {
+            server_ip: Ipv4Addr::new(203, 0, 113, 7).into(),
+            mapped_addr: mapped,
+        },
+        StunServerObservation {
+            server_ip: Ipv4Addr::new(203, 0, 113, 7).into(),
+            mapped_addr: "61.183.115.203:40408".parse().unwrap(),
+        },
+    ];
+    let probe = classify_stun_topology(40400, &diverging);
+    assert_eq!(probe.topology, StunNatTopology::Symmetric);
+    assert_eq!(probe.mapping, MappingBehavior::AddressPortDependent);
 }

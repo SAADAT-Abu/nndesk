@@ -168,6 +168,8 @@ impl AccountSyncManager {
                     self.record_discovered_health(&health);
                     self.update_session_relay_metadata_and_persist(&health)
                         .await;
+                    // 纯 STUN 服务器恢复时同样要把自建 STUN 站点推给端点（审计 P0-02）。
+                    self.apply_health_hint(&health).await;
                 }
                 self.push_current_session_to_service_host();
                 self.reapply_matching_custom_relay_hint().await;
