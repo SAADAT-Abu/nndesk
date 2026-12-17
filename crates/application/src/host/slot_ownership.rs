@@ -476,15 +476,18 @@ impl HostSessionOrchestrator {
         }
     }
 
-    /// 单应用独占交互桌面。不同对端的桌面会话可并存，但不能冒领已有逻辑编号或绕过同对端代次校验。
+    /// 同一已验证对端可同时持有桌面远控与单应用连接（任一先后顺序），其他对端仍按既有桌面并存/交互独占规则拦截。
+    /// 同用途重连只能凭同一逻辑编号的更高代次原子顶替，不能借跨用途共存绕过撤权或代次校验。
     pub(crate) fn check_slot_owner(
         &self,
         peer_id: &EndpointIdentity,
         purpose: crate::ports::transport::ConnectionPurpose,
         claim: Option<(uuid::Uuid, u64)>,
     ) -> Result<Option<SessionId>, AppError> {
+        use crate::ports::transport::ConnectionPurpose;
+
         let guard = self.state.lock().expect("host state mutex poisoned");
-        if purpose == crate::ports::transport::ConnectionPurpose::StandaloneApp
+        if purpose == ConnectionPurpose::StandaloneApp
             && let Some((id, _)) = claim
             && guard
                 .revoked_app_claims
@@ -502,20 +505,27 @@ impl HostSessionOrchestrator {
             .map(|entry| &entry.record)
             .filter(|record| record.owns_interactive_slot())
         {
-            if owner.peer_endpoint != *peer_id
-                && owner.is_desktop_video_session()
-                && owner.connection_purpose == purpose
+            if owner.peer_endpoint == *peer_id {
+                if owner.connection_purpose != purpose {
+                    // 桌面远控与单应用属于可并存用途；身份由传输层已验证的对端标识确定。
+                    continue;
+                }
+                if claim.is_some_and(|(id, generation)| {
+                    id == owner.logical_session_id && generation > owner.session_generation
+                }) {
+                    replaced = Some(owner.session_id);
+                    continue;
+                }
+                return Err(AppError::Conflict(format!(
+                    "SessionConflict {{ active_kind: {:?} }}",
+                    owner.connection_purpose
+                )));
+            }
+            if owner.is_desktop_video_session()
+                && owner.connection_purpose == ConnectionPurpose::Desktop
+                && purpose == ConnectionPurpose::Desktop
                 && claim.is_none_or(|(id, _)| id != owner.logical_session_id)
             {
-                continue;
-            }
-            if owner.peer_endpoint == *peer_id
-                && owner.connection_purpose == purpose
-                && claim.is_some_and(|(id, generation)| {
-                    id == owner.logical_session_id && generation > owner.session_generation
-                })
-            {
-                replaced = Some(owner.session_id);
                 continue;
             }
             return Err(AppError::Conflict(format!(

@@ -229,6 +229,9 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                     if !args.clipboard_sync_enabled.load(Ordering::SeqCst) {
                         continue;
                     }
+                    if !args.orchestrator.owns_clipboard_sync(args.session_id) {
+                        continue;
+                    }
                     let epoch = args.clip_gate.as_ref().and_then(|gate| gate.token());
                     if args.clip_gate.is_some() && epoch.is_none() { continue; }
                     let seq_before = args.clipboard.change_sequence();

@@ -3,12 +3,13 @@
 
 use nndesk_application::{
     ControlMessage as Message, HostSessionRecord,
+    host::standalone_app::{PointerCoalescer, is_coalescible_pointer},
     ports::{media::EncoderConfig, system::HostPowerControlPort},
 };
 use nndesk_infrastructure::HostViewportFitController;
 use nndesk_transport::{AbrConfig, IrohPeerTransport};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -21,6 +22,7 @@ mod windows;
 pub(crate) struct Start {
     pub peer: Arc<IrohPeerTransport>,
     pub record: HostSessionRecord,
+    pub orchestrator: Arc<nndesk_application::HostSessionOrchestrator>,
     pub system: Arc<dyn HostPowerControlPort>,
     pub viewport: Option<Arc<HostViewportFitController>>,
     pub hardware: bool,
@@ -31,9 +33,46 @@ pub(crate) struct Start {
     pub withdraw: Box<dyn Fn() + Send>,
 }
 
+/// 输入提交门锁 + 可替换指针合并区；保证指针先于后续点击/按键投入有序通道。
+#[derive(Clone, Default)]
+pub(crate) struct InputPumpState {
+    gate: Arc<Mutex<()>>,
+    pointers: Arc<Mutex<PointerCoalescer>>,
+}
+
+impl InputPumpState {
+    fn drain_pointers(&self, sender: &mpsc::SyncSender<Message>) {
+        let mut pending = std::mem::take(
+            &mut *self
+                .pointers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        for message in pending.take() {
+            // 指针可替换，瞬时满队直接丢弃旧移动，绝不因此中止会话。
+            if sender.try_send(message).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// 工作线程与提交方共用同一门锁，保证取出的最新指针不会越过已入队的点击/按键。
+    pub(crate) fn take_pointers(&self) -> Vec<Message> {
+        let _gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.pointers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AppPump {
     sender: mpsc::SyncSender<Message>,
+    input: InputPumpState,
     cancel: CancellationToken,
     clean: Arc<AtomicBool>,
     done: CancellationToken,
@@ -43,8 +82,10 @@ impl AppPump {
     /// 只在独立应用连接上启动一个阻塞工作者，避免占用 Tokio I/O 线程。
     pub fn start(start: Start) -> Self {
         let (sender, receiver) = mpsc::sync_channel(256);
+        let input = InputPumpState::default();
         let pump = Self {
             sender,
+            input: input.clone(),
             cancel: start.cancel.clone(),
             clean: Arc::new(false.into()),
             done: CancellationToken::new(),
@@ -54,7 +95,7 @@ impl AppPump {
         tokio::task::spawn_blocking(move || {
             let _done = done;
             #[cfg(windows)]
-            windows::run(start, receiver, clean);
+            windows::run(start, receiver, clean, input);
             #[cfg(not(windows))]
             {
                 start.cancel.cancel();
@@ -76,7 +117,7 @@ impl AppPump {
         pump
     }
 
-    /// 可靠输入不能丢失抬起事件，队列耗尽时撤销整条连接的权限。
+    /// 指针移动按绑定合并，点击/按键/释放屏障保持有界有序；只有不可合并队列真正溢出才撤销连接。
     pub fn submit(&self, message: Message) {
         if nndesk_application::host::standalone_app::resize_preview(&message) {
             return;
@@ -84,7 +125,29 @@ impl AppPump {
         if matches!(message, Message::SessionClosing { .. }) {
             self.clean.store(true, Ordering::Release);
             self.cancel.cancel();
-        } else if self.sender.try_send(message).is_err() {
+            return;
+        }
+        if is_coalescible_pointer(&message) {
+            let _ = self
+                .input
+                .pointers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(message);
+            return;
+        }
+        let _gate = self
+            .input
+            .gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.input.drain_pointers(&self.sender);
+        if self.sender.try_send(message).is_err() {
+            tracing::warn!(
+                cancellation_reason = "InputQueueFull",
+                queue_depth = 256,
+                "单应用可靠输入队列耗尽，取消会话避免丢失抬起屏障"
+            );
             self.cancel.cancel();
         }
     }

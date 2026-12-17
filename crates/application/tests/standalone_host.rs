@@ -4,7 +4,8 @@ use nndesk_application::{
     ControlMessage as Message, DiscoveredWindow as Window, DiscoveredWindowKind as Kind,
     DiscoveredWindowRect as Rect, NativeWindowHandle, WindowInstanceToken,
     host::standalone_app::{
-        LAUNCH_TIMEOUT_MS, LaunchBook, LaunchPermit, MAX_LIVE_APP_STREAMS, WindowSession,
+        LAUNCH_TIMEOUT_MS, LaunchBook, LaunchPermit, MAX_LIVE_APP_STREAMS, PointerCoalescer,
+        ReattachContinuity, WindowSession,
     },
 };
 use nndesk_protocol::{
@@ -261,13 +262,117 @@ fn reattach_is_restricted_to_app_connection() {
     assert!(!ConnectionPurpose::Desktop.allows_host_control(&request));
 }
 
-/// 新连接不能证明旧编号对应的实例；即使只发现一窗也必须重新由用户选择。
+/// 无连续性证明的新连接不能隐式选择实例；即使只发现一窗也必须由用户重新选择。
 #[test]
 fn reconnect_does_not_implicitly_choose_an_instance() {
     let mut book = LaunchBook::default();
     book.begin_reattach(17, "app", 0);
     assert!(matches!(book.poll("app", &[window(1)], 1).as_slice(),
         [Message::AppLaunchResult { status: Launch::MultipleCandidates, windows, .. }] if windows.len() == 1));
+}
+
+/// 已有同级原生令牌证明连续性时直接恢复原窗口，不进入选择器。
+#[test]
+fn verified_reattach_resumes_previous_window_without_picker() {
+    let mut book = LaunchBook::default();
+    let target = window(2);
+    book.begin_reattach_with_continuity(
+        21,
+        "app",
+        0,
+        ReattachContinuity {
+            previous_token: Some(target.token.clone()),
+            single_instance: false,
+        },
+    );
+    assert!(matches!(
+        book.poll("app", &[window(1), target], 1).as_slice(),
+        [Message::AppLaunchResult { status: Launch::Attached, windows, .. }]
+            if windows.len() == 1 && windows[0].window_id == 2
+    ));
+    assert!(book.take_reattach_attachment(21));
+}
+
+/// 唯一已验证实例且无竞争候选时，有连续性标记的重连自动恢复单窗。
+#[test]
+fn verified_single_instance_reattach_resumes_single_candidate() {
+    let mut book = LaunchBook::default();
+    book.begin_reattach_with_continuity(
+        22,
+        "app",
+        0,
+        ReattachContinuity {
+            previous_token: None,
+            single_instance: true,
+        },
+    );
+    assert!(matches!(
+        book.poll("app", &[window(1)], 1).as_slice(),
+        [Message::AppLaunchResult { status: Launch::Attached, windows, .. }]
+            if windows.len() == 1 && windows[0].window_id == 1
+    ));
+}
+
+/// 多候选存在歧义时即使单实例标记也必须由用户显式选窗。
+#[test]
+fn ambiguous_reattach_still_requires_picker() {
+    let mut book = LaunchBook::default();
+    book.begin_reattach_with_continuity(
+        23,
+        "app",
+        0,
+        ReattachContinuity {
+            previous_token: None,
+            single_instance: true,
+        },
+    );
+    assert!(matches!(
+        book.poll("app", &[window(1), window(2)], 1).as_slice(),
+        [Message::AppLaunchResult { status: Launch::MultipleCandidates, windows, .. }]
+            if windows.len() == 2
+    ));
+}
+
+/// 指针移动按绑定合并为最新位置，点击与键盘事件保留有序可靠通道语义。
+#[test]
+fn pointer_flood_coalesces_per_binding_without_dropping_clicks() {
+    let mut coalescer = PointerCoalescer::default();
+    for step in 0..500u16 {
+        let pointer = Message::AppWindowInput {
+            window_id: 7,
+            stream_slot: 2,
+            generation: 3,
+            event: nndesk_protocol::AppWindowInputEvent::Pointer {
+                pos: nndesk_protocol::NormalizedCoord::from_unit_f32(f32::from(step) / 500.0, 0.5),
+            },
+        };
+        assert!(coalescer.push(pointer).is_none());
+        assert_eq!(coalescer.len(), 1);
+    }
+    let click = Message::AppWindowInput {
+        window_id: 7,
+        stream_slot: 2,
+        generation: 3,
+        event: nndesk_protocol::AppWindowInputEvent::Button {
+            pos: nndesk_protocol::NormalizedCoord::default(),
+            button: nndesk_protocol::MouseButton::Left,
+            state: nndesk_protocol::KeyState::Pressed,
+        },
+    };
+    assert!(matches!(
+        coalescer.push(click),
+        Some(Message::AppWindowInput { .. })
+    ));
+    let drained = coalescer.take();
+    assert_eq!(drained.len(), 1);
+    assert!(matches!(
+        &drained[0],
+        Message::AppWindowInput {
+            event: nndesk_protocol::AppWindowInputEvent::Pointer { .. },
+            ..
+        }
+    ));
+    assert!(coalescer.is_empty());
 }
 
 /// 重连候选覆盖次窗和模态框，但选择只能引用本次经过验证的快照。

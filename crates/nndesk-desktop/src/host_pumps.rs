@@ -183,10 +183,11 @@ pub async fn spawn_session_pumps(
         ));
         let erx = Arc::new(Mutex::new(started.runner.encoded_receiver().clone()));
         let crx = Arc::new(Mutex::new(started.runner.cursor_receiver().clone()));
-        let inj_box = match started.paired_injector {
+        let mut inj_box = match started.paired_injector {
             Some(paired) => paired,
             None => (deps.injector_builder)(deps.displays.clone())?,
         };
+        inj_box.set_input_owner_session(record.session_id, record.session_generation);
         (
             Arc::new(Mutex::new(Some(started.runner))),
             erx,
@@ -298,6 +299,7 @@ pub async fn spawn_session_pumps(
         app::AppPump::start(app::Start {
             peer: peer.clone(),
             record: record.clone(),
+            orchestrator: Arc::clone(&deps.orchestrator),
             system: deps.system_control.clone(),
             viewport: viewport_fit,
             hardware: deps.prefer_hardware_encoder,

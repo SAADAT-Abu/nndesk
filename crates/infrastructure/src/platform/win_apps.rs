@@ -37,6 +37,7 @@ pub use profile_dirs::{
 pub use running::{
     MAX_WINDOW_TITLES_PER_APP, WinProcessInfo, WinRunningSnapshot, WinWindowInfo,
     collect_windows_running_snapshot, match_windows_running_app, normalize_win_path,
+    try_collect_windows_running_snapshot,
 };
 
 use crate::error::InfraError;

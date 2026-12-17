@@ -508,7 +508,8 @@ impl DesktopUiBridge {
         )
     }
 
-    /// 设备级注册表串行复用连接，避免重复点击并发创建多个鉴权会话。
+    /// 设备级注册表串行复用连接，避免重复点击并发创建多个鉴权会话；
+    /// 同一已验证对端的桌面远控与单应用连接按用途独立并存，由被控端输入归属协调器仲裁前台输入。
     pub fn launch_standalone_app(
         &self,
         device_id: DeviceId,
@@ -516,15 +517,6 @@ impl DesktopUiBridge {
     ) -> Result<(), String> {
         if app.app_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
             return Err("应用缺少稳定标识，请重新添加应用".into());
-        }
-        let target = self.device_endpoint_str(device_id);
-        if self
-            .runtime
-            .active_sessions_for_device(device_id, &target)
-            .into_iter()
-            .any(|session| session.active_transport().is_some())
-        {
-            return Err("设备已有远程桌面会话，请先断开后再单独打开应用".into());
         }
         let mut sessions = self
             .runtime

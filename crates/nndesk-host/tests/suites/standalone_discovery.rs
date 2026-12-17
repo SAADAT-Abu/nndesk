@@ -177,6 +177,37 @@ fn reconnect_accepts_secondary_and_modal_windows() {
     assert!(!eligible_window(&window, "app", true));
 }
 
+/// 瞬时遗漏/枚举失败保留已授权窗口；只有令牌失效或超过宽限才确认关闭。
+#[test]
+fn transient_window_omission_and_process_snapshot_failure_preserve_ownership() {
+    assert_eq!(
+        decide_missing_window(true, false, 0),
+        MissingWindowDecision::Retain { misses: 1 }
+    );
+    assert_eq!(
+        decide_missing_window(true, false, DISCOVERY_MISS_GRACE_SCANS - 1),
+        MissingWindowDecision::Retain {
+            misses: DISCOVERY_MISS_GRACE_SCANS
+        }
+    );
+    assert_eq!(
+        decide_missing_window(true, false, DISCOVERY_MISS_GRACE_SCANS),
+        MissingWindowDecision::Remove
+    );
+    assert_eq!(
+        decide_missing_window(true, true, 3),
+        MissingWindowDecision::Retain { misses: 3 }
+    );
+    assert_eq!(
+        decide_missing_window(true, false, DISCOVERY_MISS_GRACE_SCANS + 1),
+        MissingWindowDecision::Remove
+    );
+    assert_eq!(
+        decide_missing_window(false, true, 0),
+        MissingWindowDecision::Remove
+    );
+}
+
 /// 后台进程不阻止一次启动；发现异常和重连均不得触发启动。
 #[test]
 fn launch_requires_successful_discovery_and_a_missing_main_window() {

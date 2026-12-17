@@ -2,7 +2,9 @@
 //! @author kongweiguang
 
 mod launch;
-pub use launch::{LAUNCH_TIMEOUT_MS, LaunchBook, LaunchPermit};
+mod pending_input;
+pub use launch::{LAUNCH_TIMEOUT_MS, LaunchBook, LaunchPermit, ReattachContinuity};
+pub use pending_input::{PointerCoalescer, is_coalescible_pointer};
 
 use crate::{ControlMessage as Message, DiscoveredWindow as Window, DiscoveredWindowKind as Kind};
 use nndesk_protocol::{

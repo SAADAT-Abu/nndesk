@@ -494,16 +494,143 @@ async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassign
     );
 }
 
-/// 同一设备不是重连凭据；错误身份、跨用途以及过时代次都不能撤销正在使用的会话。
+/// 同一已验证对端可按任一顺序同时持有桌面控制与单应用连接；关闭其一不扰动另一路，竞争对端仍被拒绝。
 #[tokio::test]
-async fn interactive_ownership_is_exclusive_in_both_directions() {
+async fn same_peer_desktop_and_remote_app_coexist_both_orders_and_close_independently() {
     use ConnectionPurpose::{Desktop, StandaloneApp};
-    for (purpose, other) in [(Desktop, StandaloneApp), (StandaloneApp, Desktop)] {
+    for (first_purpose, second_purpose) in [(Desktop, StandaloneApp), (StandaloneApp, Desktop)] {
         let host = build_host(SpyVirtualDisplayPort::new());
         let pin = host
             .rotate_temporary_pin([1; 8], Utc::now(), 600, false)
             .unwrap();
-        let peer = endpoint_id("interactive_owner");
+        let peer = endpoint_id("coexist_owner");
+        let (first, _) = handshake(
+            &host,
+            peer.clone(),
+            pin.code(),
+            first_purpose,
+            AccessMode::FullControl,
+            None,
+        )
+        .await
+        .unwrap();
+        let (second, _) = handshake(
+            &host,
+            peer.clone(),
+            pin.code(),
+            second_purpose,
+            AccessMode::FullControl,
+            None,
+        )
+        .await
+        .unwrap();
+        let active = host.active_sessions();
+        assert_eq!(active.len(), 2);
+        assert!(
+            active
+                .iter()
+                .any(|record| record.session_id == first.session_id)
+        );
+        assert!(
+            active
+                .iter()
+                .any(|record| record.session_id == second.session_id)
+        );
+
+        let intruder = endpoint_id("coexist_intruder");
+        for purpose in [Desktop, StandaloneApp] {
+            let result = handshake(
+                &host,
+                intruder.clone(),
+                pin.code(),
+                purpose,
+                AccessMode::FullControl,
+                None,
+            )
+            .await;
+            assert!(matches!(result, Err(AppError::Conflict(_))));
+            assert_eq!(host.active_sessions().len(), 2);
+        }
+
+        let app_owner = if first_purpose == StandaloneApp {
+            &first
+        } else {
+            &second
+        };
+        let desktop_owner = if first_purpose == Desktop {
+            &first
+        } else {
+            &second
+        };
+        let (app_next, _) = handshake(
+            &host,
+            peer.clone(),
+            pin.code(),
+            StandaloneApp,
+            AccessMode::FullControl,
+            Some((
+                app_owner.logical_session_id,
+                app_owner.session_generation + 1,
+            )),
+        )
+        .await
+        .unwrap();
+        let active = host.active_sessions();
+        assert_eq!(active.len(), 2);
+        assert!(
+            active
+                .iter()
+                .any(|record| record.session_id == app_next.session_id)
+        );
+        assert!(
+            active
+                .iter()
+                .any(|record| record.session_id == desktop_owner.session_id)
+        );
+        assert!(
+            !active
+                .iter()
+                .any(|record| record.session_id == app_owner.session_id)
+        );
+
+        host.set_clipboard_owner(app_next.session_id);
+        assert!(host.owns_clipboard_sync(app_next.session_id));
+        assert!(!host.owns_clipboard_sync(desktop_owner.session_id));
+
+        host.disconnect_session(
+            app_next.session_id,
+            "close app only",
+            ShutdownDeadline::from_timeout(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+        let remaining = host.active_sessions();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].session_id, desktop_owner.session_id);
+        assert!(host.owns_clipboard_sync(desktop_owner.session_id));
+
+        host.disconnect_session(
+            desktop_owner.session_id,
+            "close desktop only",
+            ShutdownDeadline::from_timeout(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+        assert!(host.active_sessions().is_empty());
+    }
+}
+
+/// 同用途仍须更高代次顶替；不同对端跨用途或抢占单应用仍拒绝，撤权不可绕过。
+#[tokio::test]
+async fn same_peer_same_purpose_requires_higher_generation_and_other_peer_cross_purpose_conflicts()
+{
+    use ConnectionPurpose::{Desktop, StandaloneApp};
+    for (purpose, other) in [(Desktop, StandaloneApp), (StandaloneApp, Desktop)] {
+        let host = build_host(SpyVirtualDisplayPort::new());
+        let pin = host
+            .rotate_temporary_pin([2; 8], Utc::now(), 600, false)
+            .unwrap();
+        let peer = endpoint_id("same_purpose_owner");
         let (owner, _) = handshake(
             &host,
             peer.clone(),
@@ -515,18 +642,16 @@ async fn interactive_ownership_is_exclusive_in_both_directions() {
         .await
         .unwrap();
         let identity = owner.logical_session_id;
-        for (incoming, claim) in [
-            (purpose, None),
-            (purpose, Some((identity, 1))),
-            (purpose, Some((uuid::Uuid::new_v4(), 2))),
-            (other, None),
-            (other, Some((identity, 2))),
+        for claim in [
+            None,
+            Some((identity, owner.session_generation)),
+            Some((uuid::Uuid::new_v4(), 2)),
         ] {
             let result = handshake(
                 &host,
                 peer.clone(),
                 pin.code(),
-                incoming,
+                purpose,
                 AccessMode::FullControl,
                 claim,
             )
@@ -535,17 +660,43 @@ async fn interactive_ownership_is_exclusive_in_both_directions() {
             assert_eq!(host.active_sessions().len(), 1);
             assert_eq!(host.active_sessions()[0].session_id, owner.session_id);
         }
+
+        let intruder = endpoint_id("cross_purpose_intruder");
+        let cross = handshake(
+            &host,
+            intruder.clone(),
+            pin.code(),
+            other,
+            AccessMode::FullControl,
+            None,
+        )
+        .await;
+        assert!(matches!(cross, Err(AppError::Conflict(_))));
+        if purpose == StandaloneApp {
+            let competing_app = handshake(
+                &host,
+                intruder,
+                pin.code(),
+                StandaloneApp,
+                AccessMode::FullControl,
+                None,
+            )
+            .await;
+            assert!(matches!(competing_app, Err(AppError::Conflict(_))));
+        }
+        assert_eq!(host.active_sessions().len(), 1);
+
         let (next, _) = handshake(
             &host,
             peer,
             pin.code(),
             purpose,
             AccessMode::FullControl,
-            Some((identity, 2)),
+            Some((identity, owner.session_generation + 1)),
         )
         .await
         .unwrap();
-        assert_eq!(next.session_generation, 2);
+        assert_eq!(next.session_generation, owner.session_generation + 1);
         assert_ne!(owner.session_id, next.session_id);
     }
 }

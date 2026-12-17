@@ -2,6 +2,7 @@
 //! @author kongweiguang
 
 use super::{Kind, Message, Window, descriptor};
+use crate::WindowInstanceToken;
 use nndesk_protocol::AppLaunchStatus as Status;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -34,12 +35,22 @@ impl LaunchPermit {
     }
 }
 
+/// 重连时宿主可证明的窗口连续性；无连续性证明时仍须用户显式选窗，不能仅凭候选数量静默授权。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReattachContinuity {
+    /// 上次已附着的原生窗口实例令牌；同一令牌仍在候选集中即可无缝恢复原窗口。
+    pub previous_token: Option<WindowInstanceToken>,
+    /// 宿主已确认当前仅存在唯一进程实例且无竞争实例时，才允许单候选自动恢复。
+    pub single_instance: bool,
+}
+
 #[derive(Default)]
 pub struct LaunchBook {
     waiting: BTreeMap<u64, (String, Option<u64>, u64, Option<u64>)>,
     started: HashSet<String>,
     completed: BTreeMap<u64, Status>,
     reattach: HashSet<u64>,
+    reattach_continuity: BTreeMap<u64, ReattachContinuity>,
     candidates: BTreeMap<u64, CandidateSelection>,
     selected_reattach: HashSet<u64>,
     attached_reattach: HashSet<u64>,
@@ -88,9 +99,21 @@ impl LaunchBook {
 
     /// 新连接没有可靠的旧实例标识，候选必须由用户重新确认且绝不启动程序。
     pub fn begin_reattach(&mut self, id: u64, app: &str, now: u64) {
+        self.begin_reattach_with_continuity(id, app, now, ReattachContinuity::default());
+    }
+
+    /// 携带宿主已验证的窗口连续性发起重连；仅连续性命中时跳过选窗，歧义候选仍走显式选择。
+    pub fn begin_reattach_with_continuity(
+        &mut self,
+        id: u64,
+        app: &str,
+        now: u64,
+        continuity: ReattachContinuity,
+    ) {
         if !self.known(id) {
             self.begin(id, app, None, true, now);
             self.reattach.insert(id);
+            self.reattach_continuity.insert(id, continuity);
         }
     }
 
@@ -152,7 +175,7 @@ impl LaunchBook {
                 if name != app {
                     return true;
                 }
-                let choices: Vec<_> = windows
+                let eligible: Vec<_> = windows
                     .iter()
                     .filter(|window| {
                         window.app_id == app
@@ -168,13 +191,35 @@ impl LaunchBook {
                             )
                     })
                     .take(256)
-                    .map(descriptor)
                     .collect();
+                let mut choices: Vec<_> =
+                    eligible.iter().map(|window| descriptor(window)).collect();
+                let reattach = self.reattach.contains(&id);
+                let mut resumed = false;
+                if reattach && target.is_none() {
+                    let continuity = self.reattach_continuity.get(&id);
+                    let exact = continuity
+                        .and_then(|continuity| continuity.previous_token.as_ref())
+                        .and_then(|previous| {
+                            eligible
+                                .iter()
+                                .position(|window| previous.matches(&window.token))
+                        });
+                    if let Some(index) = exact {
+                        // 同一原生实例令牌证明即原先附着窗口，只恢复该窗口树，不再让用户重复挑选。
+                        choices = vec![descriptor(eligible[index])];
+                        resumed = true;
+                    } else if eligible.len() == 1
+                        && continuity.is_some_and(|continuity| continuity.single_instance)
+                    {
+                        resumed = true;
+                    }
+                }
                 let status = match choices.len() {
                     0 if target.is_some() => Status::Rejected,
                     0 if now < *deadline => return true,
                     0 => Status::Failed,
-                    _ if self.reattach.contains(&id) => Status::MultipleCandidates,
+                    _ if reattach && !resumed => Status::MultipleCandidates,
                     1 if self.started.contains(app) => Status::StartedAndAttached,
                     1 => Status::Attached,
                     _ => Status::MultipleCandidates,
@@ -186,7 +231,7 @@ impl LaunchBook {
                             app: name.clone(),
                             deadline: now.saturating_add(LAUNCH_TIMEOUT_MS),
                             windows: choices.iter().map(|window| window.window_id).collect(),
-                            reattach: self.reattach.contains(&id),
+                            reattach,
                         },
                     );
                 }
@@ -206,9 +251,10 @@ impl LaunchBook {
         status: Status,
         windows: Vec<super::Descriptor>,
     ) -> Message {
-        self.reattach.remove(&request_id);
-        if self.selected_reattach.remove(&request_id)
-            && matches!(status, Status::Attached | Status::StartedAndAttached)
+        let reattach = self.reattach.remove(&request_id);
+        self.reattach_continuity.remove(&request_id);
+        let selected = self.selected_reattach.remove(&request_id);
+        if (selected || reattach) && matches!(status, Status::Attached | Status::StartedAndAttached)
         {
             self.attached_reattach.insert(request_id);
         }
