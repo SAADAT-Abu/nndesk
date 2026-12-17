@@ -1,4 +1,5 @@
-//! 单会话升级状态机。自动轮次受限，手动请求直接唤醒等待中的 actor。@author kongweiguang
+//! 单会话升级状态机。持续自适应维护重试，网络变化/手动请求可提前唤醒；撤销许可阻止过时切换。
+//! @author kongweiguang
 
 use crate::{
     multiplexer::IrohPeerTransport,
@@ -7,6 +8,7 @@ use crate::{
     quic_adapter::QuicConn,
     stats::{ConnectionStatsTracker, inspect_connection_path},
 };
+use iroh::Watcher as _;
 use nndesk_application::{
     AppError,
     ports::transport::{PeerConnectionStats, PeerTransport},
@@ -14,10 +16,8 @@ use nndesk_application::{
 use nndesk_domain::{P2pUpgradePhase, TransportPathKind};
 use nndesk_protocol::{FEAT_OOB_P2P_UPGRADE, P2pUpgradeMessage as Signal};
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    collections::VecDeque,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{sync::mpsc, time::Instant};
@@ -28,21 +28,25 @@ pub struct OobUpgradeTimingConfig {
     pub exercise_loopback_relay: bool,
     pub initial_delay: Duration,
     pub backoff: [Duration; 3],
+    /// 连续失败超过三级退避后进入的长时间稳态维护间隔。
+    pub maintenance_interval: Duration,
     pub direct_heartbeat_interval: Duration,
     pub direct_blackhole_timeout: Duration,
 }
 impl Default for OobUpgradeTimingConfig {
-    /// 让出 Iroh 的首轮原生 QNT，随后最多追加三次重试。
+    /// 能力协商完成后快速首试，失败按 10s→30s→90s→300s 持续维护，永不永久停摆。
     fn default() -> Self {
         Self {
             exercise_loopback_relay: false,
-            initial_delay: Duration::from_millis(4500),
-            backoff: [20, 60, 180].map(Duration::from_secs),
+            initial_delay: Duration::from_millis(1200),
+            backoff: [10, 30, 90].map(Duration::from_secs),
+            maintenance_interval: Duration::from_secs(300),
             direct_heartbeat_interval: Duration::from_millis(250),
             direct_blackhole_timeout: Duration::from_millis(1500),
         }
     }
 }
+
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Idle,
@@ -50,11 +54,43 @@ enum Stage {
     Handshaking,
     ActiveDirect,
     Cooldown,
-    Exhausted,
 }
+
+#[derive(Clone, Copy)]
+struct UpgradePolicy {
+    local_force_relay: bool,
+    remote_bits: u64,
+    revocation: u64,
+}
+
+impl UpgradePolicy {
+    /// 双端能力与本机强制中继策略共同决定是否仍有升级资格。
+    fn enabled(self) -> bool {
+        !self.local_force_relay && self.remote_bits & FEAT_OOB_P2P_UPGRADE != 0
+    }
+}
+
+/// 升级许可：携带策略代次，撤销后任何已排队切换栅栏与路由发布都立即失效。
+#[derive(Clone)]
+pub(crate) struct CutoverPermit {
+    policy: tokio::sync::watch::Receiver<UpgradePolicy>,
+    revocation: u64,
+}
+
+impl CutoverPermit {
+    /// 在持锁发布临界区调用：策略被撤销或强制中继打开后立即返回 `None`。
+    pub(crate) fn if_current<T>(&self, publish: impl FnOnce() -> T) -> Option<T> {
+        let policy = self.policy.borrow();
+        if !policy.enabled() || policy.revocation != self.revocation {
+            return None;
+        }
+        Some(publish())
+    }
+}
+
 struct State {
     stage: Mutex<Stage>,
-    enabled: AtomicBool,
+    diagnostic: Mutex<String>,
 }
 enum Start {
     Manual,
@@ -62,11 +98,11 @@ enum Start {
 }
 pub(crate) struct P2pUpgradeController {
     state: Arc<State>,
-    start: mpsc::Sender<Start>,
+    start: mpsc::Sender<(Start, u64)>,
     signals: mpsc::Sender<Signal>,
     initiator: bool,
     force: bool,
-    policy: tokio::sync::watch::Sender<bool>,
+    policy: tokio::sync::watch::Sender<UpgradePolicy>,
     mux: Arc<SidecarMux>,
     exercise_relay: bool,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -89,10 +125,14 @@ impl P2pUpgradeController {
     ) -> Self {
         let (start, mut starts) = mpsc::channel(1);
         let (signals, mut rx) = mpsc::channel(16);
-        let (policy, mut policy_rx) = tokio::sync::watch::channel(force);
+        let (policy, mut policy_rx) = tokio::sync::watch::channel(UpgradePolicy {
+            local_force_relay: force,
+            remote_bits: 0,
+            revocation: 0,
+        });
         let state = Arc::new(State {
             stage: Mutex::new(Stage::Idle),
-            enabled: AtomicBool::new(false),
+            diagnostic: Mutex::new(String::new()),
         });
         let actor = state.clone();
         let session = mux.clone();
@@ -100,75 +140,213 @@ impl P2pUpgradeController {
         let task = tokio::spawn(async move {
             let mut owned_sidecar = None;
             let run = async {
-                let mut attempts = 0usize;
                 let mut failures = 0usize;
+                let mut rounds = 0u64;
+                let mut trigger = "首次自动";
                 let mut next = Instant::now() + timing.initial_delay;
+                let mut previous_policy = *policy_rx.borrow();
+                let mut recent: VecDeque<u64> = VecDeque::new();
+                let mut addresses = ctx.endpoint.read().unwrap().endpoint.watch_addr();
+                // 先消费初始快照，避免未初始化 watcher 的 updated/changed 立即就绪导致空转。
+                let _ = addresses.get();
+                let mut network_generation = ctx.endpoint.read().unwrap().stun.generation();
+                let _ = network_generation.borrow_and_update();
+                let mut watching = true;
+                let mut watching_generation = true;
                 loop {
-                    let offer = tokio::select! {
-                        request=starts.recv()=>match request {Some(Start::Manual)=>None,Some(Start::Offer(msg))=>Some(msg),None=>break},
-                        _=tokio::time::sleep_until(next),if initiator && !force && attempts<4=>{
-                            let mut stage=actor.stage.lock().unwrap();
-                            let relay = is_relayed_now(&session, exercise_relay);
-                            if *policy_rx.borrow() || !actor.enabled.load(Ordering::Acquire) || !matches!(*stage,Stage::Idle|Stage::Cooldown) || !relay {
-                                next=Instant::now()+Duration::from_millis(250);continue;
+                    let current_policy = *policy_rx.borrow_and_update();
+                    if current_policy.enabled()
+                        && (!previous_policy.enabled()
+                            || current_policy.revocation != previous_policy.revocation)
+                    {
+                        // 能力刚协商完成或策略恢复：不等待完整首轮延迟，快速发起一次。
+                        let fast = timing.initial_delay.min(Duration::from_millis(400));
+                        next = next.min(Instant::now() + fast);
+                        if current_policy.revocation != previous_policy.revocation {
+                            failures = 0;
+                            trigger = "策略恢复";
+                        }
+                    }
+                    previous_policy = current_policy;
+
+                    let (offer, reserved_revocation, requested_trigger) = tokio::select! {
+                        biased;
+                        changed = addresses.updated(), if watching && initiator && !force => {
+                            watching = changed.is_ok();
+                            if watching && rounds > 0 {
+                                failures = 0;
+                                next = Instant::now();
+                                trigger = "网络地址变化";
                             }
-                            *stage=Stage::Probing;attempts+=1;None
+                            continue;
+                        }
+                        changed = network_generation.changed(), if initiator && watching_generation => {
+                            watching_generation = changed.is_ok();
+                            if watching_generation && rounds > 0 {
+                                failures = 0;
+                                next = Instant::now();
+                                trigger = "网络观测变化";
+                            }
+                            continue;
+                        }
+                        changed = policy_rx.changed() => {
+                            if changed.is_err() { break; }
+                            continue;
+                        }
+                        request = starts.recv() => match request {
+                            Some((Start::Manual, revocation)) => {
+                                // 人工重试立即清零指数退避，下一次失败重新从快速档开始。
+                                failures = 0;
+                                (None, Some(revocation), Some("手动重试"))
+                            }
+                            Some((Start::Offer(msg), revocation)) => (Some(msg), Some(revocation), Some("对端发起")),
+                            None => break,
+                        },
+                        _ = tokio::time::sleep_until(next), if initiator && policy_rx.borrow().enabled() => {
+                            let mut stage = actor.stage.lock().unwrap();
+                            let relay = is_relayed_now(&session, exercise_relay);
+                            if !policy_rx.borrow().enabled()
+                                || !matches!(*stage, Stage::Idle | Stage::Cooldown)
+                                || !relay
+                            {
+                                drop(stage);
+                                next = Instant::now() + Duration::from_millis(250);
+                                continue;
+                            }
+                            *stage = Stage::Probing;
+                            (None, None, Some(if failures == 0 { "自动首试" } else { "维护重试" }))
                         }
                     };
+
                     let id = offer
                         .as_ref()
                         .map(nonce)
                         .unwrap_or_else(|| uuid::Uuid::new_v4().as_u128() as u64);
+                    let policy_snapshot = *policy_rx.borrow_and_update();
+                    if !policy_snapshot.enabled()
+                        || reserved_revocation
+                            .is_some_and(|generation| generation != policy_snapshot.revocation)
+                        || !is_relayed_now(&session, exercise_relay)
+                        || recent.contains(&id)
+                    {
+                        *actor.stage.lock().unwrap() = Stage::Cooldown;
+                        next = Instant::now() + Duration::from_millis(250);
+                        continue;
+                    }
+                    if let Some(reason) = requested_trigger {
+                        trigger = reason;
+                    }
+                    if recent.len() == 32 {
+                        recent.pop_front();
+                    }
+                    recent.push_back(id);
+                    rounds += 1;
+                    *actor.diagnostic.lock().unwrap() = format!("第{rounds}轮 {trigger} 探测中");
+                    let permit = CutoverPermit {
+                        policy: policy_rx.clone(),
+                        revocation: policy_snapshot.revocation,
+                    };
                     let round = async {
                         let sidecar = ctx
-                            .establish(&session, &mut rx, id, failures, offer, || {
-                                *actor.stage.lock().unwrap() = Stage::Handshaking;
-                            })
+                            .establish(
+                                &session,
+                                &mut rx,
+                                crate::p2p_upgrade_round::EstablishParams {
+                                    id,
+                                    failures,
+                                    remote_features: policy_snapshot.remote_bits,
+                                    offer,
+                                },
+                                || {
+                                    *actor.stage.lock().unwrap() = Stage::Handshaking;
+                                },
+                            )
                             .await?;
                         owned_sidecar = Some(sidecar.0.clone());
-                        activate(&session, &actor, &mut rx, id, initiator, sidecar, &timing).await
+                        activate(
+                            &session, &actor, &mut rx, id, initiator, sidecar, &timing, permit,
+                        )
+                        .await
                     };
-                    let result = tokio::select! { biased;
-                        _ = policy_rx.wait_for(|forced|*forced) => Err(AppError::Cancelled("已切换为强制中继".into())),
+                    let result = tokio::select! {
+                        biased;
+                        _ = wait_for_revocation(&mut policy_rx, policy_snapshot.revocation) => {
+                            Err(AppError::Cancelled("升级许可已撤销".into()))
+                        }
+                        _ = native_direct(&session, exercise_relay) => {
+                            Err(AppError::Cancelled("原生直连接管".into()))
+                        }
                         result = round => result,
                     };
                     restore_primary(&session, owned_sidecar.as_deref());
-                    *actor.stage.lock().unwrap() = if result.is_err() && attempts >= 4 {
-                        Stage::Exhausted
-                    } else {
-                        Stage::Cooldown
-                    };
+                    *actor.stage.lock().unwrap() = Stage::Cooldown;
                     if let Err(err) = session
                         .writer
                         .submit(crate::control_writer::WriteOp::Failback(id))
                         .await
                     {
-                        tracing::warn!(%err,"无法恢复主控制流");
+                        tracing::warn!(%err, "无法恢复主控制流");
                         break;
                     }
-                    if let Err(err) = result {
-                        tracing::debug!(%err,"带外升级轮次结束");
-                        failures += 1;
-                        let _ = signal(
-                            &session,
-                            Signal::Abort {
-                                session_nonce: id,
-                                reason: "升级轮次结束".into(),
-                            },
-                        )
-                        .await;
-                    } else {
-                        failures = 0;
-                        attempts = 0;
-                    }
+                    let (reason, started_direct) = match result {
+                        Err(err) => {
+                            let revoked = !policy_rx.borrow().enabled();
+                            if !revoked {
+                                failures = failures.saturating_add(1);
+                            }
+                            let _ = signal(
+                                &session,
+                                Signal::Abort {
+                                    session_nonce: id,
+                                    reason: "升级轮次结束".into(),
+                                },
+                            )
+                            .await;
+                            (upgrade_failure_reason(&err), false)
+                        }
+                        Ok(()) => {
+                            failures = 0;
+                            trigger = "自动首试";
+                            ("直连回退", true)
+                        }
+                    };
                     if let Some(sidecar) = owned_sidecar.as_ref() {
                         sidecar.close(b"failback").await;
                     }
                     owned_sidecar = None;
-                    next = Instant::now() + timing.backoff[attempts.saturating_sub(1).min(2)];
+                    let delay = if started_direct {
+                        timing.backoff[0].min(Duration::from_secs(3))
+                    } else if failures == 0 {
+                        timing.initial_delay.min(Duration::from_secs(1))
+                    } else {
+                        timing
+                            .backoff
+                            .get(failures.saturating_sub(1))
+                            .copied()
+                            .unwrap_or(timing.maintenance_interval)
+                    };
+                    let retry = if policy_rx.borrow().enabled() {
+                        if !initiator {
+                            "等待对端发起".to_owned()
+                        } else if delay >= Duration::from_secs(1) {
+                            format!("{}秒后继续维护复查，地址变化可提前", delay.as_secs())
+                        } else {
+                            format!("{}毫秒后继续重试", delay.as_millis())
+                        }
+                    } else {
+                        "策略已撤销自动升级".to_owned()
+                    };
+                    let summary = format!("第{rounds}轮 {reason}；{retry}");
+                    tracing::info!(%summary, "直连路径状态");
+                    *actor.diagnostic.lock().unwrap() = format!("{reason}；{retry}");
+                    next = Instant::now() + delay;
                 }
             };
-            tokio::select! {_=run=>(),_=session.cancel.cancelled()=>(),_=session.primary.closed()=>()}
+            tokio::select! {
+                _ = run => (),
+                _ = session.cancel.cancelled() => (),
+                _ = session.primary.closed() => (),
+            }
             *actor.stage.lock().unwrap() = Stage::Idle;
             restore_primary(&session, owned_sidecar.as_deref());
             if let Some(sidecar) = owned_sidecar {
@@ -209,9 +387,9 @@ impl P2pUpgradeController {
         result
     }
 
-    /// 对端能力缺失时优先报告不可用，避免旧端点展示无效入口。
+    /// 对端能力缺失时优先报告不可用，避免旧端点展示无效入口；持续维护期间保持冷却而非永久耗尽。
     pub(crate) fn phase(&self) -> P2pUpgradePhase {
-        if !self.state.enabled.load(Ordering::Acquire) {
+        if !self.policy.borrow().enabled() {
             return P2pUpgradePhase::Unavailable;
         }
         match *self.state.stage.lock().unwrap() {
@@ -219,23 +397,22 @@ impl P2pUpgradeController {
             Stage::Probing | Stage::Handshaking => P2pUpgradePhase::Probing,
             Stage::ActiveDirect => P2pUpgradePhase::UpgradedDirect,
             Stage::Cooldown => P2pUpgradePhase::Cooldown,
-            Stage::Exhausted => P2pUpgradePhase::Exhausted,
         }
     }
     /// 能力、连接存活与阶段在预留轮次时共同检查。
     fn reserve(&self, start: Start) -> bool {
         let mut stage = self.state.stage.lock().unwrap();
+        let policy = *self.policy.borrow();
         if self.force
-            || *self.policy.borrow()
-            || !self.state.enabled.load(Ordering::Acquire)
+            || !policy.enabled()
             || self.mux.cancel.is_cancelled()
             || self.mux.primary.close_reason().is_some()
             || (matches!(start, Start::Manual) && !is_relayed_now(&self.mux, self.exercise_relay))
-            || !matches!(*stage, Stage::Idle | Stage::Cooldown | Stage::Exhausted)
+            || !matches!(*stage, Stage::Idle | Stage::Cooldown)
         {
             return false;
         }
-        if self.start.try_send(start).is_err() {
+        if self.start.try_send((start, policy.revocation)).is_err() {
             return false;
         }
         *stage = Stage::Probing;
@@ -245,9 +422,75 @@ impl P2pUpgradeController {
     pub(crate) fn trigger(&self) -> bool {
         self.initiator && self.reserve(Start::Manual)
     }
-    /// 初始强制中继是拨号约束，远端消息不能覆盖；运行时附加约束由 watch 唤醒。
+    /// 初始强制中继是拨号约束，远端消息不能覆盖；运行时附加约束由 watch 唤醒并提升撤销代次。
     pub(crate) fn force_relay(&self, enabled: bool) {
-        self.policy.send_replace(self.force || enabled);
+        self.update_policy(|policy| policy.local_force_relay = self.force || enabled);
+    }
+    /// 仅在本端能力帧实际通告后记录对端能力位，避免单边启用。
+    pub(crate) fn remote_capabilities(&self, bits: u64) {
+        self.update_policy(|policy| policy.remote_bits = bits);
+    }
+    /// 即使撤销后立即恢复，代次也确保运行中的旧轮次被取消。
+    fn update_policy(&self, update: impl FnOnce(&mut UpgradePolicy)) {
+        self.policy.send_if_modified(|policy| {
+            let previous = *policy;
+            update(policy);
+            if previous.enabled() && !policy.enabled() {
+                policy.revocation = policy.revocation.wrapping_add(1);
+            }
+            previous.local_force_relay != policy.local_force_relay
+                || previous.remote_bits != policy.remote_bits
+        });
+    }
+}
+
+/// 将失败原因压缩为可展示的脱敏短语，避免在遥测中泄露地址或冗长底层文本。
+fn upgrade_failure_reason(err: &AppError) -> &'static str {
+    match err {
+        AppError::Cancelled(reason) if reason.contains("强制中继") || reason.contains("撤销") => {
+            "策略撤销"
+        }
+        AppError::Cancelled(reason) if reason.contains("原生直连") => "原生直连接管",
+        AppError::Cancelled(_) => "本轮取消",
+        AppError::Timeout(_) => "探测或握手超时",
+        AppError::InvalidState(_) => "候选或信令无效",
+        AppError::Transport(_) => "传输验证失败",
+        _ => "升级未完成",
+    }
+}
+
+/// 忽略无害的重复或附加能力变化，只在资格真正撤销时结束当前轮次。
+async fn wait_for_revocation(
+    policy: &mut tokio::sync::watch::Receiver<UpgradePolicy>,
+    revocation: u64,
+) {
+    loop {
+        let current = *policy.borrow_and_update();
+        if !current.enabled() || current.revocation != revocation {
+            return;
+        }
+        if policy.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 原生路径连续稳定两次后才取消侧车升级，避免短暂选路波动打断探测。
+async fn native_direct(session: &SidecarMux, exercise: bool) {
+    if exercise {
+        std::future::pending::<()>().await;
+    }
+    let mut direct = false;
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let current = matches!(
+            inspect_connection_path(&session.primary).path_kind,
+            TransportPathKind::DirectLan | TransportPathKind::DirectWan
+        );
+        if current && direct {
+            return;
+        }
+        direct = current;
     }
 }
 
@@ -264,7 +507,8 @@ fn restore_primary(
     }
 }
 
-/// 两侧均消费同代次的主流栅栏后才交付直连业务，并保留本轮套接字的收包时间用于回退。
+/// 两侧均消费同代次的主流栅栏并核验许可后才交付直连业务，保留本轮套接字用于回退。
+#[allow(clippy::too_many_arguments)]
 async fn activate(
     session: &SidecarMux,
     state: &State,
@@ -277,8 +521,12 @@ async fn activate(
         noq::RecvStream,
     ),
     timing: &OobUpgradeTimingConfig,
+    permit: CutoverPermit,
 ) -> Result<(), AppError> {
     let (sidecar, stream, recv) = sidecar;
+    permit
+        .if_current(|| ())
+        .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
     if !is_relayed_now(session, timing.exercise_loopback_relay) {
         return Err(AppError::Cancelled("原生直连已就绪".into()));
     }
@@ -295,6 +543,7 @@ async fn activate(
             epoch,
             stream,
             connection: connection.clone(),
+            permit: permit.clone(),
         })
         .await?;
     if initiator && marker(rx, id).await? != epoch {
@@ -303,7 +552,9 @@ async fn activate(
     if !is_relayed_now(session, timing.exercise_loopback_relay) {
         return Err(AppError::Cancelled("原生直连已就绪".into()));
     }
-    session.switch(QuicConn::Noq(connection));
+    permit
+        .if_current(|| session.switch(QuicConn::Noq(connection)))
+        .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
     *state.stage.lock().unwrap() = Stage::ActiveDirect;
     session.serve(&sidecar, id, recv, timing).await;
     Ok(())
@@ -318,22 +569,18 @@ async fn marker(rx: &mut mpsc::Receiver<Signal>, id: u64) -> Result<u32, AppErro
 }
 
 impl IrohPeerTransport {
-    /// 端点已绑定本地策略，此处仅启用对端实际通告的能力。
+    /// 端点已绑定本地策略，此处仅记录对端实际通告的能力位。
     pub fn configure_p2p_upgrade(&self, bits: u64) {
         if let Some(actor) = &self.upgrade {
-            actor
-                .state
-                .enabled
-                .store(bits & FEAT_OOB_P2P_UPGRADE != 0, Ordering::Release);
+            actor.remote_capabilities(bits);
         }
     }
     /// 业务接收泵只投递信令，网络等待完全由单飞 actor 持有。
     pub fn handle_p2p_upgrade_signal(&self, msg: Signal) {
         if let Some(actor) = &self.upgrade
-            && actor.state.enabled.load(Ordering::Acquire)
-            && !actor.force
+            && actor.policy.borrow().enabled()
         {
-            if matches!(msg, Signal::Offer { .. }) {
+            if matches!(msg, Signal::Offer { .. } | Signal::TraversalV2Offer { .. }) {
                 if !actor.initiator {
                     actor.reserve(Start::Offer(msg));
                 }
@@ -351,7 +598,7 @@ impl IrohPeerTransport {
             false
         }
     }
-    /// 采样路由、阶段来自当前会话，供 HUD 与 ABR 共用。
+    /// 采样路由、阶段来自当前会话，供 HUD 与 ABR 共用；中继冷却期附带最近一次脱敏原因。
     pub(crate) fn sample_active(
         &self,
         tracker: &mut ConnectionStatsTracker,
@@ -359,6 +606,19 @@ impl IrohPeerTransport {
         let (epoch, conn) = self.mux.route.snapshot();
         let mut stats = tracker.sample_route(&conn, epoch);
         stats.p2p_upgrade_phase = self.p2p_upgrade_phase();
+        if let Some(actor) = &self.upgrade
+            && stats.path_kind == TransportPathKind::Relay
+            && stats.p2p_upgrade_phase != P2pUpgradePhase::UpgradedDirect
+        {
+            let diagnostic = actor.state.diagnostic.lock().unwrap().clone();
+            if !diagnostic.is_empty() {
+                stats.p2p_diagnostics = format!("{} · {diagnostic}", stats.p2p_diagnostics);
+            }
+        }
         stats
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/p2p_upgrade_actor.rs"]
+mod tests;

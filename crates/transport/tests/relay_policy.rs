@@ -17,10 +17,11 @@ use nndesk_domain::{DeviceOs, EndpointIdentity, TransportPathKind};
 use nndesk_transport::{
     CustomRelayHint, DEFAULT_QUIC_INITIAL_RTT, EndpointConfig, IrohTransportEndpoint,
     LanDiscoveryConfig, MdnsLanDiscovery, RelayConnectionSnapshot, RelayPolicy, ValidatedRelayMode,
-    build_share_ticket, build_stun_binding_request, classify_ip_path_kind, decode_mdns_user_data,
-    diagnose_connect_failure, encode_mdns_user_data, normalize_http_proxy_url, parse_share_ticket,
-    parse_stun_binding_response, parse_windows_proxy_server, peer_address_to_endpoint_addr,
-    select_cone_external_addr, should_probe_domestic_stun, validate_relay_policy,
+    build_share_ticket, build_stun_binding_request, classify_ip_address_scope,
+    classify_ip_path_kind, decode_mdns_user_data, diagnose_connect_failure, encode_mdns_user_data,
+    has_lan_direct_addr, normalize_http_proxy_url, parse_share_ticket, parse_stun_binding_response,
+    parse_windows_proxy_server, peer_address_to_endpoint_addr, select_cone_external_addr,
+    should_probe_domestic_stun, validate_relay_policy,
 };
 
 /// 验证三态 `RelayPolicy` 的解析、去重与非法配置拦截规则。
@@ -118,7 +119,6 @@ fn ip_path_classification_distinguishes_lan_and_wan() -> Result<(), Box<dyn std:
         "172.16.12.4",
         "192.168.1.99",
         "169.254.1.2",
-        "100.64.0.10",
         "::1",
         "fd12:3456:789a::1",
         "fe80::1",
@@ -131,6 +131,20 @@ fn ip_path_classification_distinguishes_lan_and_wan() -> Result<(), Box<dyn std:
         );
     }
 
+    // CGNAT 共享地址不属于局域网，必须单独识别为 CarrierGradeNat 且不按 LAN 优先。
+    let cgnat: IpAddr = "100.64.0.10".parse()?;
+    assert_eq!(
+        classify_ip_address_scope(cgnat),
+        nndesk_transport::IpAddressScope::CarrierGradeNat
+    );
+    assert!(nndesk_transport::is_cgnat_shared_ipv4(
+        "100.127.255.254".parse()?
+    ));
+    assert!(!nndesk_transport::is_cgnat_shared_ipv4(
+        "100.128.0.1".parse()?
+    ));
+    assert_eq!(classify_ip_path_kind(cgnat), TransportPathKind::DirectWan);
+    assert!(!has_lan_direct_addr(&["100.64.0.10:9000".to_owned()]));
     for wan_ip in ["8.8.8.8", "1.1.1.1", "203.0.113.5", "2606:4700:4700::1111"] {
         let parsed = IpAddr::from_str(wan_ip)?;
         assert_eq!(

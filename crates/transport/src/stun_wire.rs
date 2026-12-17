@@ -7,9 +7,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
 };
 
-use nndesk_domain::TransportPathKind;
-
-use crate::{net_env::is_unusable_direct_ip, stats::classify_ip_path_kind};
+use crate::{
+    net_env::is_unusable_direct_ip,
+    stats::{IpAddressScope, classify_ip_address_scope},
+};
 
 const STUN_BINDING_REQUEST: u16 = 0x0001;
 const STUN_BINDING_SUCCESS: u16 = 0x0101;
@@ -19,16 +20,18 @@ const ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const ATTR_LEGACY_XOR_MAPPED_ADDRESS: u16 = 0x8020;
 
+use nndesk_domain::{FilteringBehavior, MappingBehavior, NatProfile, PortAllocation};
+
 /// 四服 STUN 异源对比得出的本机 UDP NAT 拓扑分类。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StunNatTopology {
-    /// 端点无关型锥形 NAT（或公网直通 / 1:1 端口保持），支持跨网 UDP P2P 打洞。
+    /// 多异源确认的端点无关型锥形 NAT（或公网直通 / 1:1 端口保持），支持跨网 UDP P2P 打洞。
     Cone,
     /// 地址/端口相关型对称 NAT，每次访问不同目标 IP 分配不同外部端口，常规双端对称打洞受阻。
     Symmetric,
     /// 本机套接字正常绑定但全部异源 STUN UDP 探测均无响应（企业防火墙或校园网封禁出站 UDP）。
     UdpBlocked,
-    /// 尚未执行探测或本机 UDP 套接字绑定失败。
+    /// 尚未探测、只有单次 Reflexive 观测或证据不足；绝不能仅凭单包标成确定锥形。
     #[default]
     Unknown,
 }
@@ -80,12 +83,23 @@ pub struct StunTopologyProbe {
     pub port_preserved: bool,
     pub port_stride: Option<i32>,
     pub observations: Vec<StunServerObservation>,
+    /// 映射行为独立于拓扑概要保存，避免把单观测或同 IP 双端口误算成 EIM。
+    pub mapping: MappingBehavior,
+    /// 基础 STUN Binding 不携带过滤行为证据，保持 Unknown 直到未来 RFC 5780 支持。
+    pub filtering: FilteringBehavior,
+    /// 端口分配模型（保持/可预测步长/随机）。
+    pub allocation: PortAllocation,
+    pub public_ipv4_count: u8,
+    pub confidence: u8,
 }
 
 impl StunTopologyProbe {
-    /// 提取可安全静态注入 `iroh` QNT 打洞列表的锥形公网候选（对称 NAT 与 UDP 封禁严格返回 `None`）。
+    /// 提取可安全静态注入 `iroh` QNT 打洞列表的候选；对称 NAT 与 UDP 封禁严格返回 `None`。
+    /// 单次观测只提供 Reflexive 候选，明确标记 `confirmed_cone = false`。
     pub fn to_cone_probe_result(&self) -> Option<StunNatProbeResult> {
-        if self.topology != StunNatTopology::Cone {
+        if self.topology == StunNatTopology::Symmetric
+            || self.topology == StunNatTopology::UdpBlocked
+        {
             return None;
         }
         let addr = self.external_addr?;
@@ -96,25 +110,90 @@ impl StunTopologyProbe {
         })
     }
 
-    /// 仅在同一出口呈稳定小步长时向前预测两次分配，越界端口不能回绕成为候选。
+    /// 仅对已证实的稳定映射或可预测步长产生预测候选；未知单观测不产生端口预测。
     pub fn predicted_external_addrs(&self) -> Vec<SocketAddr> {
         let Some(last) = self.external_addr else {
             return Vec::new();
         };
-        match (self.topology, self.port_stride) {
-            (StunNatTopology::Cone, _) => vec![last],
-            (StunNatTopology::Symmetric, Some(delta))
-                if (1..=8).contains(&delta.unsigned_abs()) =>
-            {
-                (0..=2)
-                    .filter_map(|step| {
-                        let port = u16::try_from(i32::from(last.port()) + step * delta).ok()?;
-                        (port != 0).then(|| SocketAddr::new(last.ip(), port))
-                    })
-                    .collect()
-            }
-            _ => Vec::new(),
+        if self.mapping == MappingBehavior::EndpointIndependent {
+            return vec![last];
         }
+        let PortAllocation::Sequential { stride, .. } = self.allocation else {
+            return Vec::new();
+        };
+        if stride == 0 || stride.unsigned_abs() > 2048 {
+            return Vec::new();
+        }
+        (0..=2)
+            .filter_map(|step| {
+                let port = u16::try_from(i32::from(last.port()) + step * stride).ok()?;
+                (port != 0).then(|| SocketAddr::new(last.ip(), port))
+            })
+            .collect()
+    }
+
+    /// 本套接字实测 Reflexive 映射候选（单观测也保留，但不冒充端口预测）。
+    pub fn reflexive_candidate_addrs(&self) -> Vec<SocketAddr> {
+        self.external_addr.into_iter().collect()
+    }
+
+    /// 端点初始化与候选注入共用：保留实测 Reflexive 映射并附加已验证的预测窗口。
+    pub fn initial_candidate_addrs(&self) -> Vec<SocketAddr> {
+        let mut addrs = self.reflexive_candidate_addrs();
+        for addr in self.predicted_external_addrs() {
+            if !addrs.contains(&addr) {
+                addrs.push(addr);
+            }
+        }
+        if self.public_ipv4_count > 1 {
+            for obs in &self.observations {
+                if !addrs.contains(&obs.mapped_addr) {
+                    addrs.push(obs.mapped_addr);
+                }
+            }
+        }
+        addrs.truncate(8);
+        addrs
+    }
+
+    /// 将 STUN 观测事实投影为领域 NAT 档案，证据不足时保持 Unknown。
+    pub fn to_nat_profile(&self) -> NatProfile {
+        let mut observed = Vec::new();
+        if self.mapping == MappingBehavior::EndpointIndependent {
+            if let Some(confirmed) = self.external_addr {
+                observed.push(confirmed);
+            }
+            for obs in &self.observations {
+                if !observed.contains(&obs.mapped_addr) {
+                    observed.push(obs.mapped_addr);
+                }
+            }
+        } else {
+            for obs in &self.observations {
+                if !observed.contains(&obs.mapped_addr) {
+                    observed.push(obs.mapped_addr);
+                }
+            }
+            if observed.is_empty()
+                && let Some(addr) = self.external_addr
+            {
+                observed.push(addr);
+            }
+        }
+        let mut profile = NatProfile {
+            generation: 0,
+            mapping: self.mapping,
+            filtering: self.filtering,
+            allocation: self.allocation,
+            observed_public_addrs: observed,
+            ipv4_udp_reachable: self.external_addr.is_some(),
+            ipv6_udp_reachable: false,
+            gateway_mapping_available: false,
+            hairpin_supported: None,
+            confidence: self.confidence,
+        };
+        profile.sanitize();
+        profile
     }
 }
 
@@ -233,13 +312,13 @@ pub fn classify_stun_topology(
         return StunTopologyProbe::default();
     }
 
-    let mut seen_servers = HashSet::with_capacity(observations.len());
     let mut deduped = Vec::with_capacity(observations.len());
     for obs in observations {
         if !is_valid_public_ipv4_mapping(obs.mapped_addr) {
             continue;
         }
-        if seen_servers.insert(obs.server_ip) {
+        // 保留同目的 IP 的不同端口观测以识别 APDM，仅去掉完全重复项。
+        if !deduped.contains(obs) {
             deduped.push(*obs);
         }
     }
@@ -247,7 +326,87 @@ pub fn classify_stun_topology(
     classify_distinct_stun_observations(local_port, deduped)
 }
 
-/// 接收按发包顺序排列且已验证来源的样本，使自建双端口可参与对比，同时避免回包乱序影响步长。
+/// 从观测序列提取自适应主步长（支持正负步长、小抖动与邻居偏差）。
+///
+/// 取舍：仅两次观测且差值 <= 8 时给低置信步长；三次观测要求两个步长完全一致；
+/// 四次及以上才用中位数容忍分配器噪声，避免把偶然端口差当成强预测证据。
+fn detect_adaptive_stride(ports: &[u16]) -> Option<(i32, u8, u16)> {
+    if ports.len() < 2 {
+        return None;
+    }
+    let deltas: Vec<i32> = ports
+        .windows(2)
+        .map(|pair| i32::from(pair[1]) - i32::from(pair[0]))
+        .collect();
+    match deltas.len() {
+        1 => {
+            let delta = deltas[0];
+            (1..=8).contains(&delta.abs()).then_some((delta, 55, 0))
+        }
+        2 => {
+            let first = deltas[0];
+            let second = deltas[1];
+            if first != 0 && first == second && (1..=2048).contains(&first.abs()) {
+                Some((first, 72, 0))
+            } else if (first > 0) == (second > 0) && (first - second).abs() <= 2 {
+                let average = (f64::from(first) + f64::from(second)) / 2.0;
+                let stride = average.round_ties_even() as i32;
+                let magnitude = stride.abs();
+                // 大跨度步长的 ±1/±2 抖动可在三观测下保守识别；小步长仍要求严格一致。
+                if (8..=2048).contains(&magnitude) {
+                    let deviation = first
+                        .abs_diff(stride)
+                        .max(second.abs_diff(stride))
+                        .min(u16::MAX as u32) as u16;
+                    Some((stride, 60, deviation))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => {
+            // 四次及以上用最小二乘斜率吸收 ±1/±2 分配抖动，再以残差上限拒绝随机跳变。
+            let n = ports.len() as f64;
+            let mean_index = (n - 1.0) / 2.0;
+            let mean_port = ports.iter().map(|port| f64::from(*port)).sum::<f64>() / n;
+            let mut covariance = 0.0;
+            let mut variance = 0.0;
+            for (index, port) in ports.iter().enumerate() {
+                let centered = index as f64 - mean_index;
+                covariance += centered * (f64::from(*port) - mean_port);
+                variance += centered * centered;
+            }
+            if variance <= 0.0 {
+                return None;
+            }
+            let slope = covariance / variance;
+            let stride = slope.round_ties_even() as i32;
+            let magnitude = stride.unsigned_abs();
+            if magnitude == 0 || magnitude > 2048 {
+                return None;
+            }
+            let intercept = mean_port - f64::from(stride) * mean_index;
+            let deviation = ports
+                .iter()
+                .enumerate()
+                .map(|(index, port)| {
+                    (f64::from(*port) - (intercept + f64::from(stride) * index as f64)).abs()
+                })
+                .fold(0.0_f64, f64::max)
+                .ceil();
+            let tolerance = (magnitude / 8).clamp(2, 8);
+            if !deviation.is_finite() || deviation > f64::from(tolerance) {
+                return None;
+            }
+            let confidence = if deviation == 0.0 { 85 } else { 65 };
+            Some((stride, confidence, deviation as u16))
+        }
+    }
+}
+
+/// 接收按发包顺序排列且已验证来源的样本，区分异源 EIM 共识、同 IP 双端口与对称步长。
 pub(crate) fn classify_distinct_stun_observations(
     local_port: u16,
     deduped: Vec<StunServerObservation>,
@@ -259,63 +418,121 @@ pub(crate) fn classify_distinct_stun_observations(
         };
     }
 
+    let distinct_server_ips: HashSet<IpAddr> = deduped.iter().map(|obs| obs.server_ip).collect();
+    let mut servers_by_addr: HashMap<SocketAddr, HashSet<IpAddr>> = HashMap::new();
     let mut ports_by_ext_ip: HashMap<IpAddr, HashSet<u16>> = HashMap::new();
-    let mut counts_by_addr: HashMap<SocketAddr, usize> = HashMap::new();
     for obs in &deduped {
+        servers_by_addr
+            .entry(obs.mapped_addr)
+            .or_default()
+            .insert(obs.server_ip);
         ports_by_ext_ip
             .entry(obs.mapped_addr.ip())
             .or_default()
             .insert(obs.mapped_addr.port());
-        *counts_by_addr.entry(obs.mapped_addr).or_insert(0) += 1;
     }
+    let public_ipv4_count = ports_by_ext_ip.len().min(4) as u8;
 
-    let best_confirmed = deduped
+    // 只有两个及以上不同目的 IP 返回同一映射才能确认 EIM；同 IP 双端口绝不伪造共识。
+    let best_confirmed = servers_by_addr
         .iter()
-        .map(|obs| obs.mapped_addr)
-        .rev()
-        .filter(|addr| counts_by_addr[addr] >= 2 && ports_by_ext_ip[&addr.ip()].len() == 1)
-        .max_by_key(|addr| counts_by_addr[addr]);
+        .filter(|(_, servers)| servers.len() >= 2)
+        .max_by_key(|(addr, servers)| {
+            (
+                servers.len(),
+                deduped
+                    .iter()
+                    .filter(|obs| obs.mapped_addr == **addr)
+                    .count(),
+            )
+        })
+        .map(|(addr, _)| *addr);
     if let Some(confirmed_addr) = best_confirmed {
+        let port_preserved = confirmed_addr.port() == local_port;
         return StunTopologyProbe {
             local_port,
             topology: StunNatTopology::Cone,
             external_addr: Some(confirmed_addr),
             confirmed_cone: true,
             port_stride: None,
-            port_preserved: confirmed_addr.port() == local_port,
+            port_preserved,
             observations: deduped,
+            mapping: MappingBehavior::EndpointIndependent,
+            filtering: FilteringBehavior::Unknown,
+            allocation: if port_preserved {
+                PortAllocation::Preserved
+            } else {
+                PortAllocation::Unknown
+            },
+            public_ipv4_count,
+            confidence: 90,
         };
     }
 
-    if deduped.len() >= 2 {
-        let mut deltas = deduped.windows(2).map(|pair| {
-            i32::from(pair[1].mapped_addr.port()) - i32::from(pair[0].mapped_addr.port())
-        });
-        let port_stride = deltas.next().filter(|delta| {
-            ports_by_ext_ip.len() == 1
-                && (1..=8).contains(&delta.abs())
-                && deltas.all(|other| other == *delta)
-        });
+    let same_external_ip = ports_by_ext_ip.len() == 1;
+    if deduped.len() >= 2 && same_external_ip {
+        let ports: Vec<u16> = deduped.iter().map(|obs| obs.mapped_addr.port()).collect();
+        let stride = detect_adaptive_stride(&ports);
+        let allocation = match stride {
+            Some((stride, confidence, deviation)) => PortAllocation::Sequential {
+                stride,
+                confidence,
+                deviation,
+            },
+            None => PortAllocation::Randomized,
+        };
+        // 不同目的得到不同端口即呈现 APDM；同 IP 双端口同样不能升级为 EIM。
+        let _ = &distinct_server_ips;
+        let mapping = MappingBehavior::AddressPortDependent;
         return StunTopologyProbe {
             local_port,
             topology: StunNatTopology::Symmetric,
             external_addr: deduped.last().map(|obs| obs.mapped_addr),
-            port_stride,
+            port_stride: stride.map(|(delta, _, _)| delta),
             confirmed_cone: false,
             port_preserved: false,
             observations: deduped,
+            mapping,
+            filtering: FilteringBehavior::Unknown,
+            allocation,
+            public_ipv4_count,
+            confidence: if stride.is_some() { 75 } else { 60 },
         };
     }
 
+    if deduped.len() >= 2 {
+        // 多公网出口且无多数共识：来源相关或分流 egress，保留观测但拒绝强预测。
+        return StunTopologyProbe {
+            local_port,
+            topology: StunNatTopology::Symmetric,
+            external_addr: deduped.last().map(|obs| obs.mapped_addr),
+            port_stride: None,
+            confirmed_cone: false,
+            port_preserved: false,
+            observations: deduped,
+            mapping: MappingBehavior::Unknown,
+            filtering: FilteringBehavior::Unknown,
+            allocation: PortAllocation::Randomized,
+            public_ipv4_count,
+            confidence: 35,
+        };
+    }
+
+    // 单次观测只提供实际套接字的 Reflexive 候选，映射行为严格保持 Unknown。
     let single = deduped[0].mapped_addr;
     StunTopologyProbe {
         local_port,
-        topology: StunNatTopology::Cone,
+        topology: StunNatTopology::Unknown,
         external_addr: Some(single),
         port_stride: None,
         confirmed_cone: false,
         port_preserved: single.port() == local_port,
         observations: deduped,
+        mapping: MappingBehavior::Unknown,
+        filtering: FilteringBehavior::Unknown,
+        allocation: PortAllocation::Unknown,
+        public_ipv4_count,
+        confidence: 20,
     }
 }
 
@@ -346,12 +563,15 @@ pub fn classify_stun_topology_with_reachability(
     }
 }
 
-/// 校验 STUN 返回地址是否为真实可用的公网单播 IPv4（自动拦截私网、CGNAT 与 `198.18.0.0/15` Fake-IP）。
+/// 校验 STUN 返回地址是否为真实可用的公网单播 IPv4（自动拦截私网、CGNAT、保留段与 Fake-IP）。
 pub(crate) fn is_valid_public_ipv4_mapping(addr: SocketAddr) -> bool {
     addr.is_ipv4()
         && addr.port() > 0
+        && matches!(
+            classify_ip_address_scope(addr.ip()),
+            IpAddressScope::GlobalUnicast
+        )
         && !is_unusable_direct_ip(addr.ip())
-        && classify_ip_path_kind(addr.ip()) == TransportPathKind::DirectWan
 }
 
 /// 解码 RFC 5389 IPv4/IPv6 `MAPPED-ADDRESS` 或 `XOR-MAPPED-ADDRESS` 属性值。

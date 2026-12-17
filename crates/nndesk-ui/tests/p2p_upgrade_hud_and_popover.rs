@@ -7,9 +7,8 @@ use nndesk_ui::session::{
     NetworkPopoverInput, NetworkPopoverModel, telemetry_hud::format_hud_path_badge,
 };
 
-const PHASES: [P2pUpgradePhase; 6] = [
+const PHASES: [P2pUpgradePhase; 5] = [
     P2pUpgradePhase::Unavailable,
-    P2pUpgradePhase::Exhausted,
     P2pUpgradePhase::Idle,
     P2pUpgradePhase::Probing,
     P2pUpgradePhase::UpgradedDirect,
@@ -68,19 +67,13 @@ fn relay_action_matches_phase_and_copy_summary() {
         (P2pUpgradePhase::Probing, "后台穿透中…", "穿透中…", true),
         (
             P2pUpgradePhase::Cooldown,
-            "后台将自动重试",
+            "后台维护重试中",
             "尝试切换 P2P",
             false,
         ),
         (
             P2pUpgradePhase::UpgradedDirect,
             "直连未建立",
-            "尝试切换 P2P",
-            false,
-        ),
-        (
-            P2pUpgradePhase::Exhausted,
-            "自动尝试已暂停",
             "尝试切换 P2P",
             false,
         ),
@@ -102,6 +95,34 @@ fn relay_action_matches_phase_and_copy_summary() {
         );
         assert!(!summary.contains("已升级直连"));
     }
+}
+
+/// 脱敏后的最近一轮诊断应只显示稳定短语，且复制摘要保留既有结构。
+#[test]
+fn relay_diagnostics_are_concise_and_never_leak_addresses() {
+    let model = NetworkPopoverModel::build(NetworkPopoverInput {
+        telemetry: &TelemetrySnapshot {
+            path_kind: TransportPathKind::Relay,
+            p2p_upgrade_phase: P2pUpgradePhase::Cooldown,
+            p2p_diagnostics:
+                "中继 · 原生路径 · 第2轮 探测或握手超时；10秒后继续维护复查 203.0.113.9:3478"
+                    .to_owned(),
+            ..Default::default()
+        },
+        force_relay: false,
+        negotiated: None,
+        effective_res: (0, 0),
+        remote_os: None,
+        hardware_codec_enabled: false,
+        local_os: DeviceOs::Windows,
+        local_arch: "x86_64",
+        client_version: "test",
+    });
+    let action = model.p2p_upgrade_action.expect("普通中继应展示操作");
+    assert_eq!(action.diagnostic, "本轮探测超时");
+    let summary = model.format_copy_summary();
+    assert!(summary.contains("P2P 探测诊断：本轮探测超时"));
+    assert!(!summary.contains("203.0.113.9") && !summary.contains("第2轮"));
 }
 
 /// 强制中继尊重用户策略；直连和建链路径在任意后台阶段均不占用操作行。

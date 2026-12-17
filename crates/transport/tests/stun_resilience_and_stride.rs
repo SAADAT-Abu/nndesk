@@ -4,8 +4,10 @@
 
 use nndesk_transport::{
     StunNatTopology, StunServerObservation, StunTopologyProbe, classify_stun_topology,
-    external_addr_maintainer::run_external_addr_maintainer, probe_stun_on_socket,
-    probe_stun_on_socket_with_extra,
+    external_addr_maintainer::{
+        run_external_addr_maintainer, run_external_addr_maintainer_tracked,
+    },
+    probe_stun_on_socket, probe_stun_on_socket_with_extra,
 };
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -183,9 +185,9 @@ async fn closed_loopback_target_does_not_hide_valid_reply() {
     );
 }
 
-/// 用真实 Iroh 端点检查增删的准确地址，并在下次探测挂起期间取消任务。
+/// 真实 Iroh 端点：临时套接字观测绝不注入新映射，只在真实公网 IP 变化时移除陈旧告示并停止取消。
 #[tokio::test]
-async fn maintainer_rotates_only_preserved_ports_and_stops_on_cancel() {
+async fn maintainer_never_synthesizes_ephemeral_mapping_and_removes_stale_on_change() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .clear_ip_transports()
@@ -223,10 +225,13 @@ async fn maintainer_rotates_only_preserved_ports_and_stops_on_cancel() {
     let rotated_ip = Ipv4Addr::new(61, 183, 115, 204);
     let rotated = SocketAddr::new(rotated_ip.into(), bound);
     let ephemeral_port = if bound == 49000 { 49001 } else { 49000 };
-    for (mapped, preserved) in [
+    for (sample_index, (mapped, preserved)) in [
         (SocketAddr::new(rotated_ip.into(), ephemeral_port), true),
         ("209.95.133.75:13301".parse().unwrap(), false),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         timeout(Duration::from_secs(2), starts.recv())
             .await
             .unwrap()
@@ -245,17 +250,14 @@ async fn maintainer_rotates_only_preserved_ports_and_stops_on_cancel() {
             .unwrap()
             .unwrap();
         assert_eq!(*observer.borrow_and_update(), probe);
+        // 临时观测套接字的新 IP/端口绝不被合成成传输候选。
         assert!(!endpoint.remove_external_addr(&mapped).await);
-        if !preserved {
-            assert!(
-                !endpoint
-                    .remove_external_addr(&SocketAddr::new(mapped.ip(), bound))
-                    .await
-            );
+        assert!(!endpoint.remove_external_addr(&rotated).await);
+        if sample_index == 0 {
+            // 真实公网 IP 变化后，旧的同套接字候选已失效并被移除。
+            assert!(!endpoint.remove_external_addr(&old).await);
         }
     }
-    assert!(!endpoint.remove_external_addr(&old).await);
-    assert!(endpoint.remove_external_addr(&rotated).await);
     timeout(Duration::from_secs(2), starts.recv())
         .await
         .unwrap()
@@ -266,5 +268,79 @@ async fn maintainer_rotates_only_preserved_ports_and_stops_on_cancel() {
         .unwrap()
         .unwrap();
     assert!(observer.changed().await.is_err());
+    endpoint.close().await;
+}
+
+/// 真实公网 IP 变化时代次递增触发会话立即维护，重复同一地址则不抖动。
+#[tokio::test]
+async fn maintainer_generation_triggers_on_public_ip_change_only() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let bound = endpoint.bound_sockets()[0].port();
+    let initial = classify_stun_topology(
+        bound,
+        &[StunServerObservation {
+            server_ip: Ipv4Addr::LOCALHOST.into(),
+            mapped_addr: SocketAddr::from(([61, 183, 115, 203], bound)),
+        }],
+    );
+    let (cache_tx, _cache_rx) = watch::channel(initial);
+    let (generation_tx, mut generation_rx) = watch::channel(0_u64);
+    let cancel = CancellationToken::new();
+    let (submit, samples) = mpsc::channel(1);
+    let samples = std::sync::Arc::new(tokio::sync::Mutex::new(samples));
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let task = tokio::spawn(run_external_addr_maintainer_tracked(
+        endpoint.clone(),
+        cache_tx,
+        generation_tx,
+        Duration::from_millis(1),
+        cancel.clone(),
+        move || {
+            let samples = samples.clone();
+            started.send(()).unwrap();
+            async move { samples.lock().await.recv().await.unwrap() }
+        },
+    ));
+    timeout(Duration::from_secs(2), starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let rotated_ip = Ipv4Addr::new(61, 183, 115, 204);
+    let rotated = classify_stun_topology(
+        bound,
+        &[StunServerObservation {
+            server_ip: Ipv4Addr::LOCALHOST.into(),
+            mapped_addr: SocketAddr::new(rotated_ip.into(), bound),
+        }],
+    );
+    submit.send(rotated.clone()).await.unwrap();
+    timeout(Duration::from_secs(2), generation_rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*generation_rx.borrow_and_update(), 1);
+    // 下一轮提交相同公网 IP，不得继续增加代次造成维护重试抖动。
+    timeout(Duration::from_secs(2), starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    submit.send(rotated).await.unwrap();
+    timeout(Duration::from_secs(2), starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*generation_rx.borrow_and_update(), 1);
+    cancel.cancel();
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
     endpoint.close().await;
 }

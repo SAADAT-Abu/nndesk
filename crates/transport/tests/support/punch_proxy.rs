@@ -57,8 +57,14 @@ impl PunchProxy {
         let (slot, addrs) = match signal {
             P2pUpgradeMessage::Offer {
                 direct_candidates, ..
+            }
+            | P2pUpgradeMessage::TraversalV2Offer {
+                direct_candidates, ..
             } => (0, direct_candidates),
             P2pUpgradeMessage::Answer {
+                direct_candidates, ..
+            }
+            | P2pUpgradeMessage::TraversalV2Answer {
                 direct_candidates, ..
             } => (1, direct_candidates),
             _ => return,

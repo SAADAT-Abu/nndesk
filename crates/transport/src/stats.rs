@@ -78,8 +78,9 @@ pub fn duration_to_ceil_millis_u32(rtt: Duration) -> u32 {
 }
 
 pub use crate::path_addr::{
-    classify_ip_path_kind, common_prefix_bits, format_display_ip, has_lan_direct_addr,
-    select_local_display_ip, select_local_display_ip_for_remote,
+    IpAddressScope, classify_ip_address_scope, classify_ip_path_kind, common_prefix_bits,
+    format_display_ip, has_lan_direct_addr, is_cgnat_shared_ipv4, select_local_display_ip,
+    select_local_display_ip_for_remote,
 };
 
 /// 保留原有统计在切换期间使用候选路径的行为，避免改变发送预算和升级判定。

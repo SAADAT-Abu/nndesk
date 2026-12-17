@@ -217,6 +217,7 @@ impl AccountSyncManager {
                 .as_ref()
                 .and_then(|health| health.relay_stun_ports),
             relay_quic_cert_pem,
+            nat_discovery: health_opt.as_ref().and_then(|h| h.nat_discovery.clone()),
         };
         let encoded =
             serde_json::to_vec(&stored).map_err(|err| format!("编码账号会话失败：{err}"))?;
@@ -248,6 +249,7 @@ impl AccountSyncManager {
             relay_quic_port: health.relay_quic_port,
             relay_stun_ports: health.relay_stun_ports,
             relay_quic_cert_pem: health.relay_quic_cert_pem.clone(),
+            nat_discovery: health.nat_discovery.clone(),
         };
     }
 
@@ -265,7 +267,8 @@ impl AccountSyncManager {
             let changed = sess.relay_url != health.relay_url
                 || sess.relay_quic_port != health.relay_quic_port
                 || sess.relay_stun_ports != health.relay_stun_ports
-                || sess.relay_quic_cert_pem != health.relay_quic_cert_pem;
+                || sess.relay_quic_cert_pem != health.relay_quic_cert_pem
+                || sess.nat_discovery != health.nat_discovery;
             if !changed {
                 return;
             }
@@ -273,6 +276,7 @@ impl AccountSyncManager {
             sess.relay_quic_port = health.relay_quic_port;
             sess.relay_stun_ports = health.relay_stun_ports;
             sess.relay_quic_cert_pem = health.relay_quic_cert_pem.clone();
+            sess.nat_discovery = health.nat_discovery.clone();
             sess.clone()
         };
         match serde_json::to_vec(&updated_to_persist) {

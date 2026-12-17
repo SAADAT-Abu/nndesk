@@ -4,16 +4,14 @@
 
 use std::str::FromStr;
 
+use crate::{
+    net_env::{is_cloudflare_no_qad_relay, is_unusable_direct_ip},
+    stats::{IpAddressScope, classify_ip_address_scope},
+};
 use iroh::{Endpoint, RelayConfig, RelayUrl, Watcher as _};
 use nndesk_application::{
     AppError,
     ports::transport::{PeerAddress, RelayPolicy},
-};
-use nndesk_domain::TransportPathKind;
-
-use crate::{
-    net_env::{is_cloudflare_no_qad_relay, is_unusable_direct_ip},
-    stats::classify_ip_path_kind,
 };
 
 /// 经严格校验后的中继运行模式，确保 `Custom` 与 `Disabled` 绝不隐式连接公共 N0 基础设施。
@@ -80,10 +78,16 @@ pub fn parse_relay_policy_urls(raw_entries: &[String]) -> Result<Vec<RelayUrl>, 
 }
 
 /// 自定义中继附加连接提示：指定非默认 QUIC QAD UDP 端口及自建服下发的精确固定证书（DER）。
+/// DNS 站点数与解析后地址数硬上限，避免恶意/异常服务通告拖慢端点启动。
+const MAX_STUN_HOSTS: usize = 8;
+const MAX_STUN_ADDRS: usize = 16;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CustomRelayHint {
     /// 域名只在异步绑定时解析，避免账号状态锁内发生 DNS I/O。
     pub stun_host: Option<(String, [u16; 2])>,
+    /// NAT 发现 v2 多站点域名列表；与 `stun_host` 共存以保持旧会话反序列化兼容。
+    pub stun_hosts: Vec<(String, [u16; 2])>,
     /// 自建 STUN 双端口直接寻址，避免云端地址发现依赖公共 DNS。
     pub stun_addrs: Vec<std::net::SocketAddr>,
     /// 自定义 QUIC 地址发现（QAD）UDP 端口；`None` 时沿用默认端口 `7842`（`Some(0)` 显式关闭 QAD）。
@@ -109,27 +113,69 @@ impl CustomRelayHint {
         hint
     }
 
+    /// 追加一个 NAT 发现站点；IP 字面量直接入列，域名保留待绑定时解析，忽略禁用端口与重复项。
+    pub fn add_stun_site(&mut self, host: &str, ports: [u16; 2]) {
+        let host = host.trim().trim_matches(['[', ']']);
+        if host.is_empty() || ports.iter().all(|port| *port == 0) {
+            return;
+        }
+        if let Ok(ip) = host.parse() {
+            self.add_ports(ip, ports);
+            return;
+        }
+        let entry = (host.to_owned(), ports);
+        if self.stun_hosts.len() < MAX_STUN_HOSTS && !self.stun_hosts.contains(&entry) {
+            self.stun_hosts.push(entry);
+        }
+    }
+
     /// 忽略禁用端口与重复记录，保留通告顺序供步长分析。
     fn add_ports(&mut self, ip: std::net::IpAddr, ports: [u16; 2]) {
         for port in ports {
             let addr = std::net::SocketAddr::new(ip, port);
-            if port != 0 && !self.stun_addrs.contains(&addr) {
+            if port != 0
+                && self.stun_addrs.len() < MAX_STUN_ADDRS
+                && !self.stun_addrs.contains(&addr)
+            {
                 self.stun_addrs.push(addr);
             }
         }
     }
 
-    /// 对端点绑定施加独立 DNS 预算，离线时沿用国内 STUN 回退。
+    /// 对端点绑定施加独立 DNS 预算，离线时沿用国内 STUN 回退；多站点域名并发解析并使用总预算。
     pub(crate) async fn resolve_stun_host(&mut self) {
-        if let Some((host, ports)) = self.stun_host.clone()
-            && let Ok(Ok(addrs)) = tokio::time::timeout(
-                std::time::Duration::from_millis(350),
-                tokio::net::lookup_host((host.as_str(), 0)),
-            )
-            .await
+        let mut entries = self.stun_hosts.clone();
+        if let Some(legacy) = self.stun_host.clone()
+            && !entries.contains(&legacy)
+            && entries.len() < MAX_STUN_HOSTS
         {
-            for addr in addrs {
-                self.add_ports(addr.ip(), ports);
+            entries.push(legacy);
+        }
+        if entries.is_empty() {
+            return;
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for (host, ports) in entries {
+            tasks.spawn(async move {
+                let addrs = tokio::net::lookup_host((host.as_str(), 0)).await.ok()?;
+                Some((addrs.map(|addr| addr.ip()).collect::<Vec<_>>(), ports))
+            });
+        }
+        let resolved = tokio::time::timeout(std::time::Duration::from_millis(350), async {
+            let mut resolved = Vec::new();
+            while let Some(result) = tasks.join_next().await {
+                if let Ok(Some(value)) = result {
+                    resolved.push(value);
+                }
+            }
+            resolved
+        })
+        .await
+        .unwrap_or_default();
+        tasks.abort_all();
+        for (ips, ports) in resolved {
+            for ip in ips {
+                self.add_ports(ip, ports);
             }
         }
     }
@@ -186,7 +232,10 @@ pub fn inspect_relay_connection(endpoint: &Endpoint) -> RelayConnectionSnapshot 
         .ip_addrs()
         .filter(|sock| {
             !is_unusable_direct_ip(sock.ip())
-                && classify_ip_path_kind(sock.ip()) == TransportPathKind::DirectWan
+                && matches!(
+                    classify_ip_address_scope(sock.ip()),
+                    IpAddressScope::GlobalUnicast
+                )
         })
         .count();
     let home_relay_url = connected_relay

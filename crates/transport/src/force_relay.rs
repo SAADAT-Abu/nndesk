@@ -42,12 +42,20 @@ impl PeerConnectOptions {
     }
 }
 
-/// 构造禁用多路径并发、禁用远端打洞候选通告与观测地址上报的连接级 `QuicTransportConfig`。
+/// iroh 1.5 的 `QuicTransportConfigBuilder` 会静默忽略低于推荐下限的参数并告警：
+/// 多路径并发最低接受 `MAX_MULTIPATH_PATHS + 1 = 9`，QNT 远端地址最低接受 `8`。
+/// 直接传 0 无法关闭协议扩展反而产生告警，因此这里固定使用合法最小值，
+/// 并与“仅 Relay 拨号地址 + 关闭 OOB 升级 / 观测地址上报”共同落实强制中继策略。
+const FORCE_RELAY_MIN_MULTIPATH_PATHS: u32 = 9;
+const FORCE_RELAY_MIN_QNT_ADDRESSES: u8 = 8;
+
+/// 构造受限最小并发、禁用观测地址上报的连接级 `QuicTransportConfig`（不再触发 iroh 忽略告警）。
 pub fn build_force_relay_quic_transport_config() -> QuicTransportConfig {
     base_quic_transport_config_builder()
-        .max_concurrent_multipath_paths(0)
-        .max_remote_nat_traversal_addresses(0)
+        .max_concurrent_multipath_paths(FORCE_RELAY_MIN_MULTIPATH_PATHS)
+        .max_remote_nat_traversal_addresses(FORCE_RELAY_MIN_QNT_ADDRESSES)
         .send_observed_address_reports(false)
+        .receive_observed_address_reports(false)
         .build()
 }
 

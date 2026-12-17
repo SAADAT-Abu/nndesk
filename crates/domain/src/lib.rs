@@ -8,12 +8,14 @@ pub mod diagnostics_eval;
 pub mod diagnostics_local;
 pub mod diagnostics_rules;
 pub mod error;
+pub mod nat_profile;
 pub mod pinyin;
 pub mod security;
 pub mod session;
 pub mod stream;
 pub mod terminal;
 pub mod transfer;
+pub mod traversal_policy;
 pub mod virtual_display_classify;
 
 pub use device::{
@@ -38,6 +40,9 @@ pub use diagnostics_rules::{
     collect_direct_targets,
 };
 pub use error::{DomainError, DomainErrorCode};
+pub use nat_profile::{
+    FilteringBehavior, MAX_OBSERVED_PUBLIC_ADDRS, MappingBehavior, NatProfile, PortAllocation,
+};
 pub use pinyin::{char_pinyin, matches_app_query, to_pinyin_full, to_pinyin_initials};
 pub use security::{
     AccessDecision, AccessPolicy, BruteForceGuard, BruteForceRecord, PinRotationPolicy,
@@ -57,6 +62,9 @@ pub use terminal::{
 pub use transfer::{
     DEFAULT_TRANSFER_CHUNK_SIZE, MAX_TRANSFER_CHUNK_SIZE, PortForwardDirection, PortMappingRule,
     PortProtocol, TransferDirection, TransferId, TransferState, TransferTask, TransferTaskSpec,
+};
+pub use traversal_policy::{
+    PunchRole, TraversalPlan, TraversalStrategy, plan_traversal, predicted_ports_for_peer,
 };
 pub use virtual_display_classify::{
     DISPLAY_MONITOR_ACTIVE_FLAG, DxgiRawOutputMeta, GdiMonitorRecord, MS_BASIC_RENDER_DEVICE_ID,
