@@ -40,6 +40,8 @@ impl LaunchPermit {
 pub struct ReattachContinuity {
     /// 上次已附着的原生窗口实例令牌；同一令牌仍在候选集中即可无缝恢复原窗口。
     pub previous_token: Option<WindowInstanceToken>,
+    /// 同一应用全部已验证附着的窗口令牌（最近活动优先），用于恢复幸存的多顶层窗口。
+    pub previous_tokens: Vec<WindowInstanceToken>,
     /// 宿主已确认当前仅存在唯一进程实例且无竞争实例时，才允许单候选自动恢复。
     pub single_instance: bool,
 }
@@ -198,20 +200,30 @@ impl LaunchBook {
                 let mut resumed = false;
                 if reattach && target.is_none() {
                     let continuity = self.reattach_continuity.get(&id);
-                    let exact = continuity
-                        .and_then(|continuity| continuity.previous_token.as_ref())
-                        .and_then(|previous| {
-                            eligible
+                    let remembered: Vec<&WindowInstanceToken> = continuity
+                        .map(|continuity| {
+                            continuity
+                                .previous_tokens
                                 .iter()
-                                .position(|window| previous.matches(&window.token))
-                        });
+                                .chain(continuity.previous_token.iter())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let exact = remembered.iter().find_map(|previous| {
+                        eligible
+                            .iter()
+                            .position(|window| previous.matches(&window.token))
+                    });
                     if let Some(index) = exact {
                         // 同一原生实例令牌证明即原先附着窗口，只恢复该窗口树，不再让用户重复挑选。
                         choices = vec![descriptor(eligible[index])];
                         resumed = true;
-                    } else if eligible.len() == 1
+                    } else if remembered.is_empty()
+                        && eligible.len() == 1
                         && continuity.is_some_and(|continuity| continuity.single_instance)
                     {
+                        // 关键修正：一旦记住了上次附着的实例却已对不上（例如 A 已关闭、只剩无关的 B），
+                        // 单候选数量不能当作“同一应用仍在运行”的证据，必须让用户显式选窗。
                         resumed = true;
                     }
                 }

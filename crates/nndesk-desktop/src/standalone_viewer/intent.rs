@@ -3,6 +3,22 @@
 
 use super::*;
 
+/// 粘贴触发键的保序发送：抢同步必须严格先于本次输入写入同一条控制流。
+///
+/// 设计原因：宿主只会在“已收到 `ClipboardUpdate`”时等待写盘落盘；若 `AppWindowInput` 先到，
+/// 宿主无任何待写内容可等，必然粘贴旧内容。
+pub(crate) async fn send_input_with_paste_sync(
+    transport: &Arc<dyn nndesk_application::ports::transport::PeerTransport>,
+    pre_paste: bool,
+    sync: impl std::future::Future<Output = ()>,
+    message: &ControlMessage,
+) -> Result<(), nndesk_application::AppError> {
+    if pre_paste {
+        sync.await;
+    }
+    send_control(transport, message).await
+}
+
 impl Actor {
     /// 用户操作携带当时窗口所见票据，重新对账后才可发往远端。
     pub(super) async fn intent(
@@ -25,7 +41,12 @@ impl Actor {
                     return false;
                 }
             }
-            Intent::Input(shell, ticket, event) => {
+            Intent::Input {
+                shell,
+                ticket,
+                event,
+                pre_paste,
+            } => {
                 if let Some(ticket) = ticket
                     && self
                         .windows
@@ -33,13 +54,25 @@ impl Actor {
                         .is_some_and(|state| state.ticket == Some(ticket))
                     && let Some(slot) = ticket.stream_slot
                 {
+                    // 粘贴触发键：必须先在同一串行写者内完成剪贴板抢同步，再发送 `V Pressed`。
                     let message = ControlMessage::AppWindowInput {
                         window_id: ticket.window_id,
                         stream_slot: slot,
                         generation: ticket.generation,
                         event: wire_input(event),
                     };
-                    if send_control(transport, &message).await.is_err() {
+                    if send_input_with_paste_sync(
+                        transport,
+                        pre_paste,
+                        clipboard.paste_sync(&self.cancel),
+                        &message,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return false;
+                    }
+                    if self.cancel.is_cancelled() {
                         return false;
                     }
                 }

@@ -58,7 +58,7 @@ use crate::{
     host_pumps::subordinate::SubordinateDisplayMap,
     host_service::HostRuntimeDeps,
     shared_peer::now_unix_us,
-    viewer_pumps::LatestClipboardWriter,
+    viewer_pumps::{LatestClipboardWriter, barrier_clipboard_before_paste},
 };
 
 /// Plane 0 控制流接收泵构造参数。
@@ -94,6 +94,8 @@ pub(crate) struct ControlRxArgs {
     pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
     pub audio_rebind_notify: Arc<Notify>,
     pub clipboard_sync: Arc<AtomicBool>,
+    /// 出站剪贴板摘要去重代次：远端写入本机剪贴板后必须作废旧摘要。
+    pub clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     pub(crate) clip_gate: Arc<crate::host_pumps::clip_bulk::ClipGate>,
     pub mic_passthrough_enabled: Arc<AtomicBool>,
     pub voice_intercom_enabled: Arc<AtomicBool>,
@@ -145,6 +147,8 @@ pub(crate) struct ControlRxContext {
     pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
     pub audio_rebind_notify: Arc<Notify>,
     pub clipboard_sync: Arc<AtomicBool>,
+    /// 出站剪贴板摘要去重代次：远端写入本机剪贴板后必须作废旧摘要。
+    pub clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     pub(crate) clip_gate: Arc<crate::host_pumps::clip_bulk::ClipGate>,
     pub mic_passthrough_enabled: Arc<AtomicBool>,
     pub voice_intercom_enabled: Arc<AtomicBool>,
@@ -204,6 +208,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             preferred_virtual_mic: args.preferred_virtual_mic,
             audio_rebind_notify: args.audio_rebind_notify,
             clipboard_sync: args.clipboard_sync,
+            clipboard_outbound: args.clipboard_outbound,
             clip_gate: args.clip_gate,
             mic_passthrough_enabled: args.mic_passthrough_enabled,
             voice_intercom_enabled: args.voice_intercom_enabled,
@@ -340,9 +345,16 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             if ctx.granted_mode == AccessMode::FullControl
                 && is_keyboard_injection_message(&msg)
                 && let Some((writer, _, _)) = clip_writer.as_ref()
+                && !barrier_clipboard_before_paste(
+                    writer,
+                    &ctx.cancel_ctrl,
+                    HOST_CLIPBOARD_BEFORE_INPUT_WAIT,
+                    "desktop-host",
+                )
+                .await
             {
-                let _ = tokio::time::timeout(HOST_CLIPBOARD_BEFORE_INPUT_WAIT, writer.wait_idle())
-                    .await;
+                // 会话已取消：断开后绝不允许任何迟到按键被注入。
+                break;
             }
             let is_interactive_input_msg = matches!(
                 msg,

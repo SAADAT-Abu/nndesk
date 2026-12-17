@@ -65,8 +65,9 @@ pub use ports::{
     window_capture::*,
 };
 pub use tools::{
-    DEFAULT_SCROLLBACK_LINES, FileTransferService, PortForwardService, SendBytesOptions,
-    TerminalCell, TerminalCellFlags, TerminalColor, TerminalCursor, TerminalScreenGrid,
+    ClipboardDelivery, DEFAULT_SCROLLBACK_LINES, FileTransferService, PortForwardService,
+    SendBytesOptions, TerminalCell, TerminalCellFlags, TerminalColor, TerminalCursor,
+    TerminalScreenGrid, clipboard_payload_len, deliver_clipboard_control,
 };
 pub use viewer::{
     OLD_TRANSPORT_MICRO_TIMEOUT, ViewerConnectRequest, ViewerSessionOrchestrator,

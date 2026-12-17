@@ -245,6 +245,8 @@ pub async fn spawn_session_pumps(
     let clipboard_sync = Arc::new(AtomicBool::new(
         interactive && record.initial_profile.clipboard_sync,
     ));
+    // 出站去重与入站覆写共享同一代次：远端写入本机剪贴板后必须作废旧出站摘要。
+    let clipboard_outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();
     let mut inherit_viewport_fit = false;
     if !video_free
         && record.granted_mode == AccessMode::FullControl
@@ -345,6 +347,7 @@ pub async fn spawn_session_pumps(
         preferred_virtual_mic,
         audio_rebind_notify: Arc::clone(&audio_rebind_notify),
         clipboard_sync: Arc::clone(&clipboard_sync),
+        clipboard_outbound: clipboard_outbound.clone(),
         clip_gate: Arc::clone(&clip_gate),
         mic_passthrough_enabled: Arc::clone(&mic_passthrough_enabled),
         voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
@@ -431,6 +434,7 @@ pub async fn spawn_session_pumps(
                 peer_clip: Arc::clone(&peer),
                 webrtc_slot: webrtc_slot.clone(),
                 clip_enabled: clipboard_sync,
+                clipboard_outbound,
                 clip_gate: standalone.then(|| Arc::clone(&clip_gate)),
                 cancel_clip: session_cancel.clone(),
             }));

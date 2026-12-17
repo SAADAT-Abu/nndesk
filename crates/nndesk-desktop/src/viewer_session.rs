@@ -136,6 +136,8 @@ pub struct LiveViewerSession {
     pub(crate) force_relay: Arc<AtomicBool>,
     pub(crate) diag_router: DiagProbeRouter,
     pub(crate) last_synced_clipboard_seq: AtomicU64,
+    /// 出站剪贴板摘要去重代次：远端覆写本机剪贴板后必须作废旧摘要，否则 `A → B → A` 的第二次 `A` 会被误判为已发送。
+    pub(crate) clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     pub(crate) offered_remote_files: Mutex<Option<(u64, Vec<OfferedRemoteFile>)>>,
     pub(crate) uac_warning: AtomicBool,
     pub(crate) actual_width: AtomicU32,
@@ -272,6 +274,7 @@ impl LiveViewerSession {
             force_relay,
             diag_router: DiagProbeRouter::new(),
             last_synced_clipboard_seq: AtomicU64::new(0),
+            clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard::new(),
             offered_remote_files: Mutex::new(None),
             uac_warning: AtomicBool::new(false),
             actual_width: AtomicU32::new(0),

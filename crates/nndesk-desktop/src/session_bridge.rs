@@ -100,9 +100,9 @@ pub(super) enum ReliableInputQueueItem {
     Input {
         event: ReliableInputEvent,
         epoch: u64,
-    },
-    PrePasteSync {
-        epoch: u64,
+        /// 该事件是粘贴触发键：泵端必须在同一 FIFO 位置先完成剪贴板抢同步再发送，
+        /// 彻底消除“超时后的后台读取晚于 `V Pressed` 入队”与“队满把两者拆到两个 epoch”的竞态。
+        pre_paste: bool,
     },
     ReleaseAllModifiers {
         epoch: u64,
@@ -113,9 +113,7 @@ impl ReliableInputQueueItem {
     /// 返回入队时携带的序列 epoch，用于泵端识别满溢屏障前的陈旧事件。
     fn epoch(&self) -> u64 {
         match self {
-            Self::Input { epoch, .. }
-            | Self::PrePasteSync { epoch }
-            | Self::ReleaseAllModifiers { epoch } => *epoch,
+            Self::Input { epoch, .. } | Self::ReleaseAllModifiers { epoch } => *epoch,
         }
     }
 }
@@ -133,6 +131,9 @@ pub struct DesktopSessionBridge {
     pub(super) input_sequence: Arc<ReliableInputSequenceGate>,
     pub(super) mouse_coalescer: Arc<MouseMoveCoalescer>,
     pub(super) pending_release_all: Arc<AtomicBool>,
+    /// GPUI 直发路径的待执行抢同步标记：由 `pre_paste_clipboard_sync` 置位，
+    /// 下一条可靠输入入队时与之合并成同一个 FIFO 项，保证与钩子路径同构且严格保序。
+    pub(super) pending_pre_paste: AtomicBool,
     pub(super) hook_generation: AtomicU64,
     pub(super) keyboard_hook: KeyboardHookHandle,
     pub(super) pointer_lock: PointerLockHandle,
@@ -260,14 +261,18 @@ impl DesktopSessionBridge {
                     continue;
                 }
                 match item {
-                    ReliableInputQueueItem::Input { event, .. } => {
+                    ReliableInputQueueItem::Input {
+                        event, pre_paste, ..
+                    } => {
+                        if pre_paste
+                            && let Some(bridge) = bridge_slot_for_pump.get().and_then(Weak::upgrade)
+                        {
+                            // 在 FIFO 泵内直接 `.await` 完成抢同步：同一绝对截止时间覆盖读取与入队，
+                            // 超时后的后台读取不再有任何机会晚于 `V Pressed` 写入控制流。
+                            bridge.paste_sync_now().await;
+                        }
                         if let Err(err) = orch.send_reliable_input(event).await {
                             warn!("串行 FIFO 泵发送可靠输入事件失败：{err}");
-                        }
-                    }
-                    ReliableInputQueueItem::PrePasteSync { .. } => {
-                        if let Some(bridge) = bridge_slot_for_pump.get().and_then(Weak::upgrade) {
-                            bridge.pre_paste_clipboard_sync_impl();
                         }
                     }
                     ReliableInputQueueItem::ReleaseAllModifiers { .. } => {
@@ -309,20 +314,37 @@ impl DesktopSessionBridge {
         let sequence_for_hook = Arc::clone(&input_sequence);
         let hook_sender: Arc<dyn Fn(ReliableInputEvent) + Send + Sync> = Arc::new(move |ev| {
             sess_for_hook.record_user_interaction();
-            let enqueue = |item: ReliableInputQueueItem| match hook_input_tx.try_send(item) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    // 钩子回调绝不阻塞，只推进 epoch 登记屏障；由可靠输入泵丢弃旧序列并强制全释放。
-                    let _ = sequence_for_hook.mark_overflow();
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            // 粘贴触发键与事件本身合并成单个 FIFO 项：不再有两次 `try_send` 与跨 epoch 拆分风险。
+            let mut item = ReliableInputQueueItem::Input {
+                pre_paste: is_paste_forward_event(&ev),
+                event: ev,
+                epoch: sequence_for_hook.snapshot_epoch(),
             };
-            let epoch = sequence_for_hook.snapshot_epoch();
-            if is_paste_forward_event(&ev) {
-                enqueue(ReliableInputQueueItem::PrePasteSync { epoch });
+            let mut attempts = 0;
+            loop {
+                match hook_input_tx.try_send(item) {
+                    Ok(()) => break,
+                    Err(mpsc::error::TrySendError::Full(returned)) => {
+                        // 钩子回调绝不阻塞：推进 epoch 登记屏障，让泵丢弃旧序列并强制全释放后重试一次。
+                        let epoch = sequence_for_hook.mark_overflow();
+                        item = match returned {
+                            ReliableInputQueueItem::Input {
+                                event, pre_paste, ..
+                            } => ReliableInputQueueItem::Input {
+                                event,
+                                pre_paste,
+                                epoch,
+                            },
+                            other => other,
+                        };
+                        attempts += 1;
+                        if attempts > 1 {
+                            break;
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
             }
-            let epoch = sequence_for_hook.snapshot_epoch();
-            enqueue(ReliableInputQueueItem::Input { event: ev, epoch });
         });
         let hook_window_tx = window_cmd_tx.clone();
         let hook_session_id = session.session_id();
@@ -373,6 +395,7 @@ impl DesktopSessionBridge {
             input_sequence,
             mouse_coalescer,
             pending_release_all,
+            pending_pre_paste: AtomicBool::new(false),
             hook_generation: AtomicU64::new(1),
             keyboard_hook,
             pointer_lock,
@@ -388,6 +411,45 @@ impl DesktopSessionBridge {
     /// 返回当前是否已由本窗口桥接隐藏本地系统光标。
     pub fn is_local_cursor_hidden(&self) -> bool {
         self.local_cursor_hidden.load(Ordering::Acquire)
+    }
+
+    /// 可靠输入唯一入队入口（钩子与 GPUI 共用）：队列满时推进屏障 epoch 后重试一次，
+    /// 保证粘贴键与其抢同步始终落在同一个 epoch、同一个 FIFO 项中。
+    pub(super) fn enqueue_reliable_input(
+        &self,
+        event: ReliableInputEvent,
+        pre_paste: bool,
+    ) -> Result<(), String> {
+        let mut item = ReliableInputQueueItem::Input {
+            event,
+            epoch: self.input_sequence.snapshot_epoch(),
+            pre_paste,
+        };
+        for attempt in 0..2 {
+            match self.reliable_input_tx.try_send(item) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    let epoch = self.input_sequence.mark_overflow();
+                    item = match returned {
+                        ReliableInputQueueItem::Input {
+                            event, pre_paste, ..
+                        } => ReliableInputQueueItem::Input {
+                            event,
+                            pre_paste,
+                            epoch,
+                        },
+                        other => other,
+                    };
+                    if attempt == 1 {
+                        return Err("可靠输入发送队列已满或会话已关闭".to_owned());
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err("可靠输入发送队列已满或会话已关闭".to_owned());
+                }
+            }
+        }
+        Err("可靠输入发送队列已满或会话已关闭".to_owned())
     }
 
     pub(super) fn apply_or_dispatch_cursor_visibility(&self) {

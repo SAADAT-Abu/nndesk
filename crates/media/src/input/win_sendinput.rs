@@ -294,6 +294,21 @@ impl Drop for WinSendInputInjector {
     }
 }
 
+/// 桌面注入事件是否允许申请输入归属：抬起、空文本、空滚轮与 `ReleaseAllModifiers` 一律不得
+/// 驱逐 RemoteApp 归属，避免延迟到达的尾部事件抢走前台会话的持键。
+pub(super) fn desktop_event_claims_ownership(event: &ReliableInputEvent) -> bool {
+    match event {
+        ReliableInputEvent::Key { state, .. } | ReliableInputEvent::MouseButton { state, .. } => {
+            *state == KeyState::Pressed
+        }
+        ReliableInputEvent::UnicodeText { text } => !text.is_empty(),
+        ReliableInputEvent::MouseWheel {
+            delta_x, delta_y, ..
+        } => *delta_x != 0 || *delta_y != 0,
+        ReliableInputEvent::ReleaseAllModifiers => false,
+    }
+}
+
 impl WinSendInputInjector {
     /// 会话独立持有编号历史，重连后从新握手拓扑重新建立绑定，不继承旧会话的冲突。
     pub fn new(displays: Vec<DisplayInfo>) -> Self {
@@ -316,6 +331,33 @@ impl WinSendInputInjector {
         operation: impl FnOnce(&mut Self) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
         let mut guard = super::win_window_input::enter_desktop_input(&self.owner)?;
+        if guard.reset_local() {
+            self.pressed_keys.clear();
+            self.pressed_mouse_buttons.clear();
+        }
+        let result = operation(self);
+        guard.sync_held(&self.pressed_keys, &self.pressed_mouse_buttons);
+        result
+    }
+
+    /// 按事件语义决定是否申请归属：抬键/抬鼠标/空移动/空滚轮绝不驱逐 RemoteApp 归属。
+    ///
+    /// 根因：桌面注入器原来对每条事件都调用 `with_owner`，于是 RemoteApp 前台时一条迟到的
+    /// key-up 或 `(0,0)` 相对移动就能把归属抢回来并释放 RemoteApp 按住的键。
+    fn run_as_owner(
+        &mut self,
+        acquire: bool,
+        operation: impl FnOnce(&mut Self) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        if acquire {
+            return self.with_owner(operation);
+        }
+        let Some(mut guard) = super::win_window_input::enter_desktop_input_if_owner(&self.owner)
+        else {
+            self.pressed_keys.clear();
+            self.pressed_mouse_buttons.clear();
+            return Ok(());
+        };
         if guard.reset_local() {
             self.pressed_keys.clear();
             self.pressed_mouse_buttons.clear();
@@ -392,7 +434,7 @@ impl InputInjector for WinSendInputInjector {
         if matches!(event, ReliableInputEvent::ReleaseAllModifiers) {
             return self.release_all_modifiers();
         }
-        self.with_owner(|this| match event {
+        self.run_as_owner(desktop_event_claims_ownership(event), |this| match event {
             ReliableInputEvent::Key {
                 scancode,
                 hid_usage,
@@ -500,7 +542,7 @@ impl InputInjector for WinSendInputInjector {
 
     /// 相对鼠标与可靠消息共享输入代次，避免绕过窗口交接。
     fn inject_mouse_relative(&mut self, dx: i16, dy: i16) -> Result<(), AppError> {
-        self.with_owner(|this| {
+        self.run_as_owner(dx != 0 || dy != 0, |this| {
             if dx == 0 && dy == 0 {
                 return Ok(());
             }

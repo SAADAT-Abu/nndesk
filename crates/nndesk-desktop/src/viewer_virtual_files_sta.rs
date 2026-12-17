@@ -250,13 +250,25 @@ impl crate::session_bridge::DesktopSessionBridge {
     /// 关键约束：只有本次 `ClipboardUpdate` 真正成功入队/发送后才推进 `last_synced_clipboard_seq`。
     /// 早期实现在读取超时、去重抑制或发送失败时仍无条件写入该序号，随后 250ms 轮询会因序号等于
     /// “已同步”而永久跳过这份新复制内容，导致主控端复制后在远控端无法粘贴。
+    /// 会话内按下 `Ctrl+V` / `Cmd+V` 时的抢同步【请求】标记。
+    ///
+    /// 设计原因：UI/钩子线程绝不能阻塞在剪贴板读取上；这里只置位，真正读取与入队由可靠输入泵在
+    /// 同一个 FIFO 项内 `.await` 完成，使“抢同步 → `V Pressed`”的顺序、截止时间与失败语义只有一套。
     pub(crate) fn pre_paste_clipboard_sync_impl(&self) {
+        self.pending_pre_paste
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// 粘贴前抢同步：在调用方（FIFO 泵）内完成读取与有序入队，共用同一个绝对截止时间。
+    ///
+    /// 关键约束：
+    /// - 不再 spawn 后台任务再阻塞等待：超时的读取结果直接丢弃，不可能晚于按键写入控制流；
+    /// - 不信任历史游标：即使本会话曾“发送成功”却被宿主因非归属丢弃，粘贴时也会重新读取并重发；
+    /// - 只在真正成功入队/发送后才推进 `last_synced_clipboard_seq`。
+    pub(crate) async fn paste_sync_now(&self) {
         use nndesk_application::ControlMessage;
         use nndesk_infrastructure::platform::clipboard_privacy::PRE_PASTE_SYNC_BUDGET;
-        use std::{
-            sync::{atomic::Ordering, mpsc as std_mpsc},
-            time::Duration,
-        };
+        use std::sync::atomic::Ordering;
 
         if !self.session.clipboard_sync.load(Ordering::Relaxed) {
             return;
@@ -265,69 +277,59 @@ impl crate::session_bridge::DesktopSessionBridge {
             return;
         };
         let sys_clip = self.session.system_clipboard();
-        // 仅把本会话真正发送过的序号视为已同步：共享 SystemClipboardPort 的 poll 游标会被
-        // 其他会话/虚拟文件写入推进，不能用来判定本会话是否已把内容送达对端。
-        let last_synced = self
-            .session
-            .last_synced_clipboard_seq
-            .load(Ordering::Acquire);
-        let last_seen = (last_synced != 0).then_some(last_synced);
+        let Some(trait_clip) = self.session.clipboard.clone() else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + PRE_PASTE_SYNC_BUDGET;
         let current_seq = sys_clip
             .as_ref()
             .and_then(|sc| sc.peek_change_sequence())
             .or_else(|| self.session.clipboard.as_ref()?.change_sequence());
-        if let (Some(cur), Some(seen)) = (current_seq, last_seen)
-            && cur != 0
-            && cur == seen
-        {
-            return;
-        }
-        let Some(trait_clip) = self.session.clipboard.clone() else {
-            return;
-        };
 
-        let (tx, rx) = std_mpsc::sync_channel(1);
-        let session = Arc::clone(&self.session);
-        self.session.runtime.spawn(async move {
-            let read_budget = PRE_PASTE_SYNC_BUDGET.saturating_sub(Duration::from_millis(5));
-            let maybe_payload = match sys_clip {
-                Some(sc) => sc
-                    .sync_before_paste(last_seen, read_budget)
+        // 统一绝对截止时间：读取超限就不发送任何内容，且不会再有任何后台任务补发。
+        let maybe_payload = match sys_clip {
+            Some(sc) => {
+                let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::timeout(budget, sc.sync_before_paste(None, budget))
                     .await
                     .ok()
-                    .flatten(),
-                None => {
-                    let clip = trait_clip.clone();
-                    tokio::time::timeout(read_budget, async move { clip.read().await })
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .flatten()
-                }
-            };
-            let mut sent = false;
-            if let Some(payload) = maybe_payload {
-                let msg = ControlMessage::ClipboardUpdate(payload);
-                sent = session
-                    .current_iroh_transport()
-                    .is_some_and(|iroh| iroh.try_enqueue_control(msg.clone()));
-                if !sent {
-                    sent = tokio::time::timeout(
-                        Duration::from_millis(20),
-                        transport.send_control(&msg),
-                    )
+                    .and_then(Result::ok)
+                    .flatten()
+            }
+            None => {
+                let clip = trait_clip.clone();
+                tokio::time::timeout_at(deadline, async move { clip.read().await })
                     .await
-                    .is_ok_and(|result| result.is_ok());
-                }
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
             }
-            if sent && let Some(seq) = current_seq {
-                session
-                    .last_synced_clipboard_seq
-                    .store(seq, Ordering::Release);
-            }
-            let _ = tx.send(());
-        });
-        let _ = rx.recv_timeout(PRE_PASTE_SYNC_BUDGET);
+        };
+        let Some(payload) = maybe_payload else {
+            return;
+        };
+        if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
+            tracing::warn!(
+                bytes = nndesk_application::clipboard_payload_len(&payload),
+                "粘贴前剪贴板载荷超过单帧预算，本轮不同步"
+            );
+            return;
+        }
+        let msg = ControlMessage::ClipboardUpdate(payload);
+        let mut sent = self
+            .session
+            .current_iroh_transport()
+            .is_some_and(|iroh| iroh.try_enqueue_control(msg.clone()));
+        if !sent {
+            sent = tokio::time::timeout_at(deadline, transport.send_control(&msg))
+                .await
+                .is_ok_and(|result| result.is_ok());
+        }
+        if sent && let Some(seq) = current_seq {
+            self.session
+                .last_synced_clipboard_seq
+                .store(seq, Ordering::Release);
+        }
     }
 
     /// 读取当前会话缓存的远端剪贴板供给文件轻量摘要（供会话顶缘胶囊渲染）。

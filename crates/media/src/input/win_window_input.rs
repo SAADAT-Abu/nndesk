@@ -257,6 +257,33 @@ impl InputCoordinator {
         Ok(true)
     }
 
+    /// 应用窗口事件的归属决策与注入内核（可注入释放与注入闭包，供回归测试复现迟到事件）。
+    ///
+    /// 决策顺序是根因修复点：先看事件是否允许接管（释放类一律不允许），再看目标是否通过前台预检，
+    /// 最后才驱逐现有归属。
+    fn dispatch_app_event_with(
+        &mut self,
+        owner: &InputOwner,
+        event: &Event,
+        eligible: bool,
+        mut release_app: impl FnMut(&mut WindowInputEngine) -> Result<(), AppError>,
+        mut release_desktop: impl FnMut(
+            &mut WindowInputEngine,
+            &mut HashSet<ResolvedWinKey>,
+            &mut HashSet<MouseButton>,
+        ) -> Result<(), AppError>,
+        inject: impl FnOnce(&mut WindowInputEngine) -> Result<(), Pause>,
+    ) -> Result<(), Pause> {
+        if self.owner != *owner {
+            if *event == Event::ReleaseAll || !eligible {
+                return Ok(());
+            }
+            self.transition_with(owner, &mut release_app, &mut release_desktop)
+                .map_err(|_| Pause::UacOrSecureDesktop)?;
+        }
+        inject(&mut self.app)
+    }
+
     /// 仅释放属于指定应用会话的当前归属；可注入释放操作便于测试确认桌面归属不受影响。
     fn release_app_session_with(
         &mut self,
@@ -353,7 +380,12 @@ pub(super) fn release_desktop_input(
     inner.epoch = inner.epoch.wrapping_add(1);
 }
 
-/// 应用窗口输入按当前事件窗口原子进入归属；同一会话切换到另一窗口也先释放旧窗口持键。
+/// 应用窗口输入按当前事件窗口原子进入归属；迟到释放绝不得抢走当前前台归属。
+///
+/// 设计约束（根因）：早期实现在尚未校验事件语义与目标前台状态前就调用 `transition_locked`，
+/// 于是旧的 RemoteApp 会话失焦后延迟到达的 `ReleaseAll` / 抬键 / 鼠标抬起，会把自己重新变成
+/// 输入归属并释放当前桌面会话按住的 Ctrl，导致后续 `Ctrl+V` 退化为普通 `V`。这里把“取得归属”
+/// 与“处理事件”彻底分开。
 pub fn inject_window_input(
     owner: InputOwner,
     session: &WindowSession,
@@ -363,12 +395,27 @@ pub fn inject_window_input(
     event: Event,
 ) -> Result<(), Pause> {
     let mut inner = coordinator();
-    if inner.owner != owner {
-        inner
-            .transition_locked(&owner)
-            .map_err(|_| Pause::UacOrSecureDesktop)?;
-    }
-    inner.app.inject(session, target, slot, generation, event)
+    let press = matches!(
+        event,
+        Event::Key {
+            state: KeyState::Pressed,
+            ..
+        } | Event::Button {
+            state: KeyState::Pressed,
+            ..
+        }
+    );
+    // 已经持有归属时不做任何预检；只有可能驱逐其他归属时才校验目标前台/可见性。
+    let eligible = inner.owner == owner || target.check(None, press).is_ok();
+    let inject_event = event.clone();
+    inner.dispatch_app_event_with(
+        &owner,
+        &event,
+        eligible,
+        |app| app.release_all_modifiers(),
+        |app, keys, buttons| app.release_snapshot(keys, buttons),
+        |app| app.inject(session, target, slot, generation, inject_event),
+    )
 }
 
 /// 仅当当前归属属于该单应用会话时巡检其持键；桌面控制期间不干扰远程桌面。

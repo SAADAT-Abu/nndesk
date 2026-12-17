@@ -20,8 +20,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::InfraError;
 
-/// 单条 Plane 0 控制帧内剪贴板载荷上限（4 MiB）。
-pub const MAX_CLIPBOARD_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+/// `ControlMessage::ClipboardUpdate` 串行化帧内除内容本体以外的固定包装开销上限：
+/// 4 字节大端长度前缀 + `postcard` 枚举判别子 + `ClipboardPayload` 判别子与字符串/字节长度头。
+/// 取 64 字节留足余量，确保「内容净预算 + 包装」恒不超过 4 MiB 线缆帧上限。
+pub const CLIPBOARD_CONTROL_FRAME_OVERHEAD_BYTES: usize = 64;
+
+/// 单条 Plane 0 控制帧（4 MiB 线缆上限，与 `nndesk_protocol::MAX_CONTROL_FRAME_BYTES` 同源）内
+/// 剪贴板载荷的净字节预算。
+///
+/// 设计原因：早期按整 4 MiB 放行内容本体，恰好 4 MiB 的文本/PNG 会因串行化后多出的长度前缀与
+/// `postcard` 头部超出帧上限，异步发送必然失败并被轮询泵误当作致命错误退出。这里在源头扣掉
+/// 包装开销，使「通过本上限校验的载荷必然可编码进单帧」。
+pub const MAX_CLIPBOARD_PAYLOAD_BYTES: usize =
+    4 * 1024 * 1024 - CLIPBOARD_CONTROL_FRAME_OVERHEAD_BYTES;
 /// 为 `ControlMessage` 外层长度与枚举头预留余量后的单包 PNG 安全预算（约 3.85 MiB）。
 pub const SAFE_SINGLE_FRAME_PNG_BUDGET_BYTES: usize = 3_850 * 1024;
 /// 分块模式下允许的最大无损剪贴板 PNG 总字节数（32 MiB）。
@@ -52,6 +63,18 @@ pub fn normalize_clipboard_line_endings(text: &str) -> String {
         }
     }
     normalized
+}
+
+/// 判断剪贴板载荷能否安全编码进单条 `ControlMessage::ClipboardUpdate` 控制帧。
+///
+/// 设计约束：发送侧（轮询泵 / 粘贴前抢同步）必须在入队前用它做预算校验，超限时记录结构化告警并
+/// 保留轮询任务存活，而不是让异步组帧失败把整条同步链路打断。
+pub fn clipboard_payload_fits_control_frame(payload: &ClipboardPayload) -> bool {
+    let len = match payload {
+        ClipboardPayload::Text(text) => text.len(),
+        ClipboardPayload::ImagePng(png) => png.len(),
+    };
+    len <= MAX_CLIPBOARD_PAYLOAD_BYTES
 }
 
 /// 对剪贴板载荷执行跨平台规范化。

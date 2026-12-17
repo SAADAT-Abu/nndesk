@@ -277,6 +277,8 @@ pub(crate) struct ClipboardTxArgs {
     pub webrtc_slot: WebRtcSessionSlot,
     pub clip_enabled: Arc<AtomicBool>,
     pub clip_gate: Option<Arc<crate::host_pumps::clip_bulk::ClipGate>>,
+    /// 出站剪贴板摘要去重代次：远端覆写本机剪贴板后必须作废旧摘要。
+    pub clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     pub cancel_clip: CancellationToken,
 }
 
@@ -287,7 +289,8 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut last_polled_seq: Option<u64> = None;
-        let mut last_sent_digest: Option<blake3::Hash> = None;
+        // 出站去重绑定远端覆写代次：远端写入本机剪贴板后，本地重新复制回原内容必须重发。
+        let mut last_sent: Option<(u64, blake3::Hash)> = None;
         let mut next_offer_id = 1_u64;
         loop {
             tokio::select! {
@@ -345,7 +348,9 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     .await
                                     .is_err()
                                 {
-                                    break;
+                                    // 瞬时拥塞不得让剪贴板同步永久停摆，保留轮询等下一拍重试。
+                                    tracing::warn!("发送剪贴板文件供给失败，保留轮询等待下一拍重试");
+                                    continue;
                                 }
                                 last_polled_seq = seq_before;
                                 continue;
@@ -370,7 +375,8 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     .await
                                     .is_err()
                                 {
-                                    break;
+                                    tracing::warn!("发送普通文件供给失败，保留轮询等待下一拍重试");
+                                    continue;
                                 }
                                 last_polled_seq = seq_before;
                                 continue;
@@ -396,7 +402,16 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                 }
                             }
                             let digest = Some(hasher.finalize());
-                            if digest == last_sent_digest {
+                            if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload)
+                            {
+                                tracing::warn!(
+                                    bytes = nndesk_application::clipboard_payload_len(&payload),
+                                    "被控端剪贴板载荷超过单帧预算，本轮跳过同步"
+                                );
+                                last_polled_seq = seq_before;
+                                continue;
+                            }
+                            if digest.is_some_and(|digest| args.clipboard_outbound.is_duplicate(last_sent, digest)) {
                                 last_polled_seq = seq_before;
                                 continue;
                             }
@@ -405,9 +420,12 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                 .await
                                 .is_err()
                             {
-                                break;
+                                tracing::warn!("发送被控端剪贴板更新失败，保留轮询等待下一拍重试");
+                                continue;
                             }
-                            last_sent_digest = digest;
+                            if let Some(digest) = digest {
+                                last_sent = Some((args.clipboard_outbound.generation(), digest));
+                            }
                             last_polled_seq = seq_before;
                         }
                         Ok(None) => {

@@ -4,8 +4,10 @@
 
 use nndesk_domain::{AccessMode, SessionId, StreamProfile, VirtualDisplayMode};
 use nndesk_protocol::{
-    CodecCapabilities, ControlMessage, DisplayDescriptor, PeerCapabilitiesExtInfo,
+    CodecCapabilities, ControlMessage, DisplayDescriptor, KeyState, PeerCapabilitiesExtInfo,
 };
+
+use nndesk_protocol::ReliableInputEvent;
 
 use crate::{
     error::AppError,
@@ -60,12 +62,6 @@ impl HostSessionOrchestrator {
 
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let state = &mut *guard;
-        if matches!(message, ControlMessage::InputReliable(_))
-            && let Some(session) = state.sessions.get(&session_id)
-        {
-            let peer = session.record.peer_endpoint.clone();
-            state.clipboard_owners.insert(peer, session_id);
-        }
         let (detach_target, detach_owned_by_other_session) = match message {
             ControlMessage::DetachVirtualDisplay { display_id } => {
                 let target = state
@@ -131,7 +127,13 @@ impl HostSessionOrchestrator {
         match message {
             ControlMessage::InputReliable(event) => {
                 require_full_control(entry.record.granted_mode, "注入键鼠输入事件")?;
-                input_injector.inject_reliable(event)
+                input_injector.inject_reliable(event)?;
+                // 只有真实前台交互注入成功后才转移剪贴板归属：释放类事件与被拒输入绝不能抢归属。
+                if claims_clipboard_ownership(event) {
+                    let peer = entry.record.peer_endpoint.clone();
+                    state.clipboard_owners.insert(peer, session_id);
+                }
+                Ok(())
             }
             ControlMessage::SwitchDisplay { display_id } => {
                 entry.record.active_display_id = *display_id;
@@ -597,6 +599,18 @@ pub(crate) fn recompute_session_negotiation(
         apply_software_codec_clamp(&mut negotiated, &entry.record.current_profile);
     }
     entry.record.negotiated = negotiated;
+}
+
+/// 判定一条可靠输入事件是否代表真实前台交互：只有按下/文本/滚轮才能转移剪贴板归属，
+/// 释放类事件（含 `ReleaseAllModifiers`）必须保持现有归属不动。
+fn claims_clipboard_ownership(event: &ReliableInputEvent) -> bool {
+    match event {
+        ReliableInputEvent::Key { state, .. } | ReliableInputEvent::MouseButton { state, .. } => {
+            *state == KeyState::Pressed
+        }
+        ReliableInputEvent::UnicodeText { .. } | ReliableInputEvent::MouseWheel { .. } => true,
+        ReliableInputEvent::ReleaseAllModifiers => false,
+    }
 }
 
 /// 强制校验当前会话具有 `FullControl` 权限，拒绝 `ViewOnly` 修改被控端任何状态。

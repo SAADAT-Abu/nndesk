@@ -443,6 +443,65 @@ async fn prepaste_timeout_does_not_poison_polling_so_controller_copy_reaches_hos
     Ok(())
 }
 
+/// 双向 `A → B → A` 回归：远端写入本机剪贴板后，本地重新复制回原内容必须再次送达对端。
+///
+/// 根因：出站去重只看“上次已发送摘要”，远端覆写本机剪贴板（B）后该记录仍然有效，
+/// 于是第二次 A 被误判为已同步，随后 `Ctrl+V` 粘到的仍是 B。
+#[tokio::test]
+async fn a_to_b_to_a_copy_reaches_host_again() -> TestResult {
+    let host_backend = Arc::new(MemoryClipboardBackend::new());
+    let host_clip: Arc<dyn ClipboardPort> =
+        Arc::new(SystemClipboardPort::with_backend(host_backend.clone()));
+    let viewer_backend = Arc::new(DelayedReadBackend::new());
+    let viewer_sys = Arc::new(SystemClipboardPort::with_backend(viewer_backend.clone()));
+    let harness = ClipboardHarness::connect(
+        host_clip,
+        Arc::clone(&viewer_sys) as Arc<dyn ClipboardPort>,
+        Some(Arc::clone(&viewer_sys)),
+        Arc::new(|_| {
+            Ok(Box::new(OrderedInjector {
+                log: Arc::new(Mutex::new(Vec::new())),
+            }))
+        }),
+    )
+    .await?;
+
+    let alpha = ClipboardPayload::Text("alpha-original".to_owned());
+    let bravo = ClipboardPayload::Text("bravo-from-host".to_owned());
+
+    // 1. 主控端复制 A，后台轮询送达被控端。
+    viewer_backend.simulate_local_copy(alpha.clone(), 0);
+    wait_for_payload(&host_backend, &alpha, "首次 A 未送达被控端").await;
+
+    // 2. 被控端复制 B，主控端应用 B 到本机剪贴板（回环抑制生效）。
+    host_backend.simulate_local_copy(Some(bravo.clone()))?;
+    host_backend.simulate_change_sequence(1_000);
+    wait_for_payload(&viewer_backend, &bravo, "被控端 B 未写入主控端剪贴板").await;
+
+    // 3. 主控端再次复制回 A：绝不能因为“已发送过 A”而静默丢弃。
+    viewer_backend.simulate_local_copy(alpha.clone(), 0);
+    wait_for_payload(&host_backend, &alpha, "A → B → A 的第二次 A 未送达被控端").await;
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// 等待指定剪贴板后端出现期望载荷，超时即失败并打印上下文。
+async fn wait_for_payload(
+    backend: &Arc<impl ClipboardBackend + 'static>,
+    expected: &ClipboardPayload,
+    message: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if backend.read_raw().ok().flatten().as_ref() == Some(expected) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{message}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// 被控端在注入粘贴按键前必须等待异步剪贴板写入完成，防止 `Ctrl+V` 抢跑粘贴旧内容。
 #[tokio::test]
 async fn host_waits_for_pending_clipboard_write_before_injecting_paste_key() -> TestResult {

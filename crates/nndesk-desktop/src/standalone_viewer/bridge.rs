@@ -17,7 +17,13 @@ pub(crate) struct Ticket {
 
 pub(crate) enum Intent {
     Launch(QuickLaunchApp),
-    Input(SessionId, Option<Ticket>, AppWindowInputEvent),
+    Input {
+        shell: SessionId,
+        ticket: Option<Ticket>,
+        event: AppWindowInputEvent,
+        /// 粘贴触发键：串行写者必须先在同一控制流上完成剪贴板抢同步，再发送本次输入。
+        pre_paste: bool,
+    },
     Command(SessionId, Option<Ticket>, RemoteAppWindowCommand),
     Quality(SessionId, AppWindowQualityPreset),
     Clipboard(bool),
@@ -54,10 +60,14 @@ impl Bridge {
 
 impl StandaloneAppWindowBridge for Bridge {
     /// 可靠输入保持原始事件顺序，真实绑定由消费端在发送前重新检查。
+    /// 粘贴触发键在此标记，由串行写者在发送 `AppWindowInput(V Pressed)` 前先完成抢同步。
     fn send_input(&self, event: AppWindowInputEvent) {
-        let _ = self
-            .sender
-            .send(Intent::Input(self.shell_id, self.ticket, event));
+        let _ = self.sender.send(Intent::Input {
+            shell: self.shell_id,
+            ticket: self.ticket,
+            pre_paste: is_paste_input(&event),
+            event,
+        });
     }
     /// 预览和最终提交沿同一队列，最终尺寸不能被合并丢失。
     fn request_resize(&self, width: u32, height: u32, commit: bool) {
@@ -127,6 +137,24 @@ impl StandaloneAppWindowBridge for Bridge {
     fn detach_and_close(&self) {
         let _ = self.sender.send(Intent::Detach(self.shell_id));
     }
+}
+
+/// 判断单应用输入是否为粘贴组合键按下（`Ctrl+V` / `Cmd+V`），与桌面钩子保持同一识别口径。
+///
+/// 设计原因：RemoteApp 的钩子与 GPUI 两条路径都经此处入队，集中识别才能保证两者行为一致。
+pub(crate) fn is_paste_input(event: &AppWindowInputEvent) -> bool {
+    const HID_KEY_V: u16 = 0x19;
+    matches!(
+        event,
+        AppWindowInputEvent::Key {
+            hid_usage: Some(hid),
+            state: nndesk_protocol::KeyState::Pressed,
+            modifiers,
+            ..
+        } if *hid == HID_KEY_V
+            && (modifiers.contains(nndesk_protocol::ModifierFlags::CTRL)
+                || modifiers.contains(nndesk_protocol::ModifierFlags::META))
+    )
 }
 
 /// 枚举逐项转换，避免意外将释放事件映射成普通按键。

@@ -12,7 +12,10 @@ pub(crate) use guard_ops::{
     ClipboardTxArgs, SessionControlState, enforce_software_codec_clamp,
     restore_system_control_bounded, spawn_clipboard_tx_task,
 };
-use guard_ops::{HostLatestClipboardWriter, try_intercept_blocking_display_msg};
+use guard_ops::{
+    HostLatestClipboardWriter, barrier_host_clipboard_before_paste,
+    try_intercept_blocking_display_msg,
+};
 
 use std::{
     sync::{
@@ -67,6 +70,8 @@ pub(crate) struct ControlRxArgs {
     pub(crate) orchestrator: Arc<HostSessionOrchestrator>,
     pub(crate) clipboard: Option<Arc<SystemClipboardPort>>,
     pub(crate) clipboard_sync_enabled: Arc<AtomicBool>,
+    /// 出站剪贴板摘要去重代次：远端覆写本机剪贴板后必须作废旧摘要。
+    pub(crate) clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     pub(crate) clip_gate: Arc<crate::session_pumps::clip_bulk::ClipGate>,
     pub(crate) audio_enabled: Arc<AtomicBool>,
     pub(crate) selected_output_device: Arc<Mutex<Option<String>>>,
@@ -110,6 +115,8 @@ pub(crate) struct ControlContext {
     pub(crate) orchestrator: Arc<HostSessionOrchestrator>,
     pub(crate) clipboard: Option<Arc<SystemClipboardPort>>,
     pub(crate) clipboard_sync_enabled: Arc<AtomicBool>,
+    /// 出站剪贴板摘要去重代次：远端覆写本机剪贴板后必须作废旧摘要。
+    pub(crate) clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     pub(crate) clip_gate: Arc<crate::session_pumps::clip_bulk::ClipGate>,
     pub(crate) audio_enabled: Arc<AtomicBool>,
     pub(crate) selected_output_device: Arc<Mutex<Option<String>>>,
@@ -164,6 +171,7 @@ impl From<ControlRxArgs> for ControlContext {
             orchestrator: args.orchestrator,
             clipboard: args.clipboard,
             clipboard_sync_enabled: args.clipboard_sync_enabled,
+            clipboard_outbound: args.clipboard_outbound,
             clip_gate: args.clip_gate,
             audio_enabled: args.audio_enabled,
             selected_output_device: args.selected_output_device,
@@ -312,9 +320,15 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             if ctx.granted_mode == AccessMode::FullControl
                 && is_keyboard_injection_message(&msg)
                 && let Some((writer, _, _)) = clip_writer.as_ref()
+                && !barrier_host_clipboard_before_paste(
+                    writer,
+                    &ctx.cancel,
+                    HOST_CLIPBOARD_BEFORE_INPUT_WAIT,
+                )
+                .await
             {
-                let _ = tokio::time::timeout(HOST_CLIPBOARD_BEFORE_INPUT_WAIT, writer.wait_idle())
-                    .await;
+                // 会话已取消：断开后绝不允许任何迟到按键被注入。
+                break;
             }
             let is_interactive_input_msg = matches!(
                 msg,

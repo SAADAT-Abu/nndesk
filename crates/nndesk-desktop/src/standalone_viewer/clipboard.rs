@@ -24,6 +24,8 @@ struct ActiveClipboard {
     tasks: Vec<JoinHandle<()>>,
     writer: LatestClipboardWriter,
     shelf: Arc<VirtualClipboardShelf>,
+    /// 出站去重代次：远端覆写本机剪贴板后作废旧摘要，否则 `A → B → A` 的第二次 `A` 会被静默丢弃。
+    outbound: nndesk_infrastructure::ClipboardOutboundGuard,
 }
 
 pub(crate) struct StandaloneClipboard {
@@ -75,7 +77,11 @@ impl StandaloneClipboard {
         match message {
             ControlMessage::ClipboardUpdate(payload) => {
                 self.mount.withdraw();
-                if let Some(ActiveClipboard { writer, .. }) = active.as_ref() {
+                if let Some(ActiveClipboard {
+                    writer, outbound, ..
+                }) = active.as_ref()
+                {
+                    outbound.invalidate();
                     writer.submit(payload.clone());
                 }
             }
@@ -142,11 +148,13 @@ impl StandaloneClipboard {
             shelf.clone(),
             token.clone(),
         );
+        let outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();
         let poll = spawn_poll(
             self.runtime.clone(),
             self.transport.clone(),
             shelf.clone(),
             self.features.clone(),
+            outbound.clone(),
             token.clone(),
         );
         *active = Some(ActiveClipboard {
@@ -154,7 +162,61 @@ impl StandaloneClipboard {
             tasks: vec![write, bulk, poll],
             writer,
             shelf,
+            outbound,
         });
+    }
+
+    /// 粘贴前抢同步：远程应用路径必须先把最新剪贴板送入控制流，再发送 `AppWindowInput`。
+    ///
+    /// 设计原因：宿主只能在“已经收到 `ClipboardUpdate`”时等待写入落盘；按键先到的语序里宿主
+    /// 无任何待写内容可等，于是必然粘贴旧内容。这里在串行写者（actor）内直接完成抢同步，
+    /// 保证两条消息在同一条控制流上严格先后。
+    pub(crate) async fn paste_sync(&self, cancel: &CancellationToken) {
+        use nndesk_infrastructure::platform::clipboard_privacy::PRE_PASTE_SYNC_BUDGET;
+
+        if !self.enabled.load(Ordering::Acquire)
+            || self.cancel.is_cancelled()
+            || cancel.is_cancelled()
+        {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + PRE_PASTE_SYNC_BUDGET;
+        // 不传历史游标：本会话可能因非剪贴板归属被宿主丢弃，粘贴时必须重新读取并重发。
+        let read = self
+            .runtime
+            .clipboard
+            .sync_before_paste(None, PRE_PASTE_SYNC_BUDGET);
+        let payload = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            result = read => result.ok().flatten(),
+        };
+        let Some(payload) = payload else {
+            return;
+        };
+        if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
+            tracing::warn!(
+                bytes = nndesk_application::clipboard_payload_len(&payload),
+                "单应用粘贴前剪贴板载荷超过单帧预算，本轮不同步"
+            );
+            return;
+        }
+        let message = ControlMessage::ClipboardUpdate(payload);
+        let sent = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            result = tokio::time::timeout_at(
+                deadline,
+                super::send_control(&self.transport, &message),
+            ) => result,
+        };
+        match sent {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "单应用粘贴前剪贴板同步发送失败，本轮按键继续转发");
+            }
+            Err(_) => tracing::warn!("单应用粘贴前剪贴板同步超时，本轮按键继续转发"),
+        }
     }
 
     /// 先撤销权限和系统挂载，再在统一期限内回收任务，避免末窗关闭被单个任务拖住。
@@ -192,10 +254,14 @@ fn spawn_poll(
     transport: Arc<dyn PeerTransport>,
     shelf: Arc<VirtualClipboardShelf>,
     features: Arc<AtomicU64>,
+    outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
+        // 文件游标按会话独立：Desktop 与 RemoteApp 共享同一剪贴板端口时不得互相吞掉 Explorer 复制。
+        let mut files_cursor: Option<u64> = None;
+        let mut last_sent: Option<(u64, blake3::Hash)> = None;
         loop {
             tokio::select! { biased; _ = cancel.cancelled() => break, _ = interval.tick() => {} }
             if features.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE != 0 {
@@ -203,45 +269,65 @@ fn spawn_poll(
                 let shelf = shelf.clone();
                 let cancelled = cancel.clone();
                 let bits = features.load(Ordering::Acquire);
+                let cursor = files_cursor;
                 let result = tokio::task::spawn_blocking(move || {
-                    let paths = match clipboard.poll_changed_files() {
-                        Ok(paths) => paths?,
+                    let mut cursor = cursor;
+                    let paths = match clipboard.poll_changed_files_since(&mut cursor) {
+                        Ok(paths) => paths,
                         Err(error) => {
                             tracing::warn!(%error, "读取单应用剪贴板文件失败");
-                            return None;
+                            return (cursor, None);
                         }
                     };
-                    if paths.is_empty() || cancelled.is_cancelled() {
-                        return None;
+                    if cancelled.is_cancelled() {
+                        return (cursor, None);
                     }
+                    let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
+                        return (cursor, None);
+                    };
                     let snapshot = shelf.offer_paths(&paths);
                     if cancelled.is_cancelled() {
                         shelf.clear_and_withdraw();
-                        return None;
+                        return (cursor, None);
                     }
-                    snapshot.to_control_message_for_peer(
-                        &PeerCapabilitiesExtInfo {
-                            feature_bits: bits,
-                            ..Default::default()
-                        },
-                        false,
+                    (
+                        cursor,
+                        snapshot.to_control_message_for_peer(
+                            &PeerCapabilitiesExtInfo {
+                                feature_bits: bits,
+                                ..Default::default()
+                            },
+                            false,
+                        ),
                     )
                 })
                 .await;
                 match result {
-                    Ok(Some(message)) => {
+                    Ok((cursor, Some(message))) => {
+                        files_cursor = cursor;
+                        // 瞬时失败只记告警并保留轮询：单次超时不得永久断送出站同步。
                         if !send_clipboard_control(&transport, &message, &cancel).await {
-                            break;
+                            continue;
                         }
-                        continue;
                     }
-                    Ok(None) => {}
+                    Ok((cursor, None)) => files_cursor = cursor,
                     Err(error) => tracing::warn!(%error, "单应用剪贴板文件读取任务异常退出"),
                 }
             }
             match runtime.clipboard.poll_changed().await {
                 Ok(Some(payload)) => {
                     shelf.clear_and_withdraw();
+                    if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
+                        tracing::warn!(
+                            bytes = nndesk_application::clipboard_payload_len(&payload),
+                            "单应用剪贴板载荷超过单帧预算，本轮跳过同步"
+                        );
+                        continue;
+                    }
+                    let digest = fast_payload_hash(&payload);
+                    if outbound.is_duplicate(last_sent, digest) {
+                        continue;
+                    }
                     if !send_clipboard_control(
                         &transport,
                         &ControlMessage::ClipboardUpdate(payload),
@@ -249,8 +335,9 @@ fn spawn_poll(
                     )
                     .await
                     {
-                        break;
+                        continue;
                     }
+                    last_sent = Some((outbound.generation(), digest));
                 }
                 Ok(None) => {}
                 Err(error) => tracing::warn!(%error, "读取单应用剪贴板失败"),
@@ -259,23 +346,36 @@ fn spawn_poll(
     })
 }
 
-/// 同时限制写入时间并响应启用周期取消，避免拥塞阻止关闭；剪贴板失败仅停用本功能，不取消整条会话。
+/// 计算剪贴板载荷快速原始字节摘要，与 Desktop 轮询保持同一去重口径。
+fn fast_payload_hash(
+    payload: &nndesk_application::ports::system::ClipboardPayload,
+) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    match payload {
+        nndesk_application::ports::system::ClipboardPayload::Text(text) => {
+            hasher.update(b"T:");
+            hasher.update(text.as_bytes());
+        }
+        nndesk_application::ports::system::ClipboardPayload::ImagePng(png) => {
+            hasher.update(b"I:");
+            hasher.update(png);
+        }
+    }
+    hasher.finalize()
+}
+
+/// 同时限制写入时间并响应启用周期取消；单次可恢复失败只记录告警并让调用方继续轮询。
 async fn send_clipboard_control(
     transport: &Arc<dyn PeerTransport>,
     message: &ControlMessage,
     cancel: &CancellationToken,
 ) -> bool {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => false,
-        result = super::send_control(transport, message) => match result {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(%error, "单应用剪贴板发送失败，停用本轮同步而不中断会话");
-                false
-            }
-        },
+    let (outcome, error) =
+        nndesk_application::deliver_clipboard_control(transport.as_ref(), cancel, message).await;
+    if let Some(error) = error {
+        tracing::warn!(%error, "单应用剪贴板发送失败，保留轮询等待下一拍重试");
     }
+    outcome == nndesk_application::ClipboardDelivery::Sent
 }
 
 #[cfg(test)]

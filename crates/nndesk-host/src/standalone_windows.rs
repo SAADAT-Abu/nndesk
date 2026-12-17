@@ -31,6 +31,10 @@ use std::{
 const SESSION_CLOSE_CONFIRM_GRACE: Duration = Duration::from_millis(750);
 /// 待发送控制消息硬上限；目录与同窗暂停通告可合并，只有持续不可写才会触及上限。
 const PENDING_CONTROL_LIMIT: usize = 512;
+#[cfg(test)]
+#[path = "../tests/suites/standalone_control_queue.rs"]
+mod control_queue_tests;
+
 /// 最近窗口连续性记忆条数，按已验证对端+逻辑会话+应用隔离。
 const RESUME_MEMORY_LIMIT: usize = 256;
 
@@ -44,18 +48,21 @@ fn resume_key(record: &HostSessionRecord, app: &str) -> String {
     )
 }
 
+/// 记住已验证附着的窗口令牌：同一应用可能同时控制多个顶层窗口，全部留存才能在一扇关闭后
+/// 继续保留其余幸存窗口，而不是退回选窗。
 fn remember_resume_window(record: &HostSessionRecord, app: &str, token: WindowInstanceToken) {
     let memory = RESUME_MEMORY.get_or_init(|| Mutex::new(VecDeque::new()));
     let key = resume_key(record, app);
     let mut entries = memory.lock().unwrap_or_else(|error| error.into_inner());
-    entries.retain(|(existing, _)| existing != &key);
+    entries.retain(|(existing, remembered)| existing != &key || !remembered.matches(&token));
     entries.push_back((key, token));
     while entries.len() > RESUME_MEMORY_LIMIT {
         entries.pop_front();
     }
 }
 
-fn lookup_resume_window(record: &HostSessionRecord, app: &str) -> Option<WindowInstanceToken> {
+/// 返回该应用全部记忆令牌（最近附着优先），供重连时恢复所有仍幸存且已验证的窗口。
+fn lookup_resume_windows(record: &HostSessionRecord, app: &str) -> Vec<WindowInstanceToken> {
     let memory = RESUME_MEMORY.get_or_init(|| Mutex::new(VecDeque::new()));
     let key = resume_key(record, app);
     memory
@@ -63,8 +70,9 @@ fn lookup_resume_window(record: &HostSessionRecord, app: &str) -> Option<WindowI
         .unwrap_or_else(|error| error.into_inner())
         .iter()
         .rev()
-        .find(|(existing, _)| existing == &key)
+        .filter(|(existing, _)| existing == &key)
         .map(|(_, token)| token.clone())
+        .collect()
 }
 
 #[path = "standalone_discovery.rs"]
@@ -123,6 +131,41 @@ struct Session {
     pending_control: VecDeque<Message>,
     clean: Arc<AtomicBool>,
     flush: bool,
+}
+
+/// 待发控制队列合并：只替换可覆盖状态，且必须原位保留它们的先后位置。
+///
+/// 根因：早期实现先 `retain` 掉旧 `AppWindowCatalogUpdate` 再 `push_back` 新目录，于是
+/// “队满 + 目录变更”后队列变成 `Bound → Catalog`；查看端 `Router::bind()` 因目录缺失拒绝绑定，
+/// 随后宿主又复用同一代次不再重传，窗口就永久黑屏。这里改为原位替换，目录始终在绑定之前。
+fn coalesce_pending_control(queue: &mut VecDeque<Message>, message: Message) {
+    match &message {
+        Message::AppWindowCatalogUpdate { .. } => {
+            if let Some(slot) = queue
+                .iter_mut()
+                .find(|pending| matches!(pending, Message::AppWindowCatalogUpdate { .. }))
+            {
+                *slot = message;
+                return;
+            }
+        }
+        Message::AppWindowPauseNotice { window_id, .. } => {
+            if let Some(slot) = queue.iter_mut().find(|pending| {
+                matches!(
+                    pending,
+                    Message::AppWindowPauseNotice {
+                        window_id: existing,
+                        ..
+                    } if existing == window_id
+                )
+            }) {
+                *slot = message;
+                return;
+            }
+        }
+        _ => {}
+    }
+    queue.push_back(message);
 }
 
 /// 共享事件钩子并定时校准，清理回执与改窗权限都只在本次连接内有效。
@@ -297,29 +340,10 @@ impl Session {
         if self.pending_control.is_empty() && self.start.peer.try_enqueue_control(message.clone()) {
             return;
         }
-        match &message {
-            Message::AppWindowCatalogUpdate { .. } => {
-                self.pending_control
-                    .retain(|pending| !matches!(pending, Message::AppWindowCatalogUpdate { .. }));
-            }
-            Message::AppWindowPauseNotice { window_id, .. } => {
-                self.pending_control.retain(|pending| {
-                    !matches!(
-                        pending,
-                        Message::AppWindowPauseNotice {
-                            window_id: existing,
-                            ..
-                        } if existing == window_id
-                    )
-                });
-            }
-            _ => {}
-        }
-        if self.pending_control.len() >= PENDING_CONTROL_LIMIT {
+        coalesce_pending_control(&mut self.pending_control, message);
+        if self.pending_control.len() > PENDING_CONTROL_LIMIT {
             self.cancel_session("ControlQueueFull", None, "pending_control_overflow");
-            return;
         }
-        self.pending_control.push_back(message);
     }
 
     /// 逐帧尝试冲刷待发控制队列；只有持续不可写触及硬上限才撤销会话。
@@ -394,29 +418,39 @@ impl Session {
                 generation,
                 event,
             } => {
+                // 迟到的释放事件不得抢占输入归属，也不得刷新剪贴板归属与连续性令牌。
                 if self
                     .session
                     .bound(window_id, stream_slot, generation)
                     .is_some()
                     && let Some(target) = self.discovery.input(window_id, &self.start.cancel)
                 {
-                    self.start
-                        .orchestrator
-                        .set_clipboard_owner(self.start.record.session_id);
                     let owner = InputOwner::AppWindow {
                         session_id: self.start.record.session_id,
                         window_id,
                         generation,
                     };
-                    if let Err(reason) = inject_window_input(
+                    match inject_window_input(
                         owner,
                         &self.session,
                         target,
                         stream_slot,
                         generation,
-                        event,
+                        event.clone(),
                     ) {
-                        self.notice(window_id, generation, reason);
+                        Ok(()) if event != nndesk_protocol::AppWindowInputEvent::ReleaseAll => {
+                            // 只有真实交互注入成功后，才转移剪贴板归属并刷新当前活动窗口的连续性令牌。
+                            self.start
+                                .orchestrator
+                                .set_clipboard_owner(self.start.record.session_id);
+                            if let Some((window, _)) = self.discovery.windows.get(&window_id) {
+                                let app = window.app_id.clone();
+                                let token = window.token.clone();
+                                remember_resume_window(&self.start.record, &app, token);
+                            }
+                        }
+                        Ok(()) => {}
+                        Err(reason) => self.notice(window_id, generation, reason),
                     }
                 }
             }
@@ -505,8 +539,10 @@ impl Session {
                     return false;
                 }
                 if reattach {
+                    let tokens = lookup_resume_windows(&self.start.record, &app);
                     let continuity = ReattachContinuity {
-                        previous_token: lookup_resume_window(&self.start.record, &app),
+                        previous_token: tokens.first().cloned(),
+                        previous_tokens: tokens,
                         single_instance: self.discovery.single_instance(&app),
                     };
                     self.book
@@ -769,6 +805,19 @@ impl Session {
                     let id = windows[0].window_id;
                     if self.book.take_reattach_attachment(*request_id) {
                         self.discovery.attach_window_tree(id);
+                        // 恢复同一应用其余仍幸存且已验证的窗口：重连不能丢失原有多顶层窗口控制范围。
+                        for token in lookup_resume_windows(&self.start.record, &app) {
+                            let survivor =
+                                self.discovery.windows.values().find_map(|(window, _)| {
+                                    (window.app_id == app && token.matches(&window.token))
+                                        .then_some(window.window_id)
+                                });
+                            if let Some(survivor) = survivor
+                                && survivor != id
+                            {
+                                self.discovery.attach_window_tree(survivor);
+                            }
+                        }
                     } else {
                         self.discovery.attach(id);
                     }

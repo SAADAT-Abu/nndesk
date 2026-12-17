@@ -289,6 +289,15 @@ pub trait ClipboardPort: Send + Sync {
 
     /// 将远端同步的剪贴板内容写入本机剪贴板。
     async fn write(&self, payload: &ClipboardPayload) -> Result<(), AppError>;
+
+    /// 在指定写盘令牌栅栏下写入本机剪贴板；返回 `false` 表示会话已退役而主动放弃。
+    ///
+    /// 设计原因：阻塞式 OS 剪贴板写无法被异步取消中断，已取消会话的迟到写入不得覆盖新会话内容。
+    /// 默认实现不启用栅栏，仅平台层（`SystemClipboardPort`）真正具备令牌能力时覆写。
+    async fn write_fenced(&self, payload: &ClipboardPayload, token: u64) -> Result<bool, AppError> {
+        let _ = token;
+        self.write(payload).await.map(|()| true)
+    }
 }
 
 /// 局域网魔术包（Wake-on-LAN）发送端口。
