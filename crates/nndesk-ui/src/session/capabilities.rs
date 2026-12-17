@@ -348,6 +348,8 @@ pub fn sync_input_bridge_from_snapshot_with_overlay(
 ) {
     input_bridge.set_remote_os(snapshot.remote_os);
     input_bridge.set_mac_key_mapping(bridge.mac_key_mapping());
+    // 钩子捕获路径复用同一次策略推导，避免 Windows→macOS 的 `Ctrl↔Command` 只对画布输入生效。
+    bridge.set_hook_modifier_policy(input_bridge.modifier_policy());
     let should_capture = resolve_canvas_capture(CanvasCaptureInput::new(
         capture_system_combos,
         snapshot.phase == SessionPhase::Streaming,

@@ -6,8 +6,8 @@
 //! @author kongweiguang
 
 use nndesk_application::{
-    DisplayModeDescriptor, IdrReason, LinkDiagReport, MacKeyMapping, PeerNetEnvSnapshot,
-    ReliableInputEvent, RemotePowerAction, ports::media::VirtualDisplaySpec,
+    DisplayModeDescriptor, IdrReason, LinkDiagReport, MacKeyMapping, ModifierMappingPolicy,
+    PeerNetEnvSnapshot, ReliableInputEvent, RemotePowerAction, ports::media::VirtualDisplaySpec,
 };
 use nndesk_domain::{PrivacyScreenMode, StreamProfile};
 use uuid::Uuid;
@@ -377,6 +377,12 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 同步系统级快捷键捕获钩子状态。
     fn set_keyboard_hook_state(&self, _canvas_active: bool, _capture_system_combos: bool) {}
+
+    /// 同步低级键盘钩子捕获路径使用的修饰键映射策略（与 `InputBridge::modifier_policy` 同源）。
+    ///
+    /// 设计原因：钩子先于 GPUI 拿到物理按键，只有共享同一份 `ModifierMappingPolicy`，
+    /// Windows 主控访问 macOS 时的 `Ctrl↔Command` 才对钩子捕获的快捷键与粘贴判定同样生效。
+    fn set_hook_modifier_policy(&self, _policy: ModifierMappingPolicy) {}
 
     /// 同步游戏相对锁鼠 OS 指针限制/居中状态。
     fn set_pointer_lock_active(&self, _active: bool) {}

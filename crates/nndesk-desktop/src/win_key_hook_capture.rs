@@ -853,3 +853,16 @@ pub fn is_paste_forward_event_for_policy(
             }
     )
 }
+
+/// 按会话当前 `ModifierMappingPolicy` 预处理钩子捕获事件：一次性返回改写后事件与“是否为粘贴触发键”。
+///
+/// 设计原因：低级键盘钩子回调必须零锁零分配，策略只能由调用方无锁读一次；
+/// 若改写与粘贴判定各自读策略，`Ctrl↔Command` 切换瞬间可能出现
+/// “事件已按新策略改写、粘贴抢同步却按旧策略丢失”的错位，故在单一入口内共用同一份策略。
+pub fn prepare_hook_event_for_policy(
+    event: ReliableInputEvent,
+    policy: ModifierMappingPolicy,
+) -> (ReliableInputEvent, bool) {
+    let pre_paste = is_paste_forward_event_for_policy(&event, policy);
+    (remap_hook_event_for_policy(event, policy), pre_paste)
+}

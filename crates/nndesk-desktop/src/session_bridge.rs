@@ -9,6 +9,8 @@
 mod commands;
 #[path = "session_bridge_ext.rs"]
 mod ext;
+#[path = "session_bridge_hook_policy.rs"]
+mod hook_policy;
 #[path = "mouse_coalescer.rs"]
 pub mod mouse_coalescer;
 #[path = "session_bridge_os.rs"]
@@ -36,6 +38,9 @@ pub use os_state::{
     sync_system_cursor_visibility,
 };
 
+pub use hook_policy::HookModifierPolicySnapshot;
+use hook_policy::session_modifier_policy;
+
 use crate::{
     port_forward_runtime::PortForwardRuntime,
     runtime::WindowCommand,
@@ -43,7 +48,7 @@ use crate::{
     viewer_session::LiveViewerSession,
     win_cursor_lock::{PointerLockHandle, new_pointer_lock_handle_with_callback},
     win_key_hook::{
-        HookLocalAction, KeyboardCaptureMode, KeyboardHookHandle, is_paste_forward_event,
+        HookLocalAction, KeyboardCaptureMode, KeyboardHookHandle, prepare_hook_event_for_policy,
         register_keyboard_capture_hook,
     },
     win_taskbar_identity::{
@@ -135,6 +140,9 @@ pub struct DesktopSessionBridge {
     /// 下一条可靠输入入队时与之合并成同一个 FIFO 项，保证与钩子路径同构且严格保序。
     pub(super) pending_pre_paste: AtomicBool,
     pub(super) hook_generation: AtomicU64,
+    /// 钩子线程无锁读取的修饰键映射策略快照：由 GPUI 侧 `set_hook_modifier_policy` 维护，
+    /// 与 `InputBridge::modifier_policy` 同源，保证 Windows→macOS `Ctrl↔Command` 对钩子同样生效。
+    pub(super) hook_modifier_policy: Arc<HookModifierPolicySnapshot>,
     pub(super) keyboard_hook: KeyboardHookHandle,
     pub(super) pointer_lock: PointerLockHandle,
     pub(super) local_cursor_hidden: AtomicBool,
@@ -312,12 +320,20 @@ impl DesktopSessionBridge {
         let hook_input_tx = tx.clone();
         let sess_for_hook = Arc::clone(&session);
         let sequence_for_hook = Arc::clone(&input_sequence);
+        // 建桥即写入一次策略：UI 首次快照同步前钩子捕获的按键也不能绕过 `Ctrl↔Command` 映射。
+        let hook_modifier_policy = Arc::new(HookModifierPolicySnapshot::new(
+            session_modifier_policy(&session),
+        ));
+        let policy_for_hook = Arc::clone(&hook_modifier_policy);
         let hook_sender: Arc<dyn Fn(ReliableInputEvent) + Send + Sync> = Arc::new(move |ev| {
             sess_for_hook.record_user_interaction();
+            // 钩子线程零阻塞：策略来自 GPUI 侧维护的单字节快照，只做一次原子读，
+            // 且改写与粘贴判定共用同一份策略，杜绝 `Ctrl↔Command` 切换瞬间的判定错位。
+            let (event, pre_paste) = prepare_hook_event_for_policy(ev, policy_for_hook.load());
             // 粘贴触发键与事件本身合并成单个 FIFO 项：不再有两次 `try_send` 与跨 epoch 拆分风险。
             let mut item = ReliableInputQueueItem::Input {
-                pre_paste: is_paste_forward_event(&ev),
-                event: ev,
+                pre_paste,
+                event,
                 epoch: sequence_for_hook.snapshot_epoch(),
             };
             let mut attempts = 0;
@@ -397,6 +413,7 @@ impl DesktopSessionBridge {
             pending_release_all,
             pending_pre_paste: AtomicBool::new(false),
             hook_generation: AtomicU64::new(1),
+            hook_modifier_policy,
             keyboard_hook,
             pointer_lock,
             local_cursor_hidden: AtomicBool::new(false),

@@ -9,8 +9,8 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError, ControlMessage, DisplayModeDescriptor, IdrReason, ReliableInputEvent,
-    RemotePowerAction, ShutdownDeadline, ports::media::VirtualDisplaySpec,
+    AppError, ControlMessage, DisplayModeDescriptor, IdrReason, ModifierMappingPolicy,
+    ReliableInputEvent, RemotePowerAction, ShutdownDeadline, ports::media::VirtualDisplaySpec,
 };
 use nndesk_domain::{LinkDiagReport, PeerNetEnvSnapshot, PrivacyScreenMode, StreamProfile};
 use nndesk_ui::{
@@ -503,6 +503,10 @@ impl SessionCommandBridge for DesktopSessionBridge {
             canvas_active,
             capture_system_combos,
         );
+    }
+    /// 同步钩子捕获路径的修饰键映射策略快照：钩子线程只做一次原子读，绝不查询会话快照或偏好锁。
+    fn set_hook_modifier_policy(&self, policy: ModifierMappingPolicy) {
+        self.hook_modifier_policy.store(policy);
     }
     /// 切换锁鼠模式：退出锁鼠时同步清空残留的相对位移累加器，防止切回绝对模式后光标被旧相对增量拉偏。
     fn set_pointer_lock_active(&self, active: bool) {

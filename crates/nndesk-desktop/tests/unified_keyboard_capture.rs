@@ -4,18 +4,18 @@
 //! @author kongweiguang
 
 use nndesk_desktop::{
-    session_bridge::ReliableInputSequenceGate,
+    session_bridge::{HookModifierPolicySnapshot, ReliableInputSequenceGate},
     win_key_hook::{
         HookCaptureDecision, HookCaptureState, HookLocalAction, HookPhysicalModifiers,
         KeyboardCaptureMode, KeyboardCaptureTarget, classify_captured_key,
         hook_processing_required, is_paste_forward_event, is_paste_forward_event_for_policy,
-        normalize_hook_scancode, register_keyboard_capture_hook, remap_hook_event_for_policy,
-        route_physical_key,
+        normalize_hook_scancode, prepare_hook_event_for_policy, register_keyboard_capture_hook,
+        remap_hook_event_for_policy, route_physical_key,
     },
 };
 use nndesk_protocol::{
-    KeyState, ModifierFlags, ReliableInputEvent, hid::MacKeyMapping, hid::ModifierMappingPolicy,
-    hid::usage,
+    KeyState, ModifierFlags, ReliableInputEvent,
+    hid::{MacKeyMapping, MacModifierTarget, ModifierMappingPolicy, usage},
 };
 use nndesk_ui::LocalShortcutAction;
 use std::sync::{Arc, Mutex};
@@ -930,6 +930,184 @@ fn hook_events_apply_modifier_mapping_policy() {
         },
         policy
     ));
+}
+
+/// 用真实钩子状态机按“Ctrl 已按下”的物理顺序产出一枚组合键按下路由，
+/// 与线上 `hook_sender` 收到的原始事件逐字一致。
+fn hook_ctrl_press(key_vk: u32, key_scan: u32) -> nndesk_desktop::win_key_hook::HookKeyRoute {
+    let target = desktop_target();
+    let mut state = HookCaptureState::default();
+    let _ = state.route(Some(&target), 0xA2, 0x1D, false, true, phys_ctrl());
+    let route = state.route(Some(&target), key_vk, key_scan, false, true, phys_ctrl());
+    assert!(route.suppress_local, "Ctrl 组合键必须被钩子截获并转发远端");
+    route
+}
+
+/// 从钩子路由结果中取出指定 HID 的按下事件；缺失即失败，避免断言静默跳过。
+fn hook_pressed_event(
+    route: &nndesk_desktop::win_key_hook::HookKeyRoute,
+    hid: u16,
+) -> ReliableInputEvent {
+    route
+        .deliveries
+        .iter()
+        .find(|delivery| {
+            matches!(
+                &delivery.event,
+                ReliableInputEvent::Key {
+                    hid_usage: Some(delivered),
+                    state: KeyState::Pressed,
+                    ..
+                } if *delivered == hid
+            )
+        })
+        .map(|delivery| delivery.event.clone())
+        .unwrap_or_else(|| panic!("钩子必须产出 HID 0x{hid:02X} 的按下事件"))
+}
+
+/// 解构键事件为 `(scancode, hid, state, modifiers)`；非键事件直接失败。
+fn expect_key(event: &ReliableInputEvent) -> (u32, u16, KeyState, ModifierFlags) {
+    match event {
+        ReliableInputEvent::Key {
+            scancode,
+            hid_usage: Some(hid),
+            state,
+            modifiers,
+        } => (*scancode, *hid, *state, *modifiers),
+        other => panic!("期望键事件，实际收到 {other:?}"),
+    }
+}
+
+/// 回归（P1-05 收口）：会话桥接 `hook_sender` 必须按会话当前 `ModifierMappingPolicy`
+/// 改写钩子捕获的按键（转发事件），并同步判定粘贴触发键（pre-paste 抢同步），
+/// 覆盖 Windows → macOS 的 `Ctrl↔Command` 及其反向 macOS → Windows。
+///
+/// 设计原因：钩子先于 GPUI 拿到物理按键，`hook_sender` 只通过
+/// `HookModifierPolicySnapshot`（单字节原子）读取策略，再经 `prepare_hook_event_for_policy`
+/// 一次性完成改写与粘贴判定，因此这三者必须被同一份断言锁定。
+#[test]
+fn session_bridge_hook_sender_applies_modifier_mapping_policy() {
+    const TARGETS: [MacModifierTarget; 3] = [
+        MacModifierTarget::Command,
+        MacModifierTarget::Option,
+        MacModifierTarget::Control,
+    ];
+    // 钩子线程零锁读取依赖单字节位编码：Identity + 双向 × 27 种三键组合必须全部严格无损，
+    // 否则钩子会静默降级为透传（`Ctrl↔Command` 被绕过或错误互换）。
+    let snapshot = HookModifierPolicySnapshot::new(ModifierMappingPolicy::Identity);
+    assert_eq!(snapshot.load(), ModifierMappingPolicy::Identity);
+    for win_key in TARGETS {
+        for alt_key in TARGETS {
+            for ctrl_key in TARGETS {
+                let mapping = MacKeyMapping {
+                    win_key,
+                    alt_key,
+                    ctrl_key,
+                };
+                for policy in [
+                    ModifierMappingPolicy::ToMacOs(mapping),
+                    ModifierMappingPolicy::FromMacOs(mapping),
+                ] {
+                    snapshot.store(policy);
+                    assert_eq!(snapshot.load(), policy, "策略快照必须无损往返：{policy:?}");
+                }
+            }
+        }
+    }
+
+    // GPUI 每次快照同步写入会话当前策略（此处为办公预设：Ctrl→Command、Win→Control）。
+    snapshot.store(ModifierMappingPolicy::ToMacOs(
+        MacKeyMapping::ctrl_command_swap(),
+    ));
+
+    // 钩子捕获的 Ctrl 按下必须改写为 Command，证明转发事件走同一份策略。
+    let ctrl_target = desktop_target();
+    let mut ctrl_state = HookCaptureState::default();
+    let ctrl_down = ctrl_state.route(Some(&ctrl_target), 0xA2, 0x1D, false, true, phys_ctrl());
+    let (ctrl_event, ctrl_pre_paste) = prepare_hook_event_for_policy(
+        hook_pressed_event(&ctrl_down, usage::CONTROL_LEFT),
+        snapshot.load(),
+    );
+    let (ctrl_scancode, ctrl_hid, ctrl_key_state, ctrl_modifiers) = expect_key(&ctrl_event);
+    assert_eq!(
+        ctrl_hid,
+        usage::META_LEFT,
+        "Windows 的 Ctrl 必须映射为 macOS 的 Command"
+    );
+    assert_eq!(ctrl_key_state, KeyState::Pressed);
+    assert_eq!(
+        ctrl_scancode,
+        nndesk_ui::hid_to_wire_scancode(usage::META_LEFT),
+        "线上扫描码必须跟随重映射后的 HID"
+    );
+    assert!(ctrl_modifiers.contains(ModifierFlags::META));
+    assert!(!ctrl_modifiers.contains(ModifierFlags::CTRL));
+    assert!(!ctrl_pre_paste, "修饰键按下不得被判为粘贴触发键");
+
+    // Ctrl+C：必须改写为 Cmd+C，且非修饰键 HID 与线上扫描码保持不变。
+    let (c_press, c_pre_paste) = prepare_hook_event_for_policy(
+        hook_pressed_event(&hook_ctrl_press(0x43, 0x2E), 0x06),
+        snapshot.load(),
+    );
+    let (c_scancode, c_hid, c_key_state, c_modifiers) = expect_key(&c_press);
+    assert_eq!((c_hid, c_key_state), (0x06, KeyState::Pressed));
+    assert_eq!(c_scancode, 0x2E, "HID 未变时线上扫描码必须原样保留");
+    assert!(c_modifiers.contains(ModifierFlags::META));
+    assert!(!c_modifiers.contains(ModifierFlags::CTRL));
+    assert!(!c_pre_paste);
+
+    // Ctrl+V：改写为 Cmd+V 的同时，仍必须保留 pre-paste 剪贴板抢同步判定。
+    let (v_press, v_pre_paste) = prepare_hook_event_for_policy(
+        hook_pressed_event(&hook_ctrl_press(0x56, 0x2F), 0x19),
+        snapshot.load(),
+    );
+    let (_, v_hid, v_key_state, v_modifiers) = expect_key(&v_press);
+    assert_eq!((v_hid, v_key_state), (0x19, KeyState::Pressed));
+    assert!(v_modifiers.contains(ModifierFlags::META));
+    assert!(!v_modifiers.contains(ModifierFlags::CTRL));
+    assert!(
+        v_pre_paste,
+        "Ctrl→Command 后 `Cmd+V` 仍必须触发 pre-paste 抢同步"
+    );
+
+    // 反向 macOS → Windows：`Cmd` 与 `Cmd+V` 必须还原为 `Ctrl` 与 `Ctrl+V`，粘贴判定不回退。
+    snapshot.store(ModifierMappingPolicy::FromMacOs(
+        MacKeyMapping::ctrl_command_swap(),
+    ));
+    let (meta_press, _) = prepare_hook_event_for_policy(
+        ReliableInputEvent::Key {
+            scancode: nndesk_ui::hid_to_wire_scancode(usage::META_LEFT),
+            hid_usage: Some(usage::META_LEFT),
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags(ModifierFlags::META),
+        },
+        snapshot.load(),
+    );
+    let (meta_scancode, meta_hid, _, meta_modifiers) = expect_key(&meta_press);
+    assert_eq!(meta_hid, usage::CONTROL_LEFT);
+    assert_eq!(
+        meta_scancode,
+        nndesk_ui::hid_to_wire_scancode(usage::CONTROL_LEFT)
+    );
+    assert!(meta_modifiers.contains(ModifierFlags::CTRL));
+    assert!(!meta_modifiers.contains(ModifierFlags::META));
+
+    let (cmd_v, cmd_v_pre_paste) = prepare_hook_event_for_policy(
+        ReliableInputEvent::Key {
+            scancode: 0x2F,
+            hid_usage: Some(0x19),
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags(ModifierFlags::META),
+        },
+        snapshot.load(),
+    );
+    let (_, cmd_v_hid, _, cmd_v_modifiers) = expect_key(&cmd_v);
+    assert_eq!(cmd_v_hid, 0x19);
+    assert!(cmd_v_modifiers.contains(ModifierFlags::CTRL));
+    assert!(
+        cmd_v_pre_paste,
+        "`Cmd+V` 映射为 `Ctrl+V` 后仍必须触发 pre-paste 抢同步"
+    );
 }
 
 /// 注册表测试串行锁：`hook_processing_required()` 等标志是进程级全局状态，

@@ -26,8 +26,8 @@ pub use capture::{
     HookCaptureDecision, HookCaptureState, HookKeyDelivery, HookKeyRoute, HookLocalAction,
     KeyboardCaptureMode, KeyboardCaptureTarget, classify_captured_key, is_modifier_hid,
     is_paste_forward_event, is_paste_forward_event_for_policy, is_paste_key_hid, is_win_modifier,
-    modifier_flags_from_phys, normalize_hook_scancode, remap_hook_event_for_policy,
-    vk_code_to_hid_usage,
+    modifier_flags_from_phys, normalize_hook_scancode, prepare_hook_event_for_policy,
+    remap_hook_event_for_policy, vk_code_to_hid_usage,
 };
 
 /// 供 `win_key_hook` 转发拦截到的可靠键盘事件的回调类型。
