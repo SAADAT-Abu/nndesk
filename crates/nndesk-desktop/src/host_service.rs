@@ -102,13 +102,36 @@ impl HostRuntimeDeps {
         displays: Vec<DisplayInfo>,
         download_dir: PathBuf,
     ) -> Self {
+        Self::production_with_power_control(
+            endpoint,
+            orchestrator,
+            file_transfer,
+            clipboard,
+            displays,
+            download_dir,
+            create_host_power_control(),
+        )
+    }
+
+    /// 与 `production` 相同，但复用调用方已装配的唯一 `HostPowerControlPort`：
+    /// 避免再次构造 `SystemControlAdapter::system()` 把全局 `Ctrl+Alt+P` 紧急退出回调
+    /// 改绑到随后被丢弃的临时适配器实例。
+    pub fn production_with_power_control(
+        endpoint: Arc<IrohTransportEndpoint>,
+        orchestrator: Arc<HostSessionOrchestrator>,
+        file_transfer: Arc<FileTransferService>,
+        clipboard: Option<Arc<dyn ClipboardPort>>,
+        displays: Vec<DisplayInfo>,
+        download_dir: PathBuf,
+        system_control: Arc<dyn HostPowerControlPort>,
+    ) -> Self {
         let dir_for_resolver = download_dir.clone();
         Self {
             endpoint,
             orchestrator,
             file_transfer,
             clipboard,
-            system_control: create_host_power_control(),
+            system_control,
             audio_endpoint: None,
             terminal_port: None,
             sleep_inhibitor: None,

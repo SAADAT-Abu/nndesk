@@ -3,7 +3,6 @@
 //!
 //! @author kongweiguang
 
-#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     sync::{Arc, Mutex, OnceLock},
@@ -237,9 +236,30 @@ pub(crate) fn current_emergency_callback() -> Option<EmergencyPrivacyExitCallbac
         .and_then(|s| s.lock().ok().and_then(|g| g.clone()))
 }
 
+/// 仅当底层释放动作成功后才清除防窥接管标志；失败时保留 `true` 供下一次 `Off` 重试。
+///
+/// 设计原因：若提前清旗标，后续 `Off` 会误判为未接管而跳过释放，导致虚拟屏与物理熄屏状态
+/// 永久残留；抽取为纯状态转移便于外置测试确定性覆盖失败保留与重试成功路径。
+pub fn release_takeover_with(
+    takeover_active: &AtomicBool,
+    release: impl FnOnce() -> Result<(), InfraError>,
+) -> Result<(), InfraError> {
+    if !takeover_active.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    release()?;
+    takeover_active.store(false, Ordering::Release);
+    Ok(())
+}
+
 /// `MonitorPowerOff` 优先通过 `PrivacyTakeover` 真断信号熄屏（不调全局藏光标），无驱动/非提权时平滑回退看门狗保护下的物理光标隐藏。
+///
+/// 离开 `MonitorPowerOff` 时若接管释放失败，保留接管标志与看门狗并上抛错误，
+/// 让上层如实报告失败且后续 `Off` 重试仍会真正重跑释放。
 #[cfg(windows)]
-pub(crate) fn apply_true_power_off_or_cursor_fallback(target: PrivacyScreenMode) {
+pub(crate) fn apply_true_power_off_or_cursor_fallback(
+    target: PrivacyScreenMode,
+) -> Result<(), InfraError> {
     use crate::platform::{
         state_watchdog::{
             WatchdogGuardReason, arm_global_state_watchdog, disarm_global_state_watchdog,
@@ -250,7 +270,7 @@ pub(crate) fn apply_true_power_off_or_cursor_fallback(target: PrivacyScreenMode)
 
     if target == PrivacyScreenMode::MonitorPowerOff && has_usable_windows_virtual_display() {
         if PRIVACY_TAKEOVER_ACTIVE.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
         let (w, h, hz) = capture_host_topology_snapshot()
             .ok()
@@ -273,33 +293,44 @@ pub(crate) fn apply_true_power_off_or_cursor_fallback(target: PrivacyScreenMode)
             PRIVACY_TAKEOVER_ACTIVE.store(true, Ordering::Release);
             let _ = set_windows_system_cursor_hidden(false);
             let _ = disarm_global_state_watchdog(WatchdogGuardReason::WindowsSystemCursorHidden);
-            return;
+            return Ok(());
         }
         let _ = disarm_global_state_watchdog(WatchdogGuardReason::WindowsCcdDisplayOff);
-    } else if PRIVACY_TAKEOVER_ACTIVE.swap(false, Ordering::AcqRel) {
-        let _ = resolve_privacy_virtual_display_port().release_privacy_takeover();
-        let _ = disarm_global_state_watchdog(WatchdogGuardReason::WindowsCcdDisplayOff);
+    } else if PRIVACY_TAKEOVER_ACTIVE.load(Ordering::Acquire) {
+        release_true_power_off_and_cursor()?;
     }
 
     let _ = arm_global_state_watchdog(WatchdogGuardReason::WindowsSystemCursorHidden);
     if !set_windows_system_cursor_hidden(true) {
         let _ = disarm_global_state_watchdog(WatchdogGuardReason::WindowsSystemCursorHidden);
     }
+    Ok(())
 }
 
 /// 幂等释放防窥真熄屏接管虚拟屏并恢复物理光标与看门狗标记。
+///
+/// 释放失败时保留 `PRIVACY_TAKEOVER_ACTIVE == true` 与 `WindowsCcdDisplayOff` 看门狗，
+/// 仍先恢复系统光标，最后返回错误供上层重试。
 #[cfg(windows)]
-pub(crate) fn release_true_power_off_and_cursor() {
+pub(crate) fn release_true_power_off_and_cursor() -> Result<(), InfraError> {
     use crate::platform::{
         state_watchdog::{WatchdogGuardReason, disarm_global_state_watchdog},
         win_privacy_curtain_wnd::set_windows_system_cursor_hidden,
     };
-    if PRIVACY_TAKEOVER_ACTIVE.swap(false, Ordering::AcqRel) {
-        let _ = resolve_privacy_virtual_display_port().release_privacy_takeover();
+    let release_res = release_takeover_with(&PRIVACY_TAKEOVER_ACTIVE, || {
+        resolve_privacy_virtual_display_port()
+            .release_privacy_takeover()
+            .map_err(|err| InfraError::SystemControl {
+                action: "privacy_screen",
+                reason: format!("释放防窥真熄屏接管失败：{err}"),
+            })
+    });
+    if release_res.is_ok() {
+        let _ = disarm_global_state_watchdog(WatchdogGuardReason::WindowsCcdDisplayOff);
     }
-    let _ = disarm_global_state_watchdog(WatchdogGuardReason::WindowsCcdDisplayOff);
     let _ = set_windows_system_cursor_hidden(false);
     let _ = disarm_global_state_watchdog(WatchdogGuardReason::WindowsSystemCursorHidden);
+    release_res
 }
 
 /// 同步释放 `PrivacyTakeover` 真熄屏并有界等待确认物理显示器已重新点亮在线（最长 3 秒）。
@@ -310,11 +341,17 @@ pub(crate) fn relight_and_confirm_physical_display_online() -> Result<bool, Infr
         virtual_display_win::capture_host_topology_snapshot,
     };
 
-    let was_takeover = PRIVACY_TAKEOVER_ACTIVE.swap(false, Ordering::AcqRel);
+    let was_takeover = PRIVACY_TAKEOVER_ACTIVE.load(Ordering::Acquire);
     if was_takeover {
-        if resolve_privacy_virtual_display_port()
-            .release_privacy_takeover()
-            .is_err()
+        if release_takeover_with(&PRIVACY_TAKEOVER_ACTIVE, || {
+            resolve_privacy_virtual_display_port()
+                .release_privacy_takeover()
+                .map_err(|err| InfraError::SystemControl {
+                    action: "privacy_screen",
+                    reason: format!("紧急退出释放防窥真熄屏接管失败：{err}"),
+                })
+        })
+        .is_err()
         {
             let _ = restore_windows_ccd_with_three_tier_fallback(None, &[]);
         }

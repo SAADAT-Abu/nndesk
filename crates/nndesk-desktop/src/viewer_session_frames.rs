@@ -273,16 +273,21 @@ impl LiveViewerSession {
     }
 
     /// 将被控端返回的真实 `SystemControlAck` 附带单调序号写入有界环形队列并唤醒全部会话窗口。
+    ///
+    /// 设计约束：序号分配与入队必须在同一把 `system_control_acks` 锁内完成，
+    /// 入队完成后再以 `Release` 发布 `ack_next_seq`，确保读者一旦观察到新序号，
+    /// 对应回执必然已经在队列中，杜绝并发生产者乱序入队导致的序号跳过。
     pub fn push_system_control_ack(&self, ack: SystemControlAck) {
-        let seq = self.ack_next_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let mut guard = self
             .system_control_acks
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let seq = self.ack_next_seq.load(Ordering::Relaxed) + 1;
         if guard.len() >= MAX_PENDING_CONTROL_ACKS {
             guard.pop_front();
         }
         guard.push_back((seq, ack));
+        self.ack_next_seq.store(seq, Ordering::Release);
         drop(guard);
         self.notify_all_session_windows();
     }

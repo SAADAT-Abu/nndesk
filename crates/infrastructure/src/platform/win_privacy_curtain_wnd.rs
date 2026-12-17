@@ -16,25 +16,21 @@ use std::mem::size_of;
 
 pub(crate) use mag::{force_show_windows_system_cursor, set_windows_system_cursor_hidden};
 
-use nndesk_domain::PrivacyScreenMode;
 use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            BeginPaint, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-            DEFAULT_PITCH, DEFAULT_QUALITY, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-            DrawTextW, EndPaint, EnumDisplayMonitors, FW_MEDIUM, FillRect, GetMonitorInfoW, HDC,
-            HMONITOR, InvalidateRect, MONITORINFO, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject,
-            SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect, MONITORINFO,
+            UpdateWindow,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GetClientRect,
-            GetSystemMetrics, GetTopWindow, GetWindow, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE,
-            PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos,
-            ShowWindow, WINDOW_DISPLAY_AFFINITY, WM_APP, WM_DISPLAYCHANGE, WM_ERASEBKGND,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GetSystemMetrics,
+            GetTopWindow, GetWindow, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, PostMessageW,
+            RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+            WINDOW_DISPLAY_AFFINITY, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
             WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
             WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
@@ -44,9 +40,8 @@ use windows::{
 
 use crate::{
     error::InfraError,
-    platform::{
-        win_privacy_curtain::{PRIVACY_CURTAIN_NOTICE_TEXT, PRIVACY_EMERGENCY_EXIT_HINT_TEXT},
-        win_privacy_curtain_gui::active_mode,
+    platform::win_privacy_curtain_render::{
+        invalidate_curtain_for_dpi_change, paint_curtain_window,
     },
 };
 
@@ -141,7 +136,7 @@ pub(crate) fn spawn_curtain_windows_for_all_monitors(
         } {
             Ok(h) => h,
             Err(err) => {
-                destroy_curtain_windows(&mut created);
+                let _ = destroy_curtain_windows(&mut created);
                 return Err(InfraError::SystemControl {
                     action: "privacy_screen",
                     reason: format!("创建全屏防窥窗口失败：{err}"),
@@ -152,14 +147,14 @@ pub(crate) fn spawn_curtain_windows_for_all_monitors(
 
         // SAFETY: 设置不透明分层属性并严格校验 `WDA_EXCLUDEFROMCAPTURE`。
         if let Err(err) = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) } {
-            destroy_curtain_windows(&mut created);
+            let _ = destroy_curtain_windows(&mut created);
             return Err(InfraError::SystemControl {
                 action: "privacy_screen",
                 reason: format!("设置防窥窗口不透明度失败：{err}"),
             });
         }
         if let Err(err) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDE_FROM_CAPTURE) } {
-            destroy_curtain_windows(&mut created);
+            let _ = destroy_curtain_windows(&mut created);
             return Err(InfraError::SystemControl {
                 action: "privacy_screen",
                 reason: format!("启用 WDA_EXCLUDEFROMCAPTURE 失败（需 Win10 2004+）：{err}"),
@@ -227,11 +222,27 @@ pub(crate) fn raise_curtain_windows_topmost(curtains: &[HWND]) {
     }
 }
 
-/// 销毁当前线程已创建的全部防窥幕窗口句柄。
-pub(crate) fn destroy_curtain_windows(curtain_hwnds: &mut Vec<HWND>) {
+/// 销毁当前线程已创建的全部防窥幕窗口句柄；失败窗口保留在 `curtain_hwnds` 并返回错误供重试。
+pub(crate) fn destroy_curtain_windows(curtain_hwnds: &mut Vec<HWND>) -> Result<(), InfraError> {
+    let mut failed = Vec::new();
     for hwnd in curtain_hwnds.drain(..) {
+        if hwnd.is_invalid() {
+            continue;
+        }
         // SAFETY: 仅销毁当前线程创建的幕布窗口。
-        let _ = unsafe { DestroyWindow(hwnd) };
+        if unsafe { DestroyWindow(hwnd) }.is_err() {
+            failed.push(hwnd);
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        let remaining = failed.len();
+        *curtain_hwnds = failed;
+        Err(InfraError::SystemControl {
+            action: "privacy_screen",
+            reason: format!("销毁防窥幕布窗口失败（保留 {remaining} 个窗口句柄供重试）"),
+        })
     }
 }
 
@@ -312,98 +323,15 @@ unsafe extern "system" fn curtain_wnd_proc(
         WM_NCHITTEST => LRESULT(HTTRANSPARENT_RESULT),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_PAINT => {
-            paint_curtain_surface(hwnd);
+            paint_curtain_window(hwnd);
             LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            invalidate_curtain_for_dpi_change(hwnd);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
-}
-
-/// 绘制防窥幕布表面：`MonitorPowerOff` 绘制纯黑，常规防窥幕居中渲染提示与 `Ctrl+Alt+P` 说明。
-fn paint_curtain_surface(hwnd: HWND) {
-    let mut ps = PAINTSTRUCT::default();
-    // SAFETY: `BeginPaint` 与 `EndPaint` 严格配对。
-    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-    if hdc.is_invalid() {
-        return;
-    }
-    let pure_black = active_mode() == PrivacyScreenMode::MonitorPowerOff;
-    let bg_color = if pure_black {
-        rgb(0, 0, 0)
-    } else {
-        rgb(10, 12, 16)
-    };
-    unsafe {
-        let brush = CreateSolidBrush(bg_color);
-        if !brush.is_invalid() {
-            let _ = FillRect(hdc, &ps.rcPaint, brush);
-            let _ = DeleteObject(brush.into());
-        }
-        if !pure_black {
-            let face = to_wide_null("Microsoft YaHei UI");
-            let font = CreateFontW(
-                -22,
-                0,
-                0,
-                0,
-                FW_MEDIUM.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                DEFAULT_QUALITY,
-                DEFAULT_PITCH.0 as u32,
-                PCWSTR(face.as_ptr()),
-            );
-            let old_font = (!font.is_invalid()).then(|| SelectObject(hdc, font.into()));
-            let _ = SetBkMode(hdc, TRANSPARENT);
-            let mut client = RECT::default();
-            let _ = GetClientRect(hwnd, &mut client);
-            let mid_y = (client.top + client.bottom) / 2;
-
-            let _ = SetTextColor(hdc, rgb(140, 150, 168));
-            let mut title_w: Vec<u16> = PRIVACY_CURTAIN_NOTICE_TEXT.encode_utf16().collect();
-            let mut top_rect = RECT {
-                bottom: mid_y,
-                ..client
-            };
-            let _ = DrawTextW(
-                hdc,
-                &mut title_w,
-                &mut top_rect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            let _ = SetTextColor(hdc, rgb(88, 98, 114));
-            let mut hint_w: Vec<u16> = PRIVACY_EMERGENCY_EXIT_HINT_TEXT.encode_utf16().collect();
-            let mut bot_rect = RECT {
-                top: mid_y + 8,
-                bottom: (mid_y + 52).min(client.bottom),
-                ..client
-            };
-            let _ = DrawTextW(
-                hdc,
-                &mut hint_w,
-                &mut bot_rect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            if let Some(prev) = old_font {
-                let _ = SelectObject(hdc, prev);
-            }
-            if !font.is_invalid() {
-                let _ = DeleteObject(font.into());
-            }
-        }
-        let _ = EndPaint(hwnd, &ps);
-    }
-}
-
-/// 组装 Win32 GDI `COLORREF` 颜色常量。
-const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
 /// 将 UTF-8 字符串编码为以 NUL 结尾的宽字符数组供 Win32 W 系列 API 使用。

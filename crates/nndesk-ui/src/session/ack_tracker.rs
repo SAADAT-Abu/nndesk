@@ -459,11 +459,31 @@ impl SystemControlAckTracker {
         self.pending_display_scale = None;
     }
 
+    /// 以单一入口提交已确认的防窥模式，集中维护 `privacy_screen_enabled == (mode != Off)` 不变量。
+    pub(crate) fn commit_privacy_mode(&mut self, mode: PrivacyScreenMode) {
+        self.privacy_mode = mode;
+        self.privacy_screen_enabled = mode != PrivacyScreenMode::Off;
+    }
+
+    /// 返回快捷防窥开关下一次应请求的目标模式；显式恢复关闭由独立入口保证不被抑制。
+    pub const fn next_privacy_toggle_target(&self) -> PrivacyScreenMode {
+        if self.privacy_screen_enabled {
+            PrivacyScreenMode::Off
+        } else {
+            PrivacyScreenMode::BlackoutCurtain
+        }
+    }
+
+    /// 判定当前模式下是否应放行一次防窥请求：显式 `Off` 永远允许发送作为恢复路径，
+    /// 仅抑制与当前已确认态重复的非 `Off` 请求。
+    pub fn should_send_privacy_mode(&self, target: PrivacyScreenMode) -> bool {
+        target == PrivacyScreenMode::Off || self.privacy_mode != target
+    }
+
     /// 在重连或新会话代次建立时重置全部主机作用域的已提交开关态并清空挂起队列，
     /// 彻底杜绝旧会话的防窥/静音/锁键鼠/麦克风/硬解状态残留到新会话。
     pub fn reset_for_new_session(&mut self) {
-        self.privacy_screen_enabled = false;
-        self.privacy_mode = PrivacyScreenMode::Off;
+        self.commit_privacy_mode(PrivacyScreenMode::Off);
         self.host_muted = false;
         self.remote_input_locked = false;
         self.mic_passthrough_enabled = false;

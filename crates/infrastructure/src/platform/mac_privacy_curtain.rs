@@ -14,6 +14,7 @@ use crate::error::InfraError;
 #[cfg(target_os = "macos")]
 use crate::platform::{
     mac_virtual_display::MAC_VIRTUAL_DISPLAY_VENDOR_ID,
+    privacy_curtain_artwork::{BRAND_ICON_PNG, CURTAIN_ARTWORK_PNG},
     state_watchdog::{
         WatchdogGuardReason, arm_global_state_watchdog, disarm_global_state_watchdog,
     },
@@ -47,6 +48,10 @@ unsafe extern "C" {
     fn nndesk_mac_privacy_prepare_hidden(
         show_notice: bool,
         our_virtual_vendor: u32,
+        artwork_bytes: *const u8,
+        artwork_len: usize,
+        brand_bytes: *const u8,
+        brand_len: usize,
         out_window_ids: *mut u32,
         max_window_ids: usize,
         out_count: *mut usize,
@@ -199,6 +204,10 @@ pub fn prepare_mac_privacy_curtain_hidden(mode: PrivacyScreenMode) -> Result<Vec
             nndesk_mac_privacy_prepare_hidden(
                 show_notice,
                 MAC_VIRTUAL_DISPLAY_VENDOR_ID,
+                CURTAIN_ARTWORK_PNG.as_ptr(),
+                CURTAIN_ARTWORK_PNG.len(),
+                BRAND_ICON_PNG.as_ptr(),
+                BRAND_ICON_PNG.len(),
                 raw_ids.as_mut_ptr(),
                 raw_ids.len(),
                 &mut count,

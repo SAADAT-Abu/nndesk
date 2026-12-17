@@ -126,15 +126,15 @@ impl AcceptanceLoopbackHost {
                 .ok()?
                 .code()
                 .to_owned();
-            let mut deps = HostRuntimeDeps::production(
+            let mut deps = HostRuntimeDeps::production_with_power_control(
                 Arc::clone(&endpoint),
                 orchestrator,
                 Arc::new(FileTransferService::new()),
                 clip_port,
                 effective_displays,
                 download_dir,
+                power_control,
             );
-            deps.system_control = power_control;
             deps.terminal_port = Some(terminal_port);
             if use_synthetic_fallback {
                 deps.prefer_vram_zero_copy = false;

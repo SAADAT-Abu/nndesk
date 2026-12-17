@@ -43,6 +43,8 @@ pub mod mac_virtual_display;
 #[cfg(feature = "desktop")]
 pub mod mac_window_fit;
 #[cfg(feature = "desktop")]
+pub mod privacy_curtain_artwork;
+#[cfg(feature = "desktop")]
 pub mod pty_buffer;
 #[cfg(feature = "desktop")]
 pub(crate) mod pty_reader;
@@ -126,6 +128,8 @@ pub mod win_privacy_curtain;
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_privacy_curtain_gui;
 #[cfg(all(feature = "desktop", windows))]
+pub(crate) mod win_privacy_curtain_render;
+#[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_privacy_curtain_wnd;
 #[cfg(feature = "desktop")]
 pub mod win_service;
@@ -195,6 +199,8 @@ pub use mac_window_fit::{
 };
 #[cfg(feature = "desktop")]
 pub use mtt_vdd_pool::*;
+#[cfg(feature = "desktop")]
+pub use privacy_curtain_artwork::*;
 #[cfg(feature = "desktop")]
 pub use pty_buffer::{
     ConhostFilterOutcome, ConhostHandshakeFilter, PTY_REATTACH_REDRAW_DELAY,

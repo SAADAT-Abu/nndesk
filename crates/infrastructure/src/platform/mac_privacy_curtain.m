@@ -34,6 +34,8 @@ static bool g_show_notice = true;
 static uint32_t g_our_virtual_vendor = 0x4E4E;
 static NNDeskMacEmergencyHotkeyFn g_on_hotkey_cb = NULL;
 static NNDeskMacLayoutChangedFn g_on_layout_cb = NULL;
+static NSImage *g_artwork_image = nil;
+static NSImage *g_brand_image = nil;
 
 static const uint32_t kPlaceholderVendor = 0x756E6B6E;
 static const uint32_t kPlaceholderModel = 0x76697274;
@@ -128,40 +130,197 @@ void nndesk_mac_restore_gamma_and_cursor(void) {
     CGDisplayShowCursor(CGMainDisplayID());
 }
 
-static NSTextField *make_centered_label(NSString *text, CGFloat font_size, CGFloat white) {
-    NSTextField *lbl = [NSTextField labelWithString:text];
-    lbl.font = [NSFont systemFontOfSize:font_size weight:NSFontWeightMedium];
-    lbl.textColor = [NSColor colorWithWhite:white alpha:1.0];
-    [lbl sizeToFit];
-    return lbl;
+static NSColor *srgb_color(CGFloat r, CGFloat g, CGFloat b) {
+    return [NSColor colorWithSRGBRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:1.0];
 }
 
-static NSView *build_curtain_view(NSSize size, bool show_notice) {
-    NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)];
-    if (show_notice) {
-        NSTextField *title = make_centered_label(
-            @"隐私防窥模式已开启 · 此 Mac 屏幕已被远程安全保护", 22.0, 0.36
-        );
-        NSTextField *hint = make_centered_label(
-            @"在这台 Mac 物理键盘按 ⌃⌥P（Control + Option + P）可紧急退出隐私防窥", 13.0, 0.25
-        );
-        CGFloat mid_y = (size.height - title.frame.size.height) * 0.5;
-        title.frame = NSMakeRect(
-            (size.width - title.frame.size.width) * 0.5,
-            mid_y,
-            title.frame.size.width,
-            title.frame.size.height
-        );
-        hint.frame = NSMakeRect(
-            (size.width - hint.frame.size.width) * 0.5,
-            mid_y - 34.0,
-            hint.frame.size.width,
-            hint.frame.size.height
-        );
-        [view addSubview:title];
-        [view addSubview:hint];
+static NSFont *curtain_font(CGFloat size, NSFontWeight weight) {
+    NSFont *font = [NSFont fontWithName:@"PingFang SC" size:size];
+    if (!font) {
+        font = [NSFont systemFontOfSize:size weight:weight];
     }
-    return view;
+    return font;
+}
+
+static NSDictionary *text_attributes(NSFont *font, NSColor *color, CGFloat kern) {
+    NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+    style.alignment = NSTextAlignmentCenter;
+    return @{
+        NSFontAttributeName: font,
+        NSForegroundColorAttributeName: color,
+        NSParagraphStyleAttributeName: style,
+        NSKernAttributeName: @(kern),
+    };
+}
+
+static NSSize measure_text(NSString *text, NSDictionary *attrs) {
+    return [text sizeWithAttributes:attrs];
+}
+
+static void draw_centered_text(NSString *text, NSRect rect, NSDictionary *attrs) {
+    NSSize size = measure_text(text, attrs);
+    CGFloat x = rect.origin.x + (rect.size.width - size.width) * 0.5;
+    CGFloat y = rect.origin.y + (rect.size.height - size.height) * 0.5;
+    [text drawInRect:NSMakeRect(x, y, size.width, size.height) withAttributes:attrs];
+}
+
+static void draw_rounded_rect(NSRect rect, CGFloat radius, NSColor *fill, NSColor *border, CGFloat border_width) {
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:rect xRadius:radius yRadius:radius];
+    [fill setFill];
+    [path fill];
+    if (border) {
+        [border setStroke];
+        [path setLineWidth:border_width];
+        [path stroke];
+    }
+}
+
+@interface NNDeskPrivacyCurtainView : NSView
+@end
+
+@implementation NNDeskPrivacyCurtainView
+
+- (BOOL)isFlipped {
+    return YES;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect bounds = self.bounds;
+    [[NSColor blackColor] setFill];
+    NSRectFill(bounds);
+    if (!g_show_notice) {
+        return;
+    }
+    if (g_artwork_image && g_artwork_image.size.width > 0 && g_artwork_image.size.height > 0) {
+        NSSize src = g_artwork_image.size;
+        CGFloat dst_aspect = bounds.size.width / MAX(bounds.size.height, 1.0);
+        CGFloat src_aspect = src.width / src.height;
+        NSRect from;
+        if (src_aspect > dst_aspect) {
+            CGFloat crop_w = src.height * dst_aspect;
+            from = NSMakeRect((src.width - crop_w) * 0.5, 0, crop_w, src.height);
+        } else {
+            CGFloat crop_h = src.width / dst_aspect;
+            from = NSMakeRect(0, (src.height - crop_h) * 0.5, src.width, crop_h);
+        }
+        [g_artwork_image drawInRect:bounds
+                           fromRect:from
+                          operation:NSCompositingOperationCopy
+                           fraction:1.0
+                    respectFlipped:YES
+                             hints:nil];
+    } else {
+        [srgb_color(6, 13, 27) setFill];
+        NSRectFill(bounds);
+    }
+
+    CGFloat w = bounds.size.width;
+    CGFloat h = bounds.size.height;
+    BOOL stacked = (w < h) || (w < 680.0);
+    NSFont *brand_font = curtain_font(14.0, NSFontWeightSemibold);
+    NSFont *title_font = curtain_font(30.0, NSFontWeightSemibold);
+    NSFont *subtitle_font = curtain_font(15.0, NSFontWeightRegular);
+    NSFont *hint_font = curtain_font(13.0, NSFontWeightRegular);
+    NSFont *keycap_font = curtain_font(12.5, NSFontWeightSemibold);
+    NSDictionary *brand_attrs = text_attributes(brand_font, srgb_color(157, 184, 223), 0.0);
+    NSDictionary *title_attrs = text_attributes(title_font, srgb_color(241, 246, 255), 0.0);
+    NSDictionary *subtitle_attrs = text_attributes(subtitle_font, srgb_color(180, 197, 220), 0.0);
+    NSDictionary *hint_attrs = text_attributes(hint_font, srgb_color(159, 182, 212), 0.0);
+    NSDictionary *keycap_attrs = text_attributes(keycap_font, srgb_color(230, 240, 255), 0.0);
+    NSDictionary *plus_attrs = text_attributes(hint_font, srgb_color(126, 151, 184), 0.0);
+    NSDictionary *action_attrs = text_attributes(hint_font, srgb_color(214, 228, 247), 0.0);
+
+    NSString *prefix = @"本机按";
+    NSString *action = @"紧急退出隐私防窥";
+    NSString *ctrl_text = @"⌃ Control";
+    NSString *alt_text = @"⌥ Option";
+    NSString *p_text = @"P";
+    CGFloat keycap_h = 26.0;
+    CGFloat keycap_ctrl_w = measure_text(ctrl_text, keycap_attrs).width + 16.0;
+    CGFloat keycap_alt_w = measure_text(alt_text, keycap_attrs).width + 16.0;
+    CGFloat keycap_p_w = measure_text(p_text, keycap_attrs).width + 16.0;
+    CGFloat prefix_w = measure_text(prefix, hint_attrs).width;
+    CGFloat action_w = measure_text(action, action_attrs).width;
+    CGFloat plus_w = measure_text(@"+", plus_attrs).width;
+    CGFloat key_row_w = prefix_w + 8.0 + keycap_ctrl_w + 5.0 + plus_w + 5.0 +
+                        keycap_alt_w + 5.0 + plus_w + 5.0 + keycap_p_w;
+    CGFloat hint_h = stacked ? 78.0 : 46.0;
+    CGFloat row_w = stacked ? MAX(key_row_w, action_w) : (key_row_w + 10.0 + action_w);
+    CGFloat hint_w = MIN(row_w + 32.0, MAX(w - 24.0, 160.0));
+
+    CGFloat medallion = 84.0;
+    CGFloat total_h = medallion + 10.0 + 20.0 + 14.0 + 40.0 + 6.0 + 22.0 + 24.0 + hint_h;
+    CGFloat top = MAX((h - total_h) * 0.5, 0.0);
+    CGFloat y = top;
+
+    NSRect medallion_rect = NSMakeRect((w - medallion) * 0.5, y, medallion, medallion);
+    draw_rounded_rect(medallion_rect, medallion * 0.5, srgb_color(12, 26, 46), srgb_color(47, 91, 146), 1.5);
+    NSRect icon_rect = NSInsetRect(medallion_rect, 11.0, 11.0);
+    if (g_brand_image && g_brand_image.size.width > 0) {
+        [g_brand_image drawInRect:icon_rect
+                         fromRect:NSZeroRect
+                        operation:NSCompositingOperationSourceOver
+                         fraction:1.0
+                  respectFlipped:YES
+                           hints:nil];
+    } else {
+        draw_centered_text(@"N", icon_rect, text_attributes(curtain_font(30.0, NSFontWeightSemibold), srgb_color(157, 200, 255), 0.0));
+    }
+    y += medallion + 10.0;
+
+    draw_centered_text(@"nnDesk", NSMakeRect(0, y, w, 20.0), brand_attrs);
+    y += 20.0 + 14.0;
+    draw_centered_text(@"隐私防窥模式已开启", NSMakeRect(0, y, w, 40.0), title_attrs);
+    y += 40.0 + 6.0;
+    draw_centered_text(@"此屏幕正在受到远程安全保护", NSMakeRect(0, y, w, 22.0), subtitle_attrs);
+    y += 22.0 + 24.0;
+
+    NSRect hint_rect = NSMakeRect((w - hint_w) * 0.5, y, hint_w, hint_h);
+    draw_rounded_rect(hint_rect, hint_h * 0.5, srgb_color(17, 32, 56), srgb_color(43, 70, 107), 1.0);
+    CGFloat line_h = 26.0;
+    CGFloat text_y;
+    CGFloat key_y;
+    if (stacked) {
+        text_y = hint_rect.origin.y + 10.0;
+        key_y = text_y;
+    } else {
+        text_y = hint_rect.origin.y + (hint_h - line_h) * 0.5;
+        key_y = text_y;
+    }
+    CGFloat content_w = stacked ? key_row_w : row_w;
+    CGFloat x = hint_rect.origin.x + MAX((hint_w - content_w) * 0.5, 0.0);
+    draw_centered_text(prefix, NSMakeRect(x, text_y, prefix_w, line_h), hint_attrs);
+    x += prefix_w + 8.0;
+    NSRect ctrl_rect = NSMakeRect(x, key_y, keycap_ctrl_w, keycap_h);
+    draw_rounded_rect(ctrl_rect, 6.0, srgb_color(26, 46, 76), srgb_color(61, 94, 140), 1.0);
+    draw_centered_text(ctrl_text, ctrl_rect, keycap_attrs);
+    x += keycap_ctrl_w + 5.0;
+    draw_centered_text(@"+", NSMakeRect(x, text_y, plus_w, line_h), plus_attrs);
+    x += plus_w + 5.0;
+    NSRect alt_rect = NSMakeRect(x, key_y, keycap_alt_w, keycap_h);
+    draw_rounded_rect(alt_rect, 6.0, srgb_color(26, 46, 76), srgb_color(61, 94, 140), 1.0);
+    draw_centered_text(alt_text, alt_rect, keycap_attrs);
+    x += keycap_alt_w + 5.0;
+    draw_centered_text(@"+", NSMakeRect(x, text_y, plus_w, line_h), plus_attrs);
+    x += plus_w + 5.0;
+    NSRect p_rect = NSMakeRect(x, key_y, keycap_p_w, keycap_h);
+    draw_rounded_rect(p_rect, 6.0, srgb_color(26, 46, 76), srgb_color(61, 94, 140), 1.0);
+    draw_centered_text(p_text, p_rect, keycap_attrs);
+    if (stacked) {
+        CGFloat action_y = text_y + line_h + 6.0;
+        draw_centered_text(action, NSMakeRect(hint_rect.origin.x, action_y, hint_w, line_h), action_attrs);
+    } else {
+        x += keycap_p_w + 10.0;
+        draw_centered_text(action, NSMakeRect(x, text_y, action_w, line_h), action_attrs);
+    }
+}
+
+@end
+
+static NSView *build_curtain_view(NSSize size, bool show_notice) {
+    (void)show_notice;
+    return [[NNDeskPrivacyCurtainView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)];
 }
 
 static void rebuild_transparent_windows_on_main(void) {
@@ -315,12 +474,18 @@ static void hide_all_on_main(void) {
         [w orderOut:nil];
     }
     [g_privacy_windows removeAllObjects];
+    g_artwork_image = nil;
+    g_brand_image = nil;
 }
 
 // 第一阶段：创建 `alphaValue = 0.0` 的 `CGShieldingWindowLevel` 遮罩窗并写出 `CGWindowID` 列表。
 int32_t nndesk_mac_privacy_prepare_hidden(
     bool show_notice,
     uint32_t our_virtual_vendor,
+    const uint8_t *artwork_bytes,
+    size_t artwork_len,
+    const uint8_t *brand_bytes,
+    size_t brand_len,
     uint32_t *out_window_ids,
     size_t max_window_ids,
     size_t *out_count
@@ -332,6 +497,18 @@ int32_t nndesk_mac_privacy_prepare_hidden(
     bool ran = run_on_appkit_main_sync(^{
         g_show_notice = show_notice;
         g_our_virtual_vendor = our_virtual_vendor;
+        if (show_notice && artwork_bytes && artwork_len > 0) {
+            NSData *data = [NSData dataWithBytes:artwork_bytes length:artwork_len];
+            g_artwork_image = [[NSImage alloc] initWithData:data];
+        } else {
+            g_artwork_image = nil;
+        }
+        if (show_notice && brand_bytes && brand_len > 0) {
+            NSData *data = [NSData dataWithBytes:brand_bytes length:brand_len];
+            g_brand_image = [[NSImage alloc] initWithData:data];
+        } else {
+            g_brand_image = nil;
+        }
         if (g_privacy_windows.count == 0) {
             rebuild_transparent_windows_on_main();
         } else {

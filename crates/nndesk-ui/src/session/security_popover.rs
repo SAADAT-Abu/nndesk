@@ -376,8 +376,13 @@ pub fn render_security_popover(
                 border_bottom: true,
             },
             theme,
-            cx.listener(|view, _, _, cx| {
-                view.toggle_privacy_screen(cx);
+            cx.listener(|view, checked: &bool, _, cx| {
+                let target = if *checked {
+                    PrivacyScreenMode::BlackoutCurtain
+                } else {
+                    PrivacyScreenMode::Off
+                };
+                view.set_privacy_mode(target, cx);
             }),
             Some(Box::new(cx.listener(move |view, _, _, cx| {
                 view.show_banner_with_tone(BannerTone::Info, priv_toast.clone(), cx);

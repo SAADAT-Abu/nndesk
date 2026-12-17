@@ -108,7 +108,9 @@ impl RemoteSessionView {
             );
             return;
         }
-        if self.control_ack.privacy_mode == mode {
+        // 显式 `Off` 始终放行作为远端状态漂移/超时后的安全恢复路径，
+        // 仅抑制与已确认模式重复的非 `Off` 请求。
+        if !self.control_ack.should_send_privacy_mode(mode) {
             return;
         }
         match self.bridge.set_privacy_mode(mode) {
@@ -119,16 +121,6 @@ impl RemoteSessionView {
             }
             Err(err) => self.show_error_banner(err, cx),
         }
-    }
-
-    /// 快捷开关被控端防窥隐私黑屏（顶栏盾牌卡片使用）。
-    pub(crate) fn toggle_privacy_screen(&mut self, cx: &mut Context<Self>) {
-        let next_mode = if self.control_ack.privacy_screen_enabled {
-            PrivacyScreenMode::Off
-        } else {
-            PrivacyScreenMode::BlackoutCurtain
-        };
-        self.set_privacy_mode(next_mode, cx);
     }
 
     /// 开关锁定被控端本地物理键鼠。

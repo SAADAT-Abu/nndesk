@@ -25,15 +25,13 @@ impl SystemControlAckTracker {
         match ack.action {
             SystemControlKind::PrivacyScreen => {
                 let target = self.pending_privacy_screen.take().map(|op| op.target);
+                let Some(committed) = target else {
+                    // 无挂起请求的重复/迟到回执（无论成功或拒绝）一律静默忽略：
+                    // 绝不靠当前状态反推目标而翻转已提交模式，也不重复刷错误横幅。
+                    return AckOutcome::simple(BannerTone::Info, "");
+                };
                 if ack.accepted {
-                    let fallback = if self.privacy_screen_enabled {
-                        PrivacyScreenMode::Off
-                    } else {
-                        PrivacyScreenMode::BlackoutCurtain
-                    };
-                    let committed = target.unwrap_or(fallback);
-                    self.privacy_mode = committed;
-                    self.privacy_screen_enabled = committed != PrivacyScreenMode::Off;
+                    self.commit_privacy_mode(committed);
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         match committed {
                             PrivacyScreenMode::Off => "防窥模式已关闭",
@@ -52,8 +50,11 @@ impl SystemControlAckTracker {
             }
             SystemControlKind::LockRemoteInput => {
                 let target = self.pending_remote_input_lock.take().map(|op| op.target);
+                let Some(committed) = target else {
+                    // 无挂起请求的重复/迟到回执不得按当前态取反，静默忽略。
+                    return AckOutcome::simple(BannerTone::Info, "");
+                };
                 if ack.accepted {
-                    let committed = target.unwrap_or(!self.remote_input_locked);
                     self.remote_input_locked = committed;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if committed {
@@ -72,8 +73,11 @@ impl SystemControlAckTracker {
             }
             SystemControlKind::MuteHostAudio => {
                 let target = self.pending_host_mute.take().map(|op| op.target);
+                let Some(committed) = target else {
+                    // 无挂起请求的重复/迟到回执不得翻转静音状态，静默忽略。
+                    return AckOutcome::simple(BannerTone::Info, "");
+                };
                 if ack.accepted {
-                    let committed = target.unwrap_or(!self.host_muted);
                     self.host_muted = committed;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if committed {
@@ -178,8 +182,11 @@ impl SystemControlAckTracker {
             }
             SystemControlKind::HardwareCodec => {
                 let target = self.pending_hardware_codec.take().map(|op| op.target);
+                let Some(committed) = target else {
+                    // 无挂起请求的重复/迟到回执不得翻转编解码偏好，静默忽略。
+                    return AckOutcome::simple(BannerTone::Info, "");
+                };
                 if ack.accepted {
-                    let committed = target.unwrap_or(!self.hardware_codec_enabled);
                     self.hardware_codec_enabled = committed;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if committed {

@@ -237,15 +237,17 @@ pub(super) fn build_and_start_host_service(
     let settings_for_adopt = Arc::clone(&params.cached_settings);
     let allow_ft_for_adopt = Arc::clone(&params.allow_file_transfer);
 
-    let mut host_deps = HostRuntimeDeps::production(
+    // 复用调用方已装配的唯一电源控制适配器，避免临时 `SystemControlAdapter::system()`
+    // 覆盖全局 `Ctrl+Alt+P` 紧急退出回调指向被丢弃实例。
+    let mut host_deps = HostRuntimeDeps::production_with_power_control(
         params.endpoint,
         params.host_orchestrator,
         params.file_transfer,
         clip_port,
         params.displays.clone(),
         params.prefs.resolve_download_dir(),
+        params.power_control,
     );
-    host_deps.system_control = params.power_control;
     host_deps.audio_endpoint = (!params.loopback_only).then_some(params.audio_endpoint);
     host_deps.terminal_port = Some(params.terminal_port);
     host_deps.sleep_inhibitor = (!params.loopback_only).then(create_sleep_inhibitor);

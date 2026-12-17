@@ -512,3 +512,150 @@ fn detach_virtual_display_ack_formats_destroy_message_without_affecting_attach_a
     assert_eq!(attach_ok.message, "虚拟显示器已启用");
     assert!(attach_ok.virtual_display_accepted);
 }
+
+/// 回归：重复投递的 ON / MonitorPowerOff / OFF 回执与未经请求的成功回执必须严格幂等，
+/// 绝不能再靠“当前状态取反”把已提交的防窥模式翻回 Off。
+#[test]
+fn privacy_screen_duplicate_and_unsolicited_acks_never_flip_committed_mode() {
+    let mut tracker = SystemControlAckTracker::default();
+    let t0 = Instant::now();
+    let privacy_ack = |accepted: bool, detail: Option<&str>| SystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        accepted,
+        detail: detail.map(str::to_owned),
+    };
+
+    // 1. 初始 Off 态收到无 pending 的成功回执：不翻转状态、不弹横幅。
+    let unsolicited = tracker.apply_ack(&privacy_ack(true, None));
+    assert_eq!(unsolicited.tone, BannerTone::Info);
+    assert!(unsolicited.message.is_empty());
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+    assert!(!tracker.privacy_screen_enabled);
+
+    // 2. 正常开启黑幕后重复投递成功回执：状态保持 BlackoutCurtain，空消息静默忽略。
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::BlackoutCurtain, t0);
+    let on = tracker.apply_ack(&privacy_ack(true, None));
+    assert_eq!(on.tone, BannerTone::Success);
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+    assert!(tracker.privacy_screen_enabled);
+    assert_eq!(tracker.next_privacy_toggle_target(), PrivacyScreenMode::Off);
+
+    let duplicate_on = tracker.apply_ack(&privacy_ack(true, Some("迟到重复回执")));
+    assert_eq!(duplicate_on.tone, BannerTone::Info);
+    assert!(duplicate_on.message.is_empty());
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+    assert!(tracker.privacy_screen_enabled);
+
+    // 3. 切换 MonitorPowerOff 后重复回执同样不得翻转为 Off。
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::MonitorPowerOff, t0);
+    let power_on = tracker.apply_ack(&privacy_ack(true, None));
+    assert_eq!(power_on.tone, BannerTone::Success);
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::MonitorPowerOff);
+    assert!(tracker.privacy_screen_enabled);
+    let duplicate_power = tracker.apply_ack(&privacy_ack(true, None));
+    assert!(duplicate_power.message.is_empty());
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::MonitorPowerOff);
+    assert!(tracker.privacy_screen_enabled);
+
+    // 4. 关闭后重复 OFF 回执保持 Off，不产生假状态。
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::Off, t0);
+    let off = tracker.apply_ack(&privacy_ack(true, None));
+    assert_eq!(off.tone, BannerTone::Success);
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+    assert!(!tracker.privacy_screen_enabled);
+    assert_eq!(
+        tracker.next_privacy_toggle_target(),
+        PrivacyScreenMode::BlackoutCurtain
+    );
+    let duplicate_off = tracker.apply_ack(&privacy_ack(true, None));
+    assert!(duplicate_off.message.is_empty());
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+    assert!(!tracker.privacy_screen_enabled);
+
+    // 5. 已提交黑幕后收到无 pending 的成功回执不得翻转。
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::BlackoutCurtain, t0);
+    let _ = tracker.apply_ack(&privacy_ack(true, None));
+    let unsolicited_after_on = tracker.apply_ack(&privacy_ack(true, None));
+    assert!(unsolicited_after_on.message.is_empty());
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+    assert!(tracker.privacy_screen_enabled);
+}
+
+/// 回归：被控端拒绝 Off 时必须保留当前已提交防窥模式与开关，并清理挂起态。
+#[test]
+fn rejected_privacy_off_preserves_active_committed_mode() {
+    let mut tracker = SystemControlAckTracker::default();
+    let t0 = Instant::now();
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::BlackoutCurtain, t0);
+    let _ = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        accepted: true,
+        detail: None,
+    });
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::Off, t0);
+    let rejected = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        accepted: false,
+        detail: Some("恢复失败".to_owned()),
+    });
+    assert_eq!(rejected.tone, BannerTone::Error);
+    assert!(rejected.message.contains("恢复失败"));
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+    assert!(tracker.privacy_screen_enabled);
+    assert!(tracker.pending_privacy_screen.is_none());
+}
+
+/// 回归：显式 Off 即使 tracker 当前已是 Off 也必须放行作为恢复路径，
+/// 仅抑制与当前已确认模式重复的非 Off 请求。
+#[test]
+fn explicit_privacy_off_is_always_allowed_even_when_tracker_reads_off() {
+    let mut tracker = SystemControlAckTracker::default();
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+    assert!(
+        tracker.should_send_privacy_mode(PrivacyScreenMode::Off),
+        "远端状态漂移/超时后，显式 Off 必须始终作为安全恢复请求放行"
+    );
+    assert!(tracker.should_send_privacy_mode(PrivacyScreenMode::BlackoutCurtain));
+    assert!(tracker.should_send_privacy_mode(PrivacyScreenMode::MonitorPowerOff));
+
+    let t0 = Instant::now();
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::BlackoutCurtain, t0);
+    let _ = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        accepted: true,
+        detail: None,
+    });
+    assert!(
+        tracker.should_send_privacy_mode(PrivacyScreenMode::Off),
+        "已开启态切 Off 必须放行"
+    );
+    assert!(
+        !tracker.should_send_privacy_mode(PrivacyScreenMode::BlackoutCurtain),
+        "与已确认模式重复的非 Off 请求必须抑制"
+    );
+    assert!(tracker.should_send_privacy_mode(PrivacyScreenMode::MonitorPowerOff));
+}
+
+/// 回归：其他无 pending 安全开关的成功回执同样不得按当前态取反，保持严格幂等。
+#[test]
+fn unsolicited_success_acks_for_other_switches_never_invert_state() {
+    let mut tracker = SystemControlAckTracker::default();
+    for action in [
+        SystemControlKind::LockRemoteInput,
+        SystemControlKind::MuteHostAudio,
+        SystemControlKind::HardwareCodec,
+    ] {
+        let outcome = tracker.apply_ack(&SystemControlAck {
+            action,
+            accepted: true,
+            detail: None,
+        });
+        assert_eq!(outcome.tone, BannerTone::Info);
+        assert!(outcome.message.is_empty());
+    }
+    assert!(!tracker.remote_input_locked);
+    assert!(!tracker.host_muted);
+    assert!(tracker.hardware_codec_enabled);
+}

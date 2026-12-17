@@ -305,13 +305,14 @@ pub(super) fn open_remote_session_window(
                     }
                     continue;
                 }
-                let pending_acks = if has_pending_acks {
-                    let (newest, acks) =
-                        session_for_pump.system_control_acks_since(last_seen_ack_seq);
-                    last_seen_ack_seq = newest;
-                    acks
+                // 仅用会话级单调序号驱动窗口唤醒与泵送节奏；真正的回执载荷统一由
+                // 该窗口专属 `DesktopSessionBridge` 游标在 `drain_and_apply_system_control_acks` 内消费，
+                // 避免窗口泵与渲染轮询各自直读同一队列导致同一条 ACK 被重复提交。
+                let drain_pending_acks = if has_pending_acks {
+                    last_seen_ack_seq = latest_ack_seq;
+                    true
                 } else {
-                    Vec::new()
+                    false
                 };
                 let next_snapshot = if should_sync_snapshot {
                     last_snapshot_at = std::time::Instant::now();
@@ -347,8 +348,8 @@ pub(super) fn open_remote_session_window(
                         if let Some(cursor_shape) = pending_cursor {
                             view.push_cursor_shape(&cursor_shape, cx);
                         }
-                        for ack in pending_acks {
-                            view.apply_system_control_ack(ack, cx);
+                        if drain_pending_acks {
+                            view.drain_and_apply_system_control_acks(cx);
                         }
                         if force_refresh {
                             cx.notify();

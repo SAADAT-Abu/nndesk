@@ -29,6 +29,7 @@ use crate::{
             ACTIVE_MODE_TAG, HOOK_CMD_HWND, TOPMOST_PATROL_INTERVAL_MS, WM_APP_CURTAIN_EMERGENCY,
             active_mode,
         },
+        win_privacy_curtain_render::clear_curtain_artwork_cache,
         win_privacy_curtain_wnd::*,
     },
 };
@@ -86,8 +87,9 @@ impl GuiHooks {
         if let Some(hook) = self.kb.take() {
             let _ = unsafe { UnhookWindowsHookEx(hook) };
         }
-        release_true_power_off_and_cursor();
-        destroy_curtain_windows(curtain_hwnds);
+        let _ = release_true_power_off_and_cursor();
+        let _ = destroy_curtain_windows(curtain_hwnds);
+        clear_curtain_artwork_cache();
         sync_tls_curtains(&[]);
         if let Some(ch) = cmd_hwnd {
             let _ = unsafe { DestroyWindow(ch) };
@@ -120,7 +122,8 @@ pub(super) fn handle_physical_emergency_exit(curtain_hwnds: &mut Vec<HWND>) {
         || {
             ACTIVE_MODE_TAG.store(0, Ordering::Release);
             reset_hotkey_tracker();
-            destroy_curtain_windows(curtain_hwnds);
+            let _ = destroy_curtain_windows(curtain_hwnds);
+            clear_curtain_artwork_cache();
             sync_tls_curtains(&[]);
             let _ = disarm_global_state_watchdog(WatchdogGuardReason::WindowsCcdDisplayOff);
             if let Some(cb) = current_emergency_callback() {

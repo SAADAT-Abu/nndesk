@@ -534,7 +534,7 @@ pub(crate) async fn restore_system_control_bounded(
     state: Arc<SessionControlState>,
     active_client_exit: bool,
 ) {
-    let restore_privacy = state.privacy_screen_active.swap(false, Ordering::SeqCst);
+    let restore_privacy = state.privacy_screen_active.load(Ordering::SeqCst);
     let restore_audio = state.host_muted_touched.swap(false, Ordering::SeqCst)
         && state
             .restore_host_audio_on_disconnect
@@ -556,7 +556,10 @@ pub(crate) async fn restore_system_control_bounded(
             let _ = control.set_input_locked(false);
         }
         if restore_privacy {
-            let _ = control.set_privacy_mode(PrivacyScreenMode::Off);
+            match control.set_privacy_mode(PrivacyScreenMode::Off) {
+                Ok(()) => state.privacy_screen_active.store(false, Ordering::SeqCst),
+                Err(err) => warn!("会话退出恢复防窥模式失败，保留待重试标记：{err}"),
+            }
         }
         if restore_audio {
             let _ = control.restore_host_audio_state();

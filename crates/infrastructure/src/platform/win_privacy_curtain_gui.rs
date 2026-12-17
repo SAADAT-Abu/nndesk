@@ -37,6 +37,7 @@ use crate::{
         win_privacy_curtain::{
             apply_true_power_off_or_cursor_fallback, release_true_power_off_and_cursor,
         },
+        win_privacy_curtain_render::clear_curtain_artwork_cache,
         win_privacy_curtain_wnd::*,
     },
 };
@@ -169,13 +170,19 @@ pub(crate) fn set_mode(mode: PrivacyScreenMode) -> Result<(), InfraError> {
     if mode == PrivacyScreenMode::Off {
         if let Some(runtime) = guard.as_mut() {
             let res = runtime.apply_mode(PrivacyScreenMode::Off);
-            let _ = guard.take();
-            ACTIVE_MODE_TAG.store(0, Ordering::Release);
+            if res.is_ok() {
+                // 只有 GUI 线程成功销毁幕布窗并释放真熄屏接管后才回收运行期，
+                // 失败/超时时保留运行时供下一次 Off 重试，避免孤儿 GUI 线程与残留窗口。
+                let _ = guard.take();
+                ACTIVE_MODE_TAG.store(0, Ordering::Release);
+            }
             return res;
         }
-        release_true_power_off_and_cursor();
-        ACTIVE_MODE_TAG.store(0, Ordering::Release);
-        return Ok(());
+        let res = release_true_power_off_and_cursor();
+        if res.is_ok() {
+            ACTIVE_MODE_TAG.store(0, Ordering::Release);
+        }
+        return res;
     }
 
     if guard.is_none() {
@@ -198,8 +205,9 @@ pub(crate) fn shutdown() {
     {
         let _ = guard.take();
     }
-    release_true_power_off_and_cursor();
-    ACTIVE_MODE_TAG.store(0, Ordering::Release);
+    if release_true_power_off_and_cursor().is_ok() {
+        ACTIVE_MODE_TAG.store(0, Ordering::Release);
+    }
 }
 
 /// 运行防窥 GUI 专用消息循环：处理模式命令、显示器热重排、定时置顶巡检及物理紧急退出。
@@ -285,7 +293,7 @@ fn run_curtain_gui_loop(
                 && !curtain_hwnds.is_empty()
                 && let Ok(new_hwnds) = spawn_curtain_windows_for_all_monitors(hinstance)
             {
-                destroy_curtain_windows(&mut curtain_hwnds);
+                let _ = destroy_curtain_windows(&mut curtain_hwnds);
                 curtain_hwnds = new_hwnds;
                 sync_tls_curtains(&curtain_hwnds);
             }
@@ -307,19 +315,22 @@ fn apply_mode_on_gui_thread(
     target: PrivacyScreenMode,
 ) -> Result<(), InfraError> {
     reset_hotkey_tracker();
+    let previous_mode = active_mode();
     if target == PrivacyScreenMode::Off {
-        ACTIVE_MODE_TAG.store(0, Ordering::Release);
-        release_true_power_off_and_cursor();
-        destroy_curtain_windows(curtain_hwnds);
-        sync_tls_curtains(&[]);
-        return Ok(());
+        return teardown_curtain_on_gui_thread(previous_mode, curtain_hwnds);
     }
     ACTIVE_MODE_TAG.store(encode_mode_tag(target), Ordering::Release);
     if curtain_hwnds.is_empty() {
-        *curtain_hwnds = spawn_curtain_windows_for_all_monitors(hinstance).inspect_err(|_| {
-            ACTIVE_MODE_TAG.store(0, Ordering::Release);
-        })?;
-        sync_tls_curtains(curtain_hwnds);
+        match spawn_curtain_windows_for_all_monitors(hinstance) {
+            Ok(hwnds) => {
+                *curtain_hwnds = hwnds;
+                sync_tls_curtains(curtain_hwnds);
+            }
+            Err(err) => {
+                ACTIVE_MODE_TAG.store(encode_mode_tag(previous_mode), Ordering::Release);
+                return Err(err);
+            }
+        }
     } else {
         for &hwnd in curtain_hwnds.iter() {
             unsafe {
@@ -328,6 +339,34 @@ fn apply_mode_on_gui_thread(
             }
         }
     }
-    apply_true_power_off_or_cursor_fallback(target);
+    if let Err(err) = apply_true_power_off_or_cursor_fallback(target) {
+        // 释放旧真熄屏接管失败时保留接管标志并恢复先前模式标签，如实向上层报错供重试。
+        ACTIVE_MODE_TAG.store(encode_mode_tag(previous_mode), Ordering::Release);
+        return Err(err);
+    }
     Ok(())
+}
+
+/// 在 GUI 线程执行 `Off` 拆卸：先停掉置顶/重建活动，销毁幕布窗并释放真熄屏接管，
+/// 任一步失败都保留剩余窗口句柄并恢复先前模式标签，确保后续 Off 重试可真正完成清理。
+fn teardown_curtain_on_gui_thread(
+    previous_mode: PrivacyScreenMode,
+    curtain_hwnds: &mut Vec<HWND>,
+) -> Result<(), InfraError> {
+    ACTIVE_MODE_TAG.store(0, Ordering::Release);
+    reset_hotkey_tracker();
+    let destroy_res = destroy_curtain_windows(curtain_hwnds);
+    let release_res = release_true_power_off_and_cursor();
+    sync_tls_curtains(curtain_hwnds);
+    let result = match (release_res, destroy_res) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), _) => Err(err),
+        (Ok(()), Err(err)) => Err(err),
+    };
+    if result.is_ok() {
+        clear_curtain_artwork_cache();
+    } else {
+        ACTIVE_MODE_TAG.store(encode_mode_tag(previous_mode), Ordering::Release);
+    }
+    result
 }

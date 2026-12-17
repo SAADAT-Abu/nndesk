@@ -468,3 +468,98 @@ async fn restore_displays_restores_physical_settings_and_failed_ops_skip_dirty_f
     );
     Ok(())
 }
+
+/// 验证已连接会话中显式防窥模式 `BlackoutCurtain -> Off`、`MonitorPowerOff -> Off`
+/// 以及旧版布尔 `true -> false` 都能立即完成开启与恢复，无需等待会话断开清理。
+#[tokio::test]
+async fn connected_session_privacy_modes_restore_off_immediately_without_disconnect() -> TestResult
+{
+    let tmp = TempDirGuard::new("privacy-off-connected")?;
+    let layout = DataDirLayout::from_root(tmp.path().join("host-data"))?;
+    let power = Arc::new(SlowMockPowerControl::new(Duration::ZERO));
+    let (host, viewer_ep, transport) = start_host_and_connect_viewer(
+        layout,
+        Arc::clone(&power) as Arc<dyn HostPowerControlPort>,
+        Arc::new(AtomicUsize::new(0)),
+        false,
+    )
+    .await?;
+
+    let commands = [
+        ControlMessage::SetPrivacyMode {
+            mode: PrivacyScreenMode::BlackoutCurtain,
+        },
+        ControlMessage::SetPrivacyMode {
+            mode: PrivacyScreenMode::Off,
+        },
+        ControlMessage::SetPrivacyMode {
+            mode: PrivacyScreenMode::MonitorPowerOff,
+        },
+        ControlMessage::SetPrivacyMode {
+            mode: PrivacyScreenMode::Off,
+        },
+        ControlMessage::PrivacyScreen { enabled: true },
+        ControlMessage::PrivacyScreen { enabled: false },
+    ];
+    for command in commands {
+        transport.send_control(&command).await?;
+        let accepted = wait_for_control(&transport, Duration::from_secs(2), |msg| match msg {
+            ControlMessage::SystemControlAck {
+                action: SystemControlKind::PrivacyScreen,
+                accepted,
+                ..
+            } => Some(accepted),
+            _ => None,
+        })
+        .await?;
+        assert!(accepted, "已连接会话防窥切换必须成功：{command:?}");
+    }
+
+    // 在主动断线前核对被控端已按顺序收到两次显式 Off 与旧版布尔关闭。
+    let expected = vec![
+        "privacy_mode:BlackoutCurtain",
+        "privacy_mode:Off",
+        "privacy_mode:MonitorPowerOff",
+        "privacy_mode:Off",
+        "privacy_screen:true",
+        "privacy_screen:false",
+    ];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let observed: Vec<String> = power
+            .snapshot()
+            .into_iter()
+            .filter(|entry| {
+                entry.starts_with("privacy_mode:") || entry.starts_with("privacy_screen:")
+            })
+            .collect();
+        if observed.len() >= expected.len() {
+            assert_eq!(observed, expected, "连接中防窥模式恢复序列必须精确匹配");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待被控端记录连接中防窥恢复事件超时：{observed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        host.active_session_count().await > 0,
+        "断言发生在断线前，被控端会话必须仍处于活跃状态"
+    );
+
+    transport
+        .send_control(&ControlMessage::SessionClosing {
+            reason: "done".to_owned(),
+        })
+        .await?;
+    let _ = transport
+        .close("done", Instant::now() + Duration::from_secs(2))
+        .await;
+    let _ = viewer_ep
+        .shutdown(Instant::now() + Duration::from_secs(2))
+        .await;
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5)))
+        .await?;
+    Ok(())
+}

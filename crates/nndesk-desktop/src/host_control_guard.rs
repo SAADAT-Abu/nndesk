@@ -149,8 +149,11 @@ impl HostPowerSessionGuard {
         if self.input_locked_active.swap(false, Ordering::SeqCst) {
             let _ = self.power.set_input_locked(false);
         }
-        if self.privacy_screen_active.swap(false, Ordering::SeqCst) {
-            let _ = self.power.set_privacy_mode(PrivacyScreenMode::Off);
+        if self.privacy_screen_active.load(Ordering::SeqCst) {
+            match self.power.set_privacy_mode(PrivacyScreenMode::Off) {
+                Ok(()) => self.privacy_screen_active.store(false, Ordering::SeqCst),
+                Err(err) => warn!("会话退出恢复防窥模式失败，保留待重试标记：{err}"),
+            }
         }
         if self.host_muted_touched.swap(false, Ordering::SeqCst)
             && self.restore_host_audio_on_disconnect.load(Ordering::SeqCst)
