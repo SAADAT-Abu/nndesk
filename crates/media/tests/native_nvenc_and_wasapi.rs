@@ -5,6 +5,7 @@
 //! 3. Windows WASAPI 默认设备变更监听器 (`IMMNotificationClient`) 与设备失效热重绑状态机及有界退出回归。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{
     sync::{Arc, atomic::AtomicU64},

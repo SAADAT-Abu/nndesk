@@ -2,7 +2,7 @@
 //!
 //! @author kongweiguang
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use nndesk_media::{
     CodecProbeReport, HardwareCodecGuardState, IsolatedCodecProbeOutcome,
@@ -12,6 +12,7 @@ use nndesk_media::{
 use nndesk_ui::{HardwareCodecMode, HardwareCodecStatusSnapshot};
 
 use super::DesktopRuntime;
+use crate::viewer_session::LiveViewerSession;
 
 /// 将媒体层 `HardwareCodecGuardState` 投影为 UI 侧纯数据快照 `HardwareCodecStatusSnapshot`。
 pub(super) fn map_guard_state_to_ui_snapshot(
@@ -122,11 +123,29 @@ impl DesktopRuntime {
             .clone()
     }
 
+    /// 将最新硬解偏好同步到全部活跃主控会话，确保其主/副屏解码器随全局开关一起失效或重建。
+    fn sync_active_viewer_hardware_preference(&self, pref: bool) {
+        let sessions: Vec<Arc<LiveViewerSession>> = self
+            .viewer_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        for session in sessions {
+            if !session.snapshot().phase.is_terminal() {
+                session.propagate_hardware_decode_preference(pref);
+            }
+        }
+    }
+
     /// 热应用用户「硬件编解码加速」偏好变更：关闭时立即切换软编解能力声明，开启时等待隔离重测更新。
     pub fn apply_hardware_codec_preference(&self, enabled: bool) -> HardwareCodecStatusSnapshot {
+        let viewer_pref = enabled && self.codec_report().has_hardware_decoder();
         if !self.isolated_env {
             set_hardware_codec_user_enabled(enabled);
         }
+        self.sync_active_viewer_hardware_preference(viewer_pref);
         if !enabled {
             let sw_report = software_only_codec_probe_report();
             let host_caps = sw_report.host_capabilities();
@@ -161,6 +180,8 @@ impl DesktopRuntime {
             force_reprobe,
         );
         let host_caps = outcome.report.host_capabilities();
+        let viewer_pref =
+            nndesk_media::is_hardware_codec_allowed() && outcome.report.has_hardware_decoder();
         *self.codec_report.write().unwrap_or_else(|p| p.into_inner()) = outcome.report;
         self.host_orchestrator.update_host_capabilities(host_caps);
         let snapshot =
@@ -169,6 +190,7 @@ impl DesktopRuntime {
             .hardware_codec_status
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = snapshot.clone();
+        self.sync_active_viewer_hardware_preference(viewer_pref);
         if force_reprobe && let Some(ref svc) = self.service_host {
             svc.reprobe_hardware_codecs_async();
         }

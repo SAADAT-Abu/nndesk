@@ -1,6 +1,7 @@
 //! 帧缓冲池零每帧堆分配复用、深度=1 最新帧槽覆写防积压与跨平台表面抽象测试。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{sync::Arc, thread, time::Duration};
 

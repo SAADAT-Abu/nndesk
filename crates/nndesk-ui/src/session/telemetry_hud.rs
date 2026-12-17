@@ -9,7 +9,8 @@
 
 use gpui_kit::{AnyElement, FontWeight, Hsla, div, prelude::*, px};
 use nndesk_domain::{
-    ChromaSubsampling, P2pUpgradePhase, TelemetrySnapshot, TransportPathKind, VideoCodecKind,
+    ChromaSubsampling, ColorDepth, P2pUpgradePhase, TelemetrySnapshot, TransportPathKind,
+    VideoCodecKind,
 };
 
 use crate::{
@@ -74,8 +75,14 @@ pub fn format_hud_resolution_summary(
         (Some(false), true) => "SW/HW",
         (Some(true), false) => "HW/SW",
     };
-    if telemetry.chroma == Some(ChromaSubsampling::Yuv444) {
+    if telemetry.chroma == Some(ChromaSubsampling::Yuv444)
+        && telemetry.color_depth == Some(ColorDepth::Bit10)
+    {
+        format!("{res_label} · {codec} {accel} 4:4:4 HDR10")
+    } else if telemetry.chroma == Some(ChromaSubsampling::Yuv444) {
         format!("{res_label} · {codec} {accel} 4:4:4")
+    } else if telemetry.color_depth == Some(ColorDepth::Bit10) {
+        format!("{res_label} · {codec} {accel} HDR10")
     } else {
         format!("{res_label} · {codec} {accel}")
     }

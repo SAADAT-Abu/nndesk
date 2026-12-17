@@ -1,6 +1,7 @@
 //! Windows UIPI 静默拦截判定矩阵与主控端解码器 post-IDR 静默 `Ok(None)` 卡死自愈回归测试。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{
     sync::{

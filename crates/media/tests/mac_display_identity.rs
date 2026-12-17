@@ -5,6 +5,7 @@
 //! 本文件无任何平台 `cfg` 门控，可在 Windows / Linux / macOS 三端 100% 编译运行。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use nndesk_application::{
     SessionTopologySyncState,

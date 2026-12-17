@@ -3,6 +3,7 @@
 //! 跨 GPU 设备自动回退及 4:4:4 / 10-bit 协商降级验证。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::time::Instant;
 

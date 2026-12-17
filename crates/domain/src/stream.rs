@@ -267,6 +267,9 @@ pub struct TelemetrySnapshot {
     pub codec: Option<VideoCodecKind>,
     pub hw_accelerated: bool,
     pub chroma: Option<ChromaSubsampling>,
+    /// 实际生效的色深（来自已解码帧或修正后的协商；旧快照缺省时由协商回退推导）。
+    #[serde(default)]
+    pub color_depth: Option<ColorDepth>,
     /// 当前活跃传输路径上的对端（被控端）IP 地址或中继节点主机名（来自 QUIC 真实活跃路径）。
     #[serde(default)]
     pub remote_addr: Option<String>,

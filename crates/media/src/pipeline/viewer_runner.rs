@@ -20,7 +20,7 @@ use nndesk_application::{
     AppError, ShutdownDeadline,
     ports::media::{DecodedFrame, EncodedFrame, VideoDecoder},
 };
-use nndesk_domain::VideoCodecKind;
+use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 use nndesk_protocol::{FrameFlags, compute_frame_delay_ms};
 use tracing::warn;
 
@@ -60,6 +60,18 @@ pub struct ViewerMediaStats {
     pub overwritten_decoded_frames: u64,
     pub last_encode_time_us: u32,
     pub last_decode_time_us: u32,
+    /// 最近一次成功解码时实际解码器的编码标准。
+    pub active_codec: Option<VideoCodecKind>,
+    /// 当前实际解码器是否运行在硬件加速路径。
+    pub decoder_hardware: bool,
+    /// 最近一帧成功解码确认的色度抽样。
+    pub active_chroma: Option<ChromaSubsampling>,
+    /// 最近一帧成功解码确认的色深（HDR10 为 Bit10）。
+    pub active_color_depth: Option<ColorDepth>,
+    /// 当前已安装解码线程的实际编码标准（可能早于首帧成功解码更新）。
+    pub decoder_codec: Option<VideoCodecKind>,
+    /// 当前运行器启动/重建时安装的硬件解码偏好，供控制面校验偏好切换是否已真正落到该解码器。
+    pub prefer_hardware: bool,
 }
 
 impl ViewerMediaStats {
@@ -77,11 +89,20 @@ pub(crate) struct SharedViewerCounters {
     pub(crate) overwritten_decoded_frames: AtomicU64,
     pub(crate) last_encode_time_us: AtomicU32,
     pub(crate) last_decode_time_us: AtomicU32,
+    /// 0 = 未解码，1 = H.264，2 = HEVC，3 = AV1。
+    pub(crate) active_codec: AtomicU32,
+    /// 当前已安装解码器类型（用于控制面重建决策，避免与最近解码帧混淆）。
+    pub(crate) installed_codec: AtomicU32,
+    pub(crate) decoder_hardware: AtomicBool,
+    /// 0 = 未知，1 = 4:2:0，2 = 4:4:4。
+    pub(crate) active_chroma: AtomicU32,
+    pub(crate) active_hdr10: AtomicBool,
+    pub(crate) prefer_hardware: AtomicBool,
 }
 
 impl SharedViewerCounters {
     /// 创建零初值的无锁主控端解码统计计数器集合。
-    fn new() -> Self {
+    fn new(prefer_hardware: bool) -> Self {
         Self {
             decoded_frames: AtomicU64::new(0),
             decode_errors: AtomicU64::new(0),
@@ -90,7 +111,55 @@ impl SharedViewerCounters {
             overwritten_decoded_frames: AtomicU64::new(0),
             last_encode_time_us: AtomicU32::new(0),
             last_decode_time_us: AtomicU32::new(0),
+            active_codec: AtomicU32::new(0),
+            installed_codec: AtomicU32::new(0),
+            decoder_hardware: AtomicBool::new(false),
+            active_chroma: AtomicU32::new(0),
+            active_hdr10: AtomicBool::new(false),
+            prefer_hardware: AtomicBool::new(prefer_hardware),
         }
+    }
+
+    /// 编码标准映射为单字原子编码，供无锁跨线程读取。
+    fn codec_to_u32(codec: VideoCodecKind) -> u32 {
+        match codec {
+            VideoCodecKind::H264 => 1,
+            VideoCodecKind::Hevc => 2,
+            VideoCodecKind::Av1 => 3,
+        }
+    }
+
+    fn u32_to_codec(value: u32) -> Option<VideoCodecKind> {
+        match value {
+            1 => Some(VideoCodecKind::H264),
+            2 => Some(VideoCodecKind::Hevc),
+            3 => Some(VideoCodecKind::Av1),
+            _ => None,
+        }
+    }
+
+    /// 记录一帧实际解码成功后的编码器与帧头色彩真值。
+    pub(crate) fn record_decoded_format(
+        &self,
+        codec: VideoCodecKind,
+        decoder_hardware: bool,
+        is_chroma_444: bool,
+        is_hdr10: bool,
+    ) {
+        self.active_codec
+            .store(Self::codec_to_u32(codec), Ordering::Release);
+        self.decoder_hardware
+            .store(decoder_hardware, Ordering::Release);
+        self.active_chroma
+            .store(if is_chroma_444 { 2 } else { 1 }, Ordering::Release);
+        self.active_hdr10.store(is_hdr10, Ordering::Release);
+    }
+
+    /// 记录当前已安装到解码线程的编码器类型，供控制面判断是否需要重建解码器，
+    /// 避免仅凭最近成功解码帧的编码误拆已经完成切换的数据面。
+    pub(crate) fn record_installed_codec(&self, codec: Option<VideoCodecKind>) {
+        self.installed_codec
+            .store(codec.map_or(0, Self::codec_to_u32), Ordering::Release);
     }
 
     /// 采样一份当前时刻的无锁主控端统计快照。
@@ -103,6 +172,24 @@ impl SharedViewerCounters {
             overwritten_decoded_frames: self.overwritten_decoded_frames.load(Ordering::Relaxed),
             last_encode_time_us: self.last_encode_time_us.load(Ordering::Relaxed),
             last_decode_time_us: self.last_decode_time_us.load(Ordering::Relaxed),
+            active_codec: Self::u32_to_codec(self.active_codec.load(Ordering::Acquire)),
+            decoder_codec: Self::u32_to_codec(self.installed_codec.load(Ordering::Acquire)),
+            decoder_hardware: self.decoder_hardware.load(Ordering::Acquire),
+            prefer_hardware: self.prefer_hardware.load(Ordering::Acquire),
+            active_chroma: match self.active_chroma.load(Ordering::Acquire) {
+                1 => Some(ChromaSubsampling::Yuv420),
+                2 => Some(ChromaSubsampling::Yuv444),
+                _ => None,
+            },
+            active_color_depth: Self::u32_to_codec(self.active_codec.load(Ordering::Acquire)).map(
+                |_| {
+                    if self.active_hdr10.load(Ordering::Acquire) {
+                        ColorDepth::Bit10
+                    } else {
+                        ColorDepth::Bit8
+                    }
+                },
+            ),
         }
     }
 }
@@ -142,13 +229,63 @@ impl ViewerMediaRunner {
         recycle_pool: Option<FrameBufferPool>,
         rebuilder: DecoderRebuilder,
     ) -> Result<Self, AppError> {
+        let initial_prefer_hardware = decoder.is_hardware();
+        Self::spawn_internal(
+            Some(decoder),
+            initial_prefer_hardware,
+            input_queue_depth,
+            recycle_pool,
+            rebuilder,
+        )
+    }
+
+    /// 启动无初始解码器的懒启动解码线程：首个合法视频包到达后再按实际编码标准创建解码器。
+    /// 设计原因：初始协商为 HEVC 但本机 HEVC 解码器不可用时，仍能等待宿主降级后的 H.264 帧而非断开连接。
+    pub fn spawn_lazy(
+        prefer_hardware: bool,
+        input_queue_depth: usize,
+        recycle_pool: Option<FrameBufferPool>,
+    ) -> Result<Self, AppError> {
+        Self::spawn_lazy_with_rebuilder(
+            prefer_hardware,
+            input_queue_depth,
+            recycle_pool,
+            Box::new(|codec, prefer_hw| DecoderFactory::create(codec, prefer_hw).map(|(_, d)| d)),
+        )
+    }
+
+    /// 启动带自定义重建工厂的无初始解码器懒启动解码线程。
+    pub fn spawn_lazy_with_rebuilder(
+        prefer_hardware: bool,
+        input_queue_depth: usize,
+        recycle_pool: Option<FrameBufferPool>,
+        rebuilder: DecoderRebuilder,
+    ) -> Result<Self, AppError> {
+        Self::spawn_internal(
+            None,
+            prefer_hardware,
+            input_queue_depth,
+            recycle_pool,
+            rebuilder,
+        )
+    }
+
+    /// 统一启动解码线程：允许解码器延迟到首个匹配视频包到达时再创建。
+    fn spawn_internal(
+        decoder: Option<Box<dyn VideoDecoder>>,
+        initial_prefer_hardware: bool,
+        input_queue_depth: usize,
+        recycle_pool: Option<FrameBufferPool>,
+        rebuilder: DecoderRebuilder,
+    ) -> Result<Self, AppError> {
         let (input_tx, input_rx) = bounded::<ViewerCommand>(input_queue_depth.max(2));
         let latest_slot = Arc::new(AtomicLatestFrameSlot::<DecodedFrame>::new());
         let needs_idr = Arc::new(AtomicBool::new(false));
         let input_drop_flag = Arc::new(AtomicBool::new(false));
         let on_idr_needed = Arc::new(Mutex::new(None));
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let counters = Arc::new(SharedViewerCounters::new());
+        let counters = Arc::new(SharedViewerCounters::new(initial_prefer_hardware));
+        counters.record_installed_codec(decoder.as_ref().map(|decoder| decoder.kind()));
         let codec_switch_state = Arc::new(SharedCodecSwitchState::new());
 
         let ctx = ViewerLoopContext {
@@ -157,6 +294,7 @@ impl ViewerMediaRunner {
             stop_flag: Arc::clone(&stop_flag),
             runtime: ViewerDecodeRuntime {
                 decoder,
+                initial_prefer_hardware,
                 rebuilder,
                 latest_slot: Arc::clone(&latest_slot),
                 needs_idr: Arc::clone(&needs_idr),
@@ -378,9 +516,17 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
 
                 let decode_result = if let Some(pool) = &runtime.recycle_pool {
                     let mut pooled = pool.acquire_reusable_len(0);
-                    runtime.decoder.decode_into(&packet, pooled.as_vec_mut())
+                    runtime
+                        .decoder
+                        .as_mut()
+                        .expect("解码器已确保匹配")
+                        .decode_into(&packet, pooled.as_vec_mut())
                 } else {
-                    runtime.decoder.decode(&packet)
+                    runtime
+                        .decoder
+                        .as_mut()
+                        .expect("解码器已确保匹配")
+                        .decode(&packet)
                 };
                 if let Some(reason) =
                     runtime.evaluate_decode_result(decode_result, &packet, pkt_is_idr)
@@ -388,7 +534,11 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
                     runtime.clear_streaks();
                     runtime.rebuild_same_codec_on_fault(reason, pkt_codec, &packet, pkt_is_idr);
                 }
-                if runtime.decoder.take_idr_request() {
+                if runtime
+                    .decoder
+                    .as_mut()
+                    .is_some_and(|decoder| decoder.take_idr_request())
+                {
                     runtime.idr_guard.mark_idr_needed(
                         &runtime.needs_idr,
                         &runtime.on_idr_needed,

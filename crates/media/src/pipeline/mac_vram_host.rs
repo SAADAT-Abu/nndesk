@@ -87,6 +87,8 @@ impl HostMediaRunner {
         let pending_idr = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
         let (fatal_exit_tx, fatal_exit_rx) = watch::channel(None::<String>);
+        let (encoder_recovery_tx, encoder_recovery_rx) =
+            watch::channel(None::<crate::pipeline::host_recovery::HostEncoderFailure>);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), AppError>>(1);
         let stop_for_cap = Arc::clone(&stop_flag);
         let pending_idr_for_cap = Arc::clone(&pending_idr);
@@ -152,6 +154,7 @@ impl HostMediaRunner {
                 let downstream_needs_idr = Arc::new(AtomicBool::new(false));
                 let encode_disconnected = Arc::new(AtomicBool::new(false));
                 let enc_ctx = MacJitEncodeThreadCtx {
+                    encoder_recovery: encoder_recovery_tx,
                     encoder,
                     mailbox: Arc::clone(&mailbox),
                     encoded_tx,
@@ -221,6 +224,7 @@ impl HostMediaRunner {
                     counters,
                     capture_backend_label: Arc::new(Mutex::new(Some("SCK"))),
                     fatal_exit_rx,
+                    encoder_recovery_rx,
                     join_handle,
                 },
             )),

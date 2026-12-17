@@ -35,6 +35,7 @@ use crate::{
     input::CursorStateTracker,
     pipeline::{
         HighResTimerGuard, elevate_current_thread_priority,
+        host_recovery::HostEncoderFailure,
         host_runner::{
             HostLoopContext, HostMediaConfig, HostMediaRunner, HostPipelineCommand,
             is_degradable_dxgi_capture_failure, run_host_loop, sleep_for_frame_pacing,
@@ -88,6 +89,8 @@ fn spawn_vram_runner(
     let capture_backend_label = Arc::new(Mutex::new(Some("DXGI")));
     let capture_backend_label_for_thread = Arc::clone(&capture_backend_label);
     let (fatal_exit_tx, fatal_exit_rx) = watch::channel(None::<String>);
+    let (encoder_recovery_tx, encoder_recovery_rx) = watch::channel(None::<HostEncoderFailure>);
+    let encoder_recovery_for_thread = encoder_recovery_tx.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), AppError>>(1);
     let stop_for_thread = Arc::clone(&stop_flag);
     let pending_idr_for_thread = Arc::clone(&pending_idr);
@@ -127,6 +130,7 @@ fn spawn_vram_runner(
                 counters: counters_for_thread,
                 capture_backend_label: capture_backend_label_for_thread,
                 fatal_exit: fatal_exit_tx,
+                encoder_recovery: encoder_recovery_for_thread,
             });
         })
         .map_err(|err| AppError::Media(format!("启动 VRAM 零拷贝被控端线程失败：{err}")))?;
@@ -149,6 +153,7 @@ fn spawn_vram_runner(
             counters,
             capture_backend_label,
             fatal_exit_rx,
+            encoder_recovery_rx,
             join_handle,
         },
     ))
@@ -166,6 +171,7 @@ struct VramHostLoopContext {
     counters: Arc<SharedHostCounters>,
     capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     fatal_exit: watch::Sender<Option<String>>,
+    encoder_recovery: watch::Sender<Option<HostEncoderFailure>>,
 }
 
 /// VRAM 采集遇到可降级 DXGI/D3D11 失败时透明重建为 CPU GDI 采集，不终止会话；
@@ -231,6 +237,10 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         pending_idr_reencode: false,
         idr_reencode_non_keyframe_attempts: 0,
         consecutive_encode_errors: 0,
+        encoder_recovery: ctx.encoder_recovery.clone(),
+        hardware_reset_used: false,
+        output_starved_since: None,
+        accepted_without_output: 0,
     };
     // 新会话首帧必须为 IDR，确保即使首个外部 RequestIdr 丢失或首帧静止也立即出画。
     state.arm_idr_reencode();
@@ -356,6 +366,8 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                     counters: state.counters,
                     capture_backend_label: ctx.capture_backend_label,
                     fatal_exit: ctx.fatal_exit,
+                    encoder_recovery: ctx.encoder_recovery,
+                    startup_gate: None,
                 };
                 run_host_loop(fallback_ctx);
                 return;

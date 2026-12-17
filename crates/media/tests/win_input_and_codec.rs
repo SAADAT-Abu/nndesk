@@ -4,6 +4,7 @@
 //! OpenH264 防 ABR 250ms 抖动重建、NVENC/MF H.264 Baseline 策略与协商分辨率上限缩放。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{
     error::Error,

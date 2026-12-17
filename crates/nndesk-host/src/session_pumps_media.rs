@@ -21,7 +21,7 @@ use nndesk_application::{
 };
 use nndesk_domain::{SessionId, StreamProfile, VideoCodecKind};
 use nndesk_media::{
-    AudioCapturerFactory, CaptureFactory, EncoderFactory, FrameBufferPool, HostMediaConfig,
+    AudioCapturerFactory, CaptureFactory, EffectiveVideoFormat, FrameBufferPool, HostMediaConfig,
     HostMediaRunner, capture::is_display_resolution_drifted, has_audio_capture_endpoint,
 };
 use nndesk_protocol::{DatagramPacket, DisplayDescriptor};
@@ -71,14 +71,16 @@ pub fn build_negotiated_abr_controller(
     AbrController::new(cfg)
 }
 
-/// 无头被控端媒体运行器启动结果：同时携带真实生效的硬/软编码状态与屏幕采集后端短标签。
+/// 无头被控端媒体运行器启动结果：同时携带权威生效编码格式、归一化配置与采集后端短标签。
 pub(crate) struct StartedHostMedia {
     pub runner: HostMediaRunner,
+    pub effective: EffectiveVideoFormat,
+    pub encoder_config: EncoderConfig,
     pub hw_encode: bool,
     pub capture_backend: &'static str,
 }
 
-/// 在后台阻塞线程拉起无头被控端媒体运行器并返回真实生效的软硬编码状态与采集后端名称。
+/// 在后台阻塞线程拉起无头被控端媒体运行器并返回权威生效格式与采集后端名称。
 pub(crate) async fn start_host_media_runner_with_meta(
     deps: &SessionPumpDeps,
     codec: VideoCodecKind,
@@ -87,30 +89,53 @@ pub(crate) async fn start_host_media_runner_with_meta(
     pool: FrameBufferPool,
     peer_capabilities: &CodecCapabilities,
 ) -> Result<StartedHostMedia, AppError> {
-    let prefer_hw = deps.prefer_hardware_encoder;
-    let prefer_vram = deps.prefer_vram_zero_copy;
-    let capturer_factory = Arc::clone(&deps.capturer_factory);
     let h264_hint = resolve_h264_profile_hint(peer_capabilities);
+    let request = nndesk_media::EncoderSelectionRequest::new(
+        codec,
+        enc_cfg,
+        deps.prefer_hardware_encoder,
+        peer_capabilities.supported_codecs.clone(),
+        h264_hint,
+    );
+    start_host_media_runner_with_request(deps, request, media_config, pool).await
+}
+
+/// 按候选选择请求（含运行期 `resume_after` 恢复）启动无头被控端媒体运行器。
+pub(crate) async fn start_host_media_runner_with_request(
+    deps: &SessionPumpDeps,
+    request: nndesk_media::EncoderSelectionRequest,
+    media_config: HostMediaConfig,
+    pool: FrameBufferPool,
+) -> Result<StartedHostMedia, AppError> {
+    let prefer_hw = request.prefer_hardware;
+    let prefer_vram = deps.prefer_vram_zero_copy && request.resume_after.is_none();
+    let capturer_factory = Arc::clone(&deps.capturer_factory);
+    let encoder_override = deps.encoder_override.clone();
+    let h264_hint = request.h264_profile_hint;
 
     tokio::task::spawn_blocking(move || {
-        if let Some(started) = vram::try_spawn_zero_copy_host_runner(
-            prefer_vram,
-            prefer_hw,
-            codec,
-            &enc_cfg,
-            h264_hint,
-            &media_config,
-            &pool,
-        ) {
+        if prefer_vram
+            && let Some(started) = vram::try_spawn_zero_copy_host_runner(
+                prefer_vram,
+                prefer_hw,
+                request.codec,
+                &request.config,
+                h264_hint,
+                &media_config,
+                &pool,
+            )
+        {
             return Ok(started);
         }
 
-        let (codec_backend, mut encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
-        let hw_encode = codec_backend.is_hardware();
-        encoder.set_h264_profile_hint(h264_hint);
+        let selected = nndesk_media::select_encoder(&request, encoder_override.as_ref(), None)?;
+        let effective = selected.effective;
+        let encoder_config = selected.config;
+        let hw_encode = effective.hw_accelerated;
+        let encoder = selected.encoder;
         let display_id = media_config.initial_display_id;
         let pool_for_cap = pool.clone();
-        let runner = HostMediaRunner::spawn_with_capturer_builder(
+        let runner = HostMediaRunner::spawn_validated_with_capturer_builder(
             move || (capturer_factory)(display_id, pool_for_cap),
             encoder,
             media_config,
@@ -121,26 +146,14 @@ pub(crate) async fn start_host_media_runner_with_meta(
             .unwrap_or_else(default_platform_capture_backend_label);
         Ok(StartedHostMedia {
             runner,
+            effective,
+            encoder_config,
             hw_encode,
             capture_backend,
         })
     })
     .await
     .map_err(|err| AppError::Internal(format!("后台启动无头被控端媒体管线异常：{err}")))?
-}
-
-/// 在后台阻塞线程拉起无头被控端媒体运行器（供从属副屏运行器复用）。
-pub(crate) async fn start_host_media_runner(
-    deps: &SessionPumpDeps,
-    codec: VideoCodecKind,
-    enc_cfg: EncoderConfig,
-    media_config: HostMediaConfig,
-    pool: FrameBufferPool,
-    peer_capabilities: &CodecCapabilities,
-) -> Result<HostMediaRunner, AppError> {
-    start_host_media_runner_with_meta(deps, codec, enc_cfg, media_config, pool, peer_capabilities)
-        .await
-        .map(|started| started.runner)
 }
 
 /// 为单个 `HostMediaRunner` 挂载零拷贝直连视频入队与光标增量桥接任务。

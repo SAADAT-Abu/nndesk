@@ -279,12 +279,17 @@ impl Video {
         let codec = self.negotiated.selected_codec;
         let prefer_hardware = self.prefer_hardware;
         let runner = tokio::task::spawn_blocking(move || {
-            let (_, decoder) = DecoderFactory::create(codec, prefer_hardware)?;
-            ViewerMediaRunner::spawn(
-                decoder,
-                8,
-                Some(FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES)),
-            )
+            let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
+            match DecoderFactory::create(codec, prefer_hardware) {
+                Ok((_, decoder)) => ViewerMediaRunner::spawn(decoder, 8, Some(pool)),
+                Err(err) => {
+                    tracing::warn!(
+                        ?codec,
+                        "应用窗口初始解码器创建失败，切换为按首包懒启动：{err}"
+                    );
+                    ViewerMediaRunner::spawn_lazy(prefer_hardware, 8, Some(pool))
+                }
+            }
         })
         .await
         .map_err(|error| AppError::Media(format!("初始化应用解码器失败：{error}")))??;

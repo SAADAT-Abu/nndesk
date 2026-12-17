@@ -1,6 +1,7 @@
 //! Wave 2 深度根因回归测试：750ms 静态保活瞬时唤醒、流中途分辨率热重建（免疫旧 ABR 尺寸抖动）、硬编解码升分辨率闭环与 500ms 周期 IDR 自愈。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{
     sync::{

@@ -27,10 +27,9 @@ use tracing::info;
 
 pub use audio::ViewerAudioCommand;
 pub(super) use audio::spawn_viewer_audio_worker;
+pub(super) use renegotiate::rebuild_secondary_decoders;
 pub(in crate::viewer_pumps) use renegotiate::spawn_service_takeover_auto_reconnect;
-use renegotiate::{
-    drain_and_stop_secondary_decoders, handle_hot_stream_renegotiation, rebuild_viewer_decoder,
-};
+use renegotiate::{handle_hot_stream_renegotiation, rebuild_viewer_decoder};
 
 use super::telemetry::IdrRequestDispatcher;
 use crate::{
@@ -221,9 +220,12 @@ pub(super) struct ViewerControlRxArgs {
     pub(super) session: Arc<LiveViewerSession>,
     pub(super) transport: Arc<dyn nndesk_application::ports::transport::PeerTransport>,
     pub(super) runner_arc: Arc<Mutex<Option<ViewerMediaRunner>>>,
-    pub(super) secondary_decoders: Arc<Mutex<HashMap<u16, ViewerMediaRunner>>>,
     pub(super) active_negotiated: Arc<Mutex<StreamNegotiation>>,
     pub(super) hw_decoder: Arc<AtomicBool>,
+    /// 最近一次显式下发/应用的硬解偏好，用于区分“用户切换偏好”与“实际硬解降级”。
+    pub(super) last_applied_prefer_hw: Arc<AtomicBool>,
+    /// 独立副屏解码器集合：硬解偏好切换时必须与主屏同步重建，避免旧硬件解码器继续钉在旧偏好。
+    pub(super) secondary_decoders: Arc<Mutex<HashMap<u16, ViewerMediaRunner>>>,
     pub(super) reset_recovery_gate: Arc<AtomicBool>,
     pub(super) clock_sync: Arc<ClockSyncFilter>,
     pub(super) idr_dispatcher: IdrRequestDispatcher,
@@ -522,15 +524,19 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     }
                     if action == nndesk_application::SystemControlKind::HardwareCodec && accepted {
                         let prefer_hw = args.session.prefer_hardware_decoder();
-                        if prefer_hw != args.hw_decoder.load(Ordering::Relaxed) {
+                        // 比较已安装偏好而非实际加速状态：软件降级时 hw_decoder=false，
+                        // 不能把同一偏好的迟到 ACK 误判为需要再次重建软件解码器。
+                        if prefer_hw != args.last_applied_prefer_hw.load(Ordering::Acquire) {
                             let codec = args
                                 .active_negotiated
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .selected_codec;
-                            drain_and_stop_secondary_decoders(&args).await;
                             rebuild_viewer_decoder(&args, codec, prefer_hw).await;
+                            rebuild_secondary_decoders(&args, prefer_hw).await;
                         }
+                        args.last_applied_prefer_hw
+                            .store(prefer_hw, Ordering::Release);
                     }
                     args.session
                         .push_system_control_ack(nndesk_ui::SystemControlAck {

@@ -108,9 +108,33 @@ impl CodecProbeReport {
         caps.audio_output_devices = crate::audio::enumerate_audio_output_devices();
         caps.audio_input_devices = crate::audio::enumerate_audio_input_devices();
 
+        // 用户关闭/守护熔断硬件编解码必须覆盖预探测缓存，只保留真实软件描述，
+        // 否则历史预探测报告会继续宣告 HEVC 或 HDR/4:4:4 等硬件专属能力。
+        if !is_hardware_codec_allowed() {
+            let software: Vec<CodecDescriptor> = self
+                .encoders
+                .iter()
+                .filter(|entry| !entry.is_hardware)
+                .cloned()
+                .collect();
+            let mut sw_caps = build_role_capabilities(&software);
+            sw_caps.supports_opus_audio = can_capture_audio;
+            sw_caps.supports_true_opus = can_capture_audio;
+            sw_caps.audio_output_devices = crate::audio::enumerate_audio_output_devices();
+            sw_caps.audio_input_devices = crate::audio::enumerate_audio_input_devices();
+            sw_caps.yuv444_hdr_mutually_exclusive = true;
+            return sw_caps;
+        }
+
+        let hevc_hw_encoder = self
+            .encoders
+            .iter()
+            .any(|entry| entry.codec == VideoCodecKind::Hevc && entry.is_hardware);
         if let Some(pre) = self.preprobed_format_support {
-            caps.supports_hdr10 |= pre.host_hdr10;
-            caps.supports_yuv444 |= pre.host_yuv444;
+            // 预探测高级格式仅对真实存在的硬件 HEVC 编码器生效，
+            // H.264 4:4:4 或历史缓存均不得提升 HEVC HDR/4:4:4 能力。
+            caps.supports_hdr10 |= pre.host_hdr10 && hevc_hw_encoder;
+            caps.supports_yuv444 |= pre.host_yuv444 && hevc_hw_encoder;
             #[cfg(target_os = "macos")]
             if self
                 .encoders
@@ -120,11 +144,6 @@ impl CodecProbeReport {
                 caps.max_width = caps.max_width.max(5120);
                 caps.max_height = caps.max_height.max(2880);
             }
-            caps.yuv444_hdr_mutually_exclusive = true;
-            return caps;
-        }
-
-        if !is_hardware_codec_allowed() {
             caps.yuv444_hdr_mutually_exclusive = true;
             return caps;
         }
@@ -140,8 +159,12 @@ impl CodecProbeReport {
             } else {
                 None
             };
-            if let Some(nv) = nv_caps {
-                caps.supports_yuv444 |= nv.h264_yuv444 || nv.hevc_yuv444;
+            let hevc_encoder_advertised = self
+                .best_encoder(VideoCodecKind::Hevc)
+                .is_some_and(|best| best.is_hardware);
+            if hevc_encoder_advertised && let Some(nv) = nv_caps {
+                // 高级色彩能力仅由已确认可用的 HEVC 编码后端声明，H.264 4:4:4 不提升 HEVC 能力。
+                caps.supports_yuv444 |= nv.hevc_yuv444;
                 caps.supports_hdr10 |= nv.hevc_10bit;
             }
             // 双卡环境下若原生 NVENC 已是对应格式首选硬件编码器，不再额外激活低优先级核显 MFT（如 AMD 核显），
@@ -155,15 +178,6 @@ impl CodecProbeReport {
                 );
                 caps.supports_hdr10 |= mf_hevc.supports_p010;
                 caps.supports_yuv444 |= mf_hevc.supports_ayuv;
-            }
-            let h264_uses_mf = self.best_encoder(VideoCodecKind::H264).is_some_and(|best| {
-                best.is_hardware && best.backend != CodecBackendKind::NvencNative
-            });
-            if h264_uses_mf {
-                let mf_h264 = crate::codec::win_mf_tuning::probe_hardware_encoder_format_support(
-                    VideoCodecKind::H264,
-                );
-                caps.supports_yuv444 |= mf_h264.supports_ayuv;
             }
         }
         #[cfg(target_os = "macos")]
@@ -198,9 +212,31 @@ impl CodecProbeReport {
         caps.audio_output_devices = crate::audio::enumerate_audio_output_devices();
         caps.audio_input_devices = crate::audio::enumerate_audio_input_devices();
 
+        if !is_hardware_codec_allowed() {
+            let software: Vec<CodecDescriptor> = self
+                .decoders
+                .iter()
+                .filter(|entry| !entry.is_hardware)
+                .cloned()
+                .collect();
+            let mut sw_caps = build_role_capabilities(&software);
+            sw_caps.prefers_constrained_baseline =
+                best_h264_decoder_requires_constrained_baseline(&software);
+            sw_caps.supports_opus_audio = can_play_audio;
+            sw_caps.supports_true_opus = can_play_audio;
+            sw_caps.audio_output_devices = crate::audio::enumerate_audio_output_devices();
+            sw_caps.audio_input_devices = crate::audio::enumerate_audio_input_devices();
+            sw_caps.yuv444_hdr_mutually_exclusive = true;
+            return sw_caps;
+        }
+
+        let hevc_hw_decoder = self
+            .decoders
+            .iter()
+            .any(|entry| entry.codec == VideoCodecKind::Hevc && entry.is_hardware);
         if let Some(pre) = self.preprobed_format_support {
-            caps.supports_hdr10 |= pre.viewer_hdr10;
-            caps.supports_yuv444 |= pre.viewer_yuv444;
+            caps.supports_hdr10 |= pre.viewer_hdr10 && hevc_hw_decoder;
+            caps.supports_yuv444 |= pre.viewer_yuv444 && hevc_hw_decoder;
             #[cfg(target_os = "macos")]
             if self
                 .decoders
@@ -210,11 +246,6 @@ impl CodecProbeReport {
                 caps.max_width = caps.max_width.max(5120);
                 caps.max_height = caps.max_height.max(2880);
             }
-            caps.yuv444_hdr_mutually_exclusive = true;
-            return caps;
-        }
-
-        if !is_hardware_codec_allowed() {
             caps.yuv444_hdr_mutually_exclusive = true;
             return caps;
         }
@@ -231,16 +262,6 @@ impl CodecProbeReport {
                 );
                 caps.supports_hdr10 |= hevc_dec.supports_p010;
                 caps.supports_yuv444 |= hevc_dec.supports_ayuv;
-            }
-            if self
-                .decoders
-                .iter()
-                .any(|entry| entry.is_hardware && entry.codec == VideoCodecKind::H264)
-            {
-                let h264_dec = crate::codec::win_mf_tuning::probe_hardware_decoder_format_support(
-                    VideoCodecKind::H264,
-                );
-                caps.supports_yuv444 |= h264_dec.supports_ayuv;
             }
         }
         #[cfg(target_os = "macos")]
@@ -293,6 +314,68 @@ pub fn software_only_codec_probe_report() -> CodecProbeReport {
     }
 }
 
+/// 仅保留通过真实基线编码器准入验证的硬件描述，避免“仅注册可枚举但无法激活/配置”的 MFT 被宣告。
+/// 非硬件描述（OpenH264 软兜底）始终保留，验证结果按编码标准在本次调用内只缓存一次。
+pub fn admit_validated_hardware_encoders(
+    descriptors: Vec<CodecDescriptor>,
+    mut validate: impl FnMut(VideoCodecKind) -> bool,
+) -> Vec<CodecDescriptor> {
+    let mut hevc_ok: Option<bool> = None;
+    let mut h264_ok: Option<bool> = None;
+    descriptors
+        .into_iter()
+        .filter(|descriptor| {
+            if !descriptor.is_hardware {
+                return true;
+            }
+            match descriptor.codec {
+                VideoCodecKind::Hevc => {
+                    *hevc_ok.get_or_insert_with(|| validate(VideoCodecKind::Hevc))
+                }
+                VideoCodecKind::H264 => {
+                    *h264_ok.get_or_insert_with(|| validate(VideoCodecKind::H264))
+                }
+                VideoCodecKind::Av1 => false,
+            }
+        })
+        .collect()
+}
+
+/// 按注册后端验证描述真实性：NVENC 描述必须由原生 NVENC 构造器成功激活，
+/// MF 描述必须由 MF 构造器成功激活，避免只是枚举到但无法初始化的 MFT 继续影响选择。
+#[cfg(all(feature = "desktop", windows))]
+fn validate_hardware_encoder_baseline_for(
+    backend: CodecBackendKind,
+    codec: VideoCodecKind,
+) -> bool {
+    let config = nndesk_application::ports::media::EncoderConfig {
+        width: 1280,
+        height: 720,
+        target_fps: 30,
+        bitrate_kbps: 2_000,
+        chroma: nndesk_domain::ChromaSubsampling::Yuv420,
+        color_depth: nndesk_domain::ColorDepth::Bit8,
+        intra_refresh: false,
+    };
+    match backend {
+        CodecBackendKind::NvencNative => crate::codec::win_nvenc_native::NvencNativeEncoder::new(
+            codec, config,
+        )
+        .is_ok_and(|encoder| {
+            nndesk_application::ports::media::VideoEncoder::is_hardware(&encoder)
+                && nndesk_application::ports::media::VideoEncoder::kind(&encoder) == codec
+        }),
+        _ => match crate::codec::win_mf_enc::MfHardwareEncoder::new(codec, config) {
+            Ok(encoder) => {
+                nndesk_application::ports::media::VideoEncoder::is_hardware(&encoder)
+                    && nndesk_application::ports::media::VideoEncoder::kind(&encoder) == codec
+                    && encoder.backend() == backend
+            }
+            Err(_) => false,
+        },
+    }
+}
+
 /// 执行本机硬件与软件编解码能力探测，并按优先级降序生成 `CodecProbeReport`。
 /// 当全局硬件编解码护盾处于禁用或驱动异常熔断态时，立即 0ms 返回纯软件编解码报告，绝不触碰显卡驱动。
 pub fn probe_local_codecs() -> CodecProbeReport {
@@ -335,6 +418,17 @@ pub(crate) fn probe_local_codecs_with_stages(mut on_stage: impl FnMut(&str)) -> 
             encoders.extend(hw_enc);
             decoders.extend(hw_dec);
         }
+        on_stage("hardware_encoder_admission");
+        // 按后端逐项验证，避免同一编码标准里 MF 成功就把无法初始化的原生 NVENC 描述一并放行。
+        let mut admitted: Vec<CodecDescriptor> = Vec::with_capacity(encoders.len());
+        for descriptor in encoders {
+            if !descriptor.is_hardware
+                || validate_hardware_encoder_baseline_for(descriptor.backend, descriptor.codec)
+            {
+                admitted.push(descriptor);
+            }
+        }
+        encoders = admitted;
         on_stage("d3d11va_hevc_probe");
         let d3d_hevc = crate::codec::win_d3d11va_hevc::probe_d3d11va_hevc_support();
         if d3d_hevc.main_nv12 || d3d_hevc.main_444_ayuv {

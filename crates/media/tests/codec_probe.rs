@@ -1,11 +1,12 @@
 //! 本机硬件与软件视频编解码能力探测及打分排序验证。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use nndesk_domain::VideoCodecKind;
 use nndesk_media::{
-    CodecBackendKind, CodecDescriptor, CodecProbeReport, build_capabilities_from_descriptors,
-    probe_local_codecs,
+    CodecBackendKind, CodecDescriptor, CodecProbeReport, PreprobedFormatSupport,
+    admit_validated_hardware_encoders, build_capabilities_from_descriptors, probe_local_codecs,
 };
 
 /// 验证启动期探测报告结构合法、排序严格单调，并始终包含 OpenH264 软件兜底。
@@ -198,6 +199,161 @@ fn capabilities_advertise_hevc_only_when_both_encode_and_decode_exist() {
         both_caps.prefers_constrained_baseline,
         "即使存在硬件 HEVC 解码器，只要最强 H.264 解码器仍是 OpenH264，仍必须置位 prefers_constrained_baseline"
     );
+}
+
+/// 仅在真实基线编码器验证通过后宣告硬件编码器：枚举出但无法激活/配置的 HEVC 必须被剔除。
+#[test]
+fn enumerated_or_unconfigurable_hevc_is_not_advertised() {
+    let hevc_hw = CodecDescriptor {
+        codec: VideoCodecKind::Hevc,
+        backend: CodecBackendKind::MfNvenc,
+        friendly_name: "Stale NVENC HEVC Encoder".to_owned(),
+        is_hardware: true,
+        score: CodecBackendKind::MfNvenc.priority_score(),
+    };
+    let h264_hw = CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::MfNvenc,
+        friendly_name: "Working NVENC H.264 Encoder".to_owned(),
+        is_hardware: true,
+        score: CodecBackendKind::MfNvenc.priority_score(),
+    };
+    let h264_sw = CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::OpenH264Software,
+        friendly_name: "OpenH264 Software Encoder".to_owned(),
+        is_hardware: false,
+        score: CodecBackendKind::OpenH264Software.priority_score(),
+    };
+    let decoders = vec![CodecDescriptor {
+        codec: VideoCodecKind::Hevc,
+        backend: CodecBackendKind::MfGenericHardware,
+        friendly_name: "HEVC decoder".to_owned(),
+        is_hardware: true,
+        score: CodecBackendKind::MfGenericHardware.priority_score(),
+    }];
+    let admitted = admit_validated_hardware_encoders(
+        vec![hevc_hw.clone(), h264_hw.clone(), h264_sw.clone()],
+        |codec| codec == VideoCodecKind::H264,
+    );
+    assert!(admitted.iter().all(|d| d.codec != VideoCodecKind::Hevc));
+    assert!(
+        admitted
+            .iter()
+            .any(|d| d.codec == VideoCodecKind::H264 && d.is_hardware)
+    );
+    assert!(admitted.iter().any(|d| !d.is_hardware));
+    let caps = build_capabilities_from_descriptors(&admitted, &decoders);
+    assert!(!caps.supported_codecs.contains(&VideoCodecKind::Hevc));
+
+    // 激活成功但配置失败同样不能把 HEVC 写入对外能力声明。
+    let unconfigurable = admit_validated_hardware_encoders(vec![hevc_hw, h264_sw], |_| false);
+    assert!(
+        unconfigurable
+            .iter()
+            .all(|d| d.codec != VideoCodecKind::Hevc)
+    );
+    assert_eq!(unconfigurable.len(), 1);
+    assert!(!unconfigurable[0].is_hardware);
+}
+
+/// H.264 4:4:4 或历史预探测缓存不得把能力提升为 HEVC HDR10 / 4:4:4。
+#[test]
+fn h264_444_capability_does_not_promote_hevc_444() {
+    let h264_hw = CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::MfNvenc,
+        friendly_name: "NVENC H.264".to_owned(),
+        is_hardware: true,
+        score: CodecBackendKind::MfNvenc.priority_score(),
+    };
+    let h264_sw = CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::OpenH264Software,
+        friendly_name: "OpenH264".to_owned(),
+        is_hardware: false,
+        score: CodecBackendKind::OpenH264Software.priority_score(),
+    };
+    let report = CodecProbeReport {
+        encoders: vec![h264_hw.clone(), h264_sw.clone()],
+        decoders: vec![h264_hw, h264_sw],
+        capabilities: build_capabilities_from_descriptors(&[], &[]),
+        preprobed_format_support: Some(PreprobedFormatSupport {
+            host_hdr10: true,
+            host_yuv444: true,
+            viewer_hdr10: true,
+            viewer_yuv444: true,
+        }),
+    };
+    let host = report.host_capabilities();
+    let viewer = report.viewer_capabilities();
+    assert!(!host.supported_codecs.contains(&VideoCodecKind::Hevc));
+    assert!(!viewer.supported_codecs.contains(&VideoCodecKind::Hevc));
+    assert!(!host.supports_hdr10 && !host.supports_yuv444);
+    assert!(!viewer.supports_hdr10 && !viewer.supports_yuv444);
+}
+
+/// 新一代探测报告必须完全替换旧报告能力，不保留上一次 HEVC/HDR 声明。
+#[test]
+fn reprobe_replaces_stale_capability_generation() {
+    let old = CodecProbeReport {
+        encoders: vec![
+            CodecDescriptor {
+                codec: VideoCodecKind::Hevc,
+                backend: CodecBackendKind::MfNvenc,
+                friendly_name: "old HEVC".to_owned(),
+                is_hardware: true,
+                score: 1000,
+            },
+            CodecDescriptor {
+                codec: VideoCodecKind::H264,
+                backend: CodecBackendKind::MfNvenc,
+                friendly_name: "old H264".to_owned(),
+                is_hardware: true,
+                score: 1000,
+            },
+        ],
+        decoders: vec![CodecDescriptor {
+            codec: VideoCodecKind::H264,
+            backend: CodecBackendKind::OpenH264Software,
+            friendly_name: "dec".to_owned(),
+            is_hardware: false,
+            score: 200,
+        }],
+        capabilities: build_capabilities_from_descriptors(&[], &[]),
+        preprobed_format_support: Some(PreprobedFormatSupport {
+            host_hdr10: true,
+            host_yuv444: true,
+            viewer_hdr10: false,
+            viewer_yuv444: false,
+        }),
+    };
+    assert!(
+        old.host_capabilities()
+            .supported_codecs
+            .contains(&VideoCodecKind::Hevc)
+    );
+    let fresh = CodecProbeReport {
+        encoders: vec![CodecDescriptor {
+            codec: VideoCodecKind::H264,
+            backend: CodecBackendKind::OpenH264Software,
+            friendly_name: "fresh H264".to_owned(),
+            is_hardware: false,
+            score: 200,
+        }],
+        decoders: vec![CodecDescriptor {
+            codec: VideoCodecKind::H264,
+            backend: CodecBackendKind::OpenH264Software,
+            friendly_name: "dec".to_owned(),
+            is_hardware: false,
+            score: 200,
+        }],
+        capabilities: build_capabilities_from_descriptors(&[], &[]),
+        preprobed_format_support: None,
+    };
+    let host = fresh.host_capabilities();
+    assert!(!host.supported_codecs.contains(&VideoCodecKind::Hevc));
+    assert!(!host.supports_hdr10 && !host.supports_yuv444);
 }
 
 /// 验证跨平台 `CodecBackendKind` 优先级分值单调序与 H.264 软解 `prefers_constrained_baseline` 治本规则。

@@ -39,8 +39,9 @@ pub use control::{
 };
 use control::{ViewerControlRxArgs, spawn_viewer_audio_worker, spawn_viewer_control_rx};
 pub use telemetry::{
-    FIRST_FRAME_IDR_RETRY_CAP, FrameRecoveryDecision, ViewerFrameRecoveryGate,
-    first_frame_idr_retry_delay, resolve_measured_rtt_ms, update_telemetry_ewma_ms,
+    FIRST_FRAME_IDR_RETRY_CAP, FrameRecoveryDecision, H264FallbackGate, ViewerFrameRecoveryGate,
+    build_h264_fallback_profile, first_frame_idr_retry_delay, resolve_measured_rtt_ms,
+    update_telemetry_ewma_ms,
 };
 use telemetry::{
     IdrRequestDispatcher, SecondaryFrameDispatch, TelemetryTaskArgs, bind_decoder_idr_callback,
@@ -368,9 +369,10 @@ pub(crate) async fn start_viewer_pipelines(
         session: Arc::clone(session),
         transport: Arc::clone(&transport),
         runner_arc: Arc::clone(&runner_arc),
-        secondary_decoders: Arc::clone(&secondary_decoders),
         active_negotiated: Arc::clone(&active_negotiated),
         hw_decoder: Arc::clone(&hw_decoder),
+        last_applied_prefer_hw: Arc::new(AtomicBool::new(session.prefer_hardware_decoder())),
+        secondary_decoders: Arc::clone(&secondary_decoders),
         reset_recovery_gate: Arc::clone(&reset_recovery_gate),
         clock_sync: Arc::clone(&clock_sync),
         idr_dispatcher: idr_dispatcher.clone(),

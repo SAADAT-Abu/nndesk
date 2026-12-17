@@ -3,6 +3,7 @@
 //! `ViewerMediaRunner` 跨编解码器切换失败异构包阻断恢复、编码背压抑制钩子，以及 Windows GPU 集成测试。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 #[cfg(windows)]
 mod win_hevc_gpu_support;

@@ -21,7 +21,7 @@ use media::{
 };
 pub use media::{build_negotiated_abr_controller, build_negotiated_stream_profile};
 pub(crate) use media::{
-    spawn_runner_bridges, start_host_media_runner, start_host_media_runner_with_meta,
+    spawn_runner_bridges, start_host_media_runner_with_meta, start_host_media_runner_with_request,
 };
 pub use running::RunningHostSession;
 pub(crate) use subordinate::{SubscribeDisplayRequest, SyncSubordinatesRequest};
@@ -101,6 +101,8 @@ pub struct SessionPumpDeps {
     pub enable_audio_capture: bool,
     pub capturer_factory: CapturerFactoryFn,
     pub injector_factory: InjectorFactoryFn,
+    /// 可选编码器候选构造覆盖，用于确定性故障注入回归测试。
+    pub encoder_override: Option<nndesk_media::EncoderSelectionOverride>,
 }
 
 /// 为通过鉴权的单条入站连接拉起受管任务（自动识别 `supported_codecs.is_empty()` 免视频轻量会话）。
@@ -124,7 +126,7 @@ pub async fn spawn_session_pumps(
         let n = &mut record.negotiated;
         let before = (n.selected_codec, n.chroma, n.color_depth);
         enforce_software_codec_clamp(n, false);
-        if (n.selected_codec, n.chroma, n.color_depth) != before {
+        if (n.selected_codec, n.chroma, n.color_depth) != before && !session_cancel.is_cancelled() {
             let _ = peer
                 .send_control(&ControlMessage::NegotiateStream(record.negotiated.clone()))
                 .await;
@@ -159,6 +161,8 @@ pub async fn spawn_session_pumps(
         SubordinateDisplayMap::new(Arc::clone(&media_runner), Arc::clone(&active_enc_cfg));
     subordinate_runners.attach_webrtc_bridge_slot(webrtc_slot.bridge_arc());
     let mut tasks = Vec::new();
+    let requested_negotiation = record.negotiated.clone();
+    let mut primary_recovery_rx = None;
 
     let (injector, initial_hw_encode, capture_backend) = if video_free {
         (
@@ -188,6 +192,34 @@ pub async fn spawn_session_pumps(
             &record.peer_capabilities,
         )
         .await?;
+        let effective = started.effective;
+        let encoder_config = started.encoder_config.clone();
+        let next_negotiation = nndesk_media::apply_effective_format_to_negotiation(
+            &record.negotiated,
+            requested_negotiation.selected_codec,
+            requested_negotiation.chroma,
+            requested_negotiation.color_depth,
+            &effective,
+            false,
+        );
+        let negotiation_changed = next_negotiation.selected_codec
+            != record.negotiated.selected_codec
+            || next_negotiation.chroma != record.negotiated.chroma
+            || next_negotiation.color_depth != record.negotiated.color_depth
+            || next_negotiation.adjustment_reasons != record.negotiated.adjustment_reasons;
+        record.negotiated = next_negotiation.clone();
+        *active_enc_cfg.lock().unwrap_or_else(|p| p.into_inner()) = encoder_config;
+        let _ = deps.orchestrator.commit_effective_stream(
+            record.session_id,
+            record.session_generation,
+            next_negotiation.clone(),
+        );
+        if negotiation_changed && !session_cancel.is_cancelled() {
+            let _ = peer
+                .send_control(&ControlMessage::NegotiateStream(next_negotiation))
+                .await;
+        }
+        primary_recovery_rx = Some(started.runner.encoder_recovery_receiver());
         started.runner.request_idr();
         tasks.push(spawn_host_media_fatal_watcher(
             started.runner.fatal_exit_receiver(),
@@ -218,7 +250,7 @@ pub async fn spawn_session_pumps(
             .orchestrator
             .peer_capabilities_ext(record.session_id)
             .is_some();
-    if push_initial_ext {
+    if push_initial_ext && !session_cancel.is_cancelled() {
         let _ = peer
             .send_control(&build_host_peer_capabilities_ext(
                 initial_hw_encode,
@@ -363,6 +395,7 @@ pub async fn spawn_session_pumps(
         video_free,
         cancel: session_cancel.clone(),
         reclaim_notify: reclaim_notify.clone(),
+        primary_recovery_rx,
     }));
 
     if interactive

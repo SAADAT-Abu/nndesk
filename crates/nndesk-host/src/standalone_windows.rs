@@ -15,7 +15,10 @@ use nndesk_media::{
         InputOwner, InputTarget, activate, held_window_input, inject_window_input,
         inspect_window_input, release_window_input,
     },
-    pipeline::win_window_host::{WindowMediaRunner, WindowMediaSpec, WindowMediaStatus as Status},
+    pipeline::win_window_host::{
+        MAX_WINDOW_MEDIA_RETRIES, WindowMediaRunner, WindowMediaSpec, WindowMediaStatus as Status,
+        window_media_retry_allowed,
+    },
 };
 use nndesk_protocol::{
     AppLaunchStatus as Launch, AppWindowPauseReason as Pause, RemoteAppWindowCommand as Command,
@@ -126,6 +129,7 @@ struct Session {
     viewport: Option<viewport::ViewportQueue>,
     viewport_intents: viewport::PendingIntents,
     cpu: HashSet<u64>,
+    retry_attempts: BTreeMap<u64, u8>,
     attached: bool,
     empty_since: Option<Instant>,
     pending_control: VecDeque<Message>,
@@ -208,6 +212,7 @@ pub(super) fn run(
         viewport: None,
         viewport_intents: viewport::PendingIntents::default(),
         cpu: HashSet::new(),
+        retry_attempts: BTreeMap::new(),
         attached: false,
         empty_since: None,
         pending_control: VecDeque::new(),
@@ -599,7 +604,22 @@ impl Session {
                     }
                     Status::Failed => {
                         self.cpu.insert(id);
-                        Pause::CaptureError
+                        let attempts = self.retry_attempts.entry(id).or_insert(0);
+                        let can_retry = window_media_retry_allowed(&Status::Failed, *attempts);
+                        *attempts = attempts.saturating_add(1);
+                        self.session.pause(id, Pause::CaptureError);
+                        if can_retry {
+                            self.retry
+                                .insert(id, Instant::now() + Duration::from_secs(1));
+                        } else {
+                            tracing::warn!(
+                                window_id = id,
+                                attempts = *attempts,
+                                max_retries = MAX_WINDOW_MEDIA_RETRIES,
+                                "窗口媒体失败重试已达上限，停止无限硬件重建循环"
+                            );
+                        }
+                        return true;
                     }
                     Status::Closed => Pause::CaptureError,
                 };

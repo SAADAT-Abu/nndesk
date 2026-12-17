@@ -254,6 +254,7 @@ async fn bidirectional_clipboard_poll_pumps_sync_both_ways_without_echo_loop() {
             Ok(Box::new(CountingInjector::new(Arc::new(Mutex::new(0)))))
         }),
         on_sessions_changed: None,
+        encoder_override: None,
     };
     let host_service = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
 

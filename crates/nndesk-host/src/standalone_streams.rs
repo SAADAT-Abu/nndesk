@@ -74,9 +74,14 @@ impl Session {
                 slot,
                 config,
                 codec,
-                hardware: self.start.hardware
-                    && (!cpu || codec != nndesk_domain::VideoCodecKind::H264),
+                // CPU 回退是一次性降级决策：后续重建不得再次尝试已知失败的硬件候选。
+                hardware: self.start.hardware && !cpu,
                 vram: self.start.vram && !cpu,
+                h264_profile_hint: nndesk_application::resolve_h264_profile_hint(
+                    &self.start.record.peer_capabilities,
+                ),
+                peer_supported_codecs: self.start.record.peer_capabilities.supported_codecs.clone(),
+                encoder_override: None,
                 send: Box::new(move |frame| {
                     peer.try_enqueue_video_frame_owned(frame.header, frame.payload, false)
                         .is_ok()

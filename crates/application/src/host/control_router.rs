@@ -143,6 +143,12 @@ impl HostSessionOrchestrator {
             ControlMessage::UpdateProfile(profile) => {
                 profile.validate()?;
                 let prev = entry.record.current_profile.clone();
+                if prev.preferred_codec != profile.preferred_codec
+                    || prev.chroma != profile.chroma
+                    || prev.color_depth != profile.color_depth
+                {
+                    entry.effective_fallback = None;
+                }
                 entry.record.current_profile = profile.clone();
                 recompute_session_negotiation(
                     entry,
@@ -160,6 +166,9 @@ impl HostSessionOrchestrator {
                 Ok(())
             }
             ControlMessage::SetHardwareCodec { enabled } => {
+                if entry.prefer_hardware_codec != *enabled {
+                    entry.effective_fallback = None;
+                }
                 entry.prefer_hardware_codec = *enabled;
                 recompute_session_negotiation(entry, None, &host_caps, &displays_snapshot, None);
                 Ok(())
@@ -597,6 +606,16 @@ pub(crate) fn recompute_session_negotiation(
     }
     if !entry.prefer_hardware_codec {
         apply_software_codec_clamp(&mut negotiated, &entry.record.current_profile);
+    }
+    if let Some(constraint) = &entry.effective_fallback {
+        negotiated.selected_codec = constraint.codec;
+        negotiated.chroma = constraint.chroma;
+        negotiated.color_depth = constraint.color_depth;
+        for reason in &constraint.reasons {
+            if !negotiated.adjustment_reasons.contains(reason) {
+                negotiated.adjustment_reasons.push(reason.clone());
+            }
+        }
     }
     entry.record.negotiated = negotiated;
 }

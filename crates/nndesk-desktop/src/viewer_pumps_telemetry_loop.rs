@@ -10,8 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nndesk_application::IdrReason;
-use nndesk_domain::TelemetrySnapshot;
+use nndesk_application::{ControlMessage, IdrReason};
+use nndesk_domain::{
+    ChromaSubsampling, ColorDepth, StreamProfile, TelemetrySnapshot, VideoCodecKind,
+};
 use nndesk_media::ViewerMediaRunner;
 use nndesk_protocol::DatagramPacket;
 use nndesk_transport::select_local_display_ip_for_remote;
@@ -24,6 +26,62 @@ use crate::{
     viewer_clock_sync::{ClockSyncFilter, EncodeTimingTracker},
     viewer_session::LiveViewerSession,
 };
+
+/// 主控端无法解码非 H.264 流时的回退请求门禁：每个会话代次至多主动请求一次 H.264 协商，
+/// 避免在持续收到不支持的 HEVC/AV1 帧时反复刷 `UpdateProfile` 或无限循环索要 IDR。
+#[derive(Debug, Default)]
+pub struct H264FallbackGate {
+    requested_generation: Option<nndesk_domain::SessionGeneration>,
+    last_attempt_at: Option<Instant>,
+}
+
+impl H264FallbackGate {
+    /// 创建尚未发出回退请求的门禁。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 判断当前是否需要向被控端发送一次 H.264 回退协商请求。
+    ///
+    /// 约束：仅当解码器明确阻塞了非 H.264 编码、当前协商并非已切到 H.264，且本代次尚未请求过时返回真；
+    /// 发送失败也保持本代次已尝试标记，确保有界且绝不刷屏。
+    pub fn should_request(
+        &mut self,
+        generation: nndesk_domain::SessionGeneration,
+        blocked_codec: Option<VideoCodecKind>,
+        negotiated_codec: VideoCodecKind,
+        now: Instant,
+    ) -> bool {
+        if negotiated_codec == VideoCodecKind::H264 {
+            return false;
+        }
+        let Some(blocked) = blocked_codec else {
+            return false;
+        };
+        if blocked == VideoCodecKind::H264 {
+            return false;
+        }
+        if self.requested_generation == Some(generation) {
+            return false;
+        }
+        self.requested_generation = Some(generation);
+        self.last_attempt_at = Some(now);
+        true
+    }
+
+    /// 返回最近一次回退请求时间，供诊断与回归测试核验有界节流状态。
+    pub fn last_attempt_at(&self) -> Option<Instant> {
+        self.last_attempt_at
+    }
+}
+
+/// 构造仅保留当前音频/剪贴板/帧率设置、但强制落到 H.264 YUV420 8-bit 的客户端回退配置。
+pub fn build_h264_fallback_profile(mut profile: StreamProfile) -> StreamProfile {
+    profile.preferred_codec = VideoCodecKind::H264;
+    profile.chroma = ChromaSubsampling::Yuv420;
+    profile.color_depth = ColorDepth::Bit8;
+    profile
+}
 
 /// 遥测与看门狗后台任务聚合参数。
 pub(in crate::viewer_pumps) struct TelemetryTaskArgs {
@@ -111,6 +169,7 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
         let mut smoothed_encode_ms: Option<f32> = None;
         let mut smoothed_decode_ms: Option<f32> = None;
         let mut ping_seq = 1u64;
+        let mut h264_fallback_gate = H264FallbackGate::new();
 
         loop {
             tokio::select! {
@@ -149,17 +208,49 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
                         args.clock_sync.clear_last_rtt();
                     }
                     last_path_kind = Some(peer_stats.path_kind);
-                    let (decoded_total, decode_errors_total, decode_ms) = args.runner_arc
+                    let (
+                        decoded_total,
+                        decode_errors_total,
+                        decode_ms,
+                        observed_format,
+                        failed_codec_switch,
+                    ) = args
+                        .runner_arc
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .as_ref()
-                        .map_or((last_decoded_frames, last_decode_errors, 0.0), |runner| {
-                            let st = runner.stats();
-                            (st.decoded_frames, st.decode_errors, st.last_decode_time_us as f32 / 1000.0)
-                        });
+                        .map_or(
+                            (
+                                last_decoded_frames,
+                                last_decode_errors,
+                                0.0,
+                                (None, false, None, None),
+                                None,
+                            ),
+                            |runner| {
+                                let st = runner.stats();
+                                (
+                                    st.decoded_frames,
+                                    st.decode_errors,
+                                    st.last_decode_time_us as f32 / 1000.0,
+                                    (
+                                        st.active_codec,
+                                        st.decoder_hardware,
+                                        st.active_chroma,
+                                        st.active_color_depth,
+                                    ),
+                                    runner.failed_codec_switch(),
+                                )
+                            },
+                        );
                     if decode_errors_total > last_decode_errors {
                         last_decode_errors = decode_errors_total;
-                        if last_dec_err_idr_at
+                        // 异构编码阻塞无法通过补发 IDR 修复：改由下方每代次一次的 H.264
+                        // 回退协商处理，避免在无法解码的流上无限循环索要关键帧。
+                        if !matches!(
+                            failed_codec_switch,
+                            Some(codec) if codec != VideoCodecKind::H264
+                        ) && last_dec_err_idr_at
                             .is_none_or(|prev| prev.elapsed() >= Duration::from_secs(1))
                         {
                             last_dec_err_idr_at = Some(Instant::now());
@@ -187,6 +278,41 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
                         .ceil()
                         .max(0.0) as u32;
                     let neg_now = args.active_negotiated.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                    if h264_fallback_gate.should_request(
+                        args.generation,
+                        failed_codec_switch,
+                        neg_now.selected_codec,
+                        Instant::now(),
+                    ) {
+                        let profile = build_h264_fallback_profile(args.session.current_profile());
+                        let sent = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            args.transport
+                                .send_control(&ControlMessage::UpdateProfile(profile.clone())),
+                        )
+                        .await;
+                        match sent {
+                            Ok(Ok(())) => {
+                                args.session.remember_profile(profile);
+                                debug!(
+                                    ?failed_codec_switch,
+                                    "主控端无法解码当前编码流，已发送有界 H.264 回退协商请求"
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                debug!(
+                                    ?failed_codec_switch,
+                                    "主控端 H.264 回退协商请求发送失败：{err}"
+                                );
+                            }
+                            Err(_) => {
+                                debug!(
+                                    ?failed_codec_switch,
+                                    "主控端 H.264 回退协商请求发送超时"
+                                );
+                            }
+                        }
+                    }
                     let actual_w = args.session.actual_width.load(Ordering::Relaxed);
                     let actual_h = args.session.actual_height.load(Ordering::Relaxed);
                     let (width, height) = if actual_w > 0 && actual_h > 0 {
@@ -224,11 +350,16 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
                         packet_loss_pct: peer_stats.packet_loss_pct,
                         width,
                         height,
-                        codec: Some(neg_now.selected_codec),
-                        hw_accelerated: args.hw_decoder.load(Ordering::Relaxed),
+                        codec: observed_format.0.or(Some(neg_now.selected_codec)),
+                        hw_accelerated: if observed_format.0.is_some() {
+                            observed_format.1
+                        } else {
+                            args.hw_decoder.load(Ordering::Relaxed)
+                        },
                         host_hw_encode,
                         capture_backend,
-                        chroma: Some(neg_now.chroma),
+                        chroma: observed_format.2.or(Some(neg_now.chroma)),
+                        color_depth: observed_format.3.or(Some(neg_now.color_depth)),
                         remote_addr: peer_stats.remote_addr,
                         local_addr,
                     };

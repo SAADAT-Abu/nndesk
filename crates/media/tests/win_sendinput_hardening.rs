@@ -5,6 +5,7 @@
 //! 以及命中窗口 + 前台焦点窗口双路防闪烁 UIPI 判定。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use nndesk_media::input::NNDESK_INJECTED_EXTRA_INFO;
 

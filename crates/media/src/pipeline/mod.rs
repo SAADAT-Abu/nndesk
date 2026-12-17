@@ -3,6 +3,7 @@
 //!
 //! @author kongweiguang
 
+pub mod host_recovery;
 pub mod host_runner;
 #[cfg(target_os = "macos")]
 pub mod mac_vram_host;
@@ -36,7 +37,13 @@ use nndesk_application::{
     ports::transport::VideoSendBackpressureToken,
 };
 
-pub use host_runner::{HostFatalExitReceiver, HostMediaRunner, HostMediaStats};
+pub use host_recovery::{
+    ENCODER_RECOVERY_MIN_INTERVAL, ENCODER_RUNTIME_FAILURE_THRESHOLD, EncoderFailureKind,
+    EncoderFailureTracker, HostEncoderFailure,
+};
+pub use host_runner::{
+    HostEncoderRecoveryReceiver, HostFatalExitReceiver, HostMediaRunner, HostMediaStats,
+};
 pub use still_keepalive::{
     DEFAULT_STILL_KEEPALIVE_INTERVAL, STILL_FRAME_REFINEMENT_COUNT,
     STILL_FRAME_REFINEMENT_INTERVAL, STILL_REFINEMENT_CONVERGED_BYTES, StillPacingTracker,

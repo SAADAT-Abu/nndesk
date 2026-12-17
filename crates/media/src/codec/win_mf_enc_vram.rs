@@ -358,7 +358,14 @@ impl VideoEncoder for MfHardwareEncoder {
     }
 
     fn is_hardware(&self) -> bool {
-        true
+        self.backend.is_hardware()
+    }
+
+    fn negotiated_config(&self) -> Option<EncoderConfig> {
+        let mut cfg = self.config.clone();
+        cfg.chroma = self.negotiated.chroma;
+        cfg.color_depth = self.negotiated.color_depth;
+        Some(cfg)
     }
 
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {

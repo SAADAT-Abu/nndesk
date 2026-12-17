@@ -4,6 +4,7 @@
 //! 3. DXGI 瞬态桌面访问错误与确定性不支持错误分类分离，确定性不支持允许透明降级 GDI。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{
     sync::{

@@ -161,8 +161,26 @@ pub fn format_codec_mode_label(
         Some(VideoCodecKind::Av1) => "AV1",
         None => "自动协商",
     };
-    let chroma = telemetry.chroma.or_else(|| negotiated.map(|n| n.chroma));
-    let is_hdr10 = negotiated.is_some_and(|n| n.color_depth == ColorDepth::Bit10);
+    let actual_codec = telemetry
+        .codec
+        .or_else(|| negotiated.map(|n| n.selected_codec));
+    let chroma = telemetry.chroma.or_else(|| {
+        negotiated.map(|n| {
+            if Some(n.selected_codec) == actual_codec {
+                n.chroma
+            } else {
+                ChromaSubsampling::Yuv420
+            }
+        })
+    });
+    let is_hdr10 = telemetry.color_depth.map_or_else(
+        || {
+            negotiated.is_some_and(|n| {
+                n.color_depth == ColorDepth::Bit10 && Some(n.selected_codec) == actual_codec
+            })
+        },
+        |depth| depth == ColorDepth::Bit10,
+    );
     match (chroma == Some(ChromaSubsampling::Yuv444), is_hdr10) {
         (true, true) => format!("{base} · 4:4:4 · HDR10"),
         (true, false) => format!("{base} · 4:4:4"),

@@ -361,6 +361,12 @@ pub trait VideoEncoder: Send {
     /// 根据对端解码能力动态提示 H.264 档次约束。
     fn set_h264_profile_hint(&mut self, _hint: H264ProfileHint) {}
 
+    /// 返回后端实际协商落地的编码配置；`None` 表示沿用候选规划配置。
+    /// 设计原因：硬件编码器可能把 4:4:4/10-bit 静默降级为 NV12，上层必须以真实协商值为准。
+    fn negotiated_config(&self) -> Option<EncoderConfig> {
+        None
+    }
+
     /// 标记下一帧强制输出带 VPS/SPS/PPS 的 IDR 关键帧，用于丢包恢复或切屏同步。
     fn request_keyframe(&mut self);
 

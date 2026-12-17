@@ -17,6 +17,7 @@ use guard_ops::try_intercept_blocking_display_msg;
 pub(crate) use guard_ops::{
     build_clamped_stream_profile, enforce_software_codec_clamp, restore_power_guard_bounded,
 };
+use media_ops::spawn_primary_encoder_recovery_watcher;
 pub use media_ops::{
     cleanup_voice_state_on_disconnect, format_voice_intercom_opened_detail,
     open_paired_virtual_mic_with,
@@ -111,6 +112,8 @@ pub(crate) struct ControlRxArgs {
     pub elevation_in_progress: Arc<AtomicBool>,
     pub window_cmd_tx: Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>,
     pub service_adopt_patch_builder: Option<crate::host_service::ServiceAdoptPatchBuilder>,
+    /// 启动时主屏媒体运行器的可恢复编码故障监听接收端（由控制任务立即接管）。
+    pub primary_recovery_rx: Option<nndesk_media::HostEncoderRecoveryReceiver>,
 }
 
 /// 供非阻塞 Plane 0 循环与独立有界 OS/媒体后台任务共享的控制上下文。
@@ -161,6 +164,10 @@ pub(crate) struct ControlRxContext {
     pub reclaim_notify: CancellationToken,
     pub display_op_lock: AsyncMutex<()>,
     pub runner_op_lock: AsyncMutex<()>,
+    /// 主屏运行器单调代次，防止旧运行器故障降级新运行器。
+    pub primary_runner_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// 恢复候选耗尽后可观测终态。
+    pub primary_recovery_exhausted: Arc<AtomicBool>,
     pub voice_op_lock: Arc<AsyncMutex<()>>,
     pub input_uipi_blocked: Arc<AtomicBool>,
     pub elevation_in_progress: Arc<AtomicBool>,
@@ -222,6 +229,8 @@ impl From<ControlRxArgs> for ControlRxContext {
             reclaim_notify: args.reclaim_notify,
             display_op_lock: AsyncMutex::new(()),
             runner_op_lock: AsyncMutex::new(()),
+            primary_runner_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            primary_recovery_exhausted: Arc::new(AtomicBool::new(false)),
             voice_op_lock: args.voice_op_lock,
             input_uipi_blocked: args.input_uipi_blocked,
             elevation_in_progress: args.elevation_in_progress,
@@ -257,7 +266,16 @@ fn is_keyboard_injection_message(msg: &ControlMessage) -> bool {
 /// 在显示操作快速路径前按握手用途过滤，避免绕过应用层权限。
 pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
     let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
+    let primary_recovery_rx = args.primary_recovery_rx.take();
     let ctx = Arc::new(ControlRxContext::from(args));
+    let recovery_task = primary_recovery_rx.map(|rx| {
+        spawn_primary_encoder_recovery_watcher(
+            Arc::clone(&ctx),
+            rx,
+            ctx.primary_runner_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    });
     tokio::spawn(async move {
         let mut clip_writer = if ctx.app.is_none() {
             ctx.clipboard.clone().map(|clip| {
@@ -468,6 +486,9 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 tracing::warn!(%error,"关闭应用连接失败");
             }
             ctx.reclaim_notify.cancel();
+            if let Some(task) = recovery_task {
+                task.abort();
+            }
             return;
         }
         ctx.vclip_mount.withdraw();
@@ -502,5 +523,8 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
         // 严格在 `disconnect_session` 与 `restore_power_guard_bounded(handled_closing)` 按序完成后再唤醒回收器，
         // 彻底根除 `RunningHostSession::shutdown` 抢跑消费 `viewport_fit_touched` / `display_mode_modified` 的竞态。
         ctx.reclaim_notify.cancel();
+        if let Some(task) = recovery_task {
+            task.abort();
+        }
     })
 }

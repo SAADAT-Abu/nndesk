@@ -283,6 +283,7 @@ async fn m1_sleep_inhibit_profile_echo_and_m2_single_session_detached_display() 
                 Ok(Box::new(CountingInjector::new(Arc::new(Mutex::new(0)))))
             }),
             on_sessions_changed: None,
+            encoder_override: None,
         },
     );
 

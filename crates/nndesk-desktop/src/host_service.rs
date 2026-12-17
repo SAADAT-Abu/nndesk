@@ -11,7 +11,9 @@ pub mod headless_display;
 #[path = "host_service_media.rs"]
 mod media_bootstrap;
 
-pub(crate) use media_bootstrap::{start_host_media_runner, start_host_media_runner_with_meta};
+pub(crate) use media_bootstrap::{
+    start_host_media_runner_with_meta, start_host_media_runner_with_request,
+};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -86,6 +88,8 @@ pub struct HostRuntimeDeps {
     pub capturer_builder: CapturerBuilder,
     pub injector_builder: InjectorBuilder,
     pub on_sessions_changed: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 可选编码器候选构造覆盖（仅测试/诊断注入使用，生产必须为 `None`）。
+    pub encoder_override: Option<nndesk_media::EncoderSelectionOverride>,
 }
 
 impl HostRuntimeDeps {
@@ -121,6 +125,7 @@ impl HostRuntimeDeps {
             }),
             injector_builder: Arc::new(InputInjectorFactory::create),
             on_sessions_changed: None,
+            encoder_override: None,
         }
     }
 }
@@ -133,6 +138,9 @@ pub struct HostRuntimeService {
     pub(super) cancel: CancellationToken,
     accept_task: AsyncMutex<Option<JoinHandle<()>>>,
     pub(super) active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
+    /// 已通过入站接纳但仍处于握手/媒体首帧验证启动阶段的处理任务。
+    /// 停机时必须先等待/中止这些任务，防止它们在被控服务关闭后把会话重新插入活跃表。
+    pub(super) accepted_tasks: StdMutex<Vec<JoinHandle<()>>>,
     pub(super) starting_peers: StdMutex<HashMap<SessionId, Arc<IrohPeerTransport>>>,
     pub(super) disconnecting_ids: StdMutex<HashSet<SessionId>>,
     pub(super) pre_handshake_hook: StdMutex<Option<PreHandshakeHook>>,
@@ -167,6 +175,7 @@ impl HostRuntimeService {
             cancel,
             accept_task: AsyncMutex::new(None),
             active_sessions,
+            accepted_tasks: StdMutex::new(Vec::new()),
             starting_peers: StdMutex::new(HashMap::new()),
             disconnecting_ids: StdMutex::new(HashSet::new()),
             pre_handshake_hook: StdMutex::new(None),
@@ -199,6 +208,7 @@ impl HostRuntimeService {
             cancel: CancellationToken::new(),
             accept_task: AsyncMutex::new(None),
             active_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            accepted_tasks: StdMutex::new(Vec::new()),
             starting_peers: StdMutex::new(HashMap::new()),
             disconnecting_ids: StdMutex::new(HashSet::new()),
             pre_handshake_hook: StdMutex::new(None),
@@ -232,9 +242,15 @@ impl HostRuntimeService {
             };
 
             let svc = Arc::clone(&self);
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 svc.handle_accepted_peer(peer).await;
             });
+            let mut tasks = self
+                .accepted_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            tasks.retain(|handle| !handle.is_finished());
+            tasks.push(task);
         }
     }
 
@@ -325,7 +341,6 @@ impl HostRuntimeService {
             }
             Err(err) => Err(err),
         };
-
         match started {
             Ok(running) => {
                 let sid = running.session_id();
@@ -443,6 +458,26 @@ impl HostRuntimeService {
             let remaining = deadline.remaining();
             if !remaining.is_zero() {
                 let _ = tokio::time::timeout(remaining, handle).await;
+            }
+        }
+        // 先等待已接纳但仍在启动（含首帧验证）的连接任务收束，再摘除活跃会话；
+        // 否则服务会带着空活跃表提前返回，启动完成后的 RunningHostSession 与输入释放将被遗留。
+        let accepted_tasks: Vec<JoinHandle<()>> = self
+            .accepted_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect();
+        for mut task in accepted_tasks {
+            let remaining = deadline.remaining();
+            if remaining.is_zero() {
+                task.abort();
+                let _ = task.await;
+                continue;
+            }
+            if tokio::time::timeout(remaining, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
             }
         }
         let sessions: Vec<RunningHostSession> = {

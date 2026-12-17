@@ -9,6 +9,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 use nndesk_application::ports::media::{CursorInfo, EncodedFrame, ScreenCapturer};
+use tokio::sync::watch;
 use tracing::{debug, warn};
 use windows::{
     Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
@@ -20,6 +21,7 @@ use crate::{
     codec::win_mf_enc_vram::VramEncoderBackend,
     input::CursorStateTracker,
     pipeline::{
+        host_recovery::{EncoderFailureKind, HostEncoderFailure},
         host_runner::{
             EncoderPipelineShape, HostPipelineCommand, pin_reconfigure_to_captured_dimensions,
             target_frame_interval, track_captured_dimensions,
@@ -54,6 +56,12 @@ pub(crate) struct VramLoopState {
     pub(crate) pending_idr_reencode: bool,
     pub(crate) idr_reencode_non_keyframe_attempts: u8,
     pub(crate) consecutive_encode_errors: u32,
+    pub(crate) encoder_recovery: watch::Sender<Option<HostEncoderFailure>>,
+    /// 当前连续故障周期是否已消费过一次“原地重置会话”机会；再次失败即上报跨候选恢复。
+    pub(crate) hardware_reset_used: bool,
+    /// 静默输出饥饿起始时刻与已接受输入计数；有真实输出立即清零。
+    pub(crate) output_starved_since: Option<Instant>,
+    pub(crate) accepted_without_output: u32,
 }
 
 impl VramLoopState {
@@ -116,6 +124,7 @@ impl VramLoopState {
         match encode_res {
             Ok(meta) if !self.encoded_scratch.is_empty() => {
                 self.consecutive_encode_errors = 0;
+                self.hardware_reset_used = false;
                 let outcome = dispatch_encoded_packet(
                     &mut self.frame_seq,
                     &mut self.pending_idr_reencode,
@@ -131,6 +140,8 @@ impl VramLoopState {
                         counters: &self.counters,
                     },
                 );
+                self.output_starved_since = None;
+                self.accepted_without_output = 0;
                 match outcome {
                     PacketDispatchOutcome::Sent => (false, device_changed),
                     PacketDispatchOutcome::ChannelFullNeedsIdr => {
@@ -143,7 +154,24 @@ impl VramLoopState {
                     }
                 }
             }
-            Ok(_) => (false, device_changed),
+            Ok(_) => {
+                self.accepted_without_output = self.accepted_without_output.saturating_add(1);
+                let started = *self.output_starved_since.get_or_insert_with(Instant::now);
+                if self.accepted_without_output >= 3
+                    && started.elapsed() >= Duration::from_millis(1500)
+                {
+                    let failure = HostEncoderFailure {
+                        codec: self.encoder.kind(),
+                        consecutive_failures: self.accepted_without_output,
+                        kind: EncoderFailureKind::EncodeFailed,
+                    };
+                    warn!("VRAM 编码器持续接受输入但无可用输出，上报饥饿恢复事件");
+                    let _ = self.encoder_recovery.send_replace(Some(failure));
+                    self.accepted_without_output = 0;
+                    self.output_starved_since = Some(Instant::now());
+                }
+                (false, device_changed)
+            }
             Err(err) => {
                 self.consecutive_encode_errors = self.consecutive_encode_errors.saturating_add(1);
                 warn!(
@@ -153,14 +181,34 @@ impl VramLoopState {
                 let mut rebuilt_dev_changed = device_changed;
                 if self.consecutive_encode_errors >= VRAM_ENCODE_REBUILD_ERROR_THRESHOLD {
                     let before_dev = device_raw_addr(self.encoder.d3d11_device());
+                    let failure_count = self.consecutive_encode_errors;
                     self.consecutive_encode_errors = 0;
-                    match self.encoder.reset_session() {
-                        Ok(()) => {
-                            rebuilt_dev_changed |= self.sync_device_change(before_dev);
-                            self.clear_still_cache();
-                            warn!("连续 VRAM 编码失败达阈值，已重建硬件编码会话");
+                    let mut report_recovery = self.hardware_reset_used;
+                    if !self.hardware_reset_used {
+                        self.hardware_reset_used = true;
+                        match self.encoder.reset_session() {
+                            Ok(()) => {
+                                rebuilt_dev_changed |= self.sync_device_change(before_dev);
+                                self.clear_still_cache();
+                                warn!("连续 VRAM 编码失败达阈值，已重建硬件编码会话");
+                            }
+                            Err(reset_err) => {
+                                warn!("重建 VRAM 硬件编码会话失败：{reset_err}");
+                                report_recovery = true;
+                            }
                         }
-                        Err(reset_err) => warn!("重建 VRAM 硬件编码会话失败：{reset_err}"),
+                    }
+                    if report_recovery {
+                        let failure = HostEncoderFailure {
+                            codec: self.encoder.kind(),
+                            consecutive_failures: failure_count.max(1),
+                            kind: EncoderFailureKind::EncodeFailed,
+                        };
+                        warn!(
+                            codec = ?failure.codec,
+                            "VRAM 编码器持续失败且原地重置未恢复，上报可恢复事件切换候选"
+                        );
+                        let _ = self.encoder_recovery.send_replace(Some(failure));
                     }
                 }
                 self.arm_idr_reencode();
@@ -270,20 +318,29 @@ impl VramLoopState {
                     let shape_changed = self
                         .last_pipeline_shape
                         .is_some_and(|prev| prev != next_shape);
-                    self.last_pipeline_shape = Some(next_shape);
                     let prev_dev_raw = device_raw_addr(self.encoder.d3d11_device());
-                    let device_changed = match self.encoder.reconfigure(&cfg) {
-                        Ok(()) => self.sync_device_change(prev_dev_raw),
+                    match self.encoder.reconfigure(&cfg) {
+                        Ok(()) => {
+                            // 只有成功落地才提交 shape 与帧间隔，避免控制面误认未应用配置。
+                            self.last_pipeline_shape = Some(next_shape);
+                            self.frame_interval = target_frame_interval(cfg.target_fps);
+                            let device_changed = self.sync_device_change(prev_dev_raw);
+                            if device_changed {
+                                self.clear_still_cache();
+                            }
+                            if shape_changed || device_changed {
+                                self.arm_idr_reencode();
+                            }
+                        }
                         Err(err) => {
                             warn!("VRAM 编码器热重配失败：{err}");
-                            false
+                            let failure = HostEncoderFailure {
+                                codec: self.encoder.kind(),
+                                consecutive_failures: 1,
+                                kind: EncoderFailureKind::ReconfigureFailed,
+                            };
+                            let _ = self.encoder_recovery.send_replace(Some(failure));
                         }
-                    };
-                    if device_changed {
-                        self.clear_still_cache();
-                    }
-                    if shape_changed || device_changed {
-                        self.arm_idr_reencode();
                     }
                 }
                 HostPipelineCommand::SwitchDisplay(display_id) => {

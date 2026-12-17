@@ -5,6 +5,8 @@
 
 pub mod annex_b;
 #[cfg(feature = "desktop")]
+pub mod fallback;
+#[cfg(feature = "desktop")]
 pub mod hw_guard;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux_probe;
@@ -60,6 +62,14 @@ mod win_nvenc_surface;
 
 pub use annex_b::{
     ANNEX_B_START_CODE, AccessUnitSummary, AnnexBNal, ParameterSetCache, ParameterSetUpdate,
+    is_complete_random_access_unit,
+};
+#[cfg(feature = "desktop")]
+pub use fallback::{
+    EffectiveVideoFormat, EncoderBackendChoice, EncoderCandidate, EncoderFallbackReason,
+    EncoderSelectionOverride, EncoderSelectionRequest, SelectedEncoder,
+    apply_effective_format_to_negotiation, codec_display_name, describe_fallback_reason,
+    plan_encoder_candidates, select_encoder,
 };
 #[cfg(feature = "desktop")]
 pub use hw_guard::{
@@ -83,14 +93,15 @@ pub use mac_vt_ffi::mac_vt_ffi_pixel;
 #[cfg(feature = "desktop")]
 use nndesk_application::{
     AppError,
-    ports::media::{EncoderConfig, VideoDecoder, VideoEncoder},
+    ports::media::{EncoderConfig, H264ProfileHint, VideoDecoder, VideoEncoder},
 };
 #[cfg(feature = "desktop")]
 use nndesk_domain::VideoCodecKind;
 #[cfg(feature = "desktop")]
 pub use probe::{
     CodecBackendKind, CodecDescriptor, CodecProbeReport, PreprobedFormatSupport,
-    build_capabilities_from_descriptors, probe_local_codecs, software_only_codec_probe_report,
+    admit_validated_hardware_encoders, build_capabilities_from_descriptors, probe_local_codecs,
+    software_only_codec_probe_report,
 };
 #[cfg(feature = "desktop")]
 pub use probe_isolated::{
@@ -100,7 +111,11 @@ pub use probe_isolated::{
     probe_local_codecs_isolated_with_executable, run_codec_probe_child_and_exit_if_matched,
 };
 #[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
-use tracing::{info, warn};
+use tracing::info;
+#[cfg(all(feature = "desktop", windows))]
+use tracing::warn;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+use tracing::warn;
 
 /// 视频编码器工厂：硬件优先（NVENC / VideoToolbox / AMF / QSV）并支持按需透明回退到 OpenH264 软编。
 #[cfg(feature = "desktop")]
@@ -108,16 +123,37 @@ pub struct EncoderFactory;
 
 #[cfg(feature = "desktop")]
 impl EncoderFactory {
-    /// 创建最佳可用编码器；`prefer_hardware` 为 `true` 时优先尝试平台原生硬件编码器，失败则对 H.264 优雅回退软编。
-    pub fn create(
+    /// 仅尝试构造指定编码标准的硬件编码器，不做跨编码标准或软编回退。
+    ///
+    /// 约束：供候选策略精确控制回退顺序与失败归因，避免工厂内部再次隐式尝试软编导致重复占用
+    /// 硬件会话或跳过用户请求的候选。
+    pub fn create_hardware(
         codec: VideoCodecKind,
         config: EncoderConfig,
-        prefer_hardware: bool,
     ) -> Result<(CodecBackendKind, Box<dyn VideoEncoder>), AppError> {
-        let prefer_hardware = prefer_hardware && hw_guard::is_hardware_codec_allowed();
+        Self::create_hardware_with_profile_hint(codec, config, H264ProfileHint::High)
+    }
+
+    /// 仅构造指定编码标准的硬件编码器，并在构造阶段传入 H.264 档次提示。
+    /// 设计原因：先按 High 建会话再事后切换 Baseline 会强制重建硬件会话，
+    /// 且 setter 失败无法回传给候选选择器，故必须作为候选构造的一部分。
+    pub fn create_hardware_with_profile_hint(
+        codec: VideoCodecKind,
+        config: EncoderConfig,
+        h264_profile_hint: H264ProfileHint,
+    ) -> Result<(CodecBackendKind, Box<dyn VideoEncoder>), AppError> {
+        if !hw_guard::is_hardware_codec_allowed() {
+            return Err(AppError::Media(
+                "当前硬件编解码受环境、用户偏好或驱动护盾禁用".to_owned(),
+            ));
+        }
         #[cfg(windows)]
-        if prefer_hardware && matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
-            match win_nvenc_native::NvencNativeEncoder::new(codec, config.clone()) {
+        if matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
+            match win_nvenc_native::NvencNativeEncoder::new_with_profile_hint(
+                codec,
+                config.clone(),
+                h264_profile_hint,
+            ) {
                 Ok(native) => {
                     let backend = native.backend();
                     info!(
@@ -136,7 +172,11 @@ impl EncoderFactory {
                     );
                 }
             }
-            match win_mf_enc::MfHardwareEncoder::new(codec, config.clone()) {
+            match win_mf_enc::MfHardwareEncoder::new_with_profile_hint(
+                codec,
+                config.clone(),
+                h264_profile_hint,
+            ) {
                 Ok(hw) => {
                     let backend = hw.backend();
                     info!(
@@ -148,14 +188,18 @@ impl EncoderFactory {
                     return Ok((backend, Box::new(hw)));
                 }
                 Err(err) => {
-                    warn!(?codec, "硬件编码器初始化失败，尝试优雅降级：{err}");
+                    warn!(?codec, "Media Foundation 硬件编码器初始化失败：{err}");
                 }
             }
         }
 
         #[cfg(target_os = "macos")]
-        if prefer_hardware && matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
-            match mac_vt_enc::MacVtEncoder::new(codec, config.clone()) {
+        if matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
+            match mac_vt_enc::MacVtEncoder::new_with_profile_hint(
+                codec,
+                config.clone(),
+                h264_profile_hint,
+            ) {
                 Ok(vt) => {
                     info!(
                         ?codec,
@@ -167,20 +211,37 @@ impl EncoderFactory {
                     return Ok((CodecBackendKind::VideoToolbox, Box::new(vt)));
                 }
                 Err(err) => {
-                    warn!(
-                        ?codec,
-                        "macOS VideoToolbox 硬件编码器初始化失败，尝试优雅降级：{err}"
-                    );
+                    warn!(?codec, "macOS VideoToolbox 硬件编码器初始化失败：{err}");
                 }
             }
         }
 
-        let _ = prefer_hardware;
+        let _ = (config, h264_profile_hint);
+        Err(AppError::Media(format!(
+            "当前环境无可用 {codec:?} 硬件编码器"
+        )))
+    }
+
+    /// 仅构造 OpenH264 软件编码器；用于候选策略中的显式软编兜底步骤。
+    pub fn create_software_h264(
+        config: EncoderConfig,
+    ) -> Result<(CodecBackendKind, Box<dyn VideoEncoder>), AppError> {
+        let sw = sw_openh264::OpenH264Encoder::new(config)?;
+        Ok((CodecBackendKind::OpenH264Software, Box::new(sw)))
+    }
+
+    /// 创建最佳可用编码器；`prefer_hardware` 为 `true` 时优先尝试平台原生硬件编码器，失败则对 H.264 优雅回退软编。
+    pub fn create(
+        codec: VideoCodecKind,
+        config: EncoderConfig,
+        prefer_hardware: bool,
+    ) -> Result<(CodecBackendKind, Box<dyn VideoEncoder>), AppError> {
+        let prefer_hardware = prefer_hardware && hw_guard::is_hardware_codec_allowed();
+        if prefer_hardware && let Ok(hw) = Self::create_hardware(codec, config.clone()) {
+            return Ok(hw);
+        }
         match codec {
-            VideoCodecKind::H264 => {
-                let sw = sw_openh264::OpenH264Encoder::new(config)?;
-                Ok((CodecBackendKind::OpenH264Software, Box::new(sw)))
-            }
+            VideoCodecKind::H264 => Self::create_software_h264(config),
             other => Err(AppError::Media(format!(
                 "当前环境无可用的 {other:?} 硬件编码器，且仅 H.264 提供软件兜底"
             ))),

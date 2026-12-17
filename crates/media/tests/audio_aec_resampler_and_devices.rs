@@ -2,6 +2,7 @@
 //! （`MicrophoneAecProcessor` + `AudioRenderReferenceTap`）以及音频设备枚举与隐私防偷采回归测试。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{collections::HashSet, f32::consts::TAU, sync::Arc};
 

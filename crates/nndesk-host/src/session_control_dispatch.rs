@@ -86,10 +86,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
             }
         }
         ControlMessage::UpdateProfile(profile) if !ctx.video_free && profile.validate().is_ok() => {
-            if !profile.clipboard_sync {
-                // 关闭剪贴板同步的会话不得继续持有剪贴板归属，否则同对端其它会话永远无法同步。
-                ctx.orchestrator.release_clipboard_owner_if(ctx.session_id);
-            }
+            // 剪贴板归属释放随热重配事务提交，避免替代运行器验证失败后丢失旧会话归属。
             spawn_hot_profile_update_op(Arc::clone(ctx), profile);
         }
         ControlMessage::SwitchDisplay { display_id } if !ctx.video_free => {

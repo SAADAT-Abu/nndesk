@@ -96,6 +96,7 @@ async fn streaming_large_file_transfer_and_system_control_ack_roundtrip() {
             }))
         }),
         on_sessions_changed: None,
+        encoder_override: None,
     };
     let host_svc = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
 

@@ -1,6 +1,7 @@
 //! Windows 息屏唤醒策略、DXGI 可恢复 HRESULT 分类与采集专用线程构造回归测试。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{
     sync::{

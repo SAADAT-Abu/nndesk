@@ -233,6 +233,7 @@ fn port_forward_dials_lightweight_and_wakes_session_badge_and_adhoc_tools_work()
             }),
             injector_builder: Arc::new(|_| Ok(Box::new(DummyInjector))),
             on_sessions_changed: None,
+            encoder_override: None,
         };
         let svc = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
         (ep, orch, svc, pin)

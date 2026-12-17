@@ -156,7 +156,8 @@ pub(crate) fn coalesce_pending_viewer_commands(pending: &mut VecDeque<ViewerComm
 
 /// 主控端解码线程运行期可变上下文与共享状态聚合体，消除长参数列表并内聚状态机转换。
 pub(crate) struct ViewerDecodeRuntime {
-    pub(crate) decoder: Box<dyn VideoDecoder>,
+    pub(crate) decoder: Option<Box<dyn VideoDecoder>>,
+    pub(crate) initial_prefer_hardware: bool,
     pub(crate) rebuilder: DecoderRebuilder,
     pub(crate) latest_slot: Arc<AtomicLatestFrameSlot<DecodedFrame>>,
     pub(crate) needs_idr: Arc<AtomicBool>,
@@ -186,7 +187,9 @@ impl ViewerDecodeRuntime {
         self.clear_streaks();
         self.switch_tracker.reset(&self.codec_switch_state);
         self.idr_guard.on_flush(Instant::now());
-        self.decoder.flush();
+        if let Some(decoder) = self.decoder.as_mut() {
+            decoder.flush();
+        }
         if let Some(old) = self.latest_slot.clear()
             && let Some(pool) = &self.recycle_pool
         {
@@ -194,7 +197,7 @@ impl ViewerDecodeRuntime {
         }
     }
 
-    /// 校验入站包 `pkt_codec` 与当前 `decoder.kind()`：若异构则尝试热切换（含硬解->软解回退）；
+    /// 校验入站包 `pkt_codec` 与当前 `decoder.kind()`：若异构或尚未安装解码器则尝试创建/热切换；
     /// 失败时进入显式错误恢复态，严禁异构包落入旧解码器。
     pub(crate) fn ensure_matching_decoder(
         &mut self,
@@ -202,7 +205,8 @@ impl ViewerDecodeRuntime {
         pkt_is_keyframe: bool,
     ) -> CodecSwitchOutcome {
         let now = Instant::now();
-        if pkt_codec == self.decoder.kind() {
+        let current_kind = self.decoder.as_ref().map(|decoder| decoder.kind());
+        if current_kind == Some(pkt_codec) {
             if self.switch_tracker.failed_target.is_some() {
                 info!(
                     ?pkt_codec,
@@ -219,8 +223,14 @@ impl ViewerDecodeRuntime {
                 now.saturating_duration_since(t) >= VIEWER_IDR_STALL_RETRY_INTERVAL
             });
 
+        let from_kind = current_kind;
         if should_attempt {
-            let first_pref = self.decoder.is_hardware();
+            let first_pref = self
+                .decoder
+                .as_ref()
+                .map_or(self.initial_prefer_hardware, |decoder| {
+                    decoder.is_hardware()
+                });
             let candidate = (self.rebuilder)(pkt_codec, first_pref)
                 .or_else(|_| (self.rebuilder)(pkt_codec, !first_pref))
                 .and_then(|built| {
@@ -237,12 +247,13 @@ impl ViewerDecodeRuntime {
             match candidate {
                 Ok(switched) => {
                     info!(
-                        from = ?self.decoder.kind(),
+                        from = ?from_kind,
                         to = ?pkt_codec,
                         hardware = switched.is_hardware(),
-                        "主控端跨编解码器热切换成功"
+                        "主控端解码器就绪/跨编解码器热切换成功"
                     );
-                    self.decoder = switched;
+                    self.decoder = Some(switched);
+                    self.counters.record_installed_codec(Some(pkt_codec));
                     self.param_cache.clear();
                     self.idr_guard.saw_idr_since_reset = false;
                     self.idr_guard.orphan_none_streak = 0;
@@ -256,7 +267,9 @@ impl ViewerDecodeRuntime {
                 }
                 Err(err) => {
                     if self.switch_tracker.failed_target != Some(pkt_codec) {
-                        self.decoder.flush();
+                        if let Some(decoder) = self.decoder.as_mut() {
+                            decoder.flush();
+                        }
                         self.param_cache.clear();
                         self.idr_guard.saw_idr_since_reset = false;
                         self.idr_guard.orphan_none_streak = 0;
@@ -265,7 +278,7 @@ impl ViewerDecodeRuntime {
                     self.switch_tracker.last_attempt_at = Some(now);
                     self.codec_switch_state.record_failure(pkt_codec);
                     error!(
-                        active_decoder = ?self.decoder.kind(),
+                        active_decoder = ?from_kind,
                         incoming_codec = ?pkt_codec,
                         "主控端跨编解码器切换失败，已阻断异构包解码并请求重协商/关键帧：{err}"
                     );
@@ -290,7 +303,9 @@ impl ViewerDecodeRuntime {
         pkt_is_idr: bool,
     ) {
         let prefs = rebuild_hardware_preference_order(
-            self.decoder.is_hardware(),
+            self.decoder
+                .as_ref()
+                .is_some_and(|decoder| decoder.is_hardware()),
             self.consecutive_hw_rebuilds,
         );
         let rebuilt = (self.rebuilder)(pkt_codec, prefs[0]).or_else(|first_err| {
@@ -303,7 +318,8 @@ impl ViewerDecodeRuntime {
         match rebuilt {
             Ok(new_dec) if new_dec.kind() == pkt_codec => {
                 let new_is_hw = new_dec.is_hardware();
-                self.decoder = new_dec;
+                self.decoder = Some(new_dec);
+                self.counters.record_installed_codec(Some(pkt_codec));
                 self.consecutive_hw_rebuilds = if new_is_hw {
                     self.consecutive_hw_rebuilds.saturating_add(1)
                 } else {
@@ -318,16 +334,27 @@ impl ViewerDecodeRuntime {
                     hardware = new_is_hw,
                     "已完成解码器原地重建并注入缓存参数集"
                 );
-                if let Some(recovered) = prime_rebuilt_decoder(
-                    self.decoder.as_mut(),
-                    pkt_codec,
-                    &self.param_cache,
-                    packet,
-                    pkt_is_idr,
-                ) {
+                if let Some(recovered) = self.decoder.as_mut().and_then(|decoder| {
+                    prime_rebuilt_decoder(
+                        decoder.as_mut(),
+                        pkt_codec,
+                        &self.param_cache,
+                        packet,
+                        pkt_is_idr,
+                    )
+                }) {
                     self.consecutive_hw_rebuilds = 0;
                     if pkt_is_idr {
                         self.idr_guard.on_idr_decoded(&self.needs_idr);
+                    }
+                    if let Some(decoder) = self.decoder.as_ref() {
+                        let flags = packet.header.frame_flags().unwrap_or_default();
+                        self.counters.record_decoded_format(
+                            decoder.kind(),
+                            decoder.is_hardware(),
+                            flags.is_chroma_444(),
+                            flags.is_hdr10(),
+                        );
                     }
                     publish_decoded_frame(
                         recovered,
@@ -340,11 +367,15 @@ impl ViewerDecodeRuntime {
             }
             Ok(_) => {
                 warn!("原地重建解码器返回异构编码类型（{reason}），保持原实例并 flush");
-                self.decoder.flush();
+                if let Some(decoder) = self.decoder.as_mut() {
+                    decoder.flush();
+                }
             }
             Err(rebuild_err) => {
                 warn!("原地重建解码器失败（{reason}），回退 flush 清空 DPB：{rebuild_err}");
-                self.decoder.flush();
+                if let Some(decoder) = self.decoder.as_mut() {
+                    decoder.flush();
+                }
             }
         }
     }
@@ -364,6 +395,15 @@ impl ViewerDecodeRuntime {
                 self.idr_guard.post_flush_deadline = None;
                 if pkt_is_idr {
                     self.idr_guard.on_idr_decoded(&self.needs_idr);
+                }
+                if let Some(decoder) = self.decoder.as_ref() {
+                    let flags = packet.header.frame_flags().unwrap_or_default();
+                    self.counters.record_decoded_format(
+                        decoder.kind(),
+                        decoder.is_hardware(),
+                        flags.is_chroma_444(),
+                        flags.is_hdr10(),
+                    );
                 }
                 publish_decoded_frame(
                     decoded,

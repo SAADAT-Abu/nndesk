@@ -330,6 +330,7 @@ impl HostSessionOrchestrator {
             display_slots,
             prefer_hardware_codec: true,
             peer_capabilities_ext: initial_peer_capabilities_ext,
+            effective_fallback: None,
         };
         let (record, stale) = match self.commit_admission(replaced, incoming) {
             Ok(committed) => committed,

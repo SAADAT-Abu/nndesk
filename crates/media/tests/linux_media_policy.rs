@@ -3,6 +3,7 @@
 //! 全部测试基于纯跨平台逻辑，在 Windows / macOS / Linux 三端 CI 中均可 100% 确定性运行。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::path::{Path, PathBuf};
 

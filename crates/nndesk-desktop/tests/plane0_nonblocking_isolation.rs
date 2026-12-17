@@ -223,6 +223,7 @@ async fn blocking_viewer_clipboard_does_not_stall_plane0_and_inputs_deliver_end_
             }))
         }),
         on_sessions_changed: None,
+        encoder_override: None,
     };
     let host_service = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
     let host_addr = host_ep.local_peer_address().expect("host addr");

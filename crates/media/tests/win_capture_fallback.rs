@@ -4,6 +4,7 @@
 //! 及同类 RDP / 虚拟机 / 基础显示驱动场景下的采集降级闭环。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{thread, time::Duration};
 

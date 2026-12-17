@@ -5,12 +5,14 @@
 use std::sync::Arc;
 
 use nndesk_application::{
-    AppError,
-    ports::media::{EncoderConfig, H264ProfileHint, InputInjector},
+    AppError, CodecCapabilities,
+    ports::media::{EncoderConfig, InputInjector},
+    resolve_h264_profile_hint,
 };
 use nndesk_domain::VideoCodecKind;
 use nndesk_media::{
-    CaptureFactory, EncoderFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
+    CaptureFactory, EffectiveVideoFormat, EncoderSelectionRequest, FrameBufferPool,
+    HostMediaConfig, HostMediaRunner,
 };
 #[cfg(any(windows, target_os = "macos"))]
 use tracing::info;
@@ -20,28 +22,75 @@ use tracing::warn;
 use super::HostRuntimeDeps;
 use crate::host_net_diag::{capture_backend_short_label, default_platform_capture_backend_label};
 
-/// 被控端媒体运行器启动结果：同时携带真实生效的硬/软编码状态与屏幕采集后端标签。
+/// 被控端媒体运行器启动结果：同时携带权威生效编码格式、归一化配置与屏幕采集后端标签。
 pub(crate) struct StartedHostMedia {
     pub runner: HostMediaRunner,
     pub paired_injector: Option<Box<dyn InputInjector>>,
+    pub effective: EffectiveVideoFormat,
+    pub encoder_config: EncoderConfig,
     pub hw_encode: bool,
     pub capture_backend: &'static str,
 }
 
-/// 在后台阻塞线程拉起被控端采集与编码运行器，并返回真实硬件编码生效状态与采集后端名称。
+/// 由零拷贝硬件路径推导生效格式：H.264 固定 4:2:0 8-bit，HEVC 保留配置格式并标记硬件加速。
+#[cfg(any(windows, target_os = "macos"))]
+fn vram_effective_format(codec: VideoCodecKind, enc_cfg: &EncoderConfig) -> EffectiveVideoFormat {
+    let mut effective = EffectiveVideoFormat::baseline_for(codec, enc_cfg);
+    effective.hw_accelerated = true;
+    effective
+}
+
+/// 在后台阻塞线程拉起被控端采集与编码运行器，并返回权威生效格式与采集后端名称。
 pub(crate) async fn start_host_media_runner_with_meta(
     deps: &HostRuntimeDeps,
     codec: VideoCodecKind,
     enc_cfg: EncoderConfig,
-    h264_profile_hint: H264ProfileHint,
+    peer_capabilities: &CodecCapabilities,
     media_config: HostMediaConfig,
     pool: FrameBufferPool,
     pair_injector: bool,
 ) -> Result<StartedHostMedia, AppError> {
-    let prefer_hw = deps.prefer_hardware_encoder;
-    #[cfg(any(windows, target_os = "macos"))]
-    let prefer_vram = deps.prefer_vram_zero_copy;
+    let request = EncoderSelectionRequest::new(
+        codec,
+        enc_cfg,
+        deps.prefer_hardware_encoder,
+        peer_capabilities.supported_codecs.clone(),
+        resolve_h264_profile_hint(peer_capabilities),
+    );
+    start_host_media_runner_with_request(deps, request, media_config, pool, pair_injector).await
+}
+
+/// 按完整候选请求（含运行期 `resume_after` 恢复）启动被控端媒体运行器。
+pub(crate) async fn start_host_media_runner_with_request(
+    deps: &HostRuntimeDeps,
+    request: EncoderSelectionRequest,
+    media_config: HostMediaConfig,
+    pool: FrameBufferPool,
+    pair_injector: bool,
+) -> Result<StartedHostMedia, AppError> {
+    let prefer_hw = request.prefer_hardware;
+    let prefer_vram = deps.prefer_vram_zero_copy && request.resume_after.is_none();
+    let h264_profile_hint = request.h264_profile_hint;
+    let codec = request.codec;
+    let enc_cfg = request.config.clone();
+    let encoder_override = deps.encoder_override.clone();
     let use_paired = pair_injector && deps.use_paired_capture_and_input;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (
+        &prefer_vram,
+        &prefer_hw,
+        &codec,
+        &enc_cfg,
+        &h264_profile_hint,
+    );
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (
+        &prefer_vram,
+        &prefer_hw,
+        &codec,
+        &enc_cfg,
+        &h264_profile_hint,
+    );
     let capturer_builder = Arc::clone(&deps.capturer_builder);
     tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
@@ -70,6 +119,8 @@ pub(crate) async fn start_host_media_runner_with_meta(
                                 return Ok(StartedHostMedia {
                                     runner,
                                     paired_injector: None,
+                                    effective: vram_effective_format(codec, &enc_cfg),
+                                    encoder_config: enc_cfg.clone(),
                                     hw_encode: true,
                                     capture_backend: "DXGI",
                                 });
@@ -119,6 +170,8 @@ pub(crate) async fn start_host_media_runner_with_meta(
                                 return Ok(StartedHostMedia {
                                     runner,
                                     paired_injector: None,
+                                    effective: vram_effective_format(codec, &enc_cfg),
+                                    encoder_config: enc_cfg.clone(),
                                     hw_encode: true,
                                     capture_backend: "DXGI",
                                 });
@@ -163,6 +216,8 @@ pub(crate) async fn start_host_media_runner_with_meta(
                     return Ok(StartedHostMedia {
                         runner,
                         paired_injector: None,
+                        effective: vram_effective_format(codec, &enc_cfg),
+                        encoder_config: enc_cfg.clone(),
                         hw_encode: true,
                         capture_backend: "SCK",
                     });
@@ -173,27 +228,35 @@ pub(crate) async fn start_host_media_runner_with_meta(
             }
         }
 
-        let (codec_backend, mut encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
-        let hw_encode = codec_backend.is_hardware();
-        encoder.set_h264_profile_hint(h264_profile_hint);
+        let selected = nndesk_media::select_encoder(&request, encoder_override.as_ref(), None)?;
+        let effective = selected.effective;
+        let encoder_config = selected.config;
+        let hw_encode = effective.hw_accelerated;
+        let encoder = selected.encoder;
         if use_paired && !cfg!(windows) {
             let paired = CaptureFactory::create_host_capture_and_input(
                 Some(media_config.initial_display_id),
                 pool.clone(),
             )?;
             let capture_backend = capture_backend_short_label(paired.backend);
-            let runner =
-                HostMediaRunner::spawn(paired.capturer, encoder, media_config, Some(pool))?;
+            let runner = HostMediaRunner::spawn_validated(
+                paired.capturer,
+                encoder,
+                media_config,
+                Some(pool),
+            )?;
             Ok(StartedHostMedia {
                 runner,
                 paired_injector: Some(paired.injector),
+                effective,
+                encoder_config,
                 hw_encode,
                 capture_backend,
             })
         } else {
             let display_id = media_config.initial_display_id;
             let pool_for_cap = pool.clone();
-            let runner = HostMediaRunner::spawn_with_capturer_builder(
+            let runner = HostMediaRunner::spawn_validated_with_capturer_builder(
                 move || (capturer_builder)(display_id, pool_for_cap),
                 encoder,
                 media_config,
@@ -205,6 +268,8 @@ pub(crate) async fn start_host_media_runner_with_meta(
             Ok(StartedHostMedia {
                 runner,
                 paired_injector: None,
+                effective,
+                encoder_config,
                 hw_encode,
                 capture_backend,
             })
@@ -212,49 +277,4 @@ pub(crate) async fn start_host_media_runner_with_meta(
     })
     .await
     .map_err(|err| AppError::Internal(format!("后台启动被控端媒体管线任务异常终止：{err}")))?
-}
-
-/// 在后台阻塞线程拉起被控端采集与编码运行器（可选同步配对构造 Linux Wayland Portal 联合输入注入器）。
-pub(crate) async fn start_host_media_runner_with_optional_injector(
-    deps: &HostRuntimeDeps,
-    codec: VideoCodecKind,
-    enc_cfg: EncoderConfig,
-    h264_profile_hint: H264ProfileHint,
-    media_config: HostMediaConfig,
-    pool: FrameBufferPool,
-    pair_injector: bool,
-) -> Result<(HostMediaRunner, Option<Box<dyn InputInjector>>), AppError> {
-    let started = start_host_media_runner_with_meta(
-        deps,
-        codec,
-        enc_cfg,
-        h264_profile_hint,
-        media_config,
-        pool,
-        pair_injector,
-    )
-    .await?;
-    Ok((started.runner, started.paired_injector))
-}
-
-/// 仅启动采集与编码运行器（用于热切编码标准或启动从属副屏编码器时不重复重建输入注入器）。
-pub(crate) async fn start_host_media_runner(
-    deps: &HostRuntimeDeps,
-    codec: VideoCodecKind,
-    enc_cfg: EncoderConfig,
-    h264_profile_hint: H264ProfileHint,
-    media_config: HostMediaConfig,
-    pool: FrameBufferPool,
-) -> Result<HostMediaRunner, AppError> {
-    let (runner, _) = start_host_media_runner_with_optional_injector(
-        deps,
-        codec,
-        enc_cfg,
-        h264_profile_hint,
-        media_config,
-        pool,
-        false,
-    )
-    .await?;
-    Ok(runner)
 }

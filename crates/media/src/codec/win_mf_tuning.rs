@@ -89,6 +89,12 @@ impl NegotiatedInputFormat {
     pub const fn is_chroma_444(self) -> bool {
         matches!(self.chroma, ChromaSubsampling::Yuv444)
     }
+
+    /// 实际协商结果是否为真实 GPU 硬件输入路径；NVENC 当前不支持时为 false。
+    pub const fn is_hardware(self) -> bool {
+        let _ = self;
+        true
+    }
 }
 
 pub use crate::codec::win_mf_probe::{

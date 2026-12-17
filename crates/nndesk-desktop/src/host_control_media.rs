@@ -28,7 +28,10 @@ use nndesk_application::{
     ports::media::EncoderConfig, resolve_h264_profile_hint,
 };
 use nndesk_domain::{ChromaSubsampling, ColorDepth, StreamProfile, VideoCodecKind};
-use nndesk_media::{DEFAULT_FRAME_POOL_MAX_BYTES, FrameBufferPool, HostMediaConfig};
+use nndesk_media::{
+    DEFAULT_FRAME_POOL_MAX_BYTES, EffectiveVideoFormat, EncoderSelectionRequest, FrameBufferPool,
+    HostEncoderRecoveryReceiver, HostMediaConfig,
+};
 use tracing::{info, warn};
 
 use super::{
@@ -38,7 +41,7 @@ use super::{
 use crate::{
     host_net_diag::build_host_peer_capabilities_ext,
     host_pumps::subordinate::{SubscribeDisplayRequest, SyncSubordinatesRequest},
-    host_service::start_host_media_runner_with_meta,
+    host_service::start_host_media_runner_with_request,
 };
 
 /// 异步处理 `SubscribeDisplay`：若与当前主屏相同则仅补发 IDR，否则启动去重从属 `HostMediaRunner`。
@@ -97,6 +100,8 @@ pub(super) fn spawn_subscribe_display_op(
 /// 异步处理 `UnsubscribeDisplay`：停止并回收指定独立副屏的从属 `HostMediaRunner`（绝不断主会话）。
 pub(super) fn spawn_unsubscribe_display_op(ctx: Arc<ControlRxContext>, display_id: u16) {
     tokio::spawn(async move {
+        // 与订阅/热重配串行化，防止构造中的订阅在退订后复活已移除副屏。
+        let _guard = ctx.runner_op_lock.lock().await;
         ctx.subordinate_runners
             .unsubscribe_display(display_id)
             .await;
@@ -206,23 +211,26 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
         next_neg.audio_enabled = audio_on;
         next_neg.true_opus_enabled = audio_on;
         let target_codec = next_neg.selected_codec;
+        let _ = ctx
+            .orchestrator
+            .set_session_hardware_codec(ctx.session_id, enabled);
 
         match rebuild_desktop_media_runner(&ctx, target_codec, target_cfg.clone(), display_id).await
         {
-            Ok(()) => {
-                *ctx.active_codec.lock().unwrap_or_else(|p| p.into_inner()) = target_codec;
-                *ctx.cfg_for_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = target_cfg.clone();
-                let _ = ctx
-                    .orchestrator
-                    .set_session_hardware_codec(ctx.session_id, enabled);
+            Ok(effective_neg) => {
+                let effective_cfg = ctx
+                    .cfg_for_ctrl
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
                 ctx.subordinate_runners
                     .sync_all_runners(
                         &ctx.deps,
                         &ctx.peer_ctrl,
                         &ctx.cancel_ctrl,
                         SyncSubordinatesRequest {
-                            codec: target_codec,
-                            base_cfg: &target_cfg,
+                            codec: effective_neg.selected_codec,
+                            base_cfg: &effective_cfg,
                             peer_caps: &ctx.peer_capabilities,
                             displays: &displays,
                             prefer_hw: enabled,
@@ -233,7 +241,7 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
                     .webrtc_slot
                     .send_control_prefer_p2p(
                         &ctx.peer_ctrl,
-                        &ControlMessage::NegotiateStream(next_neg),
+                        &ControlMessage::NegotiateStream(effective_neg),
                     )
                     .await;
                 send_system_control_ack(
@@ -255,10 +263,6 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
                 let _ = ctx
                     .orchestrator
                     .set_session_hardware_codec(ctx.session_id, prev_prefer_hw);
-                if !ctx.cancel_ctrl.is_cancelled() {
-                    let _ =
-                        rebuild_desktop_media_runner(&ctx, prev_codec, prev_cfg, display_id).await;
-                }
                 send_system_control_ack(
                     &ctx.peer_ctrl,
                     &ctx.webrtc_slot,
@@ -272,28 +276,55 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
     });
 }
 
+/// 提交已通过替代运行器验证的非运行器共享配置；失败路径绝不会调用本函数。
+fn commit_profile_non_runner_state(
+    ctx: &ControlRxContext,
+    clipboard_sync: bool,
+    saved_hw_format: Option<(VideoCodecKind, ChromaSubsampling, ColorDepth)>,
+    audio_enabled: bool,
+    prev_audio: bool,
+    abr: nndesk_transport::AbrController,
+) {
+    *ctx.abr_for_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = abr;
+    ctx.clipboard_sync.store(clipboard_sync, Ordering::Relaxed);
+    *ctx.saved_hw_format
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = saved_hw_format;
+    if !clipboard_sync {
+        ctx.orchestrator.release_clipboard_owner_if(ctx.session_id);
+    }
+    ctx.audio_enabled.store(audio_enabled, Ordering::Relaxed);
+    if prev_audio != audio_enabled {
+        ctx.audio_rebind_notify.notify_waiters();
+    }
+}
+
 /// 异步串行执行 `UpdateProfile` 能力交集钳制热重配，严格遵守软编偏好并同步主/副屏运行器与权威 `NegotiateStream`。
+///
+/// 事务边界：ABR 上下限/当前码率、音频、剪贴板与保存的硬编格式均先在本地快照上计算，
+/// 仅当同编码热切无需重建或替代运行器构造并通过启动验证后才提交；任何失败均保持旧值不变。
 pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: StreamProfile) {
     tokio::spawn(async move {
         let _runner_guard = ctx.runner_op_lock.lock().await;
-        ctx.clipboard_sync
-            .store(profile.clipboard_sync, Ordering::Relaxed);
-        let prefer_hw = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
-        if !prefer_hw {
-            if profile.preferred_codec != VideoCodecKind::H264
-                || profile.chroma != ChromaSubsampling::Yuv420
-                || profile.color_depth != ColorDepth::Bit8
-            {
-                *ctx.saved_hw_format
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) =
-                    Some((profile.preferred_codec, profile.chroma, profile.color_depth));
-            }
-        } else {
-            *ctx.saved_hw_format
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = None;
+        if ctx.cancel_ctrl.is_cancelled() {
+            return;
         }
+        let prefer_hw = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
+        let next_clipboard_sync = profile.clipboard_sync;
+        let prev_saved_hw_format = *ctx
+            .saved_hw_format
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let next_saved_hw_format = if prefer_hw {
+            None
+        } else if profile.preferred_codec != VideoCodecKind::H264
+            || profile.chroma != ChromaSubsampling::Yuv420
+            || profile.color_depth != ColorDepth::Bit8
+        {
+            Some((profile.preferred_codec, profile.chroma, profile.color_depth))
+        } else {
+            prev_saved_hw_format
+        };
 
         let displays = ctx.orchestrator.displays();
         let mut clamped = ctx
@@ -316,27 +347,30 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
             });
         enforce_software_codec_clamp(&mut clamped, prefer_hw);
 
-        ctx.audio_enabled.store(
-            clamped.audio_enabled && ctx.deps.enable_audio_capture,
-            Ordering::Relaxed,
-        );
+        let prev_audio = ctx.audio_enabled.load(Ordering::Relaxed);
+        let next_audio = clamped.audio_enabled && ctx.deps.enable_audio_capture;
         let clamped_profile = build_clamped_stream_profile(&profile, &clamped);
 
-        let (prev_codec, prev_chroma, prev_depth, next_cfg) = {
-            let mut abr_guard = ctx.abr_for_ctrl.lock().unwrap_or_else(|p| p.into_inner());
-            abr_guard.reconfigure_from_profile(&clamped_profile);
-            let mut cfg_guard = ctx.cfg_for_ctrl.lock().unwrap_or_else(|p| p.into_inner());
+        let (prev_codec, prev_chroma, prev_depth, next_cfg, next_abr) = {
+            let mut next_abr = ctx
+                .abr_for_ctrl
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            next_abr.reconfigure_from_profile(&clamped_profile);
+            let cfg_guard = ctx.cfg_for_ctrl.lock().unwrap_or_else(|p| p.into_inner());
             let prev_chroma = cfg_guard.chroma;
             let prev_depth = cfg_guard.color_depth;
-            cfg_guard.target_fps = clamped.target_fps;
-            cfg_guard.bitrate_kbps = abr_guard.current_bitrate_kbps().clamp(
+            let mut next_cfg = cfg_guard.clone();
+            next_cfg.target_fps = clamped.target_fps;
+            next_cfg.bitrate_kbps = next_abr.current_bitrate_kbps().clamp(
                 clamped_profile.min_bitrate_kbps,
                 clamped_profile.max_bitrate_kbps,
             );
-            cfg_guard.chroma = clamped.chroma;
-            cfg_guard.color_depth = clamped.color_depth;
+            next_cfg.chroma = clamped.chroma;
+            next_cfg.color_depth = clamped.color_depth;
             let prev_codec = *ctx.active_codec.lock().unwrap_or_else(|p| p.into_inner());
-            (prev_codec, prev_chroma, prev_depth, cfg_guard.clone())
+            (prev_codec, prev_chroma, prev_depth, next_cfg, next_abr)
         };
 
         if clamped.selected_codec != prev_codec {
@@ -348,17 +382,28 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
             )
             .await
             {
-                Ok(()) => {
-                    *ctx.active_codec.lock().unwrap_or_else(|p| p.into_inner()) =
-                        clamped.selected_codec;
+                Ok(effective_neg) => {
+                    commit_profile_non_runner_state(
+                        &ctx,
+                        next_clipboard_sync,
+                        next_saved_hw_format,
+                        next_audio,
+                        prev_audio,
+                        next_abr,
+                    );
+                    let effective_cfg = ctx
+                        .cfg_for_ctrl
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
                     ctx.subordinate_runners
                         .sync_all_runners(
                             &ctx.deps,
                             &ctx.peer_ctrl,
                             &ctx.cancel_ctrl,
                             SyncSubordinatesRequest {
-                                codec: clamped.selected_codec,
-                                base_cfg: &next_cfg,
+                                codec: effective_neg.selected_codec,
+                                base_cfg: &effective_cfg,
                                 peer_caps: &ctx.peer_capabilities,
                                 displays: &displays,
                                 prefer_hw,
@@ -368,21 +413,33 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
                     info!(
                         session_id = %ctx.session_id,
                         from = ?prev_codec,
-                        to = ?clamped.selected_codec,
+                        to = ?effective_neg.selected_codec,
                         "被控端热切编码器完成，回发最新 NegotiateStream"
                     );
                     let _ = ctx
                         .webrtc_slot
                         .send_control_prefer_p2p(
                             &ctx.peer_ctrl,
-                            &ControlMessage::NegotiateStream(clamped),
+                            &ControlMessage::NegotiateStream(effective_neg),
                         )
                         .await;
                 }
-                Err(err) => warn!(session_id = %ctx.session_id, "热切编码器失败：{err}"),
+                Err(err) => {
+                    warn!(session_id = %ctx.session_id, "热切编码器失败，保留原运行器且不提交任何局部配置：{err}");
+                }
             }
             return;
         }
+
+        commit_profile_non_runner_state(
+            &ctx,
+            next_clipboard_sync,
+            next_saved_hw_format,
+            next_audio,
+            prev_audio,
+            next_abr,
+        );
+        *ctx.cfg_for_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = next_cfg.clone();
 
         if let Some(runner) = ctx
             .runner_for_ctrl
@@ -416,40 +473,56 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
 
 /// 重建时只给主屏单流份额，避免与仍在运行的副屏争用整条连接。
 async fn rebuild_desktop_media_runner(
-    ctx: &ControlRxContext,
+    ctx: &Arc<ControlRxContext>,
     codec: VideoCodecKind,
     next_cfg: EncoderConfig,
     display_id: u16,
-) -> Result<(), AppError> {
-    let old_runner = ctx
+) -> Result<nndesk_application::StreamNegotiation, AppError> {
+    let prefer_hw = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
+    let request = EncoderSelectionRequest::new(
+        codec,
+        next_cfg,
+        prefer_hw,
+        ctx.peer_capabilities.supported_codecs.clone(),
+        resolve_h264_profile_hint(&ctx.peer_capabilities),
+    );
+    rebuild_desktop_media_runner_with_request(ctx, request, display_id, false).await
+}
+
+/// 按完整候选请求重建桌面主屏运行器，并提交实际生效配置作为唯一协商真值。
+async fn rebuild_desktop_media_runner_with_request(
+    ctx: &Arc<ControlRxContext>,
+    mut request: EncoderSelectionRequest,
+    display_id: u16,
+    runtime_recovered: bool,
+) -> Result<nndesk_application::StreamNegotiation, AppError> {
+    // 先构建替代运行器，失败时保留原健康媒体管线可直接继续出帧；
+    // carry_seq 仅读取旧运行器当前序列，真正切换前不关闭旧编码器。
+    let carry_seq = ctx
         .runner_for_ctrl
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .take();
-    let carry_seq = old_runner
         .as_ref()
         .map_or(1, nndesk_media::HostMediaRunner::next_frame_seq);
-    if let Some(mut runner) = old_runner {
-        let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = runner.shutdown(stop_deadline);
-        })
-        .await;
-    }
     if ctx.cancel_ctrl.is_cancelled() {
         return Err(AppError::Cancelled(
             "会话已断开，取消媒体管线热重建".to_owned(),
         ));
     }
 
-    let prefer_hw = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
+    let requested_codec = request.codec;
+    let requested_chroma = request.config.chroma;
+    let requested_depth = request.config.color_depth;
+    let prefer_hw = request.prefer_hardware;
+    let connection_cfg = request.config.clone();
     let mut effective_deps = ctx.deps.clone();
     effective_deps.prefer_hardware_encoder = prefer_hw;
     effective_deps.prefer_vram_zero_copy = effective_deps.prefer_vram_zero_copy && prefer_hw;
+    request.config = ctx.subordinate_runners.primary_config(request.config);
 
     let media_config = HostMediaConfig {
         initial_display_id: display_id,
-        target_fps: next_cfg.target_fps,
+        target_fps: request.config.target_fps,
         capture_timeout_ms: 16,
         encoded_queue_depth: 4,
         cursor_queue_depth: 16,
@@ -457,18 +530,16 @@ async fn rebuild_desktop_media_runner(
     }
     .with_initial_frame_seq(carry_seq)
     .with_backpressure_token(ctx.peer_ctrl.video_send_backpressure_token(display_id));
+    let fallback_record = ctx
+        .orchestrator
+        .active_sessions()
+        .into_iter()
+        .find(|r| r.session_id == ctx.session_id)
+        .ok_or_else(|| AppError::NotFound(format!("未找到会话 {}", ctx.session_id)))?;
     let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
-    let h264_hint = resolve_h264_profile_hint(&ctx.peer_capabilities);
-    let mut started = start_host_media_runner_with_meta(
-        &effective_deps,
-        codec,
-        ctx.subordinate_runners.primary_config(next_cfg),
-        h264_hint,
-        media_config,
-        pool,
-        false,
-    )
-    .await?;
+    let mut started =
+        start_host_media_runner_with_request(&effective_deps, request, media_config, pool, false)
+            .await?;
     if ctx.cancel_ctrl.is_cancelled() {
         let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
         let _ = tokio::task::spawn_blocking(move || {
@@ -486,17 +557,35 @@ async fn rebuild_desktop_media_runner(
         ctx.session_id,
         ctx.cancel_ctrl.clone(),
     ));
-    started.runner.request_idr();
+    let recovery_rx = started.runner.encoder_recovery_receiver();
+    let effective = started.effective;
+    *ctx.active_codec.lock().unwrap_or_else(|p| p.into_inner()) = effective.codec;
+    let mut committed_cfg = started.encoder_config.clone();
+    committed_cfg.bitrate_kbps = connection_cfg.bitrate_kbps;
+    *ctx.cfg_for_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = committed_cfg;
     ctx.active_hw_encode
-        .store(started.hw_encode, Ordering::Release);
+        .store(effective.hw_accelerated, Ordering::Release);
+    started.runner.request_idr();
     let _ = ctx
         .webrtc_slot
         .send_control_prefer_p2p(
             &ctx.peer_ctrl,
-            &build_host_peer_capabilities_ext(started.hw_encode, started.capture_backend),
+            &build_host_peer_capabilities_ext(effective.hw_accelerated, started.capture_backend),
         )
         .await;
 
+    let old_runner = ctx
+        .runner_for_ctrl
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(mut runner) = old_runner {
+        let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = runner.shutdown(stop_deadline);
+        })
+        .await;
+    }
     *ctx.encoded_rx_slot
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = started.runner.encoded_receiver().clone();
@@ -505,5 +594,160 @@ async fn rebuild_desktop_media_runner(
     *ctx.runner_for_ctrl
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
-    Ok(())
+    let generation = ctx
+        .primary_runner_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
+    ctx.primary_recovery_exhausted
+        .store(false, std::sync::atomic::Ordering::Release);
+    drop(spawn_primary_encoder_recovery_watcher(
+        Arc::clone(ctx),
+        recovery_rx,
+        generation,
+    ));
+
+    let record = ctx
+        .orchestrator
+        .active_sessions()
+        .into_iter()
+        .find(|r| r.session_id == ctx.session_id)
+        .unwrap_or(fallback_record);
+    let mut negotiation = nndesk_media::apply_effective_format_to_negotiation(
+        &record.negotiated,
+        requested_codec,
+        requested_chroma,
+        requested_depth,
+        &effective,
+        runtime_recovered,
+    );
+    match ctx.orchestrator.commit_effective_stream(
+        ctx.session_id,
+        record.session_generation,
+        negotiation.clone(),
+    ) {
+        Ok(committed) => negotiation = committed,
+        Err(err) => warn!(session_id = %ctx.session_id, "提交生效流配置失败：{err}"),
+    }
+    Ok(negotiation)
+}
+
+/// 由当前运行态还原桌面主屏权威生效格式，供运行期故障恢复跳过已失败候选。
+fn current_effective_format(ctx: &ControlRxContext) -> EffectiveVideoFormat {
+    let codec = *ctx.active_codec.lock().unwrap_or_else(|p| p.into_inner());
+    let cfg = ctx
+        .cfg_for_ctrl
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let mut effective = EffectiveVideoFormat::baseline_for(codec, &cfg);
+    effective.hw_accelerated = ctx.active_hw_encode.load(Ordering::Acquire);
+    effective
+}
+
+/// 监听主屏媒体线程持续编码/重配失败，按候选链自动降级重建且不修改用户硬编偏好。
+pub(crate) fn spawn_primary_encoder_recovery_watcher(
+    ctx: Arc<ControlRxContext>,
+    mut rx: HostEncoderRecoveryReceiver,
+    generation: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if ctx.cancel_ctrl.is_cancelled() {
+                break;
+            }
+            let failure = if let Some(failure) = rx.borrow_and_update().clone() {
+                failure
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancel_ctrl.cancelled() => break,
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            };
+            let _guard = ctx.runner_op_lock.lock().await;
+            if ctx.cancel_ctrl.is_cancelled()
+                || ctx.primary_runner_generation.load(Ordering::Acquire) != generation
+            {
+                break;
+            }
+            let current = current_effective_format(&ctx);
+            let cfg = ctx
+                .cfg_for_ctrl
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let prefer_hw = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
+            let request = EncoderSelectionRequest {
+                codec: current.codec,
+                config: cfg,
+                prefer_hardware: prefer_hw,
+                peer_supported_codecs: ctx.peer_capabilities.supported_codecs.clone(),
+                h264_profile_hint: resolve_h264_profile_hint(&ctx.peer_capabilities),
+                resume_after: Some(current),
+            };
+            let display_id = ctx
+                .orchestrator
+                .active_sessions()
+                .into_iter()
+                .find(|r| r.session_id == ctx.session_id)
+                .map_or(0, |r| r.negotiated.display_id);
+            warn!(
+                session_id = %ctx.session_id,
+                codec = ?failure.codec,
+                kind = failure.kind.as_str(),
+                "主屏编码器持续失败，按候选链尝试下一编码器恢复会话"
+            );
+            let mut last_err = None;
+            let mut recovered = None;
+            for attempt in 0..3u8 {
+                if ctx.cancel_ctrl.is_cancelled()
+                    || ctx.primary_runner_generation.load(Ordering::Acquire) != generation
+                {
+                    break;
+                }
+                match rebuild_desktop_media_runner_with_request(
+                    &ctx,
+                    request.clone(),
+                    display_id,
+                    true,
+                )
+                .await
+                {
+                    Ok(negotiation) => {
+                        recovered = Some(negotiation);
+                        break;
+                    }
+                    Err(err) => {
+                        warn!(session_id = %ctx.session_id, attempt, "运行期编码器恢复失败：{err}");
+                        last_err = Some(err);
+                        if attempt + 1 < 3 {
+                            tokio::select! {
+                                _ = ctx.cancel_ctrl.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(negotiation) = recovered {
+                let _ = ctx
+                    .webrtc_slot
+                    .send_control_prefer_p2p(
+                        &ctx.peer_ctrl,
+                        &ControlMessage::NegotiateStream(negotiation),
+                    )
+                    .await;
+            } else if last_err.is_some() {
+                ctx.primary_recovery_exhausted
+                    .store(true, Ordering::Release);
+                warn!(session_id = %ctx.session_id, "主屏恢复候选重试耗尽，恢复任务干净终止");
+            }
+            break;
+        }
+    })
 }

@@ -9,11 +9,22 @@ use nndesk_application::ports::media::{EncoderConfig, H264ProfileHint};
 use nndesk_domain::VideoCodecKind;
 #[cfg(any(windows, target_os = "macos"))]
 use nndesk_media::HostMediaRunner;
-use nndesk_media::{FrameBufferPool, HostMediaConfig};
+use nndesk_media::{EffectiveVideoFormat, FrameBufferPool, HostMediaConfig};
 #[cfg(any(windows, target_os = "macos"))]
 use tracing::{info, warn};
 
 use super::StartedHostMedia;
+
+/// 由零拷贝硬件编码器推导权威生效格式：H.264 固定 4:2:0 8-bit，HEVC 保留请求格式但标记硬件加速。
+#[cfg(any(windows, target_os = "macos"))]
+fn hardware_effective_format(
+    codec: VideoCodecKind,
+    enc_cfg: &EncoderConfig,
+) -> EffectiveVideoFormat {
+    let mut effective = EffectiveVideoFormat::baseline_for(codec, enc_cfg);
+    effective.hw_accelerated = true;
+    effective
+}
 
 /// 按当前操作系统尝试启动平台显存零拷贝采集编码管线（失败时记录告警并返回 `None` 由调用方透明回退）。
 pub(super) fn try_spawn_zero_copy_host_runner(
@@ -54,6 +65,8 @@ pub(super) fn try_spawn_zero_copy_host_runner(
                             );
                             return Some(StartedHostMedia {
                                 runner,
+                                effective: hardware_effective_format(codec, enc_cfg),
+                                encoder_config: enc_cfg.clone(),
                                 hw_encode: true,
                                 capture_backend: "DXGI",
                             });
@@ -98,6 +111,8 @@ pub(super) fn try_spawn_zero_copy_host_runner(
                             );
                             return Some(StartedHostMedia {
                                 runner,
+                                effective: hardware_effective_format(codec, enc_cfg),
+                                encoder_config: enc_cfg.clone(),
                                 hw_encode: true,
                                 capture_backend: "DXGI",
                             });
@@ -137,6 +152,8 @@ pub(super) fn try_spawn_zero_copy_host_runner(
                 );
                 return Some(StartedHostMedia {
                     runner,
+                    effective: hardware_effective_format(codec, enc_cfg),
+                    encoder_config: enc_cfg.clone(),
                     hw_encode: true,
                     capture_backend: "SCK",
                 });

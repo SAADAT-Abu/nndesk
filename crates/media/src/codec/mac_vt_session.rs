@@ -18,15 +18,16 @@ use crate::codec::{
         K_VT_COMP_PROP_COLOR_PRIMARIES, K_VT_COMP_PROP_ENABLE_LTR,
         K_VT_COMP_PROP_EXPECTED_FRAME_RATE, K_VT_COMP_PROP_MAX_KEY_FRAME_INTERVAL,
         K_VT_COMP_PROP_PRIORITIZE_SPEED, K_VT_COMP_PROP_PROFILE_LEVEL, K_VT_COMP_PROP_REAL_TIME,
-        K_VT_COMP_PROP_TRANSFER_FUNCTION, K_VT_COMP_PROP_YCBCR_MATRIX, K_VT_ENC_SPEC_ENABLE_HW,
-        K_VT_ENC_SPEC_ENABLE_LOW_LATENCY, K_VT_ENC_SPEC_REQUIRE_HW,
-        K_VT_ENCODE_FRAME_OPTION_FORCE_KEY_FRAME, K_VT_PROFILE_H264_BASELINE_AUTO,
-        K_VT_PROFILE_H264_HIGH_AUTO, K_VT_PROFILE_HEVC_MAIN_AUTO, K_VT_PROFILE_HEVC_MAIN10_AUTO,
-        OsStatus, VtCompressionOutputCallback, VtCompressionSessionRef, cf_release, create_cf_str,
-        vt_codec_type, vt_colorimetry_refs, vt_compression_session_complete_frames,
-        vt_compression_session_create, vt_compression_session_invalidate,
-        vt_compression_session_prepare_to_encode_frames, vt_set_data_rate_limit,
-        vt_set_i32_property, vt_set_named_i32_property, vt_set_property,
+        K_VT_COMP_PROP_TRANSFER_FUNCTION, K_VT_COMP_PROP_USING_HW_ENCODER,
+        K_VT_COMP_PROP_YCBCR_MATRIX, K_VT_ENC_SPEC_ENABLE_HW, K_VT_ENC_SPEC_ENABLE_LOW_LATENCY,
+        K_VT_ENC_SPEC_REQUIRE_HW, K_VT_ENCODE_FRAME_OPTION_FORCE_KEY_FRAME,
+        K_VT_PROFILE_H264_BASELINE_AUTO, K_VT_PROFILE_H264_HIGH_AUTO, K_VT_PROFILE_HEVC_MAIN_AUTO,
+        K_VT_PROFILE_HEVC_MAIN10_AUTO, OsStatus, VtCompressionOutputCallback,
+        VtCompressionSessionRef, cf_boolean_get_value, cf_release, create_cf_str, vt_codec_type,
+        vt_colorimetry_refs, vt_compression_session_complete_frames, vt_compression_session_create,
+        vt_compression_session_invalidate, vt_compression_session_prepare_to_encode_frames,
+        vt_session_copy_property, vt_set_data_rate_limit, vt_set_i32_property,
+        vt_set_named_i32_property, vt_set_property,
     },
     mac_vt_policy::{
         cap_expected_fps, compute_data_rate_limit, select_vt_colorimetry,
@@ -70,6 +71,8 @@ pub(crate) struct ConfiguredVtSession {
     pub(crate) flush_each_frame: bool,
     pub(crate) is_hdr10: bool,
     pub(crate) actual_chroma_444: bool,
+    /// 会话实际是否运行在硬件编码器；宽松 `EnableHW` 创建成功不等于真正使用硬件。
+    pub(crate) using_hardware: bool,
 }
 
 /// 按 Wave 3 提速策略创建并配置 `VTCompressionSession`：
@@ -141,6 +144,24 @@ pub(crate) fn build_configured_vt_session(
         low_latency_active,
     )?;
 
+    // 宽松 EnableHW 创建可能落到软件编码器：按实际会话属性判定硬软，避免上层虚报硬件加速。
+    let using_hardware = unsafe {
+        let mut value = std::ptr::null();
+        let st = vt_session_copy_property(
+            guard.raw,
+            K_VT_COMP_PROP_USING_HW_ENCODER,
+            std::ptr::null(),
+            &mut value,
+        );
+        if st == 0 && !value.is_null() {
+            let hw = cf_boolean_get_value(value) != 0;
+            cf_release(value);
+            hw
+        } else {
+            false
+        }
+    };
+
     // SAFETY: `guard.raw` 为刚完成属性写入的有效硬件会话。
     let prep_st = unsafe { vt_compression_session_prepare_to_encode_frames(guard.raw) };
     if prep_st != 0 {
@@ -157,6 +178,7 @@ pub(crate) fn build_configured_vt_session(
         flush_each_frame,
         is_hdr10,
         actual_chroma_444,
+        using_hardware,
     })
 }
 

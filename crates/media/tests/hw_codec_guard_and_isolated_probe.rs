@@ -1,24 +1,26 @@
 //! 硬件编解码熔断护盾、跨进程隔离探针（模拟 `0xC0000094` 驱动崩溃/超时/指纹自愈）与 DXGI 虚拟适配器过滤回归测试。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use nndesk_application::ports::media::EncoderConfig;
+use nndesk_application::{AppError, ports::media::EncoderConfig};
 use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 use nndesk_media::{
     CODEC_PROBE_CLI_FLAG, CODEC_PROBE_STAGE_PREFIX, CodecBackendKind, CodecDescriptor,
-    CodecProbeReport, DecoderFactory, EncoderFactory, HardwareCodecFaultRecord,
-    HardwareCodecGuardState, PreprobedFormatSupport, build_capabilities_from_descriptors,
-    current_gpu_driver_fingerprint, describe_probe_exit_code, driver_fault_guard_path,
-    format_exit_code_hex, hardware_codec_block_reason, is_codec_probe_child_args,
-    is_hardware_codec_allowed, load_driver_fault_record, parse_last_probe_stage,
-    parse_truthy_env_flag, probe_local_codecs_isolated_with_executable, save_driver_fault_record,
-    score_dxgi_hardware_adapter_candidate, set_hardware_codec_disabled_by_cli,
+    CodecProbeReport, DecoderFactory, EncoderFactory, EncoderSelectionOverride,
+    EncoderSelectionRequest, HardwareCodecFaultRecord, HardwareCodecGuardState,
+    PreprobedFormatSupport, build_capabilities_from_descriptors, current_gpu_driver_fingerprint,
+    describe_probe_exit_code, driver_fault_guard_path, format_exit_code_hex,
+    hardware_codec_block_reason, is_codec_probe_child_args, is_hardware_codec_allowed,
+    load_driver_fault_record, parse_last_probe_stage, parse_truthy_env_flag,
+    probe_local_codecs_isolated_with_executable, save_driver_fault_record,
+    score_dxgi_hardware_adapter_candidate, select_encoder, set_hardware_codec_disabled_by_cli,
     set_hardware_codec_driver_fault, set_hardware_codec_user_enabled,
     should_reuse_driver_fault_record, software_only_codec_probe_report,
 };
@@ -428,6 +430,95 @@ fn run_simulated_crash_probe(state_dir: &Path) -> nndesk_media::IsolatedCodecPro
         false,
         Duration::from_secs(4),
     )
+}
+
+#[test]
+fn disabling_hardware_overrides_preprobed_capabilities() {
+    let _lock = GLOBAL_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _reset = GuardResetOnDrop;
+    set_hardware_codec_user_enabled(false);
+    let hevc_hw = CodecDescriptor {
+        codec: VideoCodecKind::Hevc,
+        backend: CodecBackendKind::MfNvenc,
+        friendly_name: "HEVC hardware".to_owned(),
+        is_hardware: true,
+        score: 1000,
+    };
+    let h264_hw = CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::MfNvenc,
+        friendly_name: "H.264 hardware".to_owned(),
+        is_hardware: true,
+        score: 1000,
+    };
+    let h264_sw = CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::OpenH264Software,
+        friendly_name: "OpenH264".to_owned(),
+        is_hardware: false,
+        score: 200,
+    };
+    let report = CodecProbeReport {
+        encoders: vec![hevc_hw.clone(), h264_hw.clone(), h264_sw.clone()],
+        decoders: vec![hevc_hw, h264_hw, h264_sw],
+        capabilities: build_capabilities_from_descriptors(&[], &[]),
+        preprobed_format_support: Some(PreprobedFormatSupport {
+            host_hdr10: true,
+            host_yuv444: true,
+            viewer_hdr10: true,
+            viewer_yuv444: true,
+        }),
+    };
+    let host = report.host_capabilities();
+    assert_eq!(host.supported_codecs, vec![VideoCodecKind::H264]);
+    assert!(!host.supports_hdr10 && !host.supports_yuv444);
+    assert_eq!(host.max_width, 1920);
+    let viewer = report.viewer_capabilities();
+    assert_eq!(viewer.supported_codecs, vec![VideoCodecKind::H264]);
+    assert!(!viewer.supports_hdr10 && !viewer.supports_yuv444);
+    assert!(viewer.prefers_constrained_baseline);
+}
+
+#[test]
+fn runtime_session_exhaustion_does_not_trip_driver_fault_guard() {
+    let _lock = GLOBAL_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _reset = GuardResetOnDrop;
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_user_enabled(true);
+    assert!(is_hardware_codec_allowed());
+    let ctor: EncoderSelectionOverride = Arc::new(|_| {
+        Err(AppError::Media(
+            "simulated temporary hardware session exhaustion".to_owned(),
+        ))
+    });
+    let request = EncoderSelectionRequest::new(
+        VideoCodecKind::H264,
+        EncoderConfig {
+            width: 1280,
+            height: 720,
+            target_fps: 30,
+            bitrate_kbps: 2_000,
+            chroma: ChromaSubsampling::Yuv420,
+            color_depth: ColorDepth::Bit8,
+            intra_refresh: false,
+        },
+        true,
+        vec![VideoCodecKind::H264],
+        nndesk_application::ports::media::H264ProfileHint::High,
+    );
+    let err = select_encoder(&request, Some(&ctor), None)
+        .err()
+        .expect("temporary exhaustion must fail this selection");
+    assert!(err.to_string().contains("当前环境无可用视频编码器"));
+    assert!(
+        is_hardware_codec_allowed(),
+        "临时硬件会话耗尽不得触发驱动熔断护盾"
+    );
+    assert!(hardware_codec_block_reason().is_none());
 }
 
 #[cfg(windows)]

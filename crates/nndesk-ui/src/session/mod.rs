@@ -90,7 +90,7 @@ pub use display_resolution_model::{
     resolve_virtual_display_footer_actions, rollback_resolution_transition,
     rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
 };
-pub use lifecycle::should_clear_frame_store_for_snapshot;
+pub use lifecycle::{collect_unseen_adjustment_reasons, should_clear_frame_store_for_snapshot};
 pub use network_popover::{
     MetricSeverity, NetworkPopoverInput, NetworkPopoverModel, SignalQualitySummary,
     SignalQualityTone, evaluate_signal_quality, format_bandwidth_label,

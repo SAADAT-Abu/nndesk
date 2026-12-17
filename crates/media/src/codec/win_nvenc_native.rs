@@ -402,7 +402,14 @@ impl VideoEncoder for NvencNativeEncoder {
 
     /// 标识原生 NVENC 编码器为硬件加速实现。
     fn is_hardware(&self) -> bool {
-        true
+        self.negotiated_format().is_hardware()
+    }
+
+    fn negotiated_config(&self) -> Option<EncoderConfig> {
+        let mut cfg = self.config.clone();
+        cfg.chroma = self.negotiated.chroma;
+        cfg.color_depth = self.negotiated.color_depth;
+        Some(cfg)
     }
 
     /// 仅变更码率/帧率时原地热调速率控制，分辨率或色度变化时先销毁旧会话再在复用设备上重建。

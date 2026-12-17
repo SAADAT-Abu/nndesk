@@ -3,6 +3,16 @@
 //! @author kongweiguang
 
 use super::*;
+use nndesk_application::{
+    ControlMessage, StreamNegotiation,
+    ports::{
+        media::{DecodedFrame, PixelFormat, VideoDecoder},
+        transport::*,
+    },
+};
+use nndesk_domain::{
+    ChromaSubsampling, ColorDepth, SessionGeneration, StreamProfile, VideoCodecKind,
+};
 
 /// 副屏重置必须保留另两条序列及解码门禁，未知来源则全部失效。
 #[test]
@@ -171,6 +181,380 @@ async fn first_frame_idr_retry_is_periodic_and_stops_on_first_decoded_frame() {
 
     let runner_to_stop = runner_arc.lock().unwrap_or_else(|p| p.into_inner()).take();
     if let Some(mut runner) = runner_to_stop {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = runner.shutdown(nndesk_application::ShutdownDeadline::from_timeout(
+                Duration::from_secs(2),
+            ));
+        })
+        .await;
+    }
+}
+
+/// 记录遥测任务与解码器控制面发出的出站控制消息，用于核实有界回退与无冗余重建。
+#[derive(Default)]
+struct RecordingTelemetryPeer {
+    sent_control: Mutex<Vec<ControlMessage>>,
+}
+
+impl RecordingTelemetryPeer {
+    /// 返回已发送控制消息快照。
+    fn sent(&self) -> Vec<ControlMessage> {
+        self.sent_control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerTransport for RecordingTelemetryPeer {
+    fn remote_endpoint_id(&self) -> nndesk_domain::EndpointIdentity {
+        nndesk_domain::EndpointIdentity::parse("nnd1peera00010").expect("peer endpoint")
+    }
+
+    fn stats(&self) -> PeerConnectionStats {
+        PeerConnectionStats::default()
+    }
+
+    async fn send_control(&self, message: &ControlMessage) -> Result<(), AppError> {
+        self.sent_control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(message.clone());
+        Ok(())
+    }
+
+    async fn recv_control(&self) -> Result<Option<ControlMessage>, AppError> {
+        Ok(None)
+    }
+
+    async fn send_datagram(
+        &self,
+        _packet: &nndesk_protocol::DatagramPacket,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn recv_datagram(&self) -> Result<Option<nndesk_protocol::DatagramPacket>, AppError> {
+        Ok(None)
+    }
+
+    async fn send_video_frame(
+        &self,
+        _header: &nndesk_protocol::VideoFrameHeader,
+        _payload: &[u8],
+    ) -> Result<(), AppError> {
+        Err(AppError::Transport("unused test video plane".to_owned()))
+    }
+
+    async fn recv_video_frame(&self) -> Result<Option<IncomingVideoFrame>, AppError> {
+        Ok(None)
+    }
+
+    async fn open_bulk_stream(
+        &self,
+        _kind: nndesk_protocol::BulkChannelKind,
+    ) -> Result<Box<dyn BulkStream>, AppError> {
+        Err(AppError::Transport("unused test bulk plane".to_owned()))
+    }
+
+    async fn accept_bulk_stream(
+        &self,
+    ) -> Result<Option<(nndesk_protocol::BulkChannelKind, Box<dyn BulkStream>)>, AppError> {
+        Ok(None)
+    }
+
+    async fn close(&self, _reason: &str, _deadline: Instant) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+/// 构造仅用于硬解偏好切换测试的最小协商真值。
+fn codec_negotiation(codec: VideoCodecKind) -> StreamNegotiation {
+    StreamNegotiation {
+        selected_codec: codec,
+        chroma: ChromaSubsampling::Yuv420,
+        color_depth: ColorDepth::Bit8,
+        width: 1280,
+        height: 720,
+        target_fps: 60,
+        initial_bitrate_kbps: 8_000,
+        display_id: 0,
+        audio_enabled: false,
+        true_opus_enabled: false,
+        adjustment_reasons: Vec::new(),
+    }
+}
+
+/// 回归测试：H.264 回退门禁同一会话代次只允许请求一次，且强制归一化 4:2:0 8-bit。
+#[test]
+fn h264_fallback_gate_is_bounded_per_generation_and_normalizes_profile() {
+    let mut gate = H264FallbackGate::new();
+    let generation = SessionGeneration(7);
+    let now = Instant::now();
+    assert!(!gate.should_request(generation, None, VideoCodecKind::Hevc, now));
+    assert!(!gate.should_request(
+        generation,
+        Some(VideoCodecKind::H264),
+        VideoCodecKind::Hevc,
+        now
+    ));
+    assert!(!gate.should_request(
+        generation,
+        Some(VideoCodecKind::Hevc),
+        VideoCodecKind::H264,
+        now
+    ));
+    assert!(gate.should_request(
+        generation,
+        Some(VideoCodecKind::Hevc),
+        VideoCodecKind::Hevc,
+        now
+    ));
+    assert!(!gate.should_request(
+        generation,
+        Some(VideoCodecKind::Hevc),
+        VideoCodecKind::Hevc,
+        now + Duration::from_secs(30)
+    ));
+    assert!(!gate.should_request(
+        SessionGeneration(8),
+        Some(VideoCodecKind::Hevc),
+        VideoCodecKind::H264,
+        now + Duration::from_secs(31)
+    ));
+    assert!(gate.should_request(
+        SessionGeneration(9),
+        Some(VideoCodecKind::Hevc),
+        VideoCodecKind::Hevc,
+        now + Duration::from_secs(32)
+    ));
+    let profile = build_h264_fallback_profile(StreamProfile::office_true_color());
+    assert_eq!(profile.preferred_codec, VideoCodecKind::H264);
+    assert_eq!(profile.chroma, ChromaSubsampling::Yuv420);
+    assert_eq!(profile.color_depth, ColorDepth::Bit8);
+    assert_eq!(
+        profile.target_fps,
+        StreamProfile::office_true_color().target_fps
+    );
+}
+
+/// 回归测试：解码器稳定阻塞 HEVC 后，遥测任务应主动发出唯一 H.264 `UpdateProfile` 而不是只循环索要 IDR。
+#[tokio::test]
+async fn viewer_requests_bounded_h264_fallback_after_failed_codec_switch() {
+    let runner = ViewerMediaRunner::spawn_lazy_with_rebuilder(
+        true,
+        8,
+        None,
+        Box::new(|_codec, _prefer_hw| {
+            Err(AppError::Media(
+                "simulated unavailable HEVC decoder".to_owned(),
+            ))
+        }),
+    )
+    .expect("spawn lazy runner");
+    let runner_arc = Arc::new(Mutex::new(Some(runner)));
+    {
+        let guard = runner_arc.lock().unwrap_or_else(|p| p.into_inner());
+        let runner = guard.as_ref().expect("runner present");
+        let flags = FrameFlags::empty()
+            .with(FrameFlags::KEY_FRAME)
+            .with(FrameFlags::END_OF_ACCESS_UNIT);
+        let header = nndesk_protocol::VideoFrameHeader::new(
+            1,
+            0,
+            0,
+            nndesk_protocol::WireVideoCodec::Hevc,
+            flags,
+            6,
+        );
+        let bytes = header.to_bytes().expect("encode frame header");
+        let frame = EncodedFrame {
+            header: nndesk_protocol::VideoFrameHeader::decode(&bytes).expect("decode frame header"),
+            payload: vec![0, 0, 0, 1, 0x26, 0x01],
+        };
+        assert!(runner.try_submit_encoded(frame));
+    }
+    let failed_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let failed = runner_arc
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(ViewerMediaRunner::failed_codec_switch);
+        if failed == Some(VideoCodecKind::Hevc) {
+            break;
+        }
+        assert!(
+            Instant::now() < failed_deadline,
+            "relay runner must record blocked HEVC codec switch"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let session = make_termination_test_session();
+    let transport = Arc::new(RecordingTelemetryPeer::default());
+    let active_negotiated = Arc::new(Mutex::new(codec_negotiation(VideoCodecKind::Hevc)));
+    let cancel = CancellationToken::new();
+    let generation = session.snapshot().generation;
+    let task = spawn_telemetry_and_watchdog_task(TelemetryTaskArgs {
+        session: Arc::clone(&session),
+        transport: Arc::clone(&transport) as Arc<dyn PeerTransport>,
+        runner_arc: Arc::clone(&runner_arc),
+        active_negotiated,
+        hw_decoder: Arc::new(AtomicBool::new(false)),
+        rx_bytes_counter: Arc::new(AtomicU64::new(0)),
+        clock_sync: Arc::new(ClockSyncFilter::new()),
+        encode_timing: Arc::new(EncodeTimingTracker::new()),
+        last_decoded_activity_us: Arc::new(AtomicU64::new(0)),
+        idr_dispatcher: IdrRequestDispatcher::new(),
+        generation,
+        cancel: cancel.clone(),
+        first_frame_stop: CancellationToken::new(),
+    });
+    let send_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let sent = transport.sent();
+        if !sent.is_empty() {
+            assert_eq!(sent.len(), 1, "一个会话代次只能请求一次回退协商");
+            let profile = sent
+                .iter()
+                .find_map(|message| match message {
+                    ControlMessage::UpdateProfile(profile) => Some(profile.clone()),
+                    _ => None,
+                })
+                .expect("出站控制消息必须为 UpdateProfile");
+            assert_eq!(profile.preferred_codec, VideoCodecKind::H264);
+            assert_eq!(profile.chroma, ChromaSubsampling::Yuv420);
+            assert_eq!(profile.color_depth, ColorDepth::Bit8);
+            assert!(
+                !sent
+                    .iter()
+                    .any(|m| matches!(m, ControlMessage::RequestIdr { .. }))
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < send_deadline,
+            "解码阻塞后必须主动发出 H.264 回退协商请求"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        transport
+            .sent()
+            .iter()
+            .filter(|m| matches!(m, ControlMessage::UpdateProfile(_)))
+            .count(),
+        1,
+        "跨遥测周期不得重复发送 H.264 回退请求"
+    );
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    let runner_to_stop = runner_arc.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(mut runner) = runner_to_stop {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = runner.shutdown(nndesk_application::ShutdownDeadline::from_timeout(
+                Duration::from_secs(2),
+            ));
+        })
+        .await;
+    }
+}
+
+/// 仅用于验证旧副屏解码器是否被替换的硬件 H.264 桩解码器。
+struct HardwareH264StubDecoder;
+
+impl VideoDecoder for HardwareH264StubDecoder {
+    fn kind(&self) -> VideoCodecKind {
+        VideoCodecKind::H264
+    }
+
+    fn is_hardware(&self) -> bool {
+        true
+    }
+
+    fn decode(&mut self, frame: &EncodedFrame) -> Result<Option<DecodedFrame>, AppError> {
+        Ok(Some(DecodedFrame {
+            frame_seq: frame.header.frame_seq,
+            capture_timestamp_us: 0,
+            decode_time_us: 0,
+            width: 2,
+            height: 2,
+            stride: 8,
+            pixel_format: PixelFormat::Bgra8,
+            data: vec![0; 16],
+        }))
+    }
+
+    fn flush(&mut self) {}
+}
+
+/// 回归测试：关闭硬解偏好时，活跃副屏 H.264 硬件解码器必须被按软件偏好重建，不得继续钉在硬件路径。
+#[tokio::test]
+async fn disabling_hardware_decode_rebuilds_active_secondary_decoders() {
+    let old_runner = ViewerMediaRunner::spawn(Box::new(HardwareH264StubDecoder), 8, None)
+        .expect("spawn hardware stub runner");
+    assert!(old_runner.try_submit_encoded(test_encoded_frame(1)));
+    let decode_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let stats = old_runner.stats();
+        if stats.decoded_frames > 0 {
+            assert!(stats.decoder_hardware);
+            assert!(stats.prefer_hardware);
+            break;
+        }
+        assert!(
+            Instant::now() < decode_deadline,
+            "stub runner should decode"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let secondary_decoders = Arc::new(Mutex::new(HashMap::from([(1u16, old_runner)])));
+    let session = make_termination_test_session();
+    let transport: Arc<dyn PeerTransport> = Arc::new(RecordingTelemetryPeer::default());
+    let runner_arc = Arc::new(Mutex::new(None));
+    let active_negotiated = Arc::new(Mutex::new(codec_negotiation(VideoCodecKind::H264)));
+    let cancel = CancellationToken::new();
+    let generation = session.snapshot().generation;
+    let termination = Arc::new(ViewerTerminationCoordinator::new(
+        Arc::clone(&session),
+        generation,
+        Arc::clone(&runner_arc),
+        Arc::clone(&secondary_decoders),
+        cancel.clone(),
+    ));
+    let args = super::control::ViewerControlRxArgs {
+        session,
+        transport,
+        runner_arc,
+        active_negotiated,
+        hw_decoder: Arc::new(AtomicBool::new(true)),
+        last_applied_prefer_hw: Arc::new(AtomicBool::new(true)),
+        secondary_decoders: Arc::clone(&secondary_decoders),
+        reset_recovery_gate: Arc::new(AtomicBool::new(false)),
+        clock_sync: Arc::new(ClockSyncFilter::new()),
+        idr_dispatcher: IdrRequestDispatcher::new(),
+        generation,
+        cancel,
+        termination,
+    };
+    super::control::rebuild_secondary_decoders(&args, false).await;
+    let stats = {
+        let map = secondary_decoders.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(&1).expect("secondary runner present").stats()
+    };
+    assert!(!stats.prefer_hardware, "新副屏解码器必须安装软解偏好");
+    assert!(!stats.decoder_hardware, "重建后不得残留旧硬件解码加速状态");
+    let runners: Vec<ViewerMediaRunner> = secondary_decoders
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .drain()
+        .map(|(_, runner)| runner)
+        .collect();
+    for mut runner in runners {
         let _ = tokio::task::spawn_blocking(move || {
             let _ = runner.shutdown(nndesk_application::ShutdownDeadline::from_timeout(
                 Duration::from_secs(2),

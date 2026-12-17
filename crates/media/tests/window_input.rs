@@ -1,4 +1,5 @@
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 #![cfg(windows)]
 
 use nndesk_application::DiscoveredWindowRect as Rect;

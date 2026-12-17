@@ -95,6 +95,8 @@ pub struct HeadlessHostRuntime {
     pub(super) cancel: CancellationToken,
     accept_task: AsyncMutex<Option<JoinHandle<()>>>,
     pub(crate) active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
+    /// 已接纳但仍在握手或首帧验证启动阶段的连接处理任务队列；停机时先收束再清空会话。
+    pub(super) accepted_tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
     pub(super) shutdown_completed: AtomicBool,
 }
 
@@ -244,7 +246,8 @@ impl HeadlessHostRuntime {
         } else {
             probe_local_codecs()
         };
-        let resolved_prefer_hw = effective_hw_pref && codec_report.has_hardware_encoder();
+        let resolved_prefer_hw = effective_hw_pref
+            && (codec_report.has_hardware_encoder() || config.encoder_override.is_some());
         let displays_override = config.displays_override.clone();
         let displays: Vec<DisplayInfo> = match config.displays_override {
             Some(overridden) => overridden,
@@ -409,6 +412,7 @@ impl HeadlessHostRuntime {
             enable_audio_capture: config.enable_audio_capture,
             capturer_factory,
             injector_factory,
+            encoder_override: config.encoder_override.clone(),
         };
 
         let cloud_sync = if !config.loopback_only {
@@ -464,6 +468,7 @@ impl HeadlessHostRuntime {
             cancel: CancellationToken::new(),
             accept_task: AsyncMutex::new(None),
             active_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            accepted_tasks: std::sync::Mutex::new(Vec::new()),
             shutdown_completed: AtomicBool::new(false),
         });
 

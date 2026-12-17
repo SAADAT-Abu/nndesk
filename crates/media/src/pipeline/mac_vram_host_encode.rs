@@ -21,8 +21,11 @@ use crate::{
         mac_vt_ffi::{SendCvPixelBuffer, create_pixel_buffer_from_frame},
         mac_vt_policy::{MacZeroCopySubmitAction, decide_mac_zero_copy_submit},
     },
-    pipeline::still_keepalive::{
-        PacketDispatchInput, PacketDispatchOutcome, SharedHostCounters, dispatch_encoded_packet,
+    pipeline::{
+        host_recovery::{EncoderFailureKind, HostEncoderFailure},
+        still_keepalive::{
+            PacketDispatchInput, PacketDispatchOutcome, SharedHostCounters, dispatch_encoded_packet,
+        },
     },
 };
 
@@ -174,6 +177,7 @@ pub(super) struct MacJitEncodeThreadCtx {
     pub encode_disconnected: Arc<AtomicBool>,
     pub backpressure: Option<MacEncodeBackpressureProbe>,
     pub initial_frame_seq: u64,
+    pub encoder_recovery: tokio::sync::watch::Sender<Option<HostEncoderFailure>>,
 }
 
 /// 独立 JIT 2ms 硬件编码线程主循环：绝不阻塞 SCK 回调，所有延迟窗口均可被新帧、完成回调或停止信号即时取消。
@@ -182,12 +186,23 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
     let mut pending_idr_reencode = false;
     let mut non_kf_attempts: u8 = 0;
     let mut consecutive_errors: u32 = 0;
+    let mut local_reset_used = false;
+    fn report_persistent(ctx: &MacJitEncodeThreadCtx, errors: u32) {
+        let failure = HostEncoderFailure {
+            codec: ctx.encoder.kind(),
+            consecutive_failures: errors.max(1),
+            kind: EncoderFailureKind::EncodeFailed,
+        };
+        warn!(?failure, "macOS 零拷贝编码器持续失败，上报组合根切换候选");
+        let _ = ctx.encoder_recovery.send_replace(Some(failure));
+    }
 
     loop {
         for item in ctx.encoder.drain_completed_outputs() {
             match item {
                 Ok(pkt) if !pkt.payload.is_empty() => {
                     consecutive_errors = 0;
+                    local_reset_used = false;
                     let outcome = dispatch_encoded_packet(
                         &mut frame_seq,
                         &mut pending_idr_reencode,
@@ -221,8 +236,14 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
                     consecutive_errors = consecutive_errors.saturating_add(1);
                     warn!(consecutive_errors, "macOS 零拷贝异步编码回调失败：{err}");
                     if consecutive_errors >= MAC_ZERO_COPY_REBUILD_ERROR_THRESHOLD {
+                        if local_reset_used {
+                            report_persistent(&ctx, consecutive_errors);
+                            local_reset_used = false;
+                        } else {
+                            local_reset_used = true;
+                            let _ = ctx.encoder.rebuild_session();
+                        }
                         consecutive_errors = 0;
-                        let _ = ctx.encoder.rebuild_session();
                     }
                     ctx.encoder.request_keyframe();
                     ctx.downstream_needs_idr.store(true, Ordering::Release);
@@ -272,6 +293,12 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
             && let Err(err) = ctx.encoder.reconfigure(&cfg)
         {
             warn!("热重配 macOS 零拷贝 VideoToolbox 编码器失败：{err}");
+            let failure = HostEncoderFailure {
+                codec: ctx.encoder.kind(),
+                consecutive_failures: 1,
+                kind: EncoderFailureKind::ReconfigureFailed,
+            };
+            let _ = ctx.encoder_recovery.send_replace(Some(failure));
         }
         if force_idr {
             ctx.encoder.request_keyframe();
@@ -293,8 +320,14 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
                 "提交零拷贝 CVPixelBuffer 编码失败：{err}"
             );
             if consecutive_errors >= MAC_ZERO_COPY_REBUILD_ERROR_THRESHOLD {
+                if local_reset_used {
+                    report_persistent(&ctx, consecutive_errors);
+                    local_reset_used = false;
+                } else {
+                    local_reset_used = true;
+                    let _ = ctx.encoder.rebuild_session();
+                }
                 consecutive_errors = 0;
-                let _ = ctx.encoder.rebuild_session();
             }
             ctx.encoder.request_keyframe();
             ctx.downstream_needs_idr.store(true, Ordering::Release);

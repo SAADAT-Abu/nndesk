@@ -39,6 +39,18 @@ use crate::{
     },
 };
 
+/// 从当前协商原因列表中筛出此前未展示且本次重复出现的有效原因，保持首次出现顺序。
+/// 编排器会把历史原因合并进新协商，只有这里按条去重才能避免重复弹出同一降级提示。
+pub fn collect_unseen_adjustment_reasons(seen: &[String], current: &[String]) -> Vec<String> {
+    let mut fresh = Vec::new();
+    for reason in current {
+        if !reason.trim().is_empty() && !seen.contains(reason) && !fresh.contains(reason) {
+            fresh.push(reason.clone());
+        }
+    }
+    fresh
+}
+
 /// 判定一次快照切换是否需要清空上一帧画布缓存：
 /// - `Reconnecting` 及其间的 `ConnectingTransport` / `Authenticating` / `NegotiatingStream`
 ///   重连进度阶段始终保留最后一帧，避免自动重连链路上画面闪黑；
@@ -380,14 +392,19 @@ impl RemoteSessionView {
             self.device_name = host_name.to_owned();
             ui_changed = true;
         }
-        let adjustment_toast = next
-            .negotiated
-            .as_ref()
-            .filter(|neg| {
-                !neg.adjustment_reasons.is_empty()
-                    && neg.adjustment_reasons != self.last_negotiation_reasons
-            })
-            .map(|neg| neg.adjustment_reasons.clone());
+        // 按单条原因去重：编排器会合并历史原因，只要出现新的有效降级原因才弹出提示，
+        // 避免同一降级在后续遥测/重协商更新时重复刷屏。
+        let adjustment_toast = next.negotiated.as_ref().and_then(|neg| {
+            let new_reasons = collect_unseen_adjustment_reasons(
+                &self.last_negotiation_reasons,
+                &neg.adjustment_reasons,
+            );
+            if new_reasons.is_empty() {
+                None
+            } else {
+                Some((neg.adjustment_reasons.clone(), new_reasons))
+            }
+        });
         let prev_active_id = self.snapshot.active_display_id.unwrap_or(0);
         let mut effective_next = next;
         if self.local_view_only_override {
@@ -463,8 +480,8 @@ impl RemoteSessionView {
         if self.sync_waiting_first_frame_timer(cx) {
             ui_changed = true;
         }
-        if let Some(reasons) = adjustment_toast {
-            self.last_negotiation_reasons = reasons.clone();
+        if let Some((all_reasons, reasons)) = adjustment_toast {
+            self.last_negotiation_reasons = all_reasons;
             self.show_banner_with_tone(BannerTone::Info, reasons.join("；"), cx);
         } else if ui_changed {
             cx.notify();

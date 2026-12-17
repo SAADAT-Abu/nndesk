@@ -2,6 +2,7 @@
 //! 轮询落稳状态机、`SendInput` 虚拟桌面边界失配自愈对齐与 `HostMediaRunner` 实际采集尺寸上报。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{
     collections::HashMap,

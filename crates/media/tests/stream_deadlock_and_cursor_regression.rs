@@ -1,6 +1,7 @@
 //! 媒体层防静置死锁、4K 动态能力、虚拟屏适配器过滤与 Win11 XOR 光标回归测试。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{
     sync::{

@@ -109,6 +109,7 @@ fn generation_advances_on_reconnect_and_disconnect_and_rejects_stale_telemetry()
         codec: Some(VideoCodecKind::Hevc),
         hw_accelerated: true,
         chroma: Some(ChromaSubsampling::Yuv444),
+        color_depth: Some(ColorDepth::Bit10),
         remote_addr: None,
         local_addr: None,
         tx_bitrate_kbps: 1_200,

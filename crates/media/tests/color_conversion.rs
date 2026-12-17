@@ -1,6 +1,7 @@
 //! SIMD 色彩空间双向转换精度与非紧凑步长校验测试（BGRA ↔ NV12 / I420 / YUV444，BT.709 有限/全范围）。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use nndesk_media::{
     AyuvLayout, ColorSpace, I420Layout, Nv12Layout, P010Layout, Yuv444Layout, ayuv_to_bgra_into,

@@ -299,6 +299,7 @@ async fn zero_preread_download_executes_real_file_seek_resume_and_tail_blake3() 
                 ))))
             }),
             on_sessions_changed: None,
+            encoder_override: None,
         },
     );
 

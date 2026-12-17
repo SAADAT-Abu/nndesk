@@ -358,6 +358,7 @@ async fn fifo_reliable_input_pump_preserves_strict_order() {
             }))
         }),
         on_sessions_changed: None,
+        encoder_override: None,
     };
     let host_svc = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
 

@@ -368,6 +368,7 @@ async fn lightweight_mobile_quick_launch_and_http_half_close_port_forward() {
             capturer_builder: Arc::new(|_, _| Ok(Box::new(IdleCapturer))),
             injector_builder: Arc::new(|_| Ok(Box::new(IdleInjector))),
             on_sessions_changed: None,
+            encoder_override: None,
         },
     );
 

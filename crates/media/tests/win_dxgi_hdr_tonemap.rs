@@ -2,6 +2,7 @@
 //! 动态状态迁移及降级故障分类回归测试（移植自 RustDesk PR #16033）。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use nndesk_media::{
     DISPLAYCONFIG_SDR_WHITE_LEVEL_DEFAULT, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020_RAW,

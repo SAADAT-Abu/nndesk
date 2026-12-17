@@ -48,6 +48,7 @@ pub struct MacVtZeroCopyEncoder {
     flush_each_frame: bool,
     is_hdr10: bool,
     actual_chroma_444: bool,
+    using_hardware: bool,
     last_pts_us: i64,
     param_cache: ParameterSetCache,
 }
@@ -78,6 +79,7 @@ impl MacVtZeroCopyEncoder {
             flush_each_frame: false,
             is_hdr10: false,
             actual_chroma_444: false,
+            using_hardware: false,
             last_pts_us: 0,
             param_cache: ParameterSetCache::new(),
         };
@@ -98,6 +100,27 @@ impl MacVtZeroCopyEncoder {
     /// 返回当前硬件会话是否真实运行在 `HEVC_Main444_AutoLevel` 4:4:4 模式。
     pub const fn is_chroma_444_active(&self) -> bool {
         self.actual_chroma_444
+    }
+
+    /// 返回 VideoToolbox 会话实际是否使用硬件编码器（宽松 EnableHW 可能落入软件实现）。
+    pub const fn is_hardware(&self) -> bool {
+        self.using_hardware
+    }
+
+    /// 返回会话实际协商落地的色度与色深，供组合根写入权威生效格式而非沿用请求值。
+    pub fn negotiated_config(&self) -> EncoderConfig {
+        let mut cfg = self.config.clone();
+        cfg.chroma = if self.actual_chroma_444 {
+            nndesk_domain::ChromaSubsampling::Yuv444
+        } else {
+            nndesk_domain::ChromaSubsampling::Yuv420
+        };
+        cfg.color_depth = if self.is_hdr10 {
+            nndesk_domain::ColorDepth::Bit10
+        } else {
+            nndesk_domain::ColorDepth::Bit8
+        };
+        cfg
     }
 
     /// 返回当前在途帧数与 JIT 第二帧投递时机裁决结果。
@@ -189,6 +212,7 @@ impl MacVtZeroCopyEncoder {
         self.flush_each_frame = configured.flush_each_frame;
         self.is_hdr10 = configured.is_hdr10;
         self.actual_chroma_444 = configured.actual_chroma_444;
+        self.using_hardware = configured.using_hardware;
 
         info!(
             codec = ?self.codec,

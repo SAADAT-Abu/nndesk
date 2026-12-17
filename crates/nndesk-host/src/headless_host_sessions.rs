@@ -46,9 +46,15 @@ impl HeadlessHostRuntime {
             };
 
             let host = Arc::clone(&self);
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 host.handle_accepted_peer(peer).await;
             });
+            let mut tasks = self
+                .accepted_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            tasks.retain(|handle| !handle.is_finished());
+            tasks.push(task);
         }
     }
 
@@ -352,6 +358,26 @@ impl HeadlessHostRuntime {
             let remaining = deadline.remaining();
             if !remaining.is_zero() {
                 let _ = tokio::time::timeout(remaining, handle).await;
+            }
+        }
+
+        // 先收束已接纳但仍在首帧验证/媒体启动中的连接任务，防止停机返回后再插入遗留会话。
+        let accepted_tasks: Vec<tokio::task::JoinHandle<()>> = self
+            .accepted_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect();
+        for mut task in accepted_tasks {
+            let remaining = deadline.remaining();
+            if remaining.is_zero() {
+                task.abort();
+                let _ = task.await;
+                continue;
+            }
+            if tokio::time::timeout(remaining, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
             }
         }
 

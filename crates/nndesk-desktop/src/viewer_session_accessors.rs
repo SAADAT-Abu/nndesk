@@ -8,7 +8,7 @@ use std::{
 };
 
 use nndesk_application::{
-    AuthMethod, FileTransferService, StreamNegotiation, ViewerSessionSnapshot,
+    AuthMethod, ControlMessage, FileTransferService, StreamNegotiation, ViewerSessionSnapshot,
     ports::{media::VirtualDisplaySpec, transport::PeerTransport},
 };
 use nndesk_domain::{DeviceId, QuickLaunchApp, SessionId, SessionPhase, StreamProfile};
@@ -55,6 +55,29 @@ impl LiveViewerSession {
     pub fn set_prefer_hardware_decoder(&self, enabled: bool) {
         self.prefer_hardware_decoder
             .store(enabled, Ordering::Relaxed);
+    }
+
+    /// 全局设置切换硬解偏好时同步活跃会话，并向被控端发起对应协商请求。
+    /// 仅偏好实际变化时发送一次控制消息，避免重复加载已有会话；本地主/副屏解码器
+    /// 会在收到被控端 ACK 或新 NegotiateStream 后按新偏好统一重建。
+    pub(crate) fn propagate_hardware_decode_preference(&self, enabled: bool) {
+        if self
+            .prefer_hardware_decoder
+            .swap(enabled, Ordering::Relaxed)
+            == enabled
+        {
+            return;
+        }
+        if let Some(transport) = self.active_transport() {
+            self.runtime.spawn(async move {
+                if let Err(err) = transport
+                    .send_control(&ControlMessage::SetHardwareCodec { enabled })
+                    .await
+                {
+                    tracing::warn!("同步活跃会话硬解偏好至被控端失败：{err}");
+                }
+            });
+        }
     }
 
     /// 读取当前会话是否开启强制安全中转（Relay）。
@@ -246,6 +269,15 @@ impl LiveViewerSession {
                 .unwrap_or_else(|p| p.into_inner())
                 .is_some()
         })
+    }
+
+    /// 读取当前会话本地维护的请求档位配置副本，供控制面在解码能力受阻时构造回退协商请求。
+    pub fn current_profile(&self) -> StreamProfile {
+        self.request
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile
+            .clone()
     }
 
     /// 记录用户主动发起的乐观 `StreamProfile` 更新，防止异步发送与远端回包窗口期内被 240ms 快照轮询覆盖。

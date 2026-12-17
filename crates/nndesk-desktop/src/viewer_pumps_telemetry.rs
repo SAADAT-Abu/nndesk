@@ -25,8 +25,11 @@ use nndesk_transport::VideoRecvEvent;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+pub use telemetry_loop::{
+    H264FallbackGate, build_h264_fallback_profile, resolve_measured_rtt_ms,
+    update_telemetry_ewma_ms,
+};
 pub(super) use telemetry_loop::{TelemetryTaskArgs, spawn_telemetry_and_watchdog_task};
-pub use telemetry_loop::{resolve_measured_rtt_ms, update_telemetry_ewma_ms};
 
 use super::VIEWER_DECODE_QUEUE_DEPTH;
 use crate::{
@@ -321,16 +324,30 @@ pub(super) fn bind_decoder_idr_callback(
     }));
 }
 
-/// 在阻塞池创建单个 `ViewerMediaRunner` 解码线程。
+/// 在阻塞池创建单个 `ViewerMediaRunner` 解码线程；若初始协商解码器在本机创建失败，
+/// 退回按首包懒启动运行器而不是断开连接，等待宿主切换后的 H.264 协商或关键帧到达。
 pub(super) async fn spawn_decoder_runner_blocking(
     codec: VideoCodecKind,
     prefer_hw: bool,
 ) -> Result<(bool, ViewerMediaRunner), AppError> {
     tokio::task::spawn_blocking(move || {
-        let (backend, decoder) = DecoderFactory::create(codec, prefer_hw)?;
         let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
-        let runner = ViewerMediaRunner::spawn(decoder, VIEWER_DECODE_QUEUE_DEPTH, Some(pool))?;
-        Ok::<_, AppError>((backend.is_hardware(), runner))
+        match DecoderFactory::create(codec, prefer_hw) {
+            Ok((backend, decoder)) => {
+                let runner =
+                    ViewerMediaRunner::spawn(decoder, VIEWER_DECODE_QUEUE_DEPTH, Some(pool))?;
+                Ok::<_, AppError>((backend.is_hardware(), runner))
+            }
+            Err(err) => {
+                tracing::warn!(?codec, "初始视频解码器创建失败，切换为按首包懒启动：{err}");
+                let runner = ViewerMediaRunner::spawn_lazy(
+                    prefer_hw,
+                    VIEWER_DECODE_QUEUE_DEPTH,
+                    Some(pool),
+                )?;
+                Ok::<_, AppError>((false, runner))
+            }
+        }
     })
     .await
     .map_err(|err| AppError::Media(format!("后台初始化视频解码器线程异常：{err}")))?
@@ -364,10 +381,13 @@ pub(super) async fn dispatch_to_secondary_decoder(
         .unwrap_or_else(|p| p.into_inner())
         .contains_key(&display_id);
     if missing {
-        let codec = active_negotiated
+        let negotiated_codec = active_negotiated
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .selected_codec;
+        // 副屏可因独立硬件会话不足单独降级，首次建解码器必须优先服从首包实际编码头，
+        // 不能盲用主屏协商编码，否则 HEVC/H.264 不一致时首屏即进入持续报错。
+        let codec = incoming.header.codec_kind().unwrap_or(negotiated_codec);
         let prefer_hw = session.prefer_hardware_decoder();
         if let Ok((_, runner)) = spawn_decoder_runner_blocking(codec, prefer_hw).await {
             bind_decoder_idr_callback(&runner, idr_dispatcher, Some(display_id));

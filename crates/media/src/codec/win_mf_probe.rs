@@ -101,7 +101,6 @@ fn probe_encoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
     let nvenc_native = crate::codec::win_nvenc_native::probe_native_nvenc_capabilities();
     let mut agg = HardwareFormatSupport::default();
     for cand in candidates {
-        let static_sup = probe_mft_format_support_attr(&cand.activate, &MFT_INPUT_TYPES_Attributes);
         let backend = cand.descriptor.backend;
         if backend == CodecBackendKind::MfNvenc
             && let Some(nv) = nvenc_native
@@ -121,10 +120,7 @@ fn probe_encoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
         // 避免先销毁 D3D11 设备管理器再关闭 MFT 导致驱动 UAF 或异常。
         let live_sup = unsafe {
             let Ok(transform) = cand.activate.ActivateObject::<IMFTransform>() else {
-                agg.supports_p010 |= static_sup.supports_p010 && codec == VideoCodecKind::Hevc;
-                if backend != CodecBackendKind::MfAmf {
-                    agg.supports_ayuv |= static_sup.supports_ayuv;
-                }
+                // 激活失败即证明该候选不可用，不能把静态注册属性当作高保真能力依据。
                 continue;
             };
             let guard = ActivatedMftGuard::new(cand.activate);

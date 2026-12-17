@@ -1,7 +1,7 @@
 //! Windows DXGI 输出身份选择回归测试：优先稳定设备名，其次显式编号，绝不把陈旧编号静默回落到主屏/首屏。
 //!
 //! @author kongweiguang
-
+#![cfg(feature = "desktop")]
 #![cfg(all(feature = "desktop", windows))]
 
 use nndesk_application::ports::media::DisplayInfo;

@@ -91,6 +91,7 @@ pub struct MacVtEncoder {
     config: EncoderConfig,
     low_latency_active: bool,
     flush_each_frame: bool,
+    using_hardware: bool,
     constrained_baseline: bool,
     is_hdr10: bool,
     actual_chroma_444: bool,
@@ -106,6 +107,15 @@ unsafe impl Send for MacVtEncoder {}
 impl MacVtEncoder {
     /// 创建并初始化 macOS VideoToolbox 硬件编码器（支持 H.264 / HEVC 及 HEVC 4:4:4）。
     pub fn new(codec: VideoCodecKind, config: EncoderConfig) -> Result<Self, AppError> {
+        Self::new_with_profile_hint(codec, config, H264ProfileHint::High)
+    }
+
+    /// 在会话创建前确定 H.264 档次，避免初始化后再重建硬件会话并让档次失败不可见。
+    pub fn new_with_profile_hint(
+        codec: VideoCodecKind,
+        config: EncoderConfig,
+        profile_hint: H264ProfileHint,
+    ) -> Result<Self, AppError> {
         validate_vt_encoder_config(codec, &config)?;
 
         let mut encoder = Self {
@@ -115,7 +125,9 @@ impl MacVtEncoder {
             config,
             low_latency_active: false,
             flush_each_frame: false,
-            constrained_baseline: false,
+            using_hardware: false,
+            constrained_baseline: codec == VideoCodecKind::H264
+                && profile_hint == H264ProfileHint::ConstrainedBaseline,
             is_hdr10: false,
             actual_chroma_444: false,
             frame_index: 0,
@@ -190,6 +202,7 @@ impl MacVtEncoder {
         self.session = Some(configured.guard);
         self.low_latency_active = configured.low_latency_active;
         self.flush_each_frame = configured.flush_each_frame;
+        self.using_hardware = configured.using_hardware;
         self.is_hdr10 = configured.is_hdr10;
         self.actual_chroma_444 = configured.actual_chroma_444;
 
@@ -214,7 +227,22 @@ impl VideoEncoder for MacVtEncoder {
     }
 
     fn is_hardware(&self) -> bool {
-        true
+        self.using_hardware
+    }
+
+    fn negotiated_config(&self) -> Option<EncoderConfig> {
+        let mut cfg = self.config.clone();
+        cfg.chroma = if self.actual_chroma_444 {
+            nndesk_domain::ChromaSubsampling::Yuv444
+        } else {
+            nndesk_domain::ChromaSubsampling::Yuv420
+        };
+        cfg.color_depth = if self.is_hdr10 {
+            nndesk_domain::ColorDepth::Bit10
+        } else {
+            nndesk_domain::ColorDepth::Bit8
+        };
+        Some(cfg)
     }
 
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {

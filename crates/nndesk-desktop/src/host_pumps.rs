@@ -32,7 +32,6 @@ use nndesk_application::{
         media::{AudioPlayer, EncoderConfig, InputInjector},
         transport::PeerTransport,
     },
-    resolve_h264_profile_hint,
     tools::VirtualClipboardShelf,
 };
 use nndesk_domain::AccessMode;
@@ -105,7 +104,7 @@ pub async fn spawn_session_pumps(
         let n = &mut record.negotiated;
         let before = (n.selected_codec, n.chroma, n.color_depth);
         enforce_software_codec_clamp(n, false);
-        if (n.selected_codec, n.chroma, n.color_depth) != before {
+        if (n.selected_codec, n.chroma, n.color_depth) != before && !session_cancel.is_cancelled() {
             let _ = peer
                 .send_control(&ControlMessage::NegotiateStream(record.negotiated.clone()))
                 .await;
@@ -129,6 +128,9 @@ pub async fn spawn_session_pumps(
         color_depth: record.negotiated.color_depth,
         intra_refresh: true,
     };
+    let requested_negotiation = record.negotiated.clone();
+    let active_enc_cfg = Arc::new(Mutex::new(enc_cfg.clone()));
+    let mut primary_recovery_rx = None;
     let mut tasks = Vec::new();
 
     let (
@@ -153,7 +155,6 @@ pub async fn spawn_session_pumps(
         )
     } else {
         let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
-        let h264_profile_hint = resolve_h264_profile_hint(&record.peer_capabilities);
         let media_config = HostMediaConfig {
             initial_display_id: record.negotiated.display_id,
             target_fps: record.negotiated.target_fps,
@@ -167,12 +168,40 @@ pub async fn spawn_session_pumps(
             deps,
             record.negotiated.selected_codec,
             enc_cfg.clone(),
-            h264_profile_hint,
+            &record.peer_capabilities,
             media_config,
             pool,
             true,
         )
         .await?;
+        let effective = started.effective;
+        let encoder_config = started.encoder_config.clone();
+        let next_negotiation = nndesk_media::apply_effective_format_to_negotiation(
+            &record.negotiated,
+            requested_negotiation.selected_codec,
+            requested_negotiation.chroma,
+            requested_negotiation.color_depth,
+            &effective,
+            false,
+        );
+        let negotiation_changed = next_negotiation.selected_codec
+            != record.negotiated.selected_codec
+            || next_negotiation.chroma != record.negotiated.chroma
+            || next_negotiation.color_depth != record.negotiated.color_depth
+            || next_negotiation.adjustment_reasons != record.negotiated.adjustment_reasons;
+        record.negotiated = next_negotiation.clone();
+        *active_enc_cfg.lock().unwrap_or_else(|p| p.into_inner()) = encoder_config;
+        let _ = deps.orchestrator.commit_effective_stream(
+            record.session_id,
+            record.session_generation,
+            next_negotiation.clone(),
+        );
+        if negotiation_changed && !session_cancel.is_cancelled() {
+            let _ = peer
+                .send_control(&ControlMessage::NegotiateStream(next_negotiation))
+                .await;
+        }
+        primary_recovery_rx = Some(started.runner.encoder_recovery_receiver());
         started.runner.request_idr();
         tasks.push(spawn_host_media_fatal_watcher(
             started.runner.fatal_exit_receiver(),
@@ -205,7 +234,7 @@ pub async fn spawn_session_pumps(
             .orchestrator
             .peer_capabilities_ext(record.session_id)
             .is_some();
-    if push_initial_ext {
+    if push_initial_ext && !session_cancel.is_cancelled() {
         let _ = peer
             .send_control(&build_host_peer_capabilities_ext(
                 initial_hw_encode,
@@ -215,7 +244,6 @@ pub async fn spawn_session_pumps(
     }
 
     let (webrtc_slot, webrtc_ctrl_rx, webrtc_dgram_rx) = WebRtcSessionSlot::new();
-    let active_enc_cfg = Arc::new(Mutex::new(enc_cfg.clone()));
     let mut subordinate_runners =
         SubordinateDisplayMap::new(Arc::clone(&media_runner), Arc::clone(&active_enc_cfg));
     subordinate_runners.attach_webrtc_bridge_slot(webrtc_slot.bridge_arc());
@@ -363,6 +391,7 @@ pub async fn spawn_session_pumps(
         video_free,
         cancel_ctrl: session_cancel.clone(),
         reclaim_notify: reclaim_notify.clone(),
+        primary_recovery_rx,
     }));
 
     // 4. Plane 1 Datagram 接收泵（高频鼠标移动 + 相对游戏位移 + 反向虚拟麦克风/语音对讲 + 携带编码耗时的 RTT Pong）。

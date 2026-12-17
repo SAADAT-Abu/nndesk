@@ -5,6 +5,7 @@
 //! 3. 验证播放/麦克风设备热切换时 `AudioRenderReferenceTap` 代数推进、AEC3 声学延迟突跳重收敛与真机热切换不断流。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{
     f32::consts::{FRAC_1_SQRT_2, TAU},

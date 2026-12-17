@@ -149,6 +149,8 @@ pub struct HeadlessHostConfig {
     pub power_control_override: Option<Arc<dyn HostPowerControlPort>>,
     pub capturer_factory: Option<CapturerFactoryFn>,
     pub injector_factory: Option<InjectorFactoryFn>,
+    /// 可选编码器候选构造覆盖（仅测试/诊断注入使用，生产必须为 `None`）。
+    pub encoder_override: Option<nndesk_media::EncoderSelectionOverride>,
 }
 
 impl HeadlessHostConfig {
@@ -175,6 +177,7 @@ impl HeadlessHostConfig {
             power_control_override: None,
             capturer_factory: None,
             injector_factory: None,
+            encoder_override: None,
         }
     }
 }

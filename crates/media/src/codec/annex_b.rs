@@ -317,6 +317,21 @@ pub const fn is_idr_nal(codec: VideoCodecKind, nal_body: &[u8]) -> bool {
     )
 }
 
+/// 校验新编码器世代的首个访问单元是否可独立解码。
+/// 设计约束：不能复用历史参数集缓存，必须在本访问单元内同时携带
+/// H.264 SPS+PPS+IDR 或 HEVC VPS+SPS+PPS+IDR/IRAP，避免 WebCodecs 等客户端无法初始化。
+pub fn is_complete_random_access_unit(codec: VideoCodecKind, data: &[u8]) -> bool {
+    let mut cache = ParameterSetCache::new();
+    let summary = cache.inspect_and_update(codec, data);
+    match codec {
+        VideoCodecKind::H264 => summary.has_idr && summary.has_sps && summary.has_pps,
+        VideoCodecKind::Hevc => {
+            summary.has_idr && summary.has_vps && summary.has_sps && summary.has_pps
+        }
+        VideoCodecKind::Av1 => false,
+    }
+}
+
 /// 判断给定 Annex-B 比特流中是否包含 IDR 关键帧。
 pub fn contains_idr(codec: VideoCodecKind, data: &[u8]) -> bool {
     let mut cache = ParameterSetCache::new();

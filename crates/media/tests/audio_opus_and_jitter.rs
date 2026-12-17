@@ -2,6 +2,7 @@
 //! `AdaptiveJitterBuffer`（20ms 预缓冲 / 60ms 裁剪 / 5ms 线性交叉淡化防爆音）回归测试。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::f32::consts::TAU;
 

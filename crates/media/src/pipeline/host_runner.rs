@@ -24,6 +24,8 @@ use nndesk_application::{
 use tokio::sync::watch;
 use tracing::{debug, error, warn};
 
+use crate::pipeline::host_recovery::{EncoderFailureTracker, HostEncoderFailure};
+
 pub(crate) use crate::pipeline::still_keepalive::{
     EncoderPipelineShape, pin_reconfigure_to_captured_dimensions, sleep_for_frame_pacing,
     target_frame_interval, track_captured_dimensions,
@@ -40,11 +42,14 @@ pub(crate) struct HostRunnerParts {
     pub(crate) counters: Arc<SharedHostCounters>,
     pub(crate) capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     pub(crate) fatal_exit_rx: HostFatalExitReceiver,
+    pub(crate) encoder_recovery_rx: HostEncoderRecoveryReceiver,
     pub(crate) join_handle: JoinHandle<()>,
 }
 
 /// 被控端媒体线程不可恢复退出时发送的可读原因接收端；正常关闭与热重建时线程直接退出而不写入原因。
 pub type HostFatalExitReceiver = watch::Receiver<Option<String>>;
+/// 运行期持续编码失败时的可恢复通知接收端；组合根据此更换编码候选而不是断开会话。
+pub type HostEncoderRecoveryReceiver = watch::Receiver<Option<HostEncoderFailure>>;
 pub use crate::pipeline::{HostMediaConfig, HostPipelineCommand, still_keepalive::HostMediaStats};
 use crate::{
     frame_pool::FrameBufferPool,
@@ -71,6 +76,7 @@ pub struct HostMediaRunner {
     capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     /// 不可恢复采集错误原因接收端，供宿主会话层立即向主控端发送 `SessionClosing`。
     fatal_exit_rx: HostFatalExitReceiver,
+    encoder_recovery_rx: HostEncoderRecoveryReceiver,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -85,6 +91,29 @@ impl HostMediaRunner {
         Self::spawn_with_capturer_builder(move || Ok(capturer), encoder, config, recycle_pool)
     }
 
+    /// 启动并等待首个可独立解码随机访问 AU 后才返回，供热替换/恢复提交使用。
+    pub fn spawn_validated(
+        capturer: Box<dyn ScreenCapturer>,
+        encoder: Box<dyn VideoEncoder>,
+        config: HostMediaConfig,
+        recycle_pool: Option<FrameBufferPool>,
+    ) -> Result<Self, AppError> {
+        Self::spawn_internal(move || Ok(capturer), encoder, config, recycle_pool, true)
+    }
+
+    /// 启动并等待首个可独立解码随机访问 AU 后才返回，供组合根发布新编码器世代。
+    pub fn spawn_validated_with_capturer_builder<F>(
+        capturer_builder: F,
+        encoder: Box<dyn VideoEncoder>,
+        config: HostMediaConfig,
+        recycle_pool: Option<FrameBufferPool>,
+    ) -> Result<Self, AppError>
+    where
+        F: FnOnce() -> Result<Box<dyn ScreenCapturer>, AppError> + Send + 'static,
+    {
+        Self::spawn_internal(capturer_builder, encoder, config, recycle_pool, true)
+    }
+
     /// 启动专用高优先级采集+编码 OS 线程，并在该专用线程内亲自执行 `capturer_builder` 创建采集器：
     /// 确保 Windows 非 VRAM 回退路径的 DXGI 初始化与抓取同样落于同一零窗口干净 OS 线程，
     /// 使 `SetThreadDesktop` 桌面自跟随全路径一致生效。
@@ -93,6 +122,19 @@ impl HostMediaRunner {
         encoder: Box<dyn VideoEncoder>,
         config: HostMediaConfig,
         recycle_pool: Option<FrameBufferPool>,
+    ) -> Result<Self, AppError>
+    where
+        F: FnOnce() -> Result<Box<dyn ScreenCapturer>, AppError> + Send + 'static,
+    {
+        Self::spawn_internal(capturer_builder, encoder, config, recycle_pool, false)
+    }
+
+    fn spawn_internal<F>(
+        capturer_builder: F,
+        encoder: Box<dyn VideoEncoder>,
+        config: HostMediaConfig,
+        recycle_pool: Option<FrameBufferPool>,
+        wait_validated_output: bool,
     ) -> Result<Self, AppError>
     where
         F: FnOnce() -> Result<Box<dyn ScreenCapturer>, AppError> + Send + 'static,
@@ -107,6 +149,8 @@ impl HostMediaRunner {
         let capture_backend_label_for_thread = Arc::clone(&capture_backend_label);
         let (fatal_exit_tx, fatal_exit_rx) = watch::channel(None::<String>);
         let fatal_exit_for_thread = fatal_exit_tx.clone();
+        let (encoder_recovery_tx, encoder_recovery_rx) = watch::channel(None::<HostEncoderFailure>);
+        let encoder_recovery_for_thread = encoder_recovery_tx.clone();
         let (ready_tx, ready_rx) =
             std::sync::mpsc::sync_channel::<Result<Option<&'static str>, AppError>>(1);
         let stop_for_thread = Arc::clone(&stop_flag);
@@ -127,7 +171,6 @@ impl HostMediaRunner {
                         *capture_backend_label_for_thread
                             .lock()
                             .unwrap_or_else(|p| p.into_inner()) = backend_label;
-                        let _ = ready_tx.send(Ok(backend_label));
                         cap
                     }
                     Err(err) => {
@@ -135,7 +178,18 @@ impl HostMediaRunner {
                         return;
                     }
                 };
+                let startup_gate = if wait_validated_output {
+                    Some(StartupValidationGate {
+                        ready_tx,
+                        deadline: Instant::now() + Duration::from_millis(1500),
+                        backend_label: capturer.backend_label(),
+                    })
+                } else {
+                    let _ = ready_tx.send(Ok(capturer.backend_label()));
+                    None
+                };
                 let ctx = HostLoopContext {
+                    startup_gate,
                     capturer,
                     encoder,
                     config,
@@ -150,6 +204,7 @@ impl HostMediaRunner {
                     #[cfg(windows)]
                     capture_backend_label: capture_backend_label_for_thread,
                     fatal_exit: fatal_exit_for_thread,
+                    encoder_recovery: encoder_recovery_for_thread,
                 };
                 run_host_loop(ctx);
             })
@@ -165,6 +220,7 @@ impl HostMediaRunner {
                 counters,
                 capture_backend_label,
                 fatal_exit_rx,
+                encoder_recovery_rx,
                 join_handle,
             })),
             Ok(Err(err)) => {
@@ -190,6 +246,7 @@ impl HostMediaRunner {
             counters: parts.counters,
             capture_backend_label: parts.capture_backend_label,
             fatal_exit_rx: parts.fatal_exit_rx,
+            encoder_recovery_rx: parts.encoder_recovery_rx,
             join_handle: Some(parts.join_handle),
         }
     }
@@ -207,6 +264,11 @@ impl HostMediaRunner {
     /// 宿主会话层据此向主控端发送 `SessionClosing` 并回收传输，避免静默等待。
     pub fn fatal_exit_receiver(&self) -> HostFatalExitReceiver {
         self.fatal_exit_rx.clone()
+    }
+
+    /// 返回运行期持续编码失败时的可恢复通知接收端；组合根应据此更换候选并保留会话。
+    pub fn encoder_recovery_receiver(&self) -> HostEncoderRecoveryReceiver {
+        self.encoder_recovery_rx.clone()
     }
 
     /// 返回零阻塞读取编码帧的 `crossbeam-channel` 接收端。
@@ -289,7 +351,14 @@ impl Drop for HostMediaRunner {
     }
 }
 
+pub(crate) struct StartupValidationGate {
+    pub(crate) ready_tx: std::sync::mpsc::SyncSender<Result<Option<&'static str>, AppError>>,
+    pub(crate) deadline: Instant,
+    pub(crate) backend_label: Option<&'static str>,
+}
+
 pub(crate) struct HostLoopContext {
+    pub(crate) startup_gate: Option<StartupValidationGate>,
     pub(crate) capturer: Box<dyn ScreenCapturer>,
     pub(crate) encoder: Box<dyn VideoEncoder>,
     pub(crate) config: HostMediaConfig,
@@ -304,6 +373,7 @@ pub(crate) struct HostLoopContext {
     #[cfg(windows)]
     pub(crate) capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     pub(crate) fatal_exit: watch::Sender<Option<String>>,
+    pub(crate) encoder_recovery: watch::Sender<Option<HostEncoderFailure>>,
 }
 
 /// 判定 Windows 采集错误是否属于可透明降级为 GDI 的确定性 DXGI/D3D11 失败；
@@ -319,6 +389,8 @@ pub(crate) fn is_degradable_dxgi_capture_failure(err: &AppError) -> bool {
 }
 
 struct HostLoopState {
+    startup_gate: Option<StartupValidationGate>,
+    startup_failures: u32,
     capturer: Box<dyn ScreenCapturer>,
     encoder: Box<dyn VideoEncoder>,
     recycle_pool: Option<FrameBufferPool>,
@@ -338,6 +410,10 @@ struct HostLoopState {
     still_pacing: StillPacingTracker,
     pending_idr_reencode: bool,
     idr_reencode_non_keyframe_attempts: u8,
+    encoder_recovery: watch::Sender<Option<HostEncoderFailure>>,
+    encoder_failure_tracker: EncoderFailureTracker,
+    output_starved_since: Option<Instant>,
+    accepted_without_output: u32,
 }
 
 impl HostLoopState {
@@ -362,6 +438,31 @@ impl HostLoopState {
     fn encode_and_dispatch(&mut self, frame: &CapturedFrame, is_keepalive: bool) -> bool {
         match self.encoder.encode(frame, &mut self.encoded_scratch) {
             Ok(meta) if !self.encoded_scratch.is_empty() => {
+                if self.startup_gate.is_some() {
+                    if !crate::codec::annex_b::is_complete_random_access_unit(
+                        self.encoder.kind(),
+                        &self.encoded_scratch,
+                    ) {
+                        self.startup_failures = self.startup_failures.saturating_add(1);
+                        if self.startup_failures >= 3 {
+                            if let Some(gate) = self.startup_gate.take() {
+                                let _ = gate.ready_tx.send(Err(AppError::Media(
+                                    "新编码器首个访问单元缺少完整参数集或 IDR，未通过独立解码验证"
+                                        .to_owned(),
+                                )));
+                            }
+                            return true;
+                        }
+                        self.arm_idr_reencode();
+                        return false;
+                    }
+                    if let Some(gate) = self.startup_gate.take() {
+                        let _ = gate.ready_tx.send(Ok(gate.backend_label));
+                    }
+                }
+                self.encoder_failure_tracker.on_encode_success();
+                self.output_starved_since = None;
+                self.accepted_without_output = 0;
                 let outcome = dispatch_encoded_packet(
                     &mut self.frame_seq,
                     &mut self.pending_idr_reencode,
@@ -389,9 +490,56 @@ impl HostLoopState {
                     }
                 }
             }
-            Ok(_) => false,
+            Ok(_) => {
+                // MF 异步输出超时可能持续返回 Ok 空包；以接受输入后的有界耗时识别静默饥饿。
+                self.accepted_without_output = self.accepted_without_output.saturating_add(1);
+                let started = *self.output_starved_since.get_or_insert_with(Instant::now);
+                if self.accepted_without_output >= 3
+                    && started.elapsed() >= Duration::from_millis(1500)
+                {
+                    let codec = self.encoder.kind();
+                    if let Some(failure) = self
+                        .encoder_failure_tracker
+                        .on_encode_failure(codec, Instant::now())
+                    {
+                        warn!(
+                            ?codec,
+                            accepted = self.accepted_without_output,
+                            "被控端编码器持续接受输入但无可用输出，上报恢复事件"
+                        );
+                        let _ = self.encoder_recovery.send_replace(Some(failure));
+                    }
+                    self.accepted_without_output = 0;
+                    self.output_starved_since = Some(Instant::now());
+                }
+                false
+            }
             Err(err) => {
                 warn!("被控端单帧编码失败：{err}");
+                if self.startup_gate.is_some() {
+                    self.startup_failures = self.startup_failures.saturating_add(1);
+                    if self.startup_failures >= 3 {
+                        if let Some(gate) = self.startup_gate.take() {
+                            let _ = gate.ready_tx.send(Err(AppError::Media(format!(
+                                "新编码器在产生首个可解码访问单元前连续失败：{err}"
+                            ))));
+                        }
+                        return true;
+                    }
+                }
+                let codec = self.encoder.kind();
+                if let Some(failure) = self
+                    .encoder_failure_tracker
+                    .on_encode_failure(codec, Instant::now())
+                {
+                    warn!(
+                        ?codec,
+                        failures = failure.consecutive_failures,
+                        kind = failure.kind.as_str(),
+                        "被控端编码器持续失败，上报可恢复事件交由组合根切换编码候选"
+                    );
+                    let _ = self.encoder_recovery.send_replace(Some(failure));
+                }
                 self.encoder.request_keyframe();
                 self.pending_idr_reencode = true;
                 self.idr_reencode_non_keyframe_attempts = 0;
@@ -536,6 +684,18 @@ impl HostLoopState {
                     self.last_pipeline_shape = Some(next_shape);
                     if let Err(err) = self.encoder.reconfigure(&cfg) {
                         warn!("热重配编码器失败：{err}");
+                        let codec = self.encoder.kind();
+                        if let Some(failure) = self
+                            .encoder_failure_tracker
+                            .on_reconfigure_failure(codec, Instant::now())
+                        {
+                            warn!(
+                                ?codec,
+                                kind = failure.kind.as_str(),
+                                "编码器热重配失败，上报可恢复事件供组合根重建/降级候选"
+                            );
+                            let _ = self.encoder_recovery.send_replace(Some(failure));
+                        }
                     }
                     if shape_changed {
                         self.arm_idr_reencode();
@@ -562,6 +722,8 @@ impl HostLoopState {
 
 pub(crate) fn run_host_loop(ctx: HostLoopContext) {
     let mut state = HostLoopState {
+        startup_gate: ctx.startup_gate,
+        startup_failures: 0,
         capturer: ctx.capturer,
         encoder: ctx.encoder,
         recycle_pool: ctx.recycle_pool,
@@ -580,11 +742,25 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         still_pacing: StillPacingTracker::new(ctx.config.keepalive_interval, Instant::now()),
         pending_idr_reencode: false,
         idr_reencode_non_keyframe_attempts: 0,
+        encoder_recovery: ctx.encoder_recovery,
+        encoder_failure_tracker: EncoderFailureTracker::new(),
+        output_starved_since: None,
+        accepted_without_output: 0,
     };
     // 新会话首帧必须为 IDR，即使外部启动补发请求在调度前丢失或首帧恰逢静止。
     state.arm_idr_reencode();
 
     while !ctx.stop_flag.load(Ordering::Acquire) {
+        if let Some(gate) = &state.startup_gate
+            && Instant::now() >= gate.deadline
+        {
+            if let Some(gate) = state.startup_gate.take() {
+                let _ = gate.ready_tx.send(Err(AppError::Media(
+                    "新编码器在有限启动预算内未产生可独立解码的首个访问单元".to_owned(),
+                )));
+            }
+            break;
+        }
         if state.drain_commands(&ctx.cmd_rx) {
             break;
         }
@@ -662,6 +838,9 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                 if state.recover_capture_failure_to_gdi(&err) {
                     continue;
                 }
+                if let Some(gate) = state.startup_gate.take() {
+                    let _ = gate.ready_tx.send(Err(AppError::Media(err.to_string())));
+                }
                 error!(error = %err, "被控端屏幕采集发生不可恢复错误，终止媒体线程");
                 let _ = ctx.fatal_exit.send(Some(
                     "被控端屏幕采集发生不可恢复错误，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动或系统显示状态"
@@ -670,6 +849,11 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                 break;
             }
         }
+    }
+    if let Some(gate) = state.startup_gate.take() {
+        let _ = gate.ready_tx.send(Err(AppError::Cancelled(
+            "新编码器启动验证已取消".to_owned(),
+        )));
     }
     state.clear_still_frame();
 }

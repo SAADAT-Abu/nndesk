@@ -1,6 +1,7 @@
 //! 屏幕采集层虚拟屏精确分类委托与 `DISPLAY_DEVICE_ACTIVE` 活跃子监视器过滤回归测试。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use nndesk_domain::{DISPLAY_MONITOR_ACTIVE_FLAG, GdiMonitorRecord};
 use nndesk_media::{

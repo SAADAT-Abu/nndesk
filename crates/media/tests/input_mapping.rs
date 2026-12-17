@@ -1,6 +1,7 @@
 //! 多显示器虚拟桌面绝对坐标映射、扫描码与 HID 解码、光标状态去重及 48kHz PCM 音频帧封装测试。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use nndesk_media::{
     CursorInfo, CursorStateTracker, DEFAULT_AUDIO_FRAME_MS, DesktopRect, HardwareScancode,

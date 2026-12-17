@@ -1,6 +1,7 @@
 //! 显示器虚拟屏识别、DPI 缩放归一化、虚拟麦克风路由匹配与麦克风 PCM 分帧不变量回归测试。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use nndesk_media::{
     CpalAudioPlayer, DEFAULT_AUDIO_FRAME_MS, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,

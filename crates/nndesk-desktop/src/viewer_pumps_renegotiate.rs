@@ -16,7 +16,10 @@ use tracing::{info, warn};
 
 use super::ViewerControlRxArgs;
 use crate::{
-    viewer_pumps::{VIEWER_DECODE_QUEUE_DEPTH, telemetry::bind_decoder_idr_callback},
+    viewer_pumps::{
+        VIEWER_DECODE_QUEUE_DEPTH,
+        telemetry::{bind_decoder_idr_callback, spawn_decoder_runner_blocking},
+    },
     viewer_session::LiveViewerSession,
 };
 
@@ -168,66 +171,143 @@ pub(super) async fn handle_hot_stream_renegotiation(
     args.session.notify_all_session_windows();
 
     let prefer_hw = args.session.prefer_hardware_decoder();
-    let hw_pref_changed = prefer_hw != args.hw_decoder.load(Ordering::Relaxed);
-    if next_neg.selected_codec == prev_codec && !hw_pref_changed {
+    let hw_pref_changed = args
+        .last_applied_prefer_hw
+        .swap(prefer_hw, Ordering::AcqRel)
+        != prefer_hw;
+    let actual_codec = args
+        .runner_arc
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|runner| {
+            let stats = runner.stats();
+            stats.decoder_codec.or(stats.active_codec)
+        });
+    let active_codec = actual_codec.unwrap_or(prev_codec);
+    if next_neg.selected_codec == active_codec && !hw_pref_changed {
+        // 数据面已先于控制面完成跨编码切换时，迟到的 NegotiateStream 只同步会话模型，不再拆解工作解码器。
         return;
     }
 
-    drain_and_stop_secondary_decoders(args).await;
     rebuild_viewer_decoder(args, next_neg.selected_codec, prefer_hw).await;
+    if hw_pref_changed {
+        // 用户硬解偏好变化时，独立副屏解码器也必须脱离旧偏好重建；仅重建主屏
+        // 会让副屏 H.264 硬件解码器继续锁定硬件会话。
+        rebuild_secondary_decoders(args, prefer_hw).await;
+    }
     info!(
-        from = ?prev_codec,
+        from = ?active_codec,
         to = ?next_neg.selected_codec,
         is_hw = args.hw_decoder.load(Ordering::Relaxed),
         "主控端已随热协商平滑重建解码器"
     );
 }
 
-/// 编码标准或软硬解偏好切换时清空全部从属副屏解码器，使其在收到新编码首帧时按最新参数懒重建。
-pub(super) async fn drain_and_stop_secondary_decoders(args: &ViewerControlRxArgs) {
-    let stale_secondaries: Vec<ViewerMediaRunner> = args
+/// 按当前会话硬解偏好重建全部活跃独立副屏解码器，保留各副屏真实编码标准并立即请求新 IDR。
+/// 构造新运行器成功后才替换旧实例，构造失败时保留旧管线继续工作。
+pub(crate) async fn rebuild_secondary_decoders(args: &ViewerControlRxArgs, prefer_hw: bool) {
+    let fallback_codec = args
+        .active_negotiated
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .selected_codec;
+    let targets: Vec<(u16, nndesk_domain::VideoCodecKind)> = args
         .secondary_decoders
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .drain()
-        .map(|(_, r)| r)
-        .collect();
-    for mut runner in stale_secondaries {
-        let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = runner.shutdown(stop_deadline);
+        .iter()
+        .map(|(&display_id, runner)| {
+            let stats = runner.stats();
+            (
+                display_id,
+                stats
+                    .decoder_codec
+                    .or(stats.active_codec)
+                    .unwrap_or(fallback_codec),
+            )
         })
-        .await;
+        .collect();
+    for (display_id, codec) in targets {
+        if args.cancel.is_cancelled() {
+            return;
+        }
+        let (_, mut new_runner) = match spawn_decoder_runner_blocking(codec, prefer_hw).await {
+            Ok(rebuilt) => rebuilt,
+            Err(err) => {
+                warn!(
+                    display_id,
+                    ?codec,
+                    "副屏解码器按新硬解偏好重建失败，保留旧运行器：{err}"
+                );
+                continue;
+            }
+        };
+        if args.cancel.is_cancelled() {
+            let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = new_runner.shutdown(stop_deadline);
+            })
+            .await;
+            return;
+        }
+        let new_slot = new_runner.latest_frame_slot();
+        bind_decoder_idr_callback(&new_runner, &args.idr_dispatcher, Some(display_id));
+        let (old_runner, orphan_runner) = {
+            let mut map = args
+                .secondary_decoders
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = map.get_mut(&display_id) {
+                (Some(std::mem::replace(slot, new_runner)), None)
+            } else {
+                (None, Some(new_runner))
+            }
+        };
+        if let Some(mut old_runner) = old_runner {
+            let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = old_runner.shutdown(stop_deadline);
+            })
+            .await;
+            args.session.bind_display_slot(display_id, new_slot);
+            args.idr_dispatcher
+                .request(Some(display_id), IdrReason::DecoderReset);
+        } else if let Some(mut orphan_runner) = orphan_runner {
+            let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = orphan_runner.shutdown(stop_deadline);
+            })
+            .await;
+        }
     }
 }
 
 /// 在专用阻塞线程中平滑重建主控端主解码运行器，重置参考链守卫并主动请求 IDR。
+/// 先在旧运行器存活时构建新运行器（创建失败则退回按首包懒启动），避免重建失败导致视频死亡。
 pub(super) async fn rebuild_viewer_decoder(
     args: &ViewerControlRxArgs,
     codec: nndesk_domain::VideoCodecKind,
     prefer_hw: bool,
 ) {
-    let old_runner = args
-        .runner_arc
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
-    if let Some(mut runner) = old_runner {
-        let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = runner.shutdown(stop_deadline);
-        })
-        .await;
-    }
-    if args.cancel.is_cancelled() {
-        return;
-    }
-
     let rebuilt = tokio::task::spawn_blocking(move || {
-        let (backend, decoder) = DecoderFactory::create(codec, prefer_hw)?;
         let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
-        let runner = ViewerMediaRunner::spawn(decoder, VIEWER_DECODE_QUEUE_DEPTH, Some(pool))?;
-        Ok::<_, AppError>((backend.is_hardware(), runner))
+        match DecoderFactory::create(codec, prefer_hw) {
+            Ok((backend, decoder)) => {
+                let runner =
+                    ViewerMediaRunner::spawn(decoder, VIEWER_DECODE_QUEUE_DEPTH, Some(pool))?;
+                Ok::<_, AppError>((backend.is_hardware(), runner))
+            }
+            Err(err) => {
+                warn!(?codec, "主控端热重建解码器失败，切换为按首包懒启动：{err}");
+                let runner = ViewerMediaRunner::spawn_lazy(
+                    prefer_hw,
+                    VIEWER_DECODE_QUEUE_DEPTH,
+                    Some(pool),
+                )?;
+                Ok::<_, AppError>((false, runner))
+            }
+        }
     })
     .await;
 
@@ -244,7 +324,18 @@ pub(super) async fn rebuild_viewer_decoder(
             let new_slot = new_runner.latest_frame_slot();
             bind_decoder_idr_callback(&new_runner, &args.idr_dispatcher, None);
             args.session.bind_latest_slot(new_slot);
-            *args.runner_arc.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_runner);
+            let old_runner = args
+                .runner_arc
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .replace(new_runner);
+            if let Some(mut old_runner) = old_runner {
+                let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = old_runner.shutdown(stop_deadline);
+                })
+                .await;
+            }
             args.hw_decoder.store(is_hw, Ordering::Relaxed);
             args.reset_recovery_gate.store(true, Ordering::Release);
             args.idr_dispatcher.request(None, IdrReason::DecoderReset);

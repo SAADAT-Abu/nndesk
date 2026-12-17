@@ -1,6 +1,7 @@
 //! 真实帧软编/硬编 → 解码全链路环回验证及 `HostMediaRunner` / `ViewerMediaRunner` 端到端管线测试。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::{
     sync::{

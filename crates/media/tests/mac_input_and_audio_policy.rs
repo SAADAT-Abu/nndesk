@@ -3,6 +3,7 @@
 //! 滚轮 `Pixel`/`Line` + `Shift+Scroll`、左右独立修饰键追踪以及 CoreAudio Process Tap 版本门控与无锁环形缓冲。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::time::{Duration, Instant};
 

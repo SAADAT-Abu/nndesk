@@ -345,6 +345,7 @@ impl ClipboardHarness {
             capturer_builder: Arc::new(|_, _| Ok(Box::new(PatternCapturer::new()))),
             injector_builder,
             on_sessions_changed: None,
+            encoder_override: None,
         };
         let host = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
         let viewer = LiveViewerSession::create(ViewerSessionInit {

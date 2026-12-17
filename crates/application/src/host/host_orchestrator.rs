@@ -9,8 +9,8 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use nndesk_domain::{
-    AccessMode, AccessPolicy, BruteForceGuard, DeviceOs, EndpointIdentity, SessionId,
-    StreamProfile, TemporaryPin,
+    AccessMode, AccessPolicy, BruteForceGuard, ChromaSubsampling, ColorDepth, DeviceOs,
+    EndpointIdentity, SessionId, StreamProfile, TemporaryPin, VideoCodecKind,
 };
 use nndesk_protocol::{
     AuthMethod, CodecCapabilities, DisplayDescriptor, HostPlatformCapabilities,
@@ -104,12 +104,23 @@ impl HostSessionRecord {
     }
 }
 
+/// 会话级已生效编码回退约束：在显式更换编解码/硬软编偏好、拓扑重探或新会话前，
+/// 常规码率/帧率更新不得把已降级会话重新算回不可用的高保真格式。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EffectiveStreamConstraint {
+    pub codec: VideoCodecKind,
+    pub chroma: ChromaSubsampling,
+    pub color_depth: ColorDepth,
+    pub reasons: Vec<String>,
+}
+
 pub(crate) struct ActiveHostSession {
     pub record: HostSessionRecord,
     pub transport: Arc<dyn PeerTransport>,
     pub display_slots: SessionVirtualDisplaySlots,
     pub prefer_hardware_codec: bool,
     pub peer_capabilities_ext: Option<PeerCapabilitiesExtInfo>,
+    pub effective_fallback: Option<EffectiveStreamConstraint>,
 }
 
 pub(crate) struct HostInternalState {
@@ -867,6 +878,7 @@ impl HostSessionOrchestrator {
     }
 
     /// 显式同步指定会话的硬/软编解码偏好（含软编重建失败回滚场景），并重算返回权威 `StreamNegotiation`。
+    /// 偏好变化会清除之前的运行期回退约束，允许重新尝试用户请求的硬件编码。
     pub fn set_session_hardware_codec(
         &self,
         session_id: SessionId,
@@ -876,9 +888,67 @@ impl HostSessionOrchestrator {
         let host_caps = guard.config.capabilities.clone();
         let displays = guard.config.displays.clone();
         let entry = guard.sessions.get_mut(&session_id)?;
+        if entry.prefer_hardware_codec != enabled {
+            entry.effective_fallback = None;
+        }
         entry.prefer_hardware_codec = enabled;
         recompute_session_negotiation(entry, None, &host_caps, &displays, None);
         Some(entry.record.negotiated.clone())
+    }
+
+    /// 提交媒体管线实际建立成功的生效流配置，作为协商、遥测与后续重算的唯一真值。
+    ///
+    /// 约束：仅当会话仍存在且代次匹配时生效；保留当前活跃显示器编号与已有调整原因，
+    /// 并将本次新增的降级原因记录为会话级回退约束，供纯码率/帧率更新继续沿用。
+    pub fn commit_effective_stream(
+        &self,
+        session_id: SessionId,
+        expected_generation: u64,
+        effective: StreamNegotiation,
+    ) -> Result<StreamNegotiation, AppError> {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let entry = guard
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
+        if entry.record.session_generation != expected_generation {
+            return Err(AppError::InvalidState(
+                "会话代次已变化，忽略过期的生效流配置".to_owned(),
+            ));
+        }
+        let previous = entry.record.negotiated.clone();
+        let mut merged = effective;
+        merged.display_id = previous.display_id;
+        for reason in &previous.adjustment_reasons {
+            if !merged.adjustment_reasons.contains(reason) {
+                merged.adjustment_reasons.push(reason.clone());
+            }
+        }
+        let mut new_reasons: Vec<String> = merged
+            .adjustment_reasons
+            .iter()
+            .filter(|reason| !previous.adjustment_reasons.contains(reason))
+            .cloned()
+            .collect();
+        if let Some(prev) = entry.effective_fallback.take() {
+            for reason in prev.reasons {
+                if !new_reasons.contains(&reason) {
+                    new_reasons.push(reason.clone());
+                }
+                if !merged.adjustment_reasons.contains(&reason) {
+                    merged.adjustment_reasons.push(reason);
+                }
+            }
+        }
+        let constraint = EffectiveStreamConstraint {
+            codec: merged.selected_codec,
+            chroma: merged.chroma,
+            color_depth: merged.color_depth,
+            reasons: new_reasons,
+        };
+        entry.record.negotiated = merged.clone();
+        entry.effective_fallback = Some(constraint);
+        Ok(merged)
     }
 
     /// 查询指定会话当前的硬/软编解码偏好（默认 `true`）。

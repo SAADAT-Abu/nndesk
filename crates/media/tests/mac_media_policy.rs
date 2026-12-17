@@ -4,6 +4,7 @@
 //! 以及 `-12903` 休眠恢复与在途序号门控状态机。
 //!
 //! @author kongweiguang
+#![cfg(feature = "desktop")]
 
 use std::time::{Duration, Instant};
 
