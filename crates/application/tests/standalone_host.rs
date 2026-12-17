@@ -282,6 +282,7 @@ fn verified_reattach_resumes_previous_window_without_picker() {
         0,
         ReattachContinuity {
             previous_token: Some(target.token.clone()),
+            previous_tokens: vec![target.token.clone()],
             single_instance: false,
         },
     );
@@ -303,6 +304,7 @@ fn verified_single_instance_reattach_resumes_single_candidate() {
         0,
         ReattachContinuity {
             previous_token: None,
+            previous_tokens: Vec::new(),
             single_instance: true,
         },
     );
@@ -323,6 +325,7 @@ fn ambiguous_reattach_still_requires_picker() {
         0,
         ReattachContinuity {
             previous_token: None,
+            previous_tokens: Vec::new(),
             single_instance: true,
         },
     );
@@ -331,6 +334,31 @@ fn ambiguous_reattach_still_requires_picker() {
         [Message::AppLaunchResult { status: Launch::MultipleCandidates, windows, .. }]
             if windows.len() == 2
     ));
+}
+
+/// 已记住上次附着令牌但它已失效且只剩一个无关窗口时，绝不能当成“同应用仍在运行”自动接管。
+///
+/// 这是发布审计 P1-08 的根因场景：A 窗已关闭、无关的 B 窗幸存，单候选数量不足以证明连续性。
+#[test]
+fn mismatched_remembered_token_requires_explicit_picker() {
+    let mut book = LaunchBook::default();
+    let closed = window(2);
+    book.begin_reattach_with_continuity(
+        24,
+        "app",
+        0,
+        ReattachContinuity {
+            previous_token: Some(closed.token.clone()),
+            previous_tokens: vec![closed.token.clone()],
+            single_instance: true,
+        },
+    );
+    assert!(matches!(
+        book.poll("app", &[window(9)], 1).as_slice(),
+        [Message::AppLaunchResult { status: Launch::MultipleCandidates, windows, .. }]
+            if windows.len() == 1 && windows[0].window_id == 9
+    ));
+    assert!(!book.take_reattach_attachment(24));
 }
 
 /// 指针移动按绑定合并为最新位置，点击与键盘事件保留有序可靠通道语义。

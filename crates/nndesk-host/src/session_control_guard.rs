@@ -32,6 +32,10 @@ use crate::session_control_os::{
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CONTROL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[cfg(test)]
+#[path = "../tests/units/clipboard_write_barrier.rs"]
+mod barrier_tests;
+
 /// 单会话系统控制副作用的原子脏标记与偏好状态。
 pub(crate) struct SessionControlState {
     pub(crate) viewport_fit: Option<Arc<nndesk_infrastructure::HostViewportFitController>>,
@@ -206,6 +210,8 @@ pub(crate) struct ClipboardTxArgs {
     pub allow_file_transfer: bool,
     pub clipboard: Arc<SystemClipboardPort>,
     pub clipboard_sync_enabled: Arc<AtomicBool>,
+    /// 出站剪贴板摘要去重代次：远端覆写本机剪贴板后必须作废旧摘要。
+    pub clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     pub clip_gate: Option<Arc<crate::session_pumps::clip_bulk::ClipGate>>,
     pub cancel: CancellationToken,
 }
@@ -219,7 +225,8 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         let mut last_polled_seq: Option<u64> = None;
-        let mut last_sent_digest: Option<blake3::Hash> = None;
+        // 出站去重绑定远端覆写代次：`A → B → A` 的第二次 `A` 必须重新发送。
+        let mut last_sent: Option<(u64, blake3::Hash)> = None;
         let mut next_offer_id = 1_u64;
 
         loop {
@@ -268,7 +275,8 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     .await
                                     .is_err()
                                 {
-                                    break;
+                                    // 瞬时拥塞/超时不得让剪贴板同步永久停摆。
+                                    tracing::warn!("发送被控端剪贴板文件供给失败，保留轮询等待下一拍重试");
                                 }
                                 last_polled_seq = seq_before;
                                 continue;
@@ -293,7 +301,8 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     .await
                                     .is_err()
                                 {
-                                    break;
+                                    tracing::warn!("发送被控端普通文件供给失败，保留轮询等待下一拍重试");
+                                    continue;
                                 }
                                 last_polled_seq = seq_before;
                                 continue;
@@ -317,7 +326,18 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                 }
                             }
                             let digest = Some(hasher.finalize());
-                            if digest == last_sent_digest {
+                            if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload)
+                            {
+                                tracing::warn!(
+                                    bytes = nndesk_application::clipboard_payload_len(&payload),
+                                    "被控端剪贴板载荷超过单帧预算，本轮跳过同步"
+                                );
+                                last_polled_seq = seq_before;
+                                continue;
+                            }
+                            if digest.is_some_and(|digest| {
+                                args.clipboard_outbound.is_duplicate(last_sent, digest)
+                            }) {
                                 last_polled_seq = seq_before;
                                 continue;
                             }
@@ -326,9 +346,12 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                 .await
                                 .is_err()
                             {
-                                break;
+                                tracing::warn!("发送被控端剪贴板更新失败，保留轮询等待下一拍重试");
+                                continue;
                             }
-                            last_sent_digest = digest;
+                            if let Some(digest) = digest {
+                                last_sent = Some((args.clipboard_outbound.generation(), digest));
+                            }
                             last_polled_seq = seq_before;
                         }
                         Ok(None) => {
@@ -344,14 +367,27 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
 
 /// 无头被控端单槽最新优先异步剪贴板写入器：
 /// - 串行落盘最新剪贴板载荷，避免突发更新乱序与无界 `tokio::spawn`；
-/// - 绑定会话 `cancel` 与单次写入超时，会话断开后绝不写入残留远端数据。
+/// - 绑定会话 `cancel` 与单次写入超时，会话断开后绝不写入残留远端数据；
+/// - 逐序列记录写盘结局，失败/超时绝不冒充已应用（否则粘贴会读到旧内容）。
 #[derive(Clone, Default)]
 pub(crate) struct HostLatestClipboardWriter {
     latest: Arc<Mutex<Option<(u64, ClipboardPayload)>>>,
     notify: Arc<Notify>,
     submitted_seq: Arc<AtomicU64>,
     applied_seq: Arc<AtomicU64>,
+    settled: Arc<Mutex<Option<(u64, bool)>>>,
     idle: Arc<Notify>,
+}
+
+/// 单次粘贴前屏障的权威写盘结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HostClipboardWriteOutcome {
+    /// 调用时刻之前没有待写载荷，或所有待写载荷已成功落盘。
+    Applied,
+    /// 待写载荷写入失败或超时，此时注入粘贴必然读到旧内容。
+    Failed,
+    /// 会话已取消/换代，调用方不得再注入任何输入。
+    Cancelled,
 }
 
 impl HostLatestClipboardWriter {
@@ -362,18 +398,38 @@ impl HostLatestClipboardWriter {
         self.notify.notify_one();
     }
 
-    /// 等待调用时刻之前已提交的剪贴板写入完成（无论成功或失败），供被控端在注入粘贴按键前
-    /// 消除“剪贴板更新已排队但异步写入尚未落盘”的竞态；无待写内容时立即返回。
-    pub(crate) async fn wait_idle(&self) {
+    /// 等待调用时刻之前已提交的剪贴板写入完全落盘。
+    ///
+    /// 设计约束：取消必须立即返回 `Cancelled`，不得靠 300ms 超时兜底；等待结束后调用方还要
+    /// 再复核一次取消状态，确保断开的会话不会被注入迟到按键。
+    pub(crate) async fn wait_idle(&self, cancel: &CancellationToken) -> HostClipboardWriteOutcome {
         let target = self.submitted_seq.load(Ordering::Acquire);
         loop {
+            if cancel.is_cancelled() {
+                return HostClipboardWriteOutcome::Cancelled;
+            }
+            if self.applied_seq.load(Ordering::Acquire) >= target {
+                return HostClipboardWriteOutcome::Applied;
+            }
+            if self
+                .settled
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|(seq, applied)| seq >= target && !applied)
+            {
+                return HostClipboardWriteOutcome::Failed;
+            }
             let notified = self.idle.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.applied_seq.load(Ordering::Acquire) >= target {
-                return;
+                return HostClipboardWriteOutcome::Applied;
             }
-            notified.await;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return HostClipboardWriteOutcome::Cancelled,
+                _ = notified => {}
+            }
         }
     }
 
@@ -386,7 +442,9 @@ impl HostLatestClipboardWriter {
         let latest = Arc::clone(&self.latest);
         let notify = Arc::clone(&self.notify);
         let applied = Arc::clone(&self.applied_seq);
+        let settled = Arc::clone(&self.settled);
         let idle = Arc::clone(&self.idle);
+        let token = nndesk_infrastructure::ClipboardWriteToken::acquire();
         tokio::spawn(async move {
             loop {
                 let notified = notify.notified();
@@ -407,18 +465,66 @@ impl HostLatestClipboardWriter {
                 let outcome = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    result = tokio::time::timeout(OS_CONTROL_OP_TIMEOUT, clip.write(&payload)) => result,
+                    result = tokio::time::timeout(
+                        OS_CONTROL_OP_TIMEOUT,
+                        clip.write_fenced(&payload, token.id()),
+                    ) => result,
                 };
-                match outcome {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => warn!(%error, "写入被控端系统剪贴板失败"),
-                    Err(_) => warn!("写入被控端系统剪贴板超时"),
+                let applied_now = match outcome {
+                    Ok(Ok(applied_now)) => applied_now,
+                    Ok(Err(error)) => {
+                        warn!(sequence = seq, %error, "写入被控端系统剪贴板失败，粘贴将使用旧内容");
+                        false
+                    }
+                    Err(_) => {
+                        warn!(
+                            sequence = seq,
+                            timeout_ms = OS_CONTROL_OP_TIMEOUT.as_millis(),
+                            "写入被控端系统剪贴板超时，粘贴将使用旧内容"
+                        );
+                        false
+                    }
+                };
+                if applied_now {
+                    applied.fetch_max(seq, Ordering::AcqRel);
                 }
-                applied.fetch_max(seq, Ordering::AcqRel);
+                *settled.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, applied_now));
                 idle.notify_waiters();
+                if !applied_now
+                    && !nndesk_infrastructure::clipboard_write_token_is_active(token.id())
+                {
+                    break;
+                }
             }
             idle.notify_waiters();
         })
+    }
+}
+
+/// 注入粘贴前等待已提交剪贴板写入落盘，并在等待后复核会话取消状态。
+///
+/// 返回 `false` 表示会话已取消，调用方必须停止注入后续任何输入（含已排队的粘贴按键）。
+pub(crate) async fn barrier_host_clipboard_before_paste(
+    writer: &HostLatestClipboardWriter,
+    cancel: &CancellationToken,
+    budget: Duration,
+) -> bool {
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => HostClipboardWriteOutcome::Cancelled,
+        outcome = writer.wait_idle(cancel) => outcome,
+        _ = tokio::time::sleep(budget) => {
+            warn!(budget_ms = budget.as_millis(), "等待剪贴板写入落盘超时，继续注入粘贴按键");
+            HostClipboardWriteOutcome::Failed
+        }
+    };
+    match outcome {
+        HostClipboardWriteOutcome::Applied => !cancel.is_cancelled(),
+        HostClipboardWriteOutcome::Failed => {
+            warn!("粘贴前剪贴板写入未成功，目标应用可能粘贴旧内容");
+            !cancel.is_cancelled()
+        }
+        HostClipboardWriteOutcome::Cancelled => false,
     }
 }
 

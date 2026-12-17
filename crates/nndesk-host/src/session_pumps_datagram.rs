@@ -37,12 +37,18 @@ pub(crate) struct DatagramRxArgs {
     pub mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
     pub input_uipi_blocked: Arc<AtomicBool>,
     pub granted_mode: AccessMode,
+    /// 编排器与会话身份：已获接受的前台指针交互才能转移剪贴板归属。
+    pub orchestrator: Arc<nndesk_application::HostSessionOrchestrator>,
+    pub session_id: nndesk_domain::SessionId,
     pub cancel: CancellationToken,
 }
 
 /// 生成单会话 Plane 1（同时兼容 WebRTC `nndesk-media` 升级后入站包）Datagram 接收任务。
 pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
+        // 高频指针移动只在首次与周期性复核时转移剪贴板归属，避免每帧抢编排器全局状态锁。
+        let mut claimed = false;
+        let mut moves_since_claim = 0_u32;
         loop {
             let pkt = tokio::select! {
                 _ = args.cancel.cancelled() => break,
@@ -69,6 +75,14 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
                         let mut inj = args.injector.lock().unwrap_or_else(|p| p.into_inner());
                         inj.inject_mouse_move(display_id, x_norm, y_norm)
                     };
+                    if res.is_ok() {
+                        moves_since_claim = moves_since_claim.wrapping_add(1);
+                        if !claimed || moves_since_claim >= 32 {
+                            moves_since_claim = 0;
+                            // 只有真正注入成功的前台交互才转移剪贴板归属。
+                            claimed = args.orchestrator.set_clipboard_owner(args.session_id);
+                        }
+                    }
                     sync_uipi_blocked_edge(
                         &args.peer,
                         &args.webrtc_slot,
@@ -83,6 +97,13 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
                         let mut inj = args.injector.lock().unwrap_or_else(|p| p.into_inner());
                         inj.inject_mouse_relative(dx, dy)
                     };
+                    if res.is_ok() {
+                        moves_since_claim = moves_since_claim.wrapping_add(1);
+                        if !claimed || moves_since_claim >= 32 {
+                            moves_since_claim = 0;
+                            claimed = args.orchestrator.set_clipboard_owner(args.session_id);
+                        }
+                    }
                     sync_uipi_blocked_edge(
                         &args.peer,
                         &args.webrtc_slot,

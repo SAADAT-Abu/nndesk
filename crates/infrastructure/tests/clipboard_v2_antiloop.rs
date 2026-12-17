@@ -343,3 +343,85 @@ async fn clipboard_sync_before_paste_fast_path_and_micro_timeout() -> TestResult
     );
     Ok(())
 }
+
+/// 单帧预算必须为 4 MiB 线缆帧预留包装开销，恰好 4 MiB 的内容不得再被判为可发送。
+#[test]
+fn clipboard_payload_budget_leaves_control_frame_margin() {
+    let limit = nndesk_infrastructure::MAX_CLIPBOARD_PAYLOAD_BYTES;
+    assert_eq!(
+        limit + nndesk_infrastructure::CLIPBOARD_CONTROL_FRAME_OVERHEAD_BYTES,
+        4 * 1024 * 1024,
+        "净预算 + 包装余量必须恰好等于 4 MiB 控制帧上限"
+    );
+    let fits = ClipboardPayload::Text("a".repeat(limit));
+    let exact_frame = ClipboardPayload::Text("a".repeat(4 * 1024 * 1024));
+    assert!(nndesk_infrastructure::clipboard_payload_fits_control_frame(
+        &fits
+    ));
+    assert!(
+        !nndesk_infrastructure::clipboard_payload_fits_control_frame(&exact_frame),
+        "恰好 4 MiB 的文本必须被入队前预算拦截，而不是让异步组帧失败打死轮询"
+    );
+}
+
+/// 两个消费者（Desktop / RemoteApp）各自持有文件游标时都必须看到同一次 Explorer 复制。
+#[test]
+fn per_consumer_file_cursor_does_not_steal_offers() -> TestResult {
+    let backend = Arc::new(MemoryClipboardBackend::new());
+    let port = SystemClipboardPort::with_backend(backend.clone());
+    let paths = vec![PathBuf::from(r"C:\Copied\report.txt")];
+    backend.simulate_local_file_copy(paths.clone())?;
+    backend.simulate_change_sequence(10);
+
+    let mut desktop: Option<u64> = None;
+    let mut remote_app: Option<u64> = None;
+    let first = port.poll_changed_files_since(&mut desktop)?;
+    let second = port.poll_changed_files_since(&mut remote_app)?;
+    assert_eq!(first, Some(paths.clone()), "首个消费者必须看到文件供给");
+    assert_eq!(
+        second,
+        Some(paths.clone()),
+        "第二个消费者不得因为共享游标被吞掉而错过同一次复制"
+    );
+    assert_eq!(desktop, remote_app);
+    Ok(())
+}
+
+/// 远端覆写后必须作废旧出站摘要，使 A → B → A 的第二次 A 重新发送。
+#[test]
+fn outbound_guard_invalidates_on_remote_write() {
+    let guard = nndesk_infrastructure::ClipboardOutboundGuard::new();
+    let alpha = blake3::hash(b"A");
+    let initial_generation = guard.generation();
+    assert!(!guard.is_duplicate(None, alpha));
+    let sent = Some((initial_generation, alpha));
+    assert!(guard.is_duplicate(sent, alpha), "同一代次同一摘要可抑制");
+    guard.invalidate();
+    assert!(
+        !guard.is_duplicate(sent, alpha),
+        "远端覆写后同一摘要必须重新发送"
+    );
+}
+
+/// 退役令牌后的阻塞写必须被栅栏拦下，绝不覆盖新会话剪贴板。
+#[tokio::test]
+async fn retired_write_token_never_overwrites_clipboard() -> TestResult {
+    let backend = Arc::new(MemoryClipboardBackend::new());
+    let port = SystemClipboardPort::with_backend(backend.clone());
+    let token = nndesk_infrastructure::acquire_clipboard_write_token();
+    assert!(
+        port.write_fenced(&ClipboardPayload::Text("live".to_owned()), token)
+            .await?
+    );
+    nndesk_infrastructure::retire_clipboard_write_token(token);
+    assert!(
+        !port
+            .write_fenced(&ClipboardPayload::Text("late".to_owned()), token)
+            .await?
+    );
+    assert_eq!(
+        backend.read_raw()?,
+        Some(ClipboardPayload::Text("live".to_owned()))
+    );
+    Ok(())
+}

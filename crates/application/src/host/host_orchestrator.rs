@@ -810,16 +810,27 @@ impl HostSessionOrchestrator {
     }
 
     /// 记录最近获得前台输入/焦点活动的会话为同对端共享剪贴板唯一所有者，避免桌面与单应用互写抢焦点。
-    pub fn set_clipboard_owner(&self, session_id: SessionId) {
+    ///
+    /// 返回 `false` 表示该会话不存在或无权转移归属（例如观看模式、已结束会话），调用方不得据此推断成功。
+    pub fn set_clipboard_owner(&self, session_id: SessionId) -> bool {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
-        let Some(peer) = guard
-            .sessions
-            .get(&session_id)
-            .map(|entry| entry.record.peer_endpoint.clone())
-        else {
-            return;
+        let Some(entry) = guard.sessions.get(&session_id) else {
+            return false;
         };
+        if entry.record.granted_mode != AccessMode::FullControl {
+            return false;
+        }
+        let peer = entry.record.peer_endpoint.clone();
         guard.clipboard_owners.insert(peer, session_id);
+        true
+    }
+
+    /// 条件释放剪贴板归属：仅当该会话当前持有同对端归属时移除，供关闭同步/背景会话让位给前台会话。
+    pub fn release_clipboard_owner_if(&self, session_id: SessionId) {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        guard
+            .clipboard_owners
+            .retain(|_, owner| *owner != session_id);
     }
 
     /// 仅同已验证对端当前获授前台活动的会话拥有剪贴板同步权；无有效归属时由首个调用会话原子认领。

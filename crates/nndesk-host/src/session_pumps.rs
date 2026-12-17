@@ -294,6 +294,8 @@ pub async fn spawn_session_pumps(
     let voice_op_lock = Arc::new(AsyncMutex::new(()));
     let input_uipi_blocked = Arc::new(AtomicBool::new(false));
     let virtual_clip_shelf = Arc::new(VirtualClipboardShelf::new());
+    // 出站去重与入站覆写共享同一代次：远端写入本机剪贴板后必须作废旧出站摘要。
+    let clipboard_outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();
     let clip_gate = Arc::new(clip_bulk::ClipGate::new(
         clipboard_sync_enabled.load(Ordering::SeqCst),
     ));
@@ -332,6 +334,7 @@ pub async fn spawn_session_pumps(
         orchestrator: Arc::clone(&deps.orchestrator),
         clipboard: deps.clipboard.clone(),
         clipboard_sync_enabled: Arc::clone(&clipboard_sync_enabled),
+        clipboard_outbound: clipboard_outbound.clone(),
         clip_gate: Arc::clone(&clip_gate),
         audio_enabled: Arc::clone(&audio_enabled),
         selected_output_device: Arc::clone(&selected_output_device),
@@ -376,6 +379,7 @@ pub async fn spawn_session_pumps(
             allow_file_transfer: deps.allow_file_transfer,
             clipboard: Arc::clone(clip),
             clipboard_sync_enabled: Arc::clone(&clipboard_sync_enabled),
+            clipboard_outbound,
             clip_gate: standalone.then(|| Arc::clone(&clip_gate)),
             cancel: session_cancel.clone(),
         }));
@@ -403,6 +407,8 @@ pub async fn spawn_session_pumps(
             mic_player: Arc::clone(&mic_player),
             input_uipi_blocked: Arc::clone(&input_uipi_blocked),
             granted_mode: record.granted_mode,
+            orchestrator: Arc::clone(&deps.orchestrator),
+            session_id: record.session_id,
             cancel: session_cancel.clone(),
         }));
 

@@ -177,6 +177,146 @@ fn app_window_switch_releases_keys_and_close_preserves_desktop() {
     assert_eq!(coord.owner, InputOwner::None);
 }
 
+/// 迟到的 RemoteApp `ReleaseAll` 不得抢走桌面归属，也不得释放桌面按住的 Ctrl。
+#[test]
+fn delayed_app_release_all_never_steals_desktop_ownership() {
+    let desktop = InputOwner::Desktop {
+        session_id: SessionId::new(),
+        generation: 1,
+    };
+    let app = InputOwner::AppWindow {
+        session_id: SessionId::new(),
+        window_id: 9,
+        generation: 3,
+    };
+    let ctrl = resolve_win_key(0x1d, None).unwrap();
+    let mut coord = InputCoordinator {
+        owner: desktop.clone(),
+        app: WindowInputEngine::default(),
+        desktop_held: Some((
+            desktop.clone(),
+            HashSet::from([ctrl]),
+            HashSet::from([MouseButton::Left]),
+        )),
+        epoch: 7,
+    };
+    let mut injected = false;
+    coord
+        .dispatch_app_event_with(
+            &app,
+            &Event::ReleaseAll,
+            true,
+            |_| panic!("迟到释放不得驱动应用释放流程"),
+            |_, _, _| panic!("迟到释放不得释放桌面持键"),
+            |_| {
+                injected = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(!injected, "迟到释放不得向应用注入任何事件");
+    assert_eq!(coord.owner, desktop);
+    assert!(coord.desktop_held.is_some(), "桌面按住的 Ctrl 必须仍然保留");
+    assert_eq!(coord.epoch, 7, "归属不应发生任何切换");
+}
+
+/// 前台/可见性预检失败的目标不得驱逐当前归属；预检通过的真实「按下」才允许接管。
+#[test]
+fn ineligible_app_target_never_displaces_current_owner() {
+    let desktop = InputOwner::Desktop {
+        session_id: SessionId::new(),
+        generation: 1,
+    };
+    let app = InputOwner::AppWindow {
+        session_id: SessionId::new(),
+        window_id: 11,
+        generation: 2,
+    };
+    let press = Event::Key {
+        scancode: 0x2f,
+        hid_usage: Some(0x19),
+        state: KeyState::Pressed,
+        modifiers: nndesk_protocol::ModifierFlags(nndesk_protocol::ModifierFlags::CTRL),
+    };
+    let mut coord = InputCoordinator {
+        owner: desktop.clone(),
+        app: WindowInputEngine::default(),
+        desktop_held: None,
+        epoch: 2,
+    };
+    coord
+        .dispatch_app_event_with(
+            &app,
+            &press,
+            false,
+            |_| Ok(()),
+            |_, _, _| Ok(()),
+            |_| panic!("背景窗口不得注入按下事件"),
+        )
+        .unwrap();
+    assert_eq!(coord.owner, desktop);
+    assert_eq!(coord.epoch, 2);
+
+    let mut injected = false;
+    coord
+        .dispatch_app_event_with(
+            &app,
+            &press,
+            true,
+            |_| Ok(()),
+            |_, _, _| Ok(()),
+            |_| {
+                injected = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(injected);
+    assert_eq!(coord.owner, app);
+    assert_eq!(coord.epoch, 3);
+}
+
+/// 桌面尾事件（抬键/抬鼠标/空滚轮/强制释放）绝不申请归属，只有真实按下与文本才申请。
+#[test]
+fn desktop_tail_events_never_claim_ownership() {
+    let released_key = nndesk_protocol::ReliableInputEvent::Key {
+        scancode: 0x1d,
+        hid_usage: None,
+        state: KeyState::Released,
+        modifiers: nndesk_protocol::ModifierFlags(nndesk_protocol::ModifierFlags::CTRL),
+    };
+    let released_button = nndesk_protocol::ReliableInputEvent::MouseButton {
+        button: MouseButton::Left,
+        state: KeyState::Released,
+        display_id: 0,
+        pos: None,
+    };
+    let empty_wheel = nndesk_protocol::ReliableInputEvent::MouseWheel {
+        delta_x: 0,
+        delta_y: 0,
+        high_resolution: false,
+    };
+    assert!(!desktop_event_claims_ownership(&released_key));
+    assert!(!desktop_event_claims_ownership(&released_button));
+    assert!(!desktop_event_claims_ownership(&empty_wheel));
+    assert!(!desktop_event_claims_ownership(
+        &nndesk_protocol::ReliableInputEvent::ReleaseAllModifiers
+    ));
+    assert!(desktop_event_claims_ownership(
+        &nndesk_protocol::ReliableInputEvent::Key {
+            scancode: 0x1d,
+            hid_usage: None,
+            state: KeyState::Pressed,
+            modifiers: nndesk_protocol::ModifierFlags(nndesk_protocol::ModifierFlags::CTRL),
+        }
+    ));
+    assert!(desktop_event_claims_ownership(
+        &nndesk_protocol::ReliableInputEvent::UnicodeText {
+            text: "x".to_owned()
+        }
+    ));
+}
+
 /// 失败释放保留原账本供重试，成功后清空，不产生虚假抬起或遗漏。
 #[test]
 fn failed_release_preserves_ledger_until_retry_succeeds() {

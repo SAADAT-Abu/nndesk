@@ -52,21 +52,9 @@ impl SessionCommandBridge for DesktopSessionBridge {
         if matches!(event, ReliableInputEvent::MouseButton { pos: Some(_), .. }) {
             self.mouse_coalescer.clear_pending_absolute();
         }
-        let epoch = self.input_sequence.snapshot_epoch();
-        match self
-            .reliable_input_tx
-            .try_send(ReliableInputQueueItem::Input { event, epoch })
-        {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // 即使从 UI 直发路径入队失败，也必须推进序列 epoch 让泵端丢弃陈旧事件并强制释放按键。
-                let _ = self.input_sequence.mark_overflow();
-                Err("可靠输入发送队列已满或会话已关闭".to_owned())
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                Err("可靠输入发送队列已满或会话已关闭".to_owned())
-            }
-        }
+        // GPUI 直发路径的抢同步标记与本次事件合并成单个 FIFO 项，与钩子路径完全同构。
+        let pre_paste = self.pending_pre_paste.swap(false, Ordering::AcqRel);
+        self.enqueue_reliable_input(event, pre_paste)
     }
 
     /// 覆写当前会话（或独立副屏窗口目标屏）的最新归一化鼠标绝对坐标，实现零排队滞后与 100% 停点保留。

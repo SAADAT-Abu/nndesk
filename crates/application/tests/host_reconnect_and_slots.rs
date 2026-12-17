@@ -597,6 +597,16 @@ async fn same_peer_desktop_and_remote_app_coexist_both_orders_and_close_independ
         assert!(host.owns_clipboard_sync(app_next.session_id));
         assert!(!host.owns_clipboard_sync(desktop_owner.session_id));
 
+        // 关闭剪贴板同步 / 退为背景的会话必须让位，否则同对端前台会话永远无法同步。
+        host.release_clipboard_owner_if(app_next.session_id);
+        assert!(
+            host.owns_clipboard_sync(desktop_owner.session_id),
+            "释放归属后同对端的其它活跃会话必须能接管"
+        );
+        assert!(!host.owns_clipboard_sync(app_next.session_id));
+        host.set_clipboard_owner(app_next.session_id);
+        assert!(host.owns_clipboard_sync(app_next.session_id));
+
         host.disconnect_session(
             app_next.session_id,
             "close app only",
@@ -618,6 +628,60 @@ async fn same_peer_desktop_and_remote_app_coexist_both_orders_and_close_independ
         .unwrap();
         assert!(host.active_sessions().is_empty());
     }
+}
+
+/// 剪贴板归属只能在有权的完整控制会话上转移：观看模式会话不得抢占，
+/// 关闭同步/让位后同对端其它会话可以重新接管。
+#[tokio::test]
+async fn clipboard_ownership_requires_full_control_session() {
+    let vdd = SpyVirtualDisplayPort::new();
+    let host = build_host(Arc::clone(&vdd));
+    let pin = host
+        .rotate_temporary_pin([9, 8, 7, 6, 5, 4, 3, 2], Utc::now(), 600, false)
+        .expect("pin");
+    let peer = endpoint_id("peer_clip_owner");
+    let (view_only, _) = handshake(
+        &host,
+        peer.clone(),
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::ViewOnly,
+        None,
+    )
+    .await
+    .expect("view only session");
+    assert!(
+        !host.set_clipboard_owner(view_only.session_id),
+        "观看模式会话绝不能成为剪贴板归属"
+    );
+    host.disconnect_session(
+        view_only.session_id,
+        "test done",
+        ShutdownDeadline::from_timeout(Duration::from_secs(1)),
+    )
+    .await
+    .expect("close view only session");
+    let (full, _) = handshake(
+        &host,
+        peer,
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        None,
+    )
+    .await
+    .expect("full control session");
+    assert!(host.set_clipboard_owner(full.session_id));
+    assert!(host.owns_clipboard_sync(full.session_id));
+    host.release_clipboard_owner_if(full.session_id);
+    host.disconnect_session(
+        full.session_id,
+        "test done",
+        ShutdownDeadline::from_timeout(Duration::from_secs(1)),
+    )
+    .await
+    .expect("close full session");
+    assert!(host.active_sessions().is_empty());
 }
 
 /// 同用途仍须更高代次顶替；不同对端跨用途或抢占单应用仍拒绝，撤权不可绕过。

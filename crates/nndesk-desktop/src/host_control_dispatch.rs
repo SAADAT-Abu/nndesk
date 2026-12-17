@@ -130,6 +130,8 @@ pub(super) fn dispatch_authorized_side_effects(
                 ctx.local_clip_shelf.clear_and_withdraw();
                 ctx.file_guard.clear_clipboard_offered_files();
                 ctx.vclip_mount.withdraw();
+                // 关闭剪贴板同步的会话不得继续持有剪贴板归属，否则同对端其它会话永远无法同步。
+                ctx.orchestrator.release_clipboard_owner_if(ctx.session_id);
             }
         }
         if let Some(app) = &ctx.app {
@@ -155,6 +157,10 @@ pub(super) fn dispatch_authorized_side_effects(
             }
         }
         ControlMessage::UpdateProfile(profile) if !ctx.video_free && profile.validate().is_ok() => {
+            if !profile.clipboard_sync {
+                // 关闭剪贴板同步的会话不得继续持有剪贴板归属。
+                ctx.orchestrator.release_clipboard_owner_if(ctx.session_id);
+            }
             spawn_hot_profile_update_op(Arc::clone(ctx), profile);
         }
         ControlMessage::SwitchDisplay { display_id } if !ctx.video_free => {
@@ -229,6 +235,8 @@ pub(super) fn dispatch_authorized_side_effects(
                 && ctx.orchestrator.owns_clipboard_sync(ctx.session_id) =>
         {
             ctx.vclip_mount.withdraw();
+            // 远端覆写了本机剪贴板：作废旧出站摘要，使本地重新复制回原内容能再次发送。
+            ctx.clipboard_outbound.invalidate();
             if let Some(writer) = clip_writer {
                 writer.submit(payload);
             }

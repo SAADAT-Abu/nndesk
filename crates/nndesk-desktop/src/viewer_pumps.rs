@@ -32,7 +32,7 @@ use nndesk_protocol::{DatagramPacket, FrameFlags};
 use nndesk_transport::VideoRecvEvent;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use control::LatestClipboardWriter;
+pub(crate) use control::{LatestClipboardWriter, barrier_clipboard_before_paste};
 pub use control::{
     ViewerAudioCommand, should_activate_uac_warning_for_rejection,
     should_auto_reconnect_for_service_takeover,
@@ -467,7 +467,9 @@ pub(crate) async fn start_viewer_pipelines(
         tasks.push(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(250));
             let mut last_polled_seq: Option<u64> = None;
-            let mut last_sent_digest: Option<blake3::Hash> = None;
+            let mut last_files_seq: Option<u64> = None;
+            // 出站去重必须绑定远端覆写代次：否则本地重新复制回原内容会被当成“已发送”永久静默。
+            let mut last_sent: Option<(u64, blake3::Hash)> = None;
             loop {
                 tokio::select! {
                     _ = c_clip.cancelled() => break,
@@ -476,12 +478,7 @@ pub(crate) async fn start_viewer_pipelines(
                             continue;
                         }
                         let seq_before = clipboard.change_sequence();
-                        let fast_synced = sess_clip.last_synced_clipboard_seq.load(Ordering::Acquire);
-                        if seq_before.is_some()
-                            && (seq_before == last_polled_seq
-                                || (fast_synced != 0 && seq_before == Some(fast_synced)))
-                        {
-                            last_polled_seq = seq_before;
+                        if seq_before.is_some() && seq_before == last_polled_seq {
                             continue;
                         }
                         if let Some(sys_clip) = sess_clip.system_clipboard()
@@ -492,50 +489,83 @@ pub(crate) async fn start_viewer_pipelines(
                             let sh = Arc::clone(&local_clip_shelf);
                             let cancelled = c_clip.clone();
                             let ext_for_msg = remote_ext.clone();
-                            let maybe_offer = tokio::task::spawn_blocking(move || {
-                                let paths = sc.poll_changed_files().ok().flatten()?;
-                                if paths.is_empty() {
-                                    return None;
-                                }
-                                let snap = sh.offer_paths(&paths);
-                                if cancelled.is_cancelled() {
-                                    sh.clear_and_withdraw();
-                                    return None;
-                                }
-                                snap.to_control_message_for_peer(&ext_for_msg, false)
+                            // 文件游标按会话独立：Desktop 与 RemoteApp 并发轮询同一剪贴板端口时不得互相吞掉 Explorer 复制。
+                            let cursor = last_files_seq;
+                            let offer = tokio::task::spawn_blocking(move || {
+                                let mut cursor = cursor;
+                                let paths = match sc.poll_changed_files_since(&mut cursor) {
+                                    Ok(paths) => paths,
+                                    Err(error) => {
+                                        tracing::warn!(%error, "读取主控端剪贴板文件失败，等待下一轮重试");
+                                        None
+                                    }
+                                };
+                                let message = paths.filter(|paths| !paths.is_empty()).and_then(|paths| {
+                                    let snap = sh.offer_paths(&paths);
+                                    if cancelled.is_cancelled() {
+                                        sh.clear_and_withdraw();
+                                        None
+                                    } else {
+                                        snap.to_control_message_for_peer(&ext_for_msg, false)
+                                    }
+                                });
+                                (cursor, message)
                             })
-                            .await
-                            .ok()
-                            .flatten();
-                            if let Some(offer_msg) = maybe_offer {
-                                if t_clip.send_control(&offer_msg).await.is_err() {
-                                    break;
+                            .await;
+                            if let Ok((cursor, message)) = offer {
+                                last_files_seq = cursor;
+                                if let Some(offer_msg) = message {
+                                    match send_clipboard_control(&t_clip, &c_clip, "clipboard_offer", &offer_msg).await {
+                                        nndesk_application::ClipboardDelivery::Sent => {
+                                            last_polled_seq = seq_before;
+                                            if let Some(seq) = seq_before {
+                                                sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
+                                            }
+                                            continue;
+                                        }
+                                        nndesk_application::ClipboardDelivery::Failed => continue,
+                                        nndesk_application::ClipboardDelivery::Cancelled => break,
+                                    }
                                 }
-                                last_polled_seq = seq_before;
-                                if let Some(seq) = seq_before {
-                                    sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
-                                }
-                                continue;
                             }
                         }
                         match clipboard.read().await {
                             Ok(Some(payload)) => {
                                 local_clip_shelf.clear_and_withdraw();
+                                if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
+                                    // 超限载荷必须在入队前拦截：让异步组帧失败会把整条轮询链路打死。
+                                    tracing::warn!(
+                                        bytes = nndesk_application::clipboard_payload_len(&payload),
+                                        "主控端剪贴板载荷超过单帧预算，本轮跳过同步"
+                                    );
+                                    last_polled_seq = seq_before;
+                                    continue;
+                                }
                                 let digest = fast_clipboard_payload_hash(&payload);
-                                if Some(digest) == last_sent_digest {
+                                if sess_clip.clipboard_outbound.is_duplicate(last_sent, digest) {
                                     last_polled_seq = seq_before;
                                     if let Some(seq) = seq_before {
                                         sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
                                     }
                                     continue;
                                 }
-                                if t_clip.send_control(&ControlMessage::ClipboardUpdate(payload)).await.is_err() {
-                                    break;
-                                }
-                                last_sent_digest = Some(digest);
-                                last_polled_seq = seq_before;
-                                if let Some(seq) = seq_before {
-                                    sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
+                                match send_clipboard_control(
+                                    &t_clip,
+                                    &c_clip,
+                                    "clipboard_update",
+                                    &ControlMessage::ClipboardUpdate(payload),
+                                )
+                                .await
+                                {
+                                    nndesk_application::ClipboardDelivery::Sent => {
+                                        last_sent = Some((sess_clip.clipboard_outbound.generation(), digest));
+                                        last_polled_seq = seq_before;
+                                        if let Some(seq) = seq_before {
+                                            sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
+                                        }
+                                    }
+                                    nndesk_application::ClipboardDelivery::Failed => {}
+                                    nndesk_application::ClipboardDelivery::Cancelled => break,
                                 }
                             }
                             Ok(None) => {
@@ -544,7 +574,9 @@ pub(crate) async fn start_viewer_pipelines(
                                     sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
                                 }
                             }
-                            Err(_) => {}
+                            Err(error) => {
+                                tracing::warn!(%error, "读取主控端剪贴板失败，等待下一轮重试");
+                            }
                         }
                     }
                 }
@@ -593,4 +625,19 @@ fn fast_clipboard_payload_hash(
         }
     }
     hasher.finalize()
+}
+
+/// 投递一帧剪贴板控制消息并结构化记录可恢复失败：只有会话取消才允许停止轮询任务。
+async fn send_clipboard_control(
+    transport: &Arc<dyn nndesk_application::ports::transport::PeerTransport>,
+    cancel: &CancellationToken,
+    action: &'static str,
+    message: &ControlMessage,
+) -> nndesk_application::ClipboardDelivery {
+    let (outcome, error) =
+        nndesk_application::deliver_clipboard_control(transport.as_ref(), cancel, message).await;
+    if let Some(error) = error {
+        tracing::warn!(%error, action, "剪贴板控制帧投递失败，保留轮询等待下一拍重试");
+    }
+    outcome
 }
