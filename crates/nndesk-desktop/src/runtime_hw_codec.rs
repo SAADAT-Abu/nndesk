@@ -9,7 +9,7 @@ use nndesk_media::{
     current_guard_state_snapshot, is_hardware_codec_allowed, probe_local_codecs,
     probe_local_codecs_isolated, set_hardware_codec_user_enabled, software_only_codec_probe_report,
 };
-use nndesk_ui::{HardwareCodecMode, HardwareCodecStatusSnapshot};
+use nndesk_ui::{HardwareCodecMode, HardwareCodecStatusSnapshot, bridge::HardwareCodecSource};
 
 use super::DesktopRuntime;
 use crate::viewer_session::LiveViewerSession;
@@ -30,6 +30,10 @@ pub(super) fn map_guard_state_to_ui_snapshot(
             fault_code_hex: None,
             fault_reason: None,
             freshly_tripped_fault: false,
+            source: HardwareCodecSource::Local,
+            service_delegated: false,
+            service_connected: false,
+            fault_recorded_at_unix: None,
         },
         HardwareCodecGuardState::SoftwareOnlyNoHardware => HardwareCodecStatusSnapshot {
             mode: HardwareCodecMode::NoHardwareDetected,
@@ -38,6 +42,10 @@ pub(super) fn map_guard_state_to_ui_snapshot(
             fault_code_hex: None,
             fault_reason: None,
             freshly_tripped_fault: false,
+            source: HardwareCodecSource::Local,
+            service_delegated: false,
+            service_connected: false,
+            fault_recorded_at_unix: None,
         },
         HardwareCodecGuardState::DisabledByUser => HardwareCodecStatusSnapshot {
             mode: HardwareCodecMode::DisabledByUser,
@@ -46,6 +54,10 @@ pub(super) fn map_guard_state_to_ui_snapshot(
             fault_code_hex: None,
             fault_reason: None,
             freshly_tripped_fault: false,
+            source: HardwareCodecSource::Local,
+            service_delegated: false,
+            service_connected: false,
+            fault_recorded_at_unix: None,
         },
         HardwareCodecGuardState::DisabledByEnv | HardwareCodecGuardState::DisabledByCli => {
             HardwareCodecStatusSnapshot {
@@ -55,6 +67,10 @@ pub(super) fn map_guard_state_to_ui_snapshot(
                 fault_code_hex: None,
                 fault_reason: None,
                 freshly_tripped_fault: false,
+                source: HardwareCodecSource::Local,
+                service_delegated: false,
+                service_connected: false,
+                fault_recorded_at_unix: None,
             }
         }
         HardwareCodecGuardState::TrippedByDriverFault(fault) => HardwareCodecStatusSnapshot {
@@ -64,6 +80,10 @@ pub(super) fn map_guard_state_to_ui_snapshot(
             fault_code_hex: fault.exit_code_hex.clone(),
             fault_reason: Some(fault.reason.clone()),
             freshly_tripped_fault,
+            source: HardwareCodecSource::Local,
+            service_delegated: false,
+            service_connected: false,
+            fault_recorded_at_unix: Some(fault.recorded_at_unix),
         },
         HardwareCodecGuardState::ProbeUnavailable { reason, .. } => HardwareCodecStatusSnapshot {
             mode: HardwareCodecMode::ProbeUnavailable,
@@ -72,6 +92,10 @@ pub(super) fn map_guard_state_to_ui_snapshot(
             fault_code_hex: None,
             fault_reason: Some(reason.clone()),
             freshly_tripped_fault: false,
+            source: HardwareCodecSource::Local,
+            service_delegated: false,
+            service_connected: false,
+            fault_recorded_at_unix: None,
         },
     }
 }
@@ -123,12 +147,44 @@ impl DesktopRuntime {
             .clone()
     }
 
-    /// 0ms 读取当前硬件编解码加速状态快照（供「设置 → 常规」与启动轻提示使用）。
+    /// 0ms 读取当前硬件编解码加速状态快照（委派模式下合并后台服务权威编码状态与本机解码状态）。
     pub fn hardware_codec_status(&self) -> HardwareCodecStatusSnapshot {
-        self.hardware_codec_status
+        let local = self
+            .hardware_codec_status
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .clone();
+        let delegated = self.is_service_delegated();
+        let service_snapshot = self.service_host.as_ref().map(|svc| svc.snapshot());
+        let online = self
+            .service_host
+            .as_ref()
+            .is_some_and(|svc| svc.is_online());
+        super::service_host_codec::merge_hardware_codec_status(
+            &local,
+            delegated,
+            online,
+            service_snapshot.as_ref(),
+        )
+    }
+
+    /// 仅持久化用户「硬件编解码加速」开关偏好，不触发任何非协调的异步 IPC 同步。
+    pub fn persist_hardware_codec_preference(&self, enabled: bool) -> Result<(), String> {
+        let mut prefs = self.prefs.ui_preferences();
+        if prefs.hardware_codec_enabled != enabled {
+            prefs.hardware_codec_enabled = enabled;
+            self.prefs.save_ui_preferences(prefs)?;
+        }
+        Ok(())
+    }
+
+    /// 按方向执行本机侧开关热切换：关闭立即软编并通知活跃主控会话，开启执行非强制隔离探测尊重真实熔断。
+    pub fn apply_local_hardware_codec_toggle(&self, enabled: bool) -> HardwareCodecStatusSnapshot {
+        if enabled {
+            self.reprobe_hardware_codecs(false)
+        } else {
+            self.apply_hardware_codec_preference(false)
+        }
     }
 
     /// 将最新硬解偏好同步到全部活跃主控会话，确保其主/副屏解码器随全局开关一起失效或重建。
@@ -199,9 +255,6 @@ impl DesktopRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = snapshot.clone();
         self.sync_active_viewer_hardware_preference(viewer_pref);
-        if force_reprobe && let Some(ref svc) = self.service_host {
-            svc.reprobe_hardware_codecs_async();
-        }
         snapshot
     }
 }

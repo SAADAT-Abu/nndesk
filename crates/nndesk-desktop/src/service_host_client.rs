@@ -9,7 +9,10 @@
 
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -32,15 +35,21 @@ const INITIAL_PIPE_WAIT_BUDGET: Duration = Duration::from_secs(6);
 const ADOPT_RESPAWN_WAIT_BUDGET: Duration = Duration::from_secs(8);
 const IPC_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// 硬件编解码开关同步与强制重测等待超时：覆盖服务端 15s 隔离探针上限并保留传输余量。
+pub const CODEC_PROBE_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 桌面端连接系统服务被控端的控制面客户端与 0ms 内存快照缓存。
 pub struct ServiceHostClient {
     pipe_name: String,
     runtime_handle: tokio::runtime::Handle,
     snapshot: Arc<Mutex<HostServiceSnapshot>>,
+    /// 单调递增快照代次：防止较旧的后台轮询响应覆盖已完成热切换/重测返回的新快照。
+    snapshot_epoch: Arc<AtomicU64>,
     connected_online: Arc<Mutex<bool>>,
     pending_adopt: Arc<Mutex<Option<HostServiceAdoptPayload>>>,
     disconnecting_ids: Arc<Mutex<HashSet<SessionId>>>,
+    /// 最近一次用户期望的服务侧硬件编解码开关，用于断线重连后自动对账。
+    desired_hardware_codec_enabled: Mutex<Option<bool>>,
     window_cmd_tx: Sender<WindowCommand>,
     poll_cancel: CancellationToken,
 }
@@ -58,6 +67,7 @@ impl ServiceHostClient {
         window_cmd_tx: Sender<WindowCommand>,
     ) -> Arc<Self> {
         let pipe_name = HOST_CONTROL_PIPE_NAME.to_owned();
+        let desired_hardware_codec_enabled = initial_patch.hardware_codec_enabled;
         let fallback_ep = endpoint_id_from_ed25519_seed(&host_seed)
             .unwrap_or_else(|_| EndpointIdentity::parse("0".repeat(64)).expect("zero hex ep"));
         let adopt_payload = HostServiceAdoptPayload {
@@ -80,6 +90,7 @@ impl ServiceHostClient {
             allow_file_transfer: true,
             identity_adopted: false,
             incoming_controllers: Vec::new(),
+            hardware_codec: None,
         };
 
         if let Some(snap) = wait_for_snapshot(&pipe_name, INITIAL_PIPE_WAIT_BUDGET).await {
@@ -113,7 +124,7 @@ impl ServiceHostClient {
                         }
                     }
                     Ok(HostServiceResponse::Snapshot(updated)) => {
-                        initial_snapshot = updated;
+                        initial_snapshot = *updated;
                         pending_adopt = None;
                     }
                     Ok(other) => {
@@ -145,9 +156,11 @@ impl ServiceHostClient {
             pipe_name,
             runtime_handle: runtime_handle.clone(),
             snapshot: Arc::new(Mutex::new(initial_snapshot)),
+            snapshot_epoch: Arc::new(AtomicU64::new(0)),
             connected_online: Arc::new(Mutex::new(connected_online)),
             pending_adopt: Arc::new(Mutex::new(pending_adopt)),
             disconnecting_ids: Arc::new(Mutex::new(HashSet::new())),
+            desired_hardware_codec_enabled: Mutex::new(desired_hardware_codec_enabled),
             window_cmd_tx,
             poll_cancel: CancellationToken::new(),
         });
@@ -166,9 +179,11 @@ impl ServiceHostClient {
             pipe_name,
             runtime_handle,
             snapshot: Arc::new(Mutex::new(initial_snapshot)),
+            snapshot_epoch: Arc::new(AtomicU64::new(0)),
             connected_online: Arc::new(Mutex::new(true)),
             pending_adopt: Arc::new(Mutex::new(None)),
             disconnecting_ids: Arc::new(Mutex::new(HashSet::new())),
+            desired_hardware_codec_enabled: Mutex::new(None),
             window_cmd_tx,
             poll_cancel: CancellationToken::new(),
         })
@@ -271,10 +286,11 @@ impl ServiceHostClient {
         .await
         {
             Ok(HostServiceResponse::PinRotated { pin }) => {
-                self.snapshot
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .current_pin = pin.clone();
+                {
+                    let mut guard = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.current_pin = pin.clone();
+                    self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
+                }
                 let _ = self
                     .window_cmd_tx
                     .send(WindowCommand::RefreshConsoleSnapshots);
@@ -288,17 +304,36 @@ impl ServiceHostClient {
 
     /// 异步将配置增量补丁推送至系统服务。
     pub async fn update_config(&self, patch: HostServiceConfigPatch) -> Result<(), String> {
+        self.send_update_config_with_timeout(patch, IPC_CALL_TIMEOUT)
+            .await
+    }
+
+    /// 以指定超时向系统服务发送增量配置补丁并统一维护连接在线态。
+    async fn send_update_config_with_timeout(
+        &self,
+        patch: HostServiceConfigPatch,
+        timeout: Duration,
+    ) -> Result<(), String> {
         match send_host_control_request(
             &self.pipe_name,
             &HostServiceRequest::UpdateConfig(patch),
-            IPC_CALL_TIMEOUT,
+            timeout,
         )
         .await
         {
-            Ok(HostServiceResponse::Ok) => Ok(()),
-            Ok(HostServiceResponse::Error { message }) => Err(message),
+            Ok(HostServiceResponse::Ok) => {
+                self.set_connected_online(true);
+                Ok(())
+            }
+            Ok(HostServiceResponse::Error { message }) => {
+                self.set_connected_online(true);
+                Err(message)
+            }
             Ok(other) => Err(format!("同步配置到系统服务返回异常：{other:?}")),
-            Err(err) => Err(format!("同步配置到系统服务失败：{err}")),
+            Err(err) => {
+                self.set_connected_online(false);
+                Err(format!("同步配置到系统服务失败：{err}"))
+            }
         }
     }
 
@@ -391,17 +426,136 @@ impl ServiceHostClient {
         });
     }
 
-    /// 通知系统服务清除历史驱动熔断并在隔离探针中重新检测本机硬件编解码能力。
-    pub fn reprobe_hardware_codecs_async(self: &Arc<Self>) {
-        let client = Arc::clone(self);
-        self.runtime_handle.spawn(async move {
-            let _ = send_host_control_request(
-                &client.pipe_name,
-                &HostServiceRequest::ReprobeHardwareCodecs,
-                Duration::from_secs(8),
-            )
-            .await;
-        });
+    /// 可等待地同步服务侧「硬件编解码加速」用户偏好：20s 超时覆盖隔离探针耗时，成功后立即回读权威快照。
+    ///
+    /// 即使 IPC 当前失败也会先记录期望偏好，由后续轮询重连自动对账，绝不丢失用户意图。
+    pub async fn sync_hardware_codec_preference_await(
+        &self,
+        enabled: bool,
+    ) -> Result<HostServiceSnapshot, String> {
+        *self
+            .desired_hardware_codec_enabled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(enabled);
+        self.send_update_config_with_timeout(
+            HostServiceConfigPatch {
+                hardware_codec_enabled: Some(enabled),
+                ..HostServiceConfigPatch::default()
+            },
+            CODEC_PROBE_IPC_TIMEOUT,
+        )
+        .await?;
+        self.fetch_snapshot_and_apply_authoritative(IPC_CALL_TIMEOUT)
+            .await
+            .map_err(|err| format!("硬件编解码开关已同步，但刷新系统服务快照失败：{err}"))
+    }
+
+    /// 可等待地请求系统服务强制重新探测硬件编解码能力（20s 超时），成功后立即回读权威快照。
+    pub async fn reprobe_hardware_codecs_await(&self) -> Result<HostServiceSnapshot, String> {
+        match send_host_control_request(
+            &self.pipe_name,
+            &HostServiceRequest::ReprobeHardwareCodecs,
+            CODEC_PROBE_IPC_TIMEOUT,
+        )
+        .await
+        {
+            Ok(HostServiceResponse::Ok) => {
+                self.set_connected_online(true);
+                self.fetch_snapshot_and_apply_authoritative(IPC_CALL_TIMEOUT)
+                    .await
+                    .map_err(|err| format!("系统服务重测已完成，但刷新快照失败：{err}"))
+            }
+            Ok(HostServiceResponse::Error { message }) => {
+                self.set_connected_online(true);
+                Err(format!("系统服务重新检测硬件编解码失败：{message}"))
+            }
+            Ok(other) => Err(format!("系统服务重新检测硬件编解码返回异常响应：{other:?}")),
+            Err(err) => {
+                self.set_connected_online(false);
+                Err(format!("请求系统服务重新检测硬件编解码失败：{err}"))
+            }
+        }
+    }
+
+    /// 设置页「重试连接」可等待入口：立即重新拉取权威快照、补完延迟身份移交并自动对账期望偏好。
+    pub async fn retry_connect_await(&self) -> Result<HostServiceSnapshot, String> {
+        let fresh = match send_host_control_request(
+            &self.pipe_name,
+            &HostServiceRequest::GetSnapshot,
+            Duration::from_secs(4),
+        )
+        .await
+        {
+            Ok(HostServiceResponse::Snapshot(snap)) => {
+                self.set_connected_online(true);
+                *snap
+            }
+            Ok(other) => return Err(format!("后台系统服务返回异常响应：{other:?}")),
+            Err(err) => {
+                self.set_connected_online(false);
+                return Err(format!("连接后台系统服务失败：{err}"));
+            }
+        };
+        let resolved = self.resolve_snapshot_flow(fresh).await;
+        let snap = match resolved {
+            SnapshotFlow::Apply(snap) => *snap,
+            SnapshotFlow::Restarting => {
+                return Err("后台系统服务正在重启以应用身份移交，请稍后重试".to_owned());
+            }
+        };
+        self.apply_snapshot_and_notify(snap.clone(), None);
+        if let Err(err) = self.reconcile_desired_hardware_codec(&snap, false).await {
+            debug!("重试连接后自动对账系统服务硬件编解码偏好失败：{err}");
+        }
+        Ok(self.snapshot())
+    }
+
+    /// 供测试与设置页立即执行一次与后台轮询完全同构的快照刷新。
+    pub async fn refresh_snapshot_now(&self) -> bool {
+        self.refresh_snapshot_once().await
+    }
+
+    /// 立即抓取并应用权威快照（用于热切换/重测/重连完成后的确定性刷新）。
+    async fn fetch_snapshot_and_apply_authoritative(
+        &self,
+        timeout: Duration,
+    ) -> Result<HostServiceSnapshot, String> {
+        match send_host_control_request(&self.pipe_name, &HostServiceRequest::GetSnapshot, timeout)
+            .await
+        {
+            Ok(HostServiceResponse::Snapshot(snap)) => {
+                self.set_connected_online(true);
+                self.apply_snapshot_and_notify(*snap, None);
+                Ok(self.snapshot())
+            }
+            Ok(other) => Err(format!("系统服务返回异常快照响应：{other:?}")),
+            Err(err) => {
+                self.set_connected_online(false);
+                Err(format!("读取系统服务快照失败：{err}"))
+            }
+        }
+    }
+
+    /// 仅在连接态发生翻转时发送一次控制台刷新命令，避免 1s 轮询重复通知。
+    fn set_connected_online(&self, online: bool) -> bool {
+        let changed = {
+            let mut guard = self
+                .connected_online
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if *guard == online {
+                false
+            } else {
+                *guard = online;
+                true
+            }
+        };
+        if changed {
+            let _ = self
+                .window_cmd_tx
+                .send(WindowCommand::RefreshConsoleSnapshots);
+        }
+        changed
     }
 
     /// 桌面端退出时仅停止本地轮询任务，绝不干扰后台持续运行的系统服务。
@@ -410,6 +564,7 @@ impl ServiceHostClient {
     }
 
     async fn refresh_snapshot_once(&self) -> bool {
+        let start_epoch = self.snapshot_epoch.load(Ordering::SeqCst);
         let Ok(HostServiceResponse::Snapshot(fresh)) = send_host_control_request(
             &self.pipe_name,
             &HostServiceRequest::GetSnapshot,
@@ -417,18 +572,33 @@ impl ServiceHostClient {
         )
         .await
         else {
-            *self
-                .connected_online
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = false;
+            self.set_connected_online(false);
             return false;
         };
 
-        *self
-            .connected_online
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = true;
+        let was_online = self.set_connected_online(true);
+        let applied_snapshot = match self.resolve_snapshot_flow(*fresh).await {
+            SnapshotFlow::Restarting => return true,
+            SnapshotFlow::Apply(snapshot) => {
+                let snapshot = *snapshot;
+                if !self.apply_snapshot_and_notify(snapshot.clone(), Some(start_epoch)) {
+                    // 轮询发出后已有更新的热切换/重测快照落地，丢弃旧响应避免回退。
+                    return true;
+                }
+                snapshot
+            }
+        };
+        if let Err(err) = self
+            .reconcile_desired_hardware_codec(&applied_snapshot, was_online)
+            .await
+        {
+            debug!("重连后自动对账系统服务硬件编解码偏好失败：{err}");
+        }
+        true
+    }
 
+    /// 处理延迟的首次身份移交，统一返回可落地的快照或要求等待服务重启。
+    async fn resolve_snapshot_flow(&self, fresh: HostServiceSnapshot) -> SnapshotFlow {
         let pending_payload = if !fresh.identity_adopted {
             self.pending_adopt
                 .lock()
@@ -447,30 +617,75 @@ impl ServiceHostClient {
             )
             .await
             {
-                Ok(HostServiceResponse::AdoptedRestarting) => return true,
+                Ok(HostServiceResponse::AdoptedRestarting) => {
+                    return SnapshotFlow::Restarting;
+                }
                 Ok(HostServiceResponse::Snapshot(updated)) => {
                     *self.pending_adopt.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                    self.apply_snapshot_and_notify(updated);
-                    return true;
+                    return SnapshotFlow::Apply(updated);
                 }
                 _ => {}
             }
         }
-
-        self.apply_snapshot_and_notify(fresh);
-        true
+        SnapshotFlow::Apply(Box::new(fresh))
     }
 
-    fn apply_snapshot_and_notify(&self, fresh: HostServiceSnapshot) {
+    /// 断线重连或旧版服务首次连通时自动把最新用户偏好补同步到服务侧，避免永久停留在旧开关态。
+    async fn reconcile_desired_hardware_codec(
+        &self,
+        fresh: &HostServiceSnapshot,
+        was_online: bool,
+    ) -> Result<(), String> {
+        let Some(enabled) = *self
+            .desired_hardware_codec_enabled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        else {
+            return Ok(());
+        };
+        let needs_sync = match fresh.hardware_codec.as_ref() {
+            Some(hw) => hw.user_enabled != enabled,
+            None => !was_online,
+        };
+        if !needs_sync {
+            return Ok(());
+        }
+        self.send_update_config_with_timeout(
+            HostServiceConfigPatch {
+                hardware_codec_enabled: Some(enabled),
+                ..HostServiceConfigPatch::default()
+            },
+            CODEC_PROBE_IPC_TIMEOUT,
+        )
+        .await?;
+        let _ = self
+            .fetch_snapshot_and_apply_authoritative(IPC_CALL_TIMEOUT)
+            .await;
+        Ok(())
+    }
+
+    /// 仅在在当前代次仍是最新时应用快照；返回 `false` 表示旧轮询响应已被丢弃。
+    fn apply_snapshot_and_notify(
+        &self,
+        fresh: HostServiceSnapshot,
+        expected_epoch: Option<u64>,
+    ) -> bool {
         let (incoming_changed, console_changed) = {
             let mut guard = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(expected) = expected_epoch
+                && self.snapshot_epoch.load(Ordering::SeqCst) != expected
+            {
+                return false;
+            }
             let inc_changed = guard.incoming_controllers != fresh.incoming_controllers;
             let con_changed = guard.endpoint_id != fresh.endpoint_id
                 || guard.current_pin != fresh.current_pin
                 || guard.relay_connected != fresh.relay_connected
                 || guard.relay_url != fresh.relay_url
-                || guard.host_name != fresh.host_name;
+                || guard.host_name != fresh.host_name
+                || guard.hardware_codec != fresh.hardware_codec;
             *guard = fresh;
+            self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
             (inc_changed, con_changed)
         };
         if incoming_changed {
@@ -483,6 +698,7 @@ impl ServiceHostClient {
                 .window_cmd_tx
                 .send(WindowCommand::RefreshConsoleSnapshots);
         }
+        true
     }
 
     fn spawn_background_poller(self: &Arc<Self>) {
@@ -501,6 +717,12 @@ impl ServiceHostClient {
             }
         });
     }
+}
+
+/// 单次快照请求在完成延迟身份移交后的处理结论。
+enum SnapshotFlow {
+    Apply(Box<HostServiceSnapshot>),
+    Restarting,
 }
 
 /// 将 UI 层远程协助鉴权模式转换为控制面 DTO 枚举。
@@ -534,7 +756,7 @@ async fn wait_for_snapshot(pipe_name: &str, budget: Duration) -> Option<HostServ
         )
         .await
         {
-            return Some(snap);
+            return Some(*snap);
         }
         if tokio::time::Instant::now() >= deadline {
             return None;
@@ -561,7 +783,7 @@ async fn wait_for_adopted_snapshot(
             && snap.identity_adopted
             && snap.endpoint_id == *expected_endpoint_id
         {
-            return Some(snap);
+            return Some(*snap);
         }
         if tokio::time::Instant::now() >= deadline {
             return None;

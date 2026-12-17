@@ -11,8 +11,11 @@ use nndesk_application::ports::{storage::AppSettings, transport::RelayPolicy};
 use nndesk_domain::{DeviceId, TransferId};
 
 use crate::{
-    bridge::{HardwareCodecMode, UiExtraPreferences},
-    console::{MainConsoleView, NoticeKind, modals::ConsoleModal},
+    bridge::{HardwareCodecMode, HardwareCodecStatusSnapshot, UiExtraPreferences},
+    console::{
+        MainConsoleView, NoticeKind, modals::ConsoleModal,
+        settings_host_service::HostServiceActionKind,
+    },
     theme::apply_theme_preference,
 };
 
@@ -201,7 +204,11 @@ impl MainConsoleView {
         if self.host_service_busy.is_some() {
             return;
         }
-        self.host_service_busy = Some(enable);
+        self.host_service_busy = Some(if enable {
+            HostServiceActionKind::Enable
+        } else {
+            HostServiceActionKind::Disable
+        });
         cx.notify();
 
         let bridge = Arc::clone(&self.bridge);
@@ -219,11 +226,46 @@ impl MainConsoleView {
             let _ = this.update(cx, |view, cx| {
                 view.host_service_busy = None;
                 view.host_service_status = view.bridge.host_service_status();
+                view.hardware_codec_status = view.bridge.hardware_codec_status();
                 match result {
                     Ok(msg) => {
                         view.settings_save_error = None;
                         view.settings_status_note = Some(msg.clone());
                         view.show_notice(NoticeKind::Success, msg, cx);
+                    }
+                    Err(err) => {
+                        view.settings_save_error = Some(err.clone());
+                        view.show_notice(NoticeKind::Error, err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 在后台线程重试后台系统服务 IPC 连接并刷新状态与硬件编解码快照。
+    pub(crate) fn retry_host_service_connection_async(&mut self, cx: &mut Context<Self>) {
+        if self.host_service_busy.is_some() {
+            return;
+        }
+        self.host_service_busy = Some(HostServiceActionKind::RetryConnect);
+        cx.notify();
+        let bridge = Arc::clone(&self.bridge);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { bridge.retry_host_service_connection() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.host_service_busy = None;
+                view.host_service_status = view.bridge.host_service_status();
+                view.hardware_codec_status = view.bridge.hardware_codec_status();
+                match result {
+                    Ok(_) => {
+                        view.settings_save_error = None;
+                        view.settings_status_note = Some("已重新连接后台系统服务".to_owned());
+                        view.show_notice(NoticeKind::Success, "已重新连接后台系统服务", cx);
                     }
                     Err(err) => {
                         view.settings_save_error = Some(err.clone());
@@ -332,26 +374,102 @@ impl MainConsoleView {
         .detach();
     }
 
-    /// 切换「硬件编解码加速」全局开关：立即落盘偏好与同步系统服务；重新开启时在后台隔离探针安全核验驱动健康。
+    /// 协调切换「硬件编解码加速」全局开关：后台落盘偏好、本机安全切换、串行等待服务同步并据实提示。
     pub(crate) fn toggle_hardware_codec_async(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.hardware_codec_reprobe_busy {
             return;
         }
-        if !self.commit_ui_prefs_change(|p| p.hardware_codec_enabled = enabled, cx) {
-            return;
+        self.hardware_codec_reprobe_busy = true;
+        cx.notify();
+        let bridge = Arc::clone(&self.bridge);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { bridge.set_hardware_codec_enabled(enabled) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.hardware_codec_reprobe_busy = false;
+                // 偏好已由桥接持久化（即使服务 IPC 失败也保留用户意图），始终以落盘快照回显。
+                view.ui_prefs = view.bridge.ui_preferences();
+                view.hardware_codec_status = view.bridge.hardware_codec_status();
+                match res {
+                    Ok(status) => {
+                        view.hardware_codec_status = status.clone();
+                        view.settings_save_error = None;
+                        view.settings_status_note = Some("已自动保存偏好设置".to_owned());
+                        if enabled {
+                            view.show_hardware_codec_outcome_notice(&status, cx);
+                        } else {
+                            view.show_notice(
+                                NoticeKind::Info,
+                                "已关闭硬件编解码加速，新会话将使用 OpenH264 软件编解码",
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        view.settings_save_error = Some(err.clone());
+                        view.settings_status_note = None;
+                        view.show_notice(NoticeKind::Error, err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 按权威状态模式向主控制台给出与真实降级原因一致的提示，绝不把失败包装成成功。
+    fn show_hardware_codec_outcome_notice(
+        &mut self,
+        status: &HardwareCodecStatusSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        match status.mode {
+            HardwareCodecMode::Active => {
+                self.show_notice(
+                    NoticeKind::Success,
+                    "硬件编解码加速已检测就绪，新会话自动启用",
+                    cx,
+                );
+            }
+            HardwareCodecMode::DriverFaultFallback => {
+                let code = status
+                    .fault_code_hex
+                    .as_deref()
+                    .map(|c| format!("（{c}）"))
+                    .unwrap_or_default();
+                self.show_notice(
+                    NoticeKind::Error,
+                    format!("显卡驱动仍存在异常{code}，已继续保持软件编解码防崩溃保护"),
+                    cx,
+                );
+            }
+            HardwareCodecMode::NoHardwareDetected => {
+                self.show_notice(
+                    NoticeKind::Info,
+                    "未检测到可用 GPU 硬件编解码器，当前使用软件编解码",
+                    cx,
+                );
+            }
+            HardwareCodecMode::ProbeUnavailable => {
+                self.show_notice(
+                    NoticeKind::Info,
+                    "硬件编解码能力检测暂时未完成，已临时使用软件编解码，可稍后再次点击「重新检测」重试",
+                    cx,
+                );
+            }
+            HardwareCodecMode::DisabledByUser => {
+                self.show_notice(NoticeKind::Info, "当前保持软件编解码模式", cx);
+            }
+            HardwareCodecMode::DisabledByEnvOrCli => {
+                self.show_notice(
+                    NoticeKind::Info,
+                    "硬件编解码加速已被启动参数或环境变量禁用，当前使用软件编解码",
+                    cx,
+                );
+            }
         }
-        self.hardware_codec_status = self.bridge.hardware_codec_status();
-        if !enabled {
-            self.show_notice(
-                NoticeKind::Info,
-                "已关闭硬件编解码加速，新会话将使用 OpenH264 软件编解码",
-                cx,
-            );
-            cx.notify();
-            return;
-        }
-        // 重新开启时走后台隔离探针确认硬件可用，避免卡顿 UI 线程且在异常驱动上零闪退。
-        self.reprobe_hardware_codecs_async(cx);
     }
 
     /// 在后台线程触发强制跨进程硬件编解码重新检测，完成后更新设置状态并给出明确中文反馈。
@@ -369,48 +487,13 @@ impl MainConsoleView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.hardware_codec_reprobe_busy = false;
+                // 即使服务侧重测失败，也先同步已刷新的本机权威状态。
+                view.hardware_codec_status = view.bridge.hardware_codec_status();
                 match res {
                     Ok(status) => {
                         view.hardware_codec_status = status.clone();
-                        match status.mode {
-                            HardwareCodecMode::Active => {
-                                view.show_notice(
-                                    NoticeKind::Success,
-                                    "硬件编解码加速已检测就绪，新会话自动启用",
-                                    cx,
-                                );
-                            }
-                            HardwareCodecMode::DriverFaultFallback => {
-                                let code = status
-                                    .fault_code_hex
-                                    .as_deref()
-                                    .map(|c| format!("（{c}）"))
-                                    .unwrap_or_default();
-                                view.show_notice(
-                                    NoticeKind::Error,
-                                    format!(
-                                        "显卡驱动仍存在异常{code}，已继续保持软件编解码防崩溃保护"
-                                    ),
-                                    cx,
-                                );
-                            }
-                            HardwareCodecMode::NoHardwareDetected => {
-                                view.show_notice(
-                                    NoticeKind::Info,
-                                    "未检测到可用 GPU 硬件编解码器，当前使用软件编解码",
-                                    cx,
-                                );
-                            }
-                            HardwareCodecMode::ProbeUnavailable => {
-                                view.show_notice(
-                                    NoticeKind::Info,
-                                    "硬件编解码能力检测暂时未完成，已临时使用软件编解码，可稍后再次点击「重新检测」重试",
-                                    cx,
-                                );
-                            }
-                            HardwareCodecMode::DisabledByUser
-                            | HardwareCodecMode::DisabledByEnvOrCli => {}
-                        }
+                        view.settings_save_error = None;
+                        view.show_hardware_codec_outcome_notice(&status, cx);
                     }
                     Err(err) => {
                         view.show_notice(

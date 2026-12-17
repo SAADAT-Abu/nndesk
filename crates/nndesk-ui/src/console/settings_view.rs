@@ -9,11 +9,7 @@ mod security_tab;
 
 use gpui_kit::{
     AnyElement, Context, FontWeight,
-    component::{
-        Disableable as _, Sizable as _,
-        button::{Button, ButtonVariants as _},
-        switch::Switch,
-    },
+    component::{Sizable as _, button::Button, switch::Switch},
     div,
     prelude::*,
     px,
@@ -23,6 +19,7 @@ use nndesk_application::ports::storage::ThemePreference;
 use crate::{
     console::{
         MainConsoleView, settings_about, settings_drivers, settings_drivers_actions,
+        settings_host_service,
         settings_hw_codec::render_hardware_codec_row,
         settings_tabs::{choice_button, render_keyboard_tab, render_network_tab, setting_row},
     },
@@ -257,8 +254,7 @@ fn render_general_tab(
     let settings = &view.settings_draft;
     let prefs = &view.ui_prefs;
     let current_theme = settings.theme;
-    let host_svc = &view.host_service_status;
-    let show_host_svc = host_svc.supported;
+    let show_host_svc = view.host_service_status.supported;
 
     let local_device_name = if settings.device_name.trim().is_empty() {
         "本机设备".to_owned()
@@ -402,79 +398,11 @@ fn render_general_tab(
         ))
         .child(render_hardware_codec_row(view, show_host_svc, theme, cx));
 
-    if show_host_svc {
-        let is_busy = view.host_service_busy.is_some();
-        let needs_relaunch = host_svc.running && !host_svc.delegated_active;
-        let (dot_color, status_text) = if host_svc.running && host_svc.delegated_active {
-            (theme.success, "运行中")
-        } else if needs_relaunch {
-            (theme.warning, "需重启生效")
-        } else if host_svc.installed {
-            (theme.warning, "已停止")
-        } else {
-            (theme.muted, "未安装")
-        };
-        let action_button = if host_svc.running && host_svc.delegated_active {
-            Button::new("settings-host-service-disable")
-                .ghost()
-                .small()
-                .disabled(is_busy)
-                .label(if view.host_service_busy == Some(false) {
-                    "停用中…"
-                } else {
-                    "停用服务"
-                })
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.toggle_host_service_async(false, window, cx);
-                }))
-                .into_any_element()
-        } else {
-            let idle_label = if needs_relaunch {
-                "重启生效"
-            } else {
-                "启用系统服务"
-            };
-            Button::new("settings-host-service-enable")
-                .primary()
-                .small()
-                .disabled(is_busy)
-                .label(if view.host_service_busy == Some(true) {
-                    "启用中…"
-                } else {
-                    idle_label
-                })
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.toggle_host_service_async(true, window, cx);
-                }))
-                .into_any_element()
-        };
-
-        card = card.child(setting_row(
-            "后台系统服务",
-            "允许息屏唤醒、锁屏界面远程解锁及操作 UAC 管理员窗口",
-            false,
-            theme,
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(theme.text_xs)
-                        .text_color(if host_svc.running {
-                            theme.foreground
-                        } else {
-                            theme.muted
-                        })
-                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
-                        .child(status_text),
-                )
-                .child(action_button)
-                .into_any_element(),
-        ));
+    if show_host_svc
+        && let Some(host_service_row) =
+            settings_host_service::render_host_service_row(view, false, theme, cx)
+    {
+        card = card.child(host_service_row);
     }
 
     card.into_any_element()

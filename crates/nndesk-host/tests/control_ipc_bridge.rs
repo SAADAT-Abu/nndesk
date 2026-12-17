@@ -11,8 +11,9 @@ use nndesk_host::{
     control_ipc::{IDENTITY_ADOPTED_MARKER_FILENAME, execute_control_request},
 };
 use nndesk_infrastructure::{
-    DataDirLayout, HostAssistAuthModeDto, HostServiceAdoptPayload, HostServiceConfigPatch,
-    HostServiceRequest, HostServiceResponse, LocalSealedKeyFileProvider, encode_host_secret_b64,
+    DataDirLayout, HostAssistAuthModeDto, HostHardwareCodecModeDto, HostServiceAdoptPayload,
+    HostServiceConfigPatch, HostServiceRequest, HostServiceResponse, LocalSealedKeyFileProvider,
+    encode_host_secret_b64,
 };
 use tempfile::tempdir;
 
@@ -205,6 +206,220 @@ async fn control_ipc_preserves_security_prefs_across_partial_patches_and_cold_re
         .shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
         .await
         .expect("shutdown host #2");
+}
+
+async fn receive_snapshot(
+    host: &Arc<HeadlessHostRuntime>,
+) -> nndesk_infrastructure::HostServiceSnapshot {
+    let (resp, restart) = execute_control_request(host, HostServiceRequest::GetSnapshot).await;
+    assert!(!restart);
+    match resp {
+        HostServiceResponse::Snapshot(snapshot) => *snapshot,
+        other => panic!("expected Snapshot, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn control_ipc_publishes_hardware_codec_dto_across_toggle_and_reprobe() {
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
+    cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+        layout.local_vault_key_path(),
+    )));
+    cfg.displays_override = Some(Vec::new());
+
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host");
+
+    let startup = receive_snapshot(&host).await;
+    let startup_hw = startup
+        .hardware_codec
+        .expect("启动快照必须携带硬件编解码权威 DTO");
+    assert!(startup_hw.user_enabled);
+    assert!(matches!(
+        startup_hw.mode,
+        HostHardwareCodecModeDto::Active | HostHardwareCodecModeDto::SoftwareOnlyNoHardware
+    ));
+    assert_eq!(
+        host.effective_session_prefer_hardware_encoder(),
+        startup_hw.hw_encoder
+    );
+
+    // 关闭用户开关：服务必须立即发布 DisabledByUser 并关闭硬编偏好与对外能力。
+    let (resp, _) = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            hardware_codec_enabled: Some(false),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(resp, HostServiceResponse::Ok);
+    let disabled = receive_snapshot(&host)
+        .await
+        .hardware_codec
+        .expect("关闭后快照必须携带 DTO");
+    assert_eq!(disabled.mode, HostHardwareCodecModeDto::DisabledByUser);
+    assert!(!disabled.user_enabled);
+    assert!(!disabled.hw_encoder);
+    assert!(!host.effective_session_prefer_hardware_encoder());
+
+    // 重新开启：保持非强制探测并发布与真实探针能力一致的状态。
+    let (resp, _) = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            hardware_codec_enabled: Some(true),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(resp, HostServiceResponse::Ok);
+    let enabled = receive_snapshot(&host)
+        .await
+        .hardware_codec
+        .expect("开启后快照必须携带 DTO");
+    assert!(enabled.user_enabled);
+    assert!(!matches!(
+        enabled.mode,
+        HostHardwareCodecModeDto::DisabledByUser | HostHardwareCodecModeDto::DisabledByEnvOrCli
+    ));
+    assert_eq!(
+        host.effective_session_prefer_hardware_encoder(),
+        enabled.hw_encoder
+    );
+
+    // 强制重测：返回 Ok，成功后快照必须立即刷新且保持策略一致。
+    let (resp, _) = execute_control_request(&host, HostServiceRequest::ReprobeHardwareCodecs).await;
+    assert_eq!(resp, HostServiceResponse::Ok);
+    let reprobed = receive_snapshot(&host)
+        .await
+        .hardware_codec
+        .expect("重测后快照必须携带 DTO");
+    assert!(reprobed.user_enabled);
+    assert_ne!(reprobed.mode, HostHardwareCodecModeDto::DisabledByUser);
+    assert_eq!(
+        host.effective_session_prefer_hardware_encoder(),
+        reprobed.hw_encoder
+    );
+
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
+}
+
+#[tokio::test]
+async fn control_ipc_preserves_configured_hardware_disable_in_dto_and_reprobe() {
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
+    cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+        layout.local_vault_key_path(),
+    )));
+    cfg.displays_override = Some(Vec::new());
+    cfg.prefer_hardware_encoder = false;
+
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host");
+    let startup = receive_snapshot(&host)
+        .await
+        .hardware_codec
+        .expect("启动快照必须携带 DTO");
+    assert_eq!(startup.mode, HostHardwareCodecModeDto::DisabledByEnvOrCli);
+    assert!(!startup.hw_encoder);
+    assert!(startup.user_enabled);
+    assert!(!host.effective_session_prefer_hardware_encoder());
+
+    let (resp, _) = execute_control_request(&host, HostServiceRequest::ReprobeHardwareCodecs).await;
+    assert_eq!(resp, HostServiceResponse::Ok);
+    let reprobed = receive_snapshot(&host)
+        .await
+        .hardware_codec
+        .expect("重测后快照必须携带 DTO");
+    assert_eq!(reprobed.mode, HostHardwareCodecModeDto::DisabledByEnvOrCli);
+    assert!(!reprobed.hw_encoder);
+    assert!(!host.effective_session_prefer_hardware_encoder());
+
+    // 即便用户偏好开关变化，启动配置禁用仍必须保持最高优先级。
+    let (resp, _) = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            hardware_codec_enabled: Some(false),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(resp, HostServiceResponse::Ok);
+    let off = receive_snapshot(&host)
+        .await
+        .hardware_codec
+        .expect("关闭后快照必须携带 DTO");
+    assert_eq!(off.mode, HostHardwareCodecModeDto::DisabledByEnvOrCli);
+    assert!(!off.user_enabled);
+    assert!(!host.effective_session_prefer_hardware_encoder());
+
+    let (resp, _) = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            hardware_codec_enabled: Some(true),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(resp, HostServiceResponse::Ok);
+    let on = receive_snapshot(&host)
+        .await
+        .hardware_codec
+        .expect("开启后快照必须携带 DTO");
+    assert_eq!(on.mode, HostHardwareCodecModeDto::DisabledByEnvOrCli);
+    assert!(on.user_enabled);
+    assert!(!host.effective_session_prefer_hardware_encoder());
+
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
+}
+
+#[tokio::test]
+async fn control_ipc_serializes_concurrent_codec_mutations_and_never_resurrects_disabled_state() {
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
+    cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+        layout.local_vault_key_path(),
+    )));
+    cfg.displays_override = Some(Vec::new());
+
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host");
+
+    let disable = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            hardware_codec_enabled: Some(false),
+            ..HostServiceConfigPatch::default()
+        }),
+    );
+    let reprobe = execute_control_request(&host, HostServiceRequest::ReprobeHardwareCodecs);
+    let ((disable_resp, _), (reprobe_resp, _)) = tokio::join!(disable, reprobe);
+    assert_eq!(disable_resp, HostServiceResponse::Ok);
+    assert_eq!(reprobe_resp, HostServiceResponse::Ok);
+
+    let final_hw = receive_snapshot(&host)
+        .await
+        .hardware_codec
+        .expect("并发变更后快照必须携带 DTO");
+    assert!(!final_hw.user_enabled);
+    assert_eq!(final_hw.mode, HostHardwareCodecModeDto::DisabledByUser);
+    assert!(!final_hw.hw_encoder);
+    assert!(!host.effective_session_prefer_hardware_encoder());
+
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
 }
 
 #[cfg(windows)]

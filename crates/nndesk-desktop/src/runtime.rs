@@ -10,6 +10,8 @@ mod bootstrap;
 mod hw_codec;
 #[path = "runtime_lightweight.rs"]
 mod lightweight;
+#[path = "service_host_codec.rs"]
+pub mod service_host_codec;
 #[path = "runtime_session_address.rs"]
 mod session_address;
 #[path = "runtime_sessions.rs"]

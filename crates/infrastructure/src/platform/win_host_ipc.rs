@@ -57,6 +57,38 @@ pub struct HostIncomingControllerDto {
     pub connected_secs: u64,
 }
 
+/// 系统服务被控端硬件编解码运行态跨进程分类，与媒体层护盾状态一一对应但零跨 crate 依赖。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostHardwareCodecModeDto {
+    Active,
+    SoftwareOnlyNoHardware,
+    DisabledByUser,
+    DisabledByEnvOrCli,
+    DriverFaultFallback,
+    ProbeUnavailable,
+}
+
+/// 系统服务被控端权威硬件编解码状态只读 DTO，供桌面端合并呈现并识别服务侧故障。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostHardwareCodecDto {
+    pub mode: HostHardwareCodecModeDto,
+    /// 用户持久化的「硬件编解码加速」开关偏好（来自服务侧 `host_runtime_prefs.json`）。
+    pub user_enabled: bool,
+    /// 服务侧当前是否实际允许并已启用硬件编码器（已叠加配置禁用、用户关闭与驱动熔断）。
+    pub hw_encoder: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_code_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_recorded_at_unix: Option<u64>,
+    #[serde(default)]
+    pub freshly_tripped_fault: bool,
+}
+
 /// 系统服务被控端运行状态完整只读快照（供桌面端 0ms 缓存渲染主控制台与被控胶囊）。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HostServiceSnapshot {
@@ -78,6 +110,9 @@ pub struct HostServiceSnapshot {
     pub identity_adopted: bool,
     #[serde(default)]
     pub incoming_controllers: Vec<HostIncomingControllerDto>,
+    /// 服务侧权威硬件编解码状态；旧版服务缺失该字段时保持 `None` 由桌面端诚实降级提示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_codec: Option<HostHardwareCodecDto>,
 }
 
 /// 桌面端增量同步至系统服务被控端的配置补丁（所有字段均为 `Option`，未设置则保持服务侧现值）。
@@ -146,11 +181,16 @@ pub enum HostServiceRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum HostServiceResponse {
-    Snapshot(HostServiceSnapshot),
-    PinRotated { pin: String },
+    /// 使用 `Box` 避免大快照撑大整个枚举（serde JSON 线缆格式保持完全不变）。
+    Snapshot(Box<HostServiceSnapshot>),
+    PinRotated {
+        pin: String,
+    },
     AdoptedRestarting,
     Ok,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 /// 将敏感二进制载荷编码为无填充标准 Base64 供控制面 JSON 传输。

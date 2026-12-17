@@ -37,11 +37,12 @@ pub use memory::InMemoryUiBridge;
 pub use session::{AudioDeviceItem, SessionCommandBridge};
 pub use types::{
     AccountSessionSnapshot, AssistAuthMode, ConsoleLinkDiagOutcome, DriverChoiceOption,
-    DriverReadiness, FsDirectoryListing, HardwareCodecMode, HardwareCodecStatusSnapshot,
-    HostServiceStatusSnapshot, IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus,
-    OfferedRemoteFilesSummary, PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult,
-    SessionLaunchRequest, SystemControlAck, TransferProgressItem, UiExtraPreferences,
-    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
+    DriverReadiness, FsDirectoryListing, HardwareCodecMode, HardwareCodecSource,
+    HardwareCodecStatusSnapshot, HostServiceStatusSnapshot, IncomingControllerSession,
+    LocalNetProbeSnapshot, LocalNodeStatus, OfferedRemoteFilesSummary, PeripheralDriverSnapshot,
+    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, SystemControlAck,
+    TransferProgressItem, UiExtraPreferences, VirtualAudioDriverSummary,
+    VirtualDisplayDriverSummary,
 };
 
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。
@@ -271,6 +272,16 @@ pub trait UiAppBridge: Send + Sync {
     }
     /// 在隔离探针中强制重新检测本机硬件编解码能力，并同步更新桌面端与系统服务能力声明。
     fn reprobe_hardware_codecs(&self) -> Result<HardwareCodecStatusSnapshot, String> {
+        Ok(self.hardware_codec_status())
+    }
+    /// 协调持久化用户「硬件编解码加速」开关偏好并同步本机/后台系统服务；默认测试桩仅落盘偏好。
+    fn set_hardware_codec_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<HardwareCodecStatusSnapshot, String> {
+        let mut prefs = self.ui_preferences();
+        prefs.hardware_codec_enabled = enabled;
+        self.save_ui_preferences(prefs)?;
         Ok(self.hardware_codec_status())
     }
     /// 安全写入固定无人值守访问密码。
@@ -565,5 +576,9 @@ pub trait UiAppBridge: Send + Sync {
     /// 触发受控 UAC 提权停用并卸载 Windows 后台系统服务（完成后自动切回普通单进程模式）。
     fn disable_host_service(&self) -> Result<String, String> {
         Err("当前平台暂不支持 Windows 后台系统服务".to_owned())
+    }
+    /// 委派已启用但 IPC 断开时立即触发一次可等待重连与快照刷新（默认直接返回当前状态）。
+    fn retry_host_service_connection(&self) -> Result<HostServiceStatusSnapshot, String> {
+        Ok(self.host_service_status())
     }
 }

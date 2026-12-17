@@ -15,7 +15,7 @@ use nndesk_domain::{Device, DeviceId};
 pub use super::actions_settings::relay_policy_matches_url;
 use crate::console::{
     ConsoleNav, ConsoleNotice, MainConsoleView, NoticeKind,
-    controlled_view::reconcile_controlled_nav_transition, modals::ConsoleModal,
+    controlled_view::reconcile_controlled_nav_transition, modals::ConsoleModal, settings_hw_codec,
 };
 
 /// 统一清理主控台切换导航时必须关闭的全部瞬态模态弹层、设备菜单与抽屉标志（纯函数，供测试锁死防残留契约）。
@@ -156,6 +156,19 @@ impl MainConsoleView {
         if next_host_service != self.host_service_status {
             self.host_service_status = next_host_service;
             ui_changed = true;
+        }
+        let next_hardware_codec = self.bridge.hardware_codec_status();
+        if next_hardware_codec != self.hardware_codec_status {
+            self.hardware_codec_status = next_hardware_codec;
+            ui_changed = true;
+        }
+        let new_fault_notice = settings_hw_codec::take_new_hardware_codec_fault_notice(
+            &self.hardware_codec_status,
+            self.last_hardware_codec_fault_notice_key.as_ref(),
+        );
+        if let Some((key, text)) = new_fault_notice {
+            self.last_hardware_codec_fault_notice_key = Some(key);
+            self.show_notice(NoticeKind::Info, text, cx);
         }
         if self.peripheral_driver_busy.is_none() {
             let mut next_drivers = self.bridge.peripheral_driver_snapshot();

@@ -272,7 +272,14 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn reprobe_hardware_codecs(&self) -> Result<nndesk_ui::HardwareCodecStatusSnapshot, String> {
-        Ok(self.runtime.reprobe_hardware_codecs(true))
+        self.reprobe_hardware_codecs_impl()
+    }
+
+    fn set_hardware_codec_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<nndesk_ui::HardwareCodecStatusSnapshot, String> {
+        self.set_hardware_codec_enabled_impl(enabled)
     }
 
     fn set_unattended_password(&self, password: &str) -> Result<(), String> {
@@ -538,6 +545,9 @@ impl UiAppBridge for DesktopUiBridge {
     }
     fn disable_host_service(&self) -> Result<String, String> {
         self.disable_host_service_impl()
+    }
+    fn retry_host_service_connection(&self) -> Result<HostServiceStatusSnapshot, String> {
+        self.retry_host_service_connection_impl()
     }
     fn local_net_env_snapshot(&self) -> PeerNetEnvSnapshot {
         self.local_net_env_snapshot_impl()

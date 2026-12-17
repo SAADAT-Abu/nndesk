@@ -243,12 +243,12 @@ pub use win_drop_target::{
 };
 #[cfg(feature = "desktop")]
 pub use win_host_ipc::{
-    HOST_CONTROL_PIPE_NAME, HOST_CONTROL_PIPE_SDDL, HostAssistAuthModeDto,
-    HostIncomingControllerDto, HostServiceAdoptPayload, HostServiceConfigPatch, HostServiceRequest,
-    HostServiceResponse, HostServiceSnapshot, MAX_HOST_CONTROL_IPC_FRAME_BYTES,
-    decode_host_ipc_frame, decode_host_secret_b64, encode_host_ipc_frame, encode_host_secret_b64,
-    endpoint_id_from_ed25519_seed, read_host_ipc_frame, send_host_control_request,
-    write_host_ipc_frame,
+    HOST_CONTROL_PIPE_NAME, HOST_CONTROL_PIPE_SDDL, HostAssistAuthModeDto, HostHardwareCodecDto,
+    HostHardwareCodecModeDto, HostIncomingControllerDto, HostServiceAdoptPayload,
+    HostServiceConfigPatch, HostServiceRequest, HostServiceResponse, HostServiceSnapshot,
+    MAX_HOST_CONTROL_IPC_FRAME_BYTES, decode_host_ipc_frame, decode_host_secret_b64,
+    encode_host_ipc_frame, encode_host_secret_b64, endpoint_id_from_ed25519_seed,
+    read_host_ipc_frame, send_host_control_request, write_host_ipc_frame,
 };
 #[cfg(all(feature = "desktop", windows))]
 pub use win_host_ipc::{

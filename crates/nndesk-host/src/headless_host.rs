@@ -29,12 +29,13 @@ use nndesk_application::{
 };
 use nndesk_domain::SessionId;
 use nndesk_infrastructure::{
-    DataDirLayout, EncryptedSecretVault, NodeIdentityStore, OwnerKind, SqliteDeviceRepository,
-    SystemClipboardPort, SystemVirtualDisplayPort, TomlSettingsStore, UnattendedPasswordStore,
-    create_permission_checker,
+    DataDirLayout, EncryptedSecretVault, HostHardwareCodecDto, NodeIdentityStore, OwnerKind,
+    SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort, TomlSettingsStore,
+    UnattendedPasswordStore, create_permission_checker,
 };
 use nndesk_media::{
-    CaptureFactory, InputInjectorFactory, has_audio_capture_endpoint, has_audio_playback_endpoint,
+    CaptureFactory, HardwareCodecGuardState, InputInjectorFactory, IsolatedCodecProbeOutcome,
+    current_guard_state_snapshot, has_audio_capture_endpoint, has_audio_playback_endpoint,
     has_paired_virtual_mic_endpoint, probe_local_codecs, probe_local_codecs_isolated,
     set_hardware_codec_user_enabled, software_only_codec_probe_report,
 };
@@ -89,6 +90,10 @@ pub struct HeadlessHostRuntime {
     pub(crate) prefer_hardware_encoder: Arc<AtomicBool>,
     /// 启动配置原始硬件编码偏好（不随运行期临时回退变化，供重测时防止误启用）。
     pub(crate) configured_prefer_hardware_encoder: bool,
+    /// 最近一次权威探测/热切换发布的硬件编解码状态缓存，供 `GetSnapshot` 0ms 非阻塞克隆。
+    pub(crate) hardware_codec_status: Arc<StdRwLock<HostHardwareCodecDto>>,
+    /// 串行化硬件编解码开关变更与强制重测，避免并发修改互相覆盖状态与准入快照。
+    pub(crate) codec_mutation_lock: Arc<AsyncMutex<()>>,
     pub(crate) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
     pub(crate) runtime_prefs: std::sync::Mutex<HostRuntimePrefs>,
     pump_deps: SessionPumpDeps,
@@ -232,22 +237,52 @@ impl HeadlessHostRuntime {
             },
         };
 
-        let effective_hw_pref =
-            config.prefer_hardware_encoder && persisted_prefs.hardware_codec_enabled;
-        let codec_report = if !config.loopback_only {
-            set_hardware_codec_user_enabled(persisted_prefs.hardware_codec_enabled);
+        let hardware_codec_user_enabled = persisted_prefs.hardware_codec_enabled;
+        let configured_prefer_hw = config.prefer_hardware_encoder;
+        let effective_hw_pref = configured_prefer_hw && hardware_codec_user_enabled;
+        let codec_outcome: IsolatedCodecProbeOutcome = if !config.loopback_only {
+            set_hardware_codec_user_enabled(hardware_codec_user_enabled);
             let root = config.layout.root().to_path_buf();
             tokio::task::spawn_blocking(move || probe_local_codecs_isolated(Some(&root), false))
                 .await
                 .map_err(|err| {
                     AppError::Internal(format!("后台隔离探测本机编解码能力失败：{err}"))
                 })?
-                .report
         } else if !effective_hw_pref {
-            software_only_codec_probe_report()
+            let guard_state = if !hardware_codec_user_enabled {
+                HardwareCodecGuardState::DisabledByUser
+            } else {
+                HardwareCodecGuardState::DisabledByCli
+            };
+            IsolatedCodecProbeOutcome {
+                report: software_only_codec_probe_report(),
+                guard_state,
+                freshly_tripped_fault: false,
+            }
         } else {
-            probe_local_codecs()
+            let report = probe_local_codecs();
+            let guard_state = if report.has_hardware_encoder() || report.has_hardware_decoder() {
+                HardwareCodecGuardState::Active {
+                    hw_encoder: report.has_hardware_encoder(),
+                    hw_decoder: report.has_hardware_decoder(),
+                }
+            } else {
+                match current_guard_state_snapshot() {
+                    state @ (HardwareCodecGuardState::TrippedByDriverFault(_)
+                    | HardwareCodecGuardState::ProbeUnavailable { .. }
+                    | HardwareCodecGuardState::DisabledByEnv
+                    | HardwareCodecGuardState::DisabledByCli
+                    | HardwareCodecGuardState::DisabledByUser) => state,
+                    _ => HardwareCodecGuardState::SoftwareOnlyNoHardware,
+                }
+            };
+            IsolatedCodecProbeOutcome {
+                report,
+                guard_state,
+                freshly_tripped_fault: false,
+            }
         };
+        let codec_report = codec_outcome.report.clone();
         let resolved_prefer_hw = effective_hw_pref
             && (codec_report.has_hardware_encoder() || config.encoder_override.is_some());
         let displays_override = config.displays_override.clone();
@@ -441,6 +476,12 @@ impl HeadlessHostRuntime {
 
         let allow_file_transfer = Arc::new(AtomicBool::new(effective_allow_file_transfer));
         let prefer_hardware_encoder = Arc::new(AtomicBool::new(resolved_prefer_hw));
+        let initial_hardware_codec = crate::control_ipc::codec::host_hardware_codec_dto(
+            &codec_outcome.guard_state,
+            hardware_codec_user_enabled,
+            configured_prefer_hw,
+            codec_outcome.freshly_tripped_fault,
+        );
         let host = Arc::new(Self {
             layout: config.layout,
             device_repo,
@@ -464,7 +505,9 @@ impl HeadlessHostRuntime {
             loopback_only: config.loopback_only,
             allow_file_transfer,
             prefer_hardware_encoder,
-            configured_prefer_hardware_encoder: config.prefer_hardware_encoder,
+            configured_prefer_hardware_encoder: configured_prefer_hw,
+            hardware_codec_status: Arc::new(StdRwLock::new(initial_hardware_codec)),
+            codec_mutation_lock: Arc::new(AsyncMutex::new(())),
             preferred_virtual_mic,
             runtime_prefs: std::sync::Mutex::new(persisted_prefs),
             pump_deps,
@@ -476,6 +519,8 @@ impl HeadlessHostRuntime {
             accepted_tasks: std::sync::Mutex::new(Vec::new()),
             shutdown_completed: AtomicBool::new(false),
         });
+        // 统一启动发布路径：保证首份快照与后续热切换共享同一事实源（含准入快照、能力声明与 DTO 缓存）。
+        crate::control_ipc::codec::publish_hardware_codec_outcome(&host, codec_outcome);
 
         if let Some(mgr) = cloud_sync {
             runtime.spawn(async move {
@@ -511,6 +556,11 @@ impl HeadlessHostRuntime {
     /// 返回启动配置中的原始显存零拷贝偏好（不因运行期硬件回退而丢失）。
     pub fn configured_prefer_vram_zero_copy(&self) -> bool {
         self.pump_deps.prefer_vram_zero_copy
+    }
+
+    /// 判断是否配置了测试/诊断用编码器候选覆盖（用于保持既有权能判定兼容）。
+    pub(crate) fn has_encoder_override(&self) -> bool {
+        self.pump_deps.encoder_override.is_some()
     }
 
     /// 计算下一条入站会话实际生效的硬件编码偏好：运行期探测结果再叠加全局护盾门控。

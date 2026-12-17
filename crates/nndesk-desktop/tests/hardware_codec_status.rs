@@ -1,0 +1,217 @@
+//! 桌面端硬件编解码状态合并纯函数外置回归测试：
+//! 覆盖内嵌、委派混合角色（硬编/硬解、硬编/软解、软编/硬解）、服务侧故障/超时、
+//! 本机侧故障、连接中断与旧版服务缺失 DTO 的全部诚实降级分叉。
+//!
+//! @author kongweiguang
+
+use nndesk_desktop::runtime::service_host_codec::merge_hardware_codec_status;
+use nndesk_domain::EndpointIdentity;
+use nndesk_infrastructure::{HostHardwareCodecDto, HostHardwareCodecModeDto, HostServiceSnapshot};
+use nndesk_ui::{HardwareCodecMode, HardwareCodecStatusSnapshot, bridge::HardwareCodecSource};
+
+fn local_snapshot(
+    mode: HardwareCodecMode,
+    hw_encoder: bool,
+    hw_decoder: bool,
+) -> HardwareCodecStatusSnapshot {
+    HardwareCodecStatusSnapshot {
+        mode,
+        hw_encoder,
+        hw_decoder,
+        fault_code_hex: None,
+        fault_reason: None,
+        freshly_tripped_fault: false,
+        source: HardwareCodecSource::Local,
+        service_delegated: false,
+        service_connected: false,
+        fault_recorded_at_unix: None,
+    }
+}
+
+fn service_dto(mode: HostHardwareCodecModeDto, hw_encoder: bool) -> HostHardwareCodecDto {
+    HostHardwareCodecDto {
+        mode,
+        user_enabled: true,
+        hw_encoder,
+        fault_code_hex: None,
+        fault_stage: None,
+        fault_reason: None,
+        fault_recorded_at_unix: None,
+        freshly_tripped_fault: false,
+    }
+}
+
+fn service_snapshot(dto: Option<HostHardwareCodecDto>) -> HostServiceSnapshot {
+    HostServiceSnapshot {
+        endpoint_id: EndpointIdentity::parse("a".repeat(64)).expect("endpoint"),
+        direct_addrs: Vec::new(),
+        relay_url: None,
+        relay_connected: false,
+        observed_public_addrs: 0,
+        relay_last_error: None,
+        host_name: "Test-Host".to_owned(),
+        current_pin: "123456".to_owned(),
+        allow_incoming: true,
+        allow_file_transfer: true,
+        identity_adopted: true,
+        incoming_controllers: Vec::new(),
+        hardware_codec: dto,
+    }
+}
+
+#[test]
+fn embedded_mode_returns_local_snapshot_verbatim() {
+    let local = local_snapshot(HardwareCodecMode::Active, true, true);
+    let merged = merge_hardware_codec_status(&local, false, false, None);
+    assert_eq!(merged, local);
+    assert_eq!(merged.source, HardwareCodecSource::Local);
+    assert!(!merged.service_delegated);
+    assert!(!merged.service_connected);
+}
+
+#[test]
+fn delegated_active_both_roles_reports_full_hardware_acceleration() {
+    let local = local_snapshot(HardwareCodecMode::Active, true, true);
+    let service = service_snapshot(Some(service_dto(HostHardwareCodecModeDto::Active, true)));
+    let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert_eq!(merged.mode, HardwareCodecMode::Active);
+    assert!(merged.hw_encoder);
+    assert!(merged.hw_decoder);
+    assert!(merged.service_delegated);
+    assert!(merged.service_connected);
+    assert_eq!(merged.source, HardwareCodecSource::Local);
+}
+
+#[test]
+fn delegated_software_encoder_with_hardware_decoder_reports_mixed_roles() {
+    let local = local_snapshot(HardwareCodecMode::Active, true, true);
+    let service = service_snapshot(Some(service_dto(
+        HostHardwareCodecModeDto::SoftwareOnlyNoHardware,
+        false,
+    )));
+    let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert_eq!(merged.mode, HardwareCodecMode::Active);
+    assert!(!merged.hw_encoder);
+    assert!(merged.hw_decoder);
+    assert!(merged.service_connected);
+}
+
+#[test]
+fn delegated_hardware_encoder_with_software_decoder_reports_mixed_roles() {
+    let local = local_snapshot(HardwareCodecMode::Active, true, false);
+    let service = service_snapshot(Some(service_dto(HostHardwareCodecModeDto::Active, true)));
+    let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert_eq!(merged.mode, HardwareCodecMode::Active);
+    assert!(merged.hw_encoder);
+    assert!(!merged.hw_decoder);
+}
+
+#[test]
+fn service_driver_fault_with_healthy_local_decoder_surfaces_service_fault() {
+    let local = local_snapshot(HardwareCodecMode::Active, true, true);
+    let mut dto = service_dto(HostHardwareCodecModeDto::DriverFaultFallback, false);
+    dto.fault_code_hex = Some("0xC0000094".to_owned());
+    dto.fault_stage = Some("mf_hevc_encoder_format".to_owned());
+    dto.fault_reason = Some("硬件编解码探测异常退出".to_owned());
+    dto.fault_recorded_at_unix = Some(1_760_000_123);
+    dto.freshly_tripped_fault = true;
+    let service = service_snapshot(Some(dto));
+    let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert_eq!(merged.mode, HardwareCodecMode::DriverFaultFallback);
+    assert_eq!(merged.source, HardwareCodecSource::HostService);
+    assert!(!merged.hw_encoder);
+    assert!(merged.hw_decoder);
+    assert_eq!(merged.fault_code_hex.as_deref(), Some("0xC0000094"));
+    assert_eq!(merged.fault_recorded_at_unix, Some(1_760_000_123));
+    assert!(merged.freshly_tripped_fault);
+    assert!(merged.service_connected);
+}
+
+#[test]
+fn service_probe_timeout_with_healthy_local_decoder_surfaces_transient_fault() {
+    let local = local_snapshot(HardwareCodecMode::Active, true, true);
+    let mut dto = service_dto(HostHardwareCodecModeDto::ProbeUnavailable, false);
+    dto.fault_stage = Some("spawn_probe_child".to_owned());
+    dto.fault_reason = Some("硬件编解码探测在 15s 内未响应".to_owned());
+    let service = service_snapshot(Some(dto));
+    let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert_eq!(merged.mode, HardwareCodecMode::ProbeUnavailable);
+    assert_eq!(merged.source, HardwareCodecSource::HostService);
+    assert!(!merged.hw_encoder);
+    assert!(merged.hw_decoder);
+    assert!(
+        merged
+            .fault_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("未响应"))
+    );
+    assert!(!merged.freshly_tripped_fault);
+}
+
+#[test]
+fn local_driver_fault_while_service_healthy_surfaces_local_fault_with_service_encoder() {
+    let mut local = local_snapshot(HardwareCodecMode::DriverFaultFallback, false, false);
+    local.fault_code_hex = Some("0xC0000005".to_owned());
+    local.fault_reason = Some("本机解码探测异常".to_owned());
+    local.freshly_tripped_fault = true;
+    local.fault_recorded_at_unix = Some(1_760_000_222);
+    let service = service_snapshot(Some(service_dto(HostHardwareCodecModeDto::Active, true)));
+    let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert_eq!(merged.mode, HardwareCodecMode::DriverFaultFallback);
+    assert_eq!(merged.source, HardwareCodecSource::Local);
+    assert!(merged.hw_encoder);
+    assert!(!merged.hw_decoder);
+    assert_eq!(merged.fault_code_hex.as_deref(), Some("0xC0000005"));
+    assert_eq!(merged.fault_recorded_at_unix, Some(1_760_000_222));
+    assert!(merged.freshly_tripped_fault);
+}
+
+#[test]
+fn both_sides_faulting_marks_both_source() {
+    let mut local = local_snapshot(HardwareCodecMode::DriverFaultFallback, false, false);
+    local.fault_code_hex = Some("0xC0000094".to_owned());
+    let mut dto = service_dto(HostHardwareCodecModeDto::DriverFaultFallback, false);
+    dto.fault_code_hex = Some("0xC0000094".to_owned());
+    let service = service_snapshot(Some(dto));
+    let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert_eq!(merged.mode, HardwareCodecMode::DriverFaultFallback);
+    assert_eq!(merged.source, HardwareCodecSource::Both);
+}
+
+#[test]
+fn service_disconnected_never_claims_hardware_encoder_ready() {
+    let local = local_snapshot(HardwareCodecMode::Active, true, true);
+    let service = service_snapshot(Some(service_dto(HostHardwareCodecModeDto::Active, true)));
+    let merged = merge_hardware_codec_status(&local, true, false, Some(&service));
+    assert!(merged.service_delegated);
+    assert!(!merged.service_connected);
+    assert!(!merged.hw_encoder);
+    assert!(merged.hw_decoder);
+    assert_eq!(merged.mode, local.mode);
+}
+
+#[test]
+fn legacy_service_without_hardware_codec_dto_degrades_honestly() {
+    let local = local_snapshot(HardwareCodecMode::Active, true, true);
+    let service = service_snapshot(None);
+    let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert!(merged.service_delegated);
+    assert!(!merged.service_connected);
+    assert!(!merged.hw_encoder);
+    assert!(merged.hw_decoder);
+    assert_eq!(merged.mode, local.mode);
+}
+
+#[test]
+fn disabled_policy_prefers_env_or_cli_over_user_disabled() {
+    let local = local_snapshot(HardwareCodecMode::DisabledByUser, false, false);
+    let service = service_snapshot(Some(service_dto(
+        HostHardwareCodecModeDto::DisabledByEnvOrCli,
+        false,
+    )));
+    let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert_eq!(merged.mode, HardwareCodecMode::DisabledByEnvOrCli);
+    assert_eq!(merged.source, HardwareCodecSource::HostService);
+    assert!(!merged.hw_encoder);
+    assert!(!merged.hw_decoder);
+}

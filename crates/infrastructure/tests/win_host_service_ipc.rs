@@ -3,9 +3,10 @@
 //! @author kongweiguang
 
 use nndesk_infrastructure::{
-    HOST_CONTROL_PIPE_SDDL, HostAssistAuthModeDto, HostServiceAdoptPayload, HostServiceConfigPatch,
-    HostServiceRequest, MAX_HOST_CONTROL_IPC_FRAME_BYTES, decode_host_ipc_frame,
-    decode_host_secret_b64, encode_host_ipc_frame, encode_host_secret_b64,
+    HOST_CONTROL_PIPE_SDDL, HostAssistAuthModeDto, HostHardwareCodecDto, HostHardwareCodecModeDto,
+    HostServiceAdoptPayload, HostServiceConfigPatch, HostServiceRequest, HostServiceSnapshot,
+    MAX_HOST_CONTROL_IPC_FRAME_BYTES, decode_host_ipc_frame, decode_host_secret_b64,
+    encode_host_ipc_frame, encode_host_secret_b64,
 };
 
 #[test]
@@ -35,6 +36,90 @@ fn host_ipc_frame_roundtrip_and_length_guards() {
     assert!(HOST_CONTROL_PIPE_SDDL.contains("(A;;GA;;;SY)"));
     assert!(HOST_CONTROL_PIPE_SDDL.contains("(A;;GA;;;BA)"));
     assert!(HOST_CONTROL_PIPE_SDDL.contains("(A;;GA;;;IU)"));
+}
+
+#[test]
+fn host_hardware_codec_dto_roundtrip_covers_all_modes_and_legacy_snapshot_compat() {
+    let modes = [
+        HostHardwareCodecModeDto::Active,
+        HostHardwareCodecModeDto::SoftwareOnlyNoHardware,
+        HostHardwareCodecModeDto::DisabledByUser,
+        HostHardwareCodecModeDto::DisabledByEnvOrCli,
+        HostHardwareCodecModeDto::DriverFaultFallback,
+        HostHardwareCodecModeDto::ProbeUnavailable,
+    ];
+    for (index, mode) in modes.into_iter().enumerate() {
+        let dto = HostHardwareCodecDto {
+            mode,
+            user_enabled: index % 2 == 0,
+            hw_encoder: mode == HostHardwareCodecModeDto::Active,
+            fault_code_hex: (mode == HostHardwareCodecModeDto::DriverFaultFallback)
+                .then(|| "0xC0000094".to_owned()),
+            fault_stage: (mode == HostHardwareCodecModeDto::DriverFaultFallback
+                || mode == HostHardwareCodecModeDto::ProbeUnavailable)
+                .then(|| "mf_hevc_encoder_format".to_owned()),
+            fault_reason: (mode == HostHardwareCodecModeDto::DriverFaultFallback
+                || mode == HostHardwareCodecModeDto::ProbeUnavailable)
+                .then(|| "测试故障原因".to_owned()),
+            fault_recorded_at_unix: (mode == HostHardwareCodecModeDto::DriverFaultFallback)
+                .then_some(1_760_000_000),
+            freshly_tripped_fault: mode == HostHardwareCodecModeDto::DriverFaultFallback,
+        };
+        let json = serde_json::to_string(&dto).expect("serialize dto");
+        let decoded: HostHardwareCodecDto = serde_json::from_str(&json).expect("deserialize dto");
+        assert_eq!(decoded, dto);
+        let serialized_mode = serde_json::to_value(mode).expect("serialize mode");
+        assert!(
+            serialized_mode.as_str().is_some_and(|s| s.contains('_'))
+                || mode == HostHardwareCodecModeDto::Active
+        );
+    }
+
+    let endpoint_id = nndesk_domain::EndpointIdentity::parse("a".repeat(64)).expect("endpoint");
+    let snapshot = HostServiceSnapshot {
+        endpoint_id,
+        direct_addrs: Vec::new(),
+        relay_url: None,
+        relay_connected: false,
+        observed_public_addrs: 0,
+        relay_last_error: None,
+        host_name: "Legacy-PC".to_owned(),
+        current_pin: "123456".to_owned(),
+        allow_incoming: true,
+        allow_file_transfer: true,
+        identity_adopted: true,
+        incoming_controllers: Vec::new(),
+        hardware_codec: Some(HostHardwareCodecDto {
+            mode: HostHardwareCodecModeDto::DriverFaultFallback,
+            user_enabled: true,
+            hw_encoder: false,
+            fault_code_hex: Some("0xC0000094".to_owned()),
+            fault_stage: Some("mf_hevc_encoder_format".to_owned()),
+            fault_reason: Some("硬件编解码探测异常退出".to_owned()),
+            fault_recorded_at_unix: Some(1_760_000_001),
+            freshly_tripped_fault: true,
+        }),
+    };
+    let mut value = serde_json::to_value(&snapshot).expect("serialize snapshot");
+    let back: HostServiceSnapshot =
+        serde_json::from_value(value.clone()).expect("roundtrip snapshot");
+    assert_eq!(back, snapshot);
+
+    // 模拟旧版服务端快照（完全不含 hardware_codec 字段）应向后兼容反序列化为 None。
+    value
+        .as_object_mut()
+        .expect("object")
+        .remove("hardware_codec");
+    let legacy: HostServiceSnapshot =
+        serde_json::from_value(value).expect("deserialize legacy snapshot");
+    assert!(legacy.hardware_codec.is_none());
+
+    let without_codec = HostServiceSnapshot {
+        hardware_codec: None,
+        ..snapshot
+    };
+    let serialized = serde_json::to_string(&without_codec).expect("serialize none codec");
+    assert!(!serialized.contains("hardware_codec"));
 }
 
 #[cfg(windows)]
@@ -73,6 +158,7 @@ async fn host_control_named_pipe_roundtrip_succeeds_with_self_client_verificatio
             same_account: true,
             connected_secs: 12,
         }],
+        hardware_codec: None,
     };
     let snap_for_server = expected_snap.clone();
 
@@ -85,9 +171,12 @@ async fn host_control_named_pipe_roundtrip_succeeds_with_self_client_verificatio
             .expect("read req")
             .expect("some req");
         assert_eq!(req, HostServiceRequest::GetSnapshot);
-        write_host_ipc_frame(&mut pipe, &HostServiceResponse::Snapshot(snap_for_server))
-            .await
-            .expect("write resp");
+        write_host_ipc_frame(
+            &mut pipe,
+            &HostServiceResponse::Snapshot(Box::new(snap_for_server)),
+        )
+        .await
+        .expect("write resp");
     });
 
     let resp = send_host_control_request(
@@ -99,5 +188,5 @@ async fn host_control_named_pipe_roundtrip_succeeds_with_self_client_verificatio
     .expect("send request");
     srv_task.await.expect("server join");
 
-    assert_eq!(resp, HostServiceResponse::Snapshot(expected_snap));
+    assert_eq!(resp, HostServiceResponse::Snapshot(Box::new(expected_snap)));
 }

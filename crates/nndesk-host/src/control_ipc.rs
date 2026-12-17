@@ -136,15 +136,20 @@ pub async fn run_host_control_pipe_server(
     }
 }
 
+#[path = "control_ipc_codec.rs"]
+pub(crate) mod codec;
+pub use codec::apply_hardware_codec_reprobe_report;
+
 /// 执行单条控制面请求，返回响应消息以及是否需要在刷出响应后触发 Worker 优雅重启。
 pub async fn execute_control_request(
     host: &Arc<HeadlessHostRuntime>,
     request: HostServiceRequest,
 ) -> (HostServiceResponse, bool) {
     match request {
-        HostServiceRequest::GetSnapshot => {
-            (HostServiceResponse::Snapshot(build_snapshot(host)), false)
-        }
+        HostServiceRequest::GetSnapshot => (
+            HostServiceResponse::Snapshot(Box::new(build_snapshot(host))),
+            false,
+        ),
         HostServiceRequest::AdoptAndSync(payload) => handle_adopt_and_sync(host, payload).await,
         HostServiceRequest::UpdateConfig(patch) => match apply_config_patch(host, patch).await {
             Ok(()) => (HostServiceResponse::Ok, false),
@@ -169,8 +174,11 @@ pub async fn execute_control_request(
             (HostServiceResponse::Ok, false)
         }
         HostServiceRequest::ReprobeHardwareCodecs => {
-            reprobe_hardware_codecs_and_refresh(host, true).await;
-            (HostServiceResponse::Ok, false)
+            let _codec_guard = host.codec_mutation_lock.lock().await;
+            match codec::reprobe_hardware_codecs_and_refresh(host, true).await {
+                Ok(()) => (HostServiceResponse::Ok, false),
+                Err(message) => (HostServiceResponse::Error { message }, false),
+            }
         }
         HostServiceRequest::ClearCloudSession => {
             if let Some(ref mgr) = host.cloud_sync {
@@ -248,6 +256,12 @@ pub fn build_snapshot(host: &HeadlessHostRuntime) -> HostServiceSnapshot {
         allow_file_transfer: host.allow_file_transfer.load(Ordering::Relaxed),
         identity_adopted: identity_adopted_marker_path(host).is_file(),
         incoming_controllers,
+        hardware_codec: Some(
+            host.hardware_codec_status
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        ),
     }
 }
 
@@ -285,7 +299,10 @@ async fn handle_adopt_and_sync(
 
     if existing_seed.as_deref() == Some(&target_seed) {
         let _ = std::fs::write(&marker_path, fp.as_bytes());
-        return (HostServiceResponse::Snapshot(build_snapshot(host)), false);
+        return (
+            HostServiceResponse::Snapshot(Box::new(build_snapshot(host))),
+            false,
+        );
     }
 
     if let Err(err) = host
@@ -307,6 +324,19 @@ async fn handle_adopt_and_sync(
 }
 
 async fn apply_config_patch(
+    host: &Arc<HeadlessHostRuntime>,
+    patch: HostServiceConfigPatch,
+) -> Result<(), String> {
+    // 涉及硬件编解码开关的配置变更必须与强制重测串行，防止并发重测用旧偏好覆盖新状态。
+    let _codec_guard = if patch.hardware_codec_enabled.is_some() {
+        Some(host.codec_mutation_lock.lock().await)
+    } else {
+        None
+    };
+    apply_config_patch_inner(host, patch).await
+}
+
+async fn apply_config_patch_inner(
     host: &Arc<HeadlessHostRuntime>,
     patch: HostServiceConfigPatch,
 ) -> Result<(), String> {
@@ -433,7 +463,7 @@ async fn apply_config_patch(
         if !host.loopback_only {
             nndesk_media::set_hardware_codec_user_enabled(hw_enabled);
         }
-        reprobe_hardware_codecs_and_refresh(host, false).await;
+        codec::reprobe_hardware_codecs_and_refresh(host, false).await?;
     }
 
     host.orchestrator.update_host_name(&settings.device_name);
@@ -638,52 +668,6 @@ async fn refresh_drivers_and_broadcast(host: &HeadlessHostRuntime) {
     };
     for peer in peers {
         let _ = tokio::time::timeout(Duration::from_secs(2), peer.send_control(&msg)).await;
-    }
-}
-
-/// 将一次权威硬件编解码重测报告应用到运行中的服务宿主：
-/// 必须同时叠加用户偏好与启动配置 `configured_prefer_hardware_encoder`，
-/// 避免显式关闭硬编的主机在重测时被意外启用，同时允许临时回退的主机在同进程内恢复硬件编码与显存零拷贝。
-pub fn apply_hardware_codec_reprobe_report(
-    host: &HeadlessHostRuntime,
-    report: &nndesk_media::CodecProbeReport,
-) {
-    let hw_pref = host
-        .runtime_prefs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .hardware_codec_enabled;
-    let allow_hw =
-        hw_pref && host.configured_prefer_hardware_encoder && report.has_hardware_encoder();
-    host.prefer_hardware_encoder
-        .store(allow_hw, Ordering::Relaxed);
-    host.orchestrator
-        .update_host_capabilities(report.host_capabilities());
-}
-
-/// 按当前硬件加速偏好与驱动熔断状态在阻塞线程重新隔离探测硬件编解码能力，
-/// 即时更新系统服务被控端的 `prefer_hardware_encoder` 与对外声明的 `CodecCapabilities`。
-async fn reprobe_hardware_codecs_and_refresh(host: &HeadlessHostRuntime, force_reprobe: bool) {
-    let hw_pref = host
-        .runtime_prefs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .hardware_codec_enabled;
-    let configured_pref = host.configured_prefer_hardware_encoder;
-    let loopback_only = host.loopback_only;
-    let root = host.layout.root().to_path_buf();
-    if let Ok(report) = tokio::task::spawn_blocking(move || {
-        if !hw_pref || !configured_pref {
-            nndesk_media::software_only_codec_probe_report()
-        } else if loopback_only {
-            nndesk_media::probe_local_codecs()
-        } else {
-            nndesk_media::probe_local_codecs_isolated(Some(&root), force_reprobe).report
-        }
-    })
-    .await
-    {
-        apply_hardware_codec_reprobe_report(host, &report);
     }
 }
 

@@ -193,7 +193,19 @@ pub enum HardwareCodecMode {
     ProbeUnavailable,
 }
 
-/// 面向「设置 → 常规」与主控制台轻提示的本机硬件编解码状态快照。
+/// 硬件编解码故障/降级状态的来源侧标识，用于区分本机解码器异常与后台服务编码器异常。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HardwareCodecSource {
+    /// 内嵌单进程模式或本机主控端解码器侧。
+    #[default]
+    Local,
+    /// 后台系统服务被控端侧。
+    HostService,
+    /// 本机与后台系统服务两侧同时存在故障/降级。
+    Both,
+}
+
+/// 面向「设置 → 常规」与主控制台轻提示的硬件编解码状态快照。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HardwareCodecStatusSnapshot {
     pub mode: HardwareCodecMode,
@@ -205,6 +217,14 @@ pub struct HardwareCodecStatusSnapshot {
     pub fault_reason: Option<String>,
     /// 是否本次启动刚刚首次捕获到驱动异常，供主控制台展示单次非阻塞提示。
     pub freshly_tripped_fault: bool,
+    /// 当前故障/降级状态来源侧（健康或内嵌模式默认为本机）。
+    pub source: HardwareCodecSource,
+    /// 当前桌面实例是否已进入后台系统服务委派模式。
+    pub service_delegated: bool,
+    /// 委派模式下是否已与服务控制面连通且拿到含 `hardware_codec` 的权威快照。
+    pub service_connected: bool,
+    /// 驱动故障首次落盘记录时间戳（Unix 秒），供主控制台按故障事件去重提示。
+    pub fault_recorded_at_unix: Option<u64>,
 }
 
 impl Default for HardwareCodecStatusSnapshot {
@@ -217,6 +237,10 @@ impl Default for HardwareCodecStatusSnapshot {
             fault_code_hex: None,
             fault_reason: None,
             freshly_tripped_fault: false,
+            source: HardwareCodecSource::Local,
+            service_delegated: false,
+            service_connected: false,
+            fault_recorded_at_unix: None,
         }
     }
 }
@@ -326,6 +350,10 @@ pub struct HostServiceStatusSnapshot {
     pub running: bool,
     /// 当前桌面实例是否已成功进入后台系统服务委派模式。
     pub delegated_active: bool,
+    /// 委派客户端当前是否与服务控制面保持在线 IPC 连接。
+    pub ipc_online: bool,
+    /// Windows SCM 报告服务处于 `StartPending` 启动过渡态。
+    pub starting: bool,
 }
 
 /// 主控台「设置 → 网络」单机网络预检快照（严格区分静态未测态与已完成公网 STUN 实测态）。

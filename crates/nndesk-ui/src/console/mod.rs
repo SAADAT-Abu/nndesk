@@ -59,6 +59,7 @@ mod settings_about;
 pub mod settings_drivers;
 mod settings_drivers_actions;
 mod settings_drivers_view;
+pub mod settings_host_service;
 pub mod settings_hw_codec;
 mod settings_tabs;
 mod settings_update;
@@ -128,9 +129,11 @@ pub struct MainConsoleView {
     pub(crate) update_status: UpdateStatusSnapshot,
     pub(crate) update_panel: update_panel::UpdatePanelUiState,
     pub(crate) host_service_status: crate::bridge::HostServiceStatusSnapshot,
-    pub(crate) host_service_busy: Option<bool>,
+    pub(crate) host_service_busy: Option<settings_host_service::HostServiceActionKind>,
     pub(crate) hardware_codec_status: crate::bridge::HardwareCodecStatusSnapshot,
     pub(crate) hardware_codec_reprobe_busy: bool,
+    pub(crate) last_hardware_codec_fault_notice_key:
+        Option<settings_hw_codec::HardwareCodecFaultNoticeKey>,
     pub(crate) peripheral_drivers: PeripheralDriverSnapshot,
     pub(crate) peripheral_driver_busy: Option<settings_drivers::DriverBusyState>,
     pub(crate) display_driver_select: Entity<SelectState<Vec<settings_drivers::DriverSelectItem>>>,
@@ -229,10 +232,11 @@ impl MainConsoleView {
         let update_status = bridge.update_status();
         let host_service_status = bridge.host_service_status();
         let hardware_codec_status = bridge.hardware_codec_status();
-        let initial_fault_notice = settings_hw_codec::startup_driver_fault_notice_text(
-            &hardware_codec_status,
-        )
-        .map(|text| ConsoleNotice {
+        let initial_fault =
+            settings_hw_codec::take_new_hardware_codec_fault_notice(&hardware_codec_status, None);
+        let last_hardware_codec_fault_notice_key =
+            initial_fault.as_ref().map(|(key, _)| key.clone());
+        let initial_fault_notice = initial_fault.map(|(_, text)| ConsoleNotice {
             generation: 1,
             kind: NoticeKind::Info,
             text,
@@ -407,6 +411,7 @@ impl MainConsoleView {
             host_service_busy: None,
             hardware_codec_status,
             hardware_codec_reprobe_busy: false,
+            last_hardware_codec_fault_notice_key,
             peripheral_drivers,
             peripheral_driver_busy: None,
             display_driver_select,

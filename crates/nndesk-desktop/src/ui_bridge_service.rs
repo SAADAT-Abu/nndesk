@@ -18,10 +18,14 @@ use nndesk_infrastructure::{
     CONFIG_ROOT_ENV_VAR, DriverSetupAction, HostServiceRuntimeState, NNDESK_SERVICE_NAME,
     launch_elevated_host_driver_setup, query_windows_service_status,
 };
-use nndesk_ui::HostServiceStatusSnapshot;
+use nndesk_ui::{HardwareCodecStatusSnapshot, HostServiceStatusSnapshot};
+use tracing::warn;
 
 use super::DesktopUiBridge;
 use crate::{runtime::WindowCommand, session_bridge::is_real_gui_thread};
+
+/// 硬件编解码协调操作（本机隔离探针最长 15s + 服务侧 20s IPC + 快照回读）的总等待预算。
+const HARDWARE_CODEC_COORDINATION_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// 在非 GPUI 主渲染线程（后台执行器或无头测试线程）有界等待 Tokio 异步任务完成，全模块严禁使用 `block_on`。
 pub(crate) fn await_off_gui<T, Fut>(
@@ -47,10 +51,11 @@ where
     }
 }
 
-/// 纯函数：将基础设施层 `HostServiceRuntimeState` 与当前桌面委派状态映射为 UI 只读快照。
-pub fn map_host_service_state_to_snapshot(
+/// 纯函数：将基础设施层 `HostServiceRuntimeState` 与当前桌面委派/IPC 状态映射为 UI 只读快照。
+pub fn map_host_service_state_to_snapshot_with_ipc(
     state: HostServiceRuntimeState,
     delegated_active: bool,
+    ipc_online: bool,
 ) -> HostServiceStatusSnapshot {
     match state {
         HostServiceRuntimeState::Unsupported => HostServiceStatusSnapshot {
@@ -58,12 +63,16 @@ pub fn map_host_service_state_to_snapshot(
             installed: false,
             running: false,
             delegated_active: false,
+            ipc_online: false,
+            starting: false,
         },
         HostServiceRuntimeState::NotInstalled => HostServiceStatusSnapshot {
             supported: true,
             installed: false,
             running: false,
             delegated_active,
+            ipc_online: false,
+            starting: false,
         },
         HostServiceRuntimeState::Stopped | HostServiceRuntimeState::StopPending => {
             HostServiceStatusSnapshot {
@@ -71,27 +80,70 @@ pub fn map_host_service_state_to_snapshot(
                 installed: true,
                 running: false,
                 delegated_active,
+                ipc_online: false,
+                starting: false,
             }
         }
-        HostServiceRuntimeState::Running | HostServiceRuntimeState::StartPending => {
-            HostServiceStatusSnapshot {
-                supported: true,
-                installed: true,
-                running: true,
-                delegated_active,
-            }
-        }
+        HostServiceRuntimeState::Running => HostServiceStatusSnapshot {
+            supported: true,
+            installed: true,
+            running: true,
+            delegated_active,
+            ipc_online,
+            starting: false,
+        },
+        HostServiceRuntimeState::StartPending => HostServiceStatusSnapshot {
+            supported: true,
+            installed: true,
+            running: true,
+            delegated_active,
+            ipc_online: false,
+            starting: true,
+        },
     }
 }
 
-/// 探测本机 SCM 后台系统服务状态并投影为 `HostServiceStatusSnapshot`（无副作用只读查询）。
-pub fn probe_host_service_snapshot(delegated_active: bool) -> HostServiceStatusSnapshot {
+/// 兼容既有二参调用：默认以委派态推导 IPC 在线态，供旧测试与简单展示场景使用。
+pub fn map_host_service_state_to_snapshot(
+    state: HostServiceRuntimeState,
+    delegated_active: bool,
+) -> HostServiceStatusSnapshot {
+    map_host_service_state_to_snapshot_with_ipc(state, delegated_active, delegated_active)
+}
+
+/// 查询 SCM 后台系统服务状态并投影为 UI 快照；SCM 查询失败时显式报错，绝不误报为「未安装」。
+pub fn probe_host_service_snapshot_with_ipc(
+    delegated_active: bool,
+    ipc_online: bool,
+) -> Result<HostServiceStatusSnapshot, String> {
     if !cfg!(windows) {
-        return HostServiceStatusSnapshot::default();
+        return Ok(HostServiceStatusSnapshot::default());
     }
     let state = query_windows_service_status(NNDESK_SERVICE_NAME)
-        .unwrap_or(HostServiceRuntimeState::NotInstalled);
-    map_host_service_state_to_snapshot(state, delegated_active)
+        .map_err(|err| format!("查询 Windows 后台系统服务状态失败：{err}"))?;
+    Ok(map_host_service_state_to_snapshot_with_ipc(
+        state,
+        delegated_active,
+        ipc_online,
+    ))
+}
+
+/// 兼容既有单参入口：SCM 查询异常时返回「已安装但未运行」保护态而非误报未安装。
+pub fn probe_host_service_snapshot(delegated_active: bool) -> HostServiceStatusSnapshot {
+    match probe_host_service_snapshot_with_ipc(delegated_active, delegated_active) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            warn!("{err}");
+            HostServiceStatusSnapshot {
+                supported: true,
+                installed: true,
+                running: false,
+                delegated_active,
+                ipc_online: false,
+                starting: false,
+            }
+        }
+    }
 }
 
 impl DesktopUiBridge {
@@ -136,12 +188,28 @@ impl DesktopUiBridge {
     /// 0ms 读取内存缓存的 Windows 后台系统服务状态快照，并在生产环境下按 2s 节流后台静默刷新 SCM 状态，
     /// 确保用户在系统服务管理器外部启停服务时界面能实时同步而绝不阻塞 GPUI 主线程。
     pub(super) fn host_service_status_impl(&self) -> HostServiceStatusSnapshot {
-        let cached = self
+        let live_delegated = self.runtime.is_service_delegated();
+        let live_ipc_online = self
             .runtime
-            .cached_host_service_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+            .service_host
+            .as_ref()
+            .is_some_and(|svc| svc.is_online());
+        let cached = {
+            let mut guard = self
+                .runtime
+                .cached_host_service_status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut live = guard.clone();
+            if live.supported {
+                live.delegated_active = live_delegated;
+                live.ipc_online = live_ipc_online;
+                if live != *guard {
+                    *guard = live.clone();
+                }
+            }
+            live
+        };
         if cfg!(windows) && !is_isolated_runtime() && cached.supported {
             let should_refresh = {
                 let mut ts = self
@@ -160,23 +228,34 @@ impl DesktopUiBridge {
                 let rt = Arc::clone(&self.runtime);
                 self.runtime.runtime_handle.spawn(async move {
                     let delegated = rt.is_service_delegated();
-                    if let Ok(fresh) =
-                        tokio::task::spawn_blocking(move || probe_host_service_snapshot(delegated))
-                            .await
-                    {
-                        let changed = {
-                            let mut guard = rt
-                                .cached_host_service_status
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner());
-                            let diff = *guard != fresh;
-                            *guard = fresh;
-                            diff
-                        };
-                        if changed {
-                            let _ = rt
-                                .window_cmd_tx
-                                .send(WindowCommand::RefreshConsoleSnapshots);
+                    let ipc_online = rt.service_host.as_ref().is_some_and(|svc| svc.is_online());
+                    let fresh = tokio::task::spawn_blocking(move || {
+                        probe_host_service_snapshot_with_ipc(delegated, ipc_online)
+                    })
+                    .await;
+                    match fresh {
+                        Ok(Ok(fresh)) => {
+                            let changed = {
+                                let mut guard = rt
+                                    .cached_host_service_status
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                let diff = *guard != fresh;
+                                *guard = fresh;
+                                diff
+                            };
+                            if changed {
+                                let _ = rt
+                                    .window_cmd_tx
+                                    .send(WindowCommand::RefreshConsoleSnapshots);
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            // SCM 临时查询失败绝不覆写为「未安装」或破坏已有缓存。
+                            warn!("后台刷新系统服务状态失败，保留上次已知状态：{err}");
+                        }
+                        Err(err) => {
+                            warn!("后台刷新系统服务状态任务异常：{err}");
                         }
                     }
                 });
@@ -201,7 +280,14 @@ impl DesktopUiBridge {
         }
         launch_elevated_host_driver_setup(DriverSetupAction::InstallHostService)
             .map_err(|err| format!("启用后台系统服务失败：{err}"))?;
-        let fresh = probe_host_service_snapshot(self.runtime.is_service_delegated());
+        let delegated = self.runtime.is_service_delegated();
+        let ipc_online = self
+            .runtime
+            .service_host
+            .as_ref()
+            .is_some_and(|svc| svc.is_online());
+        let fresh = probe_host_service_snapshot_with_ipc(delegated, ipc_online)
+            .map_err(|err| format!("启用后查询后台系统服务状态失败：{err}"))?;
         *self
             .runtime
             .cached_host_service_status
@@ -222,11 +308,119 @@ impl DesktopUiBridge {
         Ok("后台系统服务已启用并运行".to_owned())
     }
 
+    /// 协调持久化用户硬件编解码偏好并同步本机与后台系统服务，串行等待服务侧完成重测与快照更新。
+    pub(super) fn set_hardware_codec_enabled_impl(
+        &self,
+        enabled: bool,
+    ) -> Result<HardwareCodecStatusSnapshot, String> {
+        self.runtime
+            .persist_hardware_codec_preference(enabled)
+            .map_err(|err| format!("保存硬件编解码加速偏好失败：{err}"))?;
+        let _local = self.runtime.apply_local_hardware_codec_toggle(enabled);
+        let service_result = if let Some(svc) = self.runtime.service_host.clone() {
+            await_off_gui(
+                &self.runtime.runtime_handle,
+                HARDWARE_CODEC_COORDINATION_TIMEOUT,
+                async move {
+                    svc.sync_hardware_codec_preference_await(enabled)
+                        .await
+                        .map(|_| ())
+                },
+            )
+        } else {
+            Ok(())
+        };
+        let _ = self
+            .runtime
+            .window_cmd_tx
+            .send(WindowCommand::RefreshConsoleSnapshots);
+        match service_result {
+            Ok(()) => Ok(self.runtime.hardware_codec_status()),
+            Err(err) => Err(format!(
+                "已保存本机设置，但同步后台系统服务硬件编解码开关失败：{err}"
+            )),
+        }
+    }
+
+    /// 顺序执行本机强制隔离重测与后台系统服务强制重测，避免并发 GPU 探测互相干扰。
+    pub(super) fn reprobe_hardware_codecs_impl(
+        &self,
+    ) -> Result<HardwareCodecStatusSnapshot, String> {
+        let local_status = self.runtime.reprobe_hardware_codecs(true);
+        let service_result = if let Some(svc) = self.runtime.service_host.clone() {
+            await_off_gui(
+                &self.runtime.runtime_handle,
+                HARDWARE_CODEC_COORDINATION_TIMEOUT,
+                async move { svc.reprobe_hardware_codecs_await().await.map(|_| ()) },
+            )
+        } else {
+            Ok(())
+        };
+        let _ = self
+            .runtime
+            .window_cmd_tx
+            .send(WindowCommand::RefreshConsoleSnapshots);
+        match service_result {
+            Ok(()) => Ok(self.runtime.hardware_codec_status()),
+            Err(err) => {
+                let _ = local_status;
+                Err(format!(
+                    "本机重新检测已完成，但后台系统服务重新检测硬件编解码失败：{err}"
+                ))
+            }
+        }
+    }
+
+    /// 设置页「重试连接」：立即触发一次委派 IPC 权威重连与快照刷新并回写 SCM 状态缓存。
+    pub(super) fn retry_host_service_connection_impl(
+        &self,
+    ) -> Result<HostServiceStatusSnapshot, String> {
+        let Some(svc) = self.runtime.service_host.clone() else {
+            return Ok(self.host_service_status_impl());
+        };
+        let result = await_off_gui(
+            &self.runtime.runtime_handle,
+            Duration::from_secs(30),
+            async move { svc.retry_connect_await().await.map(|_| ()) },
+        );
+        let delegated = self.runtime.is_service_delegated();
+        let ipc_online = self
+            .runtime
+            .service_host
+            .as_ref()
+            .is_some_and(|svc| svc.is_online());
+        match probe_host_service_snapshot_with_ipc(delegated, ipc_online) {
+            Ok(fresh) => {
+                *self
+                    .runtime
+                    .cached_host_service_status
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = fresh.clone();
+            }
+            Err(err) => {
+                warn!("重试连接后回读 SCM 服务状态失败，保留已有状态：{err}");
+            }
+        }
+        let _ = self
+            .runtime
+            .window_cmd_tx
+            .send(WindowCommand::RefreshConsoleSnapshots);
+        result?;
+        Ok(self.host_service_status_impl())
+    }
+
     /// 受控 UAC 提权停用并卸载 Windows 后台系统服务，回读 SCM 确认已停止后自动重启桌面端切回普通单进程模式。
     pub(super) fn disable_host_service_impl(&self) -> Result<String, String> {
         launch_elevated_host_driver_setup(DriverSetupAction::UninstallHostService)
             .map_err(|err| format!("停用后台系统服务失败：{err}"))?;
-        let fresh = probe_host_service_snapshot(self.runtime.is_service_delegated());
+        let delegated = self.runtime.is_service_delegated();
+        let ipc_online = self
+            .runtime
+            .service_host
+            .as_ref()
+            .is_some_and(|svc| svc.is_online());
+        let fresh = probe_host_service_snapshot_with_ipc(delegated, ipc_online)
+            .map_err(|err| format!("停用后查询后台系统服务状态失败：{err}"))?;
         *self
             .runtime
             .cached_host_service_status
