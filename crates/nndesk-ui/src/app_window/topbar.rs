@@ -5,7 +5,7 @@ use gpui_kit::Role;
 use std::{io::Cursor, sync::Arc};
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, RenderImage, Window, WindowControlArea,
+    AnyElement, Context, FontWeight, RenderImage, Window,
     assets::IconName,
     component::{Icon, tooltip::Tooltip},
     div, img,
@@ -18,6 +18,7 @@ use super::StandaloneAppWindowView;
 use crate::{
     ThemeTokens, current_local_os, session_topbar_budget,
     theme::ui_surface::{native_window_controls, visible_window_control_count},
+    window_drag::WindowDragRegion,
 };
 
 /// 两种窗口图标共用 PNG 限额，避免小型远端元数据触发超大像素分配。
@@ -49,7 +50,8 @@ pub(super) fn icon_image(png: Option<&[u8]>) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
 
-/// 沿用平台标题栏安全区，长标题仅在拖动区域内省略，不挤压窗口控制键。
+/// 沿用平台标题栏安全区，长标题仅在拖动区域内省略，不挤压窗口控制键；
+/// 应用图标、标题、设备名与空白伸展区统一接入 `WindowDragRegion`，菜单浮层打开时阻断拖动，保护右侧「更多」菜单按钮。
 pub(super) fn render(
     view: &StandaloneAppWindowView,
     window: &Window,
@@ -83,7 +85,7 @@ pub(super) fn render(
         .border_b_1()
         .border_color(theme.border)
         .child(
-            div()
+            WindowDragRegion::new("standalone-app-topbar-drag")
                 .flex()
                 .flex_1()
                 .min_w_0()
@@ -91,7 +93,7 @@ pub(super) fn render(
                 .h_full()
                 .items_center()
                 .gap(metrics.gap_sm)
-                .window_control_area(WindowControlArea::Drag)
+                .overlay_blocked(view.interaction.menu_open)
                 .child(div().flex_shrink_0().size(edge).child(icon))
                 .child(
                     div()

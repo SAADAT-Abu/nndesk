@@ -8,7 +8,6 @@
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, MouseButton, Role, SharedString, Window,
-    WindowControlArea,
     assets::IconName,
     component::{Icon, Sizable as _, tooltip::Tooltip},
     div,
@@ -26,6 +25,7 @@ use crate::{
             visible_window_control_count,
         },
     },
+    window_drag::WindowDragRegion,
 };
 
 /// 标题栏右侧常驻工具按钮稳定标识顺序（按需 `[更新]` 图标位于其左侧），供外置测试核验顶栏设置入口契约。
@@ -44,6 +44,8 @@ pub fn render(
     let settings_active = view.active_nav == ConsoleNav::Settings;
     let show_update = view.update_status.has_titlebar_indicator();
     let update_active = show_update && view.update_panel.is_open();
+    // 与其余文档顶栏一致：弹窗或更新面板打开时阻断顶栏拖动，避免点击遮罩穿透拖动窗口。
+    let overlay_blocked = view.active_modal.is_some() || view.update_panel.is_open();
     let update_is_error = view.update_status.is_error();
     let update_tip = view
         .update_status
@@ -75,10 +77,12 @@ pub fn render(
         .items_center()
         .justify_between()
         .child(
-            div()
+            WindowDragRegion::new("console-titlebar-brand")
+                .overlay_blocked(overlay_blocked)
                 .flex()
                 .items_center()
                 .gap(px(9.0))
+                .h_full()
                 .flex_shrink_0()
                 .child(brand_mark(22.0))
                 .child(
@@ -90,12 +94,11 @@ pub fn render(
                 ),
         )
         .child(
-            div()
-                .id("console-titlebar-drag-space")
+            WindowDragRegion::new("console-titlebar-drag-space")
+                .overlay_blocked(overlay_blocked)
                 .flex_1()
                 .min_w(px(48.0))
-                .h_full()
-                .window_control_area(WindowControlArea::Drag),
+                .h_full(),
         )
         .child(
             div()

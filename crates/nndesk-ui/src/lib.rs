@@ -17,6 +17,7 @@ pub mod link_diagnostics_panel;
 pub mod session;
 pub mod terminal;
 pub mod theme;
+pub mod window_drag;
 
 pub use app_window::{
     AppWindowCandidate, AppWindowControlState, AppWindowInputBlock, AppWindowInputEvent,
@@ -82,6 +83,11 @@ pub use theme::{
         MACOS_TRAFFIC_LIGHT_INSET_PX, TitlebarLayoutBudget, console_titlebar_budget,
         control_center_right_offset_px, session_topbar_budget, titlebar_layout_budget,
     },
+};
+pub use window_drag::{
+    WindowDragAction, WindowDragButton, WindowDragEvent, WindowDragInteraction, WindowDragPlatform,
+    WindowDragPolicy, WindowDragRegion, WindowDragState, current_window_drag_platform,
+    reduce_window_drag_event,
 };
 
 /// 返回界面层对齐的默认窗口基础标题，供桌面端组合根校验依赖接线与窗口标题。

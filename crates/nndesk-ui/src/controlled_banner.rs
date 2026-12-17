@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    Context, FontWeight, IntoElement, Render, Subscription, Window, WindowControlArea,
+    Context, FontWeight, IntoElement, Render, Subscription, Window,
     assets::IconName,
     component::{
         Icon, Sizable as _,
@@ -22,6 +22,7 @@ use nndesk_application::ports::storage::ThemePreference;
 use crate::{
     bridge::{IncomingControllerSession, UiAppBridge},
     theme::{ActiveThemePreferences, ThemeTokens, apply_theme_preference},
+    window_drag::WindowDragRegion,
 };
 
 /// 格式化秒数为 `HH:MM:SS` 等宽时长文本。
@@ -101,6 +102,7 @@ impl HostControlledBannerView {
 }
 
 impl Render for HostControlledBannerView {
+    /// 渲染被控胶囊摘要与操作按钮：摘要区接入 `WindowDragRegion` 并禁用双击缩放，操作按钮保持在拖动区之外不互相遮挡。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ThemeTokens::current(window, cx);
         let count = self.controllers.len();
@@ -130,15 +132,14 @@ impl Render for HostControlledBannerView {
             .justify_between()
             .gap(px(10.0))
             .child(
-                div()
-                    .id("host-controlled-banner-drag")
+                WindowDragRegion::new("host-controlled-banner-drag")
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .allow_double_click(false)
                     .child(
                         div()
                             .w(px(8.0))

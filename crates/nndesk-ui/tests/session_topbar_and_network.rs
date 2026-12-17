@@ -96,6 +96,13 @@ fn mini_mode_topbar_layout_exposes_restore_and_prevents_520px_overflow() {
         win_budget_46 >= 140.0,
         "520px Windows(46px×3) 左侧显示器页签槽预算不足：{win_budget_46}px"
     );
+    // macOS 520px 迷你窗同样保持 76px 红绿灯避让区、20px 品牌拖动区与 4px 弹性拖动空白，
+    // 左侧页签槽仍留有充裕空间，且非交互拖动入口稳定不被裁切。
+    let mac_budget = estimate_topbar_left_tabs_budget_px(520.0, true, DeviceOs::MacOs, 46.0, 3);
+    assert!(
+        mac_budget >= 150.0,
+        "520px macOS 左侧显示器页签槽预算不足：{mac_budget}px"
+    );
 
     let regular = compute_topbar_layout_policy(1280.0, false);
     assert!(!regular.compact_bar);

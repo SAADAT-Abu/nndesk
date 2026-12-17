@@ -7,8 +7,7 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, Window, WindowControlArea,
-    anchored,
+    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, Window, anchored,
     assets::IconName,
     component::{Icon, tooltip::Tooltip},
     deferred, div,
@@ -34,6 +33,7 @@ use crate::{
             titlebar_separator, visible_window_control_count,
         },
     },
+    window_drag::WindowDragRegion,
 };
 
 pub use crate::session::{
@@ -176,6 +176,8 @@ pub fn render(
     );
     let popovers_allowed = can_open_session_topbar_popovers(view.snapshot.phase);
     let cc_open = popovers_allowed && view.control_center.open;
+    let overlay_blocked =
+        view.active_topbar_popover.is_some() || view.control_center.open || view.has_modal_dialog();
     let security_open =
         popovers_allowed && view.active_topbar_popover == Some(TopbarPopover::Security);
     let network_open =
@@ -213,19 +215,28 @@ pub fn render(
                 .items_center()
                 .h_full()
                 .gap(px(if view.mini_window_mode { 4.0 } else { 6.0 }))
-                .child(div().flex_shrink_0().child(brand_mark(20.0)))
-                .when(layout_policy.show_device_name, |left| {
-                    left.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .truncate()
-                            .max_w(px(if compact_bar { 76.0 } else { 120.0 }))
-                            .child(view.device_name.clone()),
-                    )
-                })
+                .child(
+                    WindowDragRegion::new("session-topbar-brand-drag")
+                        .flex()
+                        .items_center()
+                        .h_full()
+                        .flex_shrink_0()
+                        .gap(px(if view.mini_window_mode { 4.0 } else { 6.0 }))
+                        .overlay_blocked(overlay_blocked)
+                        .child(brand_mark(20.0))
+                        .when(layout_policy.show_device_name, |brand_drag| {
+                            brand_drag.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .max_w(px(if compact_bar { 76.0 } else { 120.0 }))
+                                    .child(view.device_name.clone()),
+                            )
+                        }),
+                )
                 .child(
                     div()
                         .id("session-topbar-display-tabs-slot")
@@ -243,12 +254,11 @@ pub fn render(
                             cx,
                         ))
                         .child(
-                            div()
-                                .id("session-topbar-drag-space")
+                            WindowDragRegion::new("session-topbar-drag-space")
                                 .flex_1()
                                 .min_w(px(if compact_bar { 4.0 } else { 14.0 }))
                                 .h_full()
-                                .window_control_area(WindowControlArea::Drag),
+                                .overlay_blocked(overlay_blocked),
                         ),
                 ),
         )

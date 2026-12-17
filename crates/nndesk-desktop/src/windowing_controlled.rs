@@ -90,6 +90,9 @@ pub(super) fn sync_incoming_host_banner(
         is_minimizable: false,
         window_min_size: Some(size(px(BANNER_WIDTH), px(BANNER_HEIGHT))),
         window_decorations: Some(WindowDecorations::Client),
+        // macOS 上自绘胶囊拖动区由应用侧接管 `start_window_move`，需关闭 AppKit 原生标题栏拖动；
+        // Windows/Linux 保持默认值，继续依赖 `WindowControlArea::Drag` 原生命中行为。
+        app_owns_titlebar_drag: cfg!(target_os = "macos"),
         ..WindowOptions::default()
     };
 

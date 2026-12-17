@@ -324,13 +324,15 @@ impl Render for RemoteSessionView {
                     })
                     .when_some(phase_overlay, |vp, overlay| vp.child(overlay)),
             )
-            // 顶栏 4 类互斥弹层（安全/网络/切屏/页签右键）共享透明外点收起层，点顶栏空白或横幅即收起并恢复画布键鼠捕获。
+            // 顶栏 4 类互斥弹层（安全/网络/切屏/页签右键）共享透明外点收起层：
+            // `.occlude()` 阻止命中穿透到底层顶栏拖动区，鼠标按下后停止冒泡并收起浮层，避免误启动窗口拖动。
             .when(
                 self.active_topbar_popover.is_some() && !self.control_center.open,
                 |win| {
                     win.child(
                         div()
                             .id("topbar-popover-backdrop")
+                            .occlude()
                             .absolute()
                             .inset_0()
                             .on_mouse_down(
@@ -338,6 +340,7 @@ impl Render for RemoteSessionView {
                                 cx.listener(|view, _ev, window, cx| {
                                     view.active_topbar_popover = None;
                                     view.restore_canvas_capture_state(window, cx);
+                                    cx.stop_propagation();
                                 }),
                             )
                             .on_mouse_down(
@@ -345,6 +348,7 @@ impl Render for RemoteSessionView {
                                 cx.listener(|view, _ev, window, cx| {
                                     view.active_topbar_popover = None;
                                     view.restore_canvas_capture_state(window, cx);
+                                    cx.stop_propagation();
                                 }),
                             ),
                     )

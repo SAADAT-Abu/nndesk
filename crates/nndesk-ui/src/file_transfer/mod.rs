@@ -8,7 +8,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use gpui_kit::{
     AnyElement, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton,
-    Render, Subscription, Window, WindowControlArea,
+    Render, Subscription, Window,
     component::input::{InputEvent, InputState},
     div,
     prelude::*,
@@ -28,6 +28,7 @@ use crate::{
             visible_window_control_count,
         },
     },
+    window_drag::WindowDragRegion,
 };
 
 mod actions;
@@ -243,9 +244,11 @@ impl FileTransferView {
     }
 }
 
-/// 渲染独立文件传输窗口的 `40px` 自定义无框标题栏（对齐主控台风格与跨平台红绿灯/三键预算）。
+/// 渲染独立文件传输窗口的 `40px` 自定义无框标题栏（对齐主控台风格与跨平台红绿灯/三键预算）：
+/// 品牌标题区与中间空白区均接入 `WindowDragRegion`，快捷跳转遮罩打开时阻断拖动防止穿透。
 fn render_titlebar(view: &FileTransferView, theme: ThemeTokens, window: &Window) -> AnyElement {
     let height = theme.metrics.titlebar_height;
+    let overlay_blocked = view.local_quick_jump_open || view.remote_quick_jump_open;
     let budget = console_titlebar_budget(
         current_local_os(),
         f32::from(theme.metrics.window_control_width),
@@ -267,11 +270,13 @@ fn render_titlebar(view: &FileTransferView, theme: ThemeTokens, window: &Window)
         .items_center()
         .justify_between()
         .child(
-            div()
+            WindowDragRegion::new("file-transfer-titlebar-brand")
                 .flex()
                 .items_center()
                 .gap(px(9.0))
+                .h_full()
                 .flex_shrink_0()
+                .overlay_blocked(overlay_blocked)
                 .child(brand_mark(20.0))
                 .child(
                     div()
@@ -282,12 +287,11 @@ fn render_titlebar(view: &FileTransferView, theme: ThemeTokens, window: &Window)
                 ),
         )
         .child(
-            div()
-                .id("file-transfer-titlebar-drag-space")
+            WindowDragRegion::new("file-transfer-titlebar-drag-space")
                 .flex_1()
                 .min_w(px(48.0))
                 .h_full()
-                .window_control_area(WindowControlArea::Drag),
+                .overlay_blocked(overlay_blocked),
         )
         .when(budget.show_right_window_controls, |bar| {
             bar.child(native_window_controls(

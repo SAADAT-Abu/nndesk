@@ -5,8 +5,7 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, Window, WindowControlArea,
-    anchored,
+    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, Window, anchored,
     assets::IconName,
     component::{Icon, input::Input, tooltip::Tooltip},
     deferred, div,
@@ -23,9 +22,11 @@ use crate::{
         ui_popup::{popup_divider, popup_surface, submenu_group_title, submenu_option_row},
         ui_surface::{native_window_controls, session_topbar_budget, visible_window_control_count},
     },
+    window_drag::WindowDragRegion,
 };
 
-/// 渲染远程终端窗口顶部 `38px` 页签栏与窗口控制簇。
+/// 渲染远程终端窗口顶部 `38px` 页签栏与窗口控制簇：
+/// 中间标题与空白弹性区接入 `WindowDragRegion`，Shell 菜单展开时阻断拖动，保护页签、重命名、关闭与粘贴按钮。
 pub(super) fn render_topbar(
     view: &TerminalView,
     theme: ThemeTokens,
@@ -268,7 +269,7 @@ pub(super) fn render_topbar(
         .when(!budget.show_right_window_controls, |bar| bar.pr(px(10.0)))
         .child(tabs_row)
         .child(
-            div()
+            WindowDragRegion::new("nndesk-terminal-topbar-drag")
                 .h_full()
                 .flex_1()
                 .min_w(px(28.0))
@@ -276,7 +277,7 @@ pub(super) fn render_topbar(
                 .items_center()
                 .justify_end()
                 .px(px(10.0))
-                .window_control_area(WindowControlArea::Drag)
+                .overlay_blocked(menu_open)
                 .child(
                     div()
                         .text_size(px(11.5))
