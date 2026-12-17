@@ -20,6 +20,17 @@ pub enum AppWindowQualityPreset {
     High,
 }
 
+/// 独立窗口本地动作（由底层钩子或 GPUI 回退路径统一派发，不干扰远端应用进程）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StandaloneAppLocalAction {
+    /// 打开/关闭本地应用菜单（`Ctrl+Alt+M`）。
+    ToggleMenu,
+    /// 本地解绑并关闭窗口，保留远端应用（`Alt+F4`）。
+    DetachWindow,
+    /// 切换本地窗口全屏（`Ctrl+Alt+F` / `F11`）。
+    ToggleFullscreen,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppWindowPauseReason {
     Minimized,
@@ -137,6 +148,7 @@ pub struct WindowInteraction {
     focused: bool,
     presentation: Presentation,
     closed: bool,
+    capture_observer: Option<Rc<dyn Fn(bool)>>,
 }
 
 impl WindowInteraction {
@@ -167,6 +179,7 @@ impl WindowInteraction {
             self.bridge = bridge;
             self.presentation = Presentation::default();
             self.menu_open = false;
+            self.notify_capture_observer();
             return true;
         }
         false
@@ -184,6 +197,25 @@ impl WindowInteraction {
             focused: false,
             presentation: Presentation::default(),
             closed: false,
+            capture_observer: None,
+        }
+    }
+
+    /// 注册捕获许可观察者并立即同步当前门禁状态；仅由组合根绑定到原生键盘钩子目标。
+    pub fn set_capture_observer(&mut self, observer: Rc<dyn Fn(bool)>) {
+        let allowed = self.accepts_input();
+        observer(allowed);
+        self.capture_observer = Some(observer);
+    }
+
+    /// 在任何可能改变 `accepts_input` 的状态迁移后同步观察者，避免钩子目标过期。
+    pub fn sync_capture_observer(&self) {
+        self.notify_capture_observer();
+    }
+
+    fn notify_capture_observer(&self) {
+        if let Some(observer) = &self.capture_observer {
+            observer(self.accepts_input());
         }
     }
 
@@ -199,6 +231,7 @@ impl WindowInteraction {
             self.menu_open = false;
         }
         self.snapshot = next;
+        self.notify_capture_observer();
         reset
     }
 
@@ -248,6 +281,7 @@ impl WindowInteraction {
             self.menu_open = false;
         }
         self.focused = focused;
+        self.notify_capture_observer();
     }
 
     /// 菜单不转移系统焦点，因此显式切断修饰键序列。
@@ -256,6 +290,7 @@ impl WindowInteraction {
             self.release();
         }
         self.menu_open = open;
+        self.notify_capture_observer();
     }
 
     /// 清理是唯一可以越过门禁的控制事件，避免远端卡键。
@@ -272,6 +307,7 @@ impl WindowInteraction {
             self.release();
             self.closed = true;
             self.bridge.detach_and_close();
+            self.notify_capture_observer();
         }
     }
 }

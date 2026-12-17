@@ -10,20 +10,18 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+            GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+            VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::{
             CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-            KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SetWindowsHookExW, UnhookWindowsHookEx,
-            WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, SetWindowsHookExW,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
         },
     },
 };
 
-use super::{
-    ANY_ACTIVE_CAPTURE, HookPhysicalModifiers, InputSender, ReliableInputEvent,
-    classify_system_hook_key, registry, resolve_intercepted_hook_events,
-};
+use super::{ANY_ACTIVE_CAPTURE, HookPhysicalModifiers, PendingHookDispatch, registry};
 
 static HOOK_THREAD_ONCE: Once = Once::new();
 
@@ -46,9 +44,7 @@ fn run_hook_message_loop() {
         let hmodule = GetModuleHandleW(std::ptr::null());
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmodule, 0);
         if hook.is_null() {
-            warn!(
-                "SetWindowsHookExW(WH_KEYBOARD_LL) 安装失败，系统组合键接管将降级为 GPUI 本地事件"
-            );
+            warn!("SetWindowsHookExW(WH_KEYBOARD_LL) 安装失败，键盘输入将显式降级为 GPUI 本地事件");
             return;
         }
         let mut msg: MSG = std::mem::zeroed();
@@ -57,17 +53,17 @@ fn run_hook_message_loop() {
     }
 }
 
-/// 判断当前 Windows 前台窗口是否属于本 NNDesk 进程，避免在切换至其他应用时误拦全局快捷键。
-fn is_foreground_window_in_current_process() -> bool {
+/// 查询当前前台窗口句柄，并核验该窗口确实归属当前 NNDesk 进程，避免被外部窗口同名/句柄复用误导。
+fn foreground_window_in_current_process() -> Option<isize> {
     // SAFETY: 调用标准 Win32 API 查询当前前台窗口及其所属进程 PID。
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
-            return false;
+            return None;
         }
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        pid != 0 && pid == std::process::id()
+        (pid != 0 && pid == std::process::id()).then_some(hwnd as isize)
     }
 }
 
@@ -77,44 +73,67 @@ fn is_vk_down(vk: u16) -> bool {
     unsafe { (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0 }
 }
 
-/// 原子查表并决定是否拦截当前按键：严格在释放全局锁后再返回待触发事件序列，杜绝钩子线程持锁阻塞。
-fn try_claim_intercepted_events(
-    vk_code: u32,
-    scancode: u32,
-    is_key_down: bool,
-) -> Option<(InputSender, Vec<ReliableInputEvent>)> {
-    let phys = HookPhysicalModifiers {
+/// 采样左右物理修饰键的瞬时按下状态，供纯路由状态机判定组合键与 AltGr 伪 Ctrl。
+fn sample_physical_modifiers() -> HookPhysicalModifiers {
+    HookPhysicalModifiers {
         ctrl: is_vk_down(VK_CONTROL),
         alt: is_vk_down(VK_MENU),
         shift: is_vk_down(VK_SHIFT),
         lwin: is_vk_down(VK_LWIN),
         rwin: is_vk_down(VK_RWIN),
-    };
-    if is_key_down && classify_system_hook_key(vk_code, phys.ctrl, phys.alt, phys.shift).is_none() {
-        return None;
+        lctrl: is_vk_down(VK_LCONTROL),
+        rctrl: is_vk_down(VK_RCONTROL),
+        lalt: is_vk_down(VK_LMENU),
+        ralt: is_vk_down(VK_RMENU),
+        lshift: is_vk_down(VK_LSHIFT),
+        rshift: is_vk_down(VK_RSHIFT),
     }
+}
 
-    let mut reg = registry().try_lock().ok()?;
-    let sender = reg
-        .sessions
-        .values()
-        .find(|entry| entry.canvas_active && entry.capture_system_combos)
-        .map(|entry| std::sync::Arc::clone(&entry.send_input))?;
-
-    let events = resolve_intercepted_hook_events(
-        &mut reg.intercepted_down,
-        vk_code,
-        scancode,
-        is_key_down,
-        phys,
-    )?;
-    Some((sender, events))
+/// 注册表锁内执行统一捕获路由，锁外派发远端事件与本地保留动作；返回是否应抑制本地投递。
+fn try_route_hook_event(
+    vk_code: u32,
+    scan_code: u32,
+    extended: bool,
+    is_key_down: bool,
+) -> Option<bool> {
+    let phys = sample_physical_modifiers();
+    let foreground = foreground_window_in_current_process();
+    let (suppress_local, dispatch) = {
+        let mut reg = registry().try_lock().ok()?;
+        let target = foreground.and_then(|hwnd| {
+            reg.sessions
+                .values()
+                .find(|entry| entry.target.matches_foreground(hwnd))
+                .map(|entry| entry.target)
+        });
+        let route = reg.capture.route(
+            target.as_ref(),
+            vk_code,
+            scan_code,
+            extended,
+            is_key_down,
+            phys,
+        );
+        if !route.suppress_local && route.deliveries.is_empty() && route.local_action.is_none() {
+            return None;
+        }
+        let dispatch = PendingHookDispatch::from_deliveries(
+            &reg,
+            &route.deliveries,
+            route.local_action_owner,
+            route.local_action,
+        );
+        (route.suppress_local, dispatch)
+    };
+    dispatch.dispatch();
+    Some(suppress_local)
 }
 
 /// Windows `WH_KEYBOARD_LL` 低级键盘钩子回调：
-/// - 必须极速无阻塞返回，跳过 `nCode < 0`、非活跃捕获状态与非本进程前台窗口；
-/// - 双重防自环回过滤：同时拦截系统 `LLKHF_INJECTED` 标志与 NNDesk 自注入标记 `dwExtraInfo == 0x4E4E_4453`（`"NNDS"`），
-///   防止特定驱动/本机环回场景下自注入按键被钩子二次捕获造成死循环。
+/// - 必须极速无阻塞返回，跳过 `nCode < 0`、非活跃捕获状态与自注入按键；
+/// - 双重防自环回过滤：同时拦截系统 `LLKHF_INJECTED` 标志与 NNDesk 自注入标记 `dwExtraInfo == 0x4E4E_4453`（`"NNDS"`）；
+/// - 仅在精确匹配已注册查看器前台 HWND 时捕获普通组合键，其余本地窗口交互全部透传。
 unsafe extern "system" fn low_level_keyboard_proc(
     ncode: i32,
     wparam: WPARAM,
@@ -133,23 +152,19 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
     // SAFETY: 当 `ncode >= 0` 且 `lparam != 0` 时，Windows 保证 `lparam` 指向有效的 `KBDLLHOOKSTRUCT`。
     let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-    // 双重防自环回：既检查 Win32 `LLKHF_INJECTED` 亦核对 NNDesk 注入特征码，且仅在本进程前台时接管。
+    // 双重防自环回：既检查 Win32 `LLKHF_INJECTED` 亦核对 NNDesk 注入特征码，避免远端回注事件二次捕获。
     if (kb.flags & LLKHF_INJECTED) != 0
         || kb.dwExtraInfo == nndesk_media::input::NNDESK_INJECTED_EXTRA_INFO
-        || !is_foreground_window_in_current_process()
     {
         return unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) };
     }
 
-    if let Some((sender, events)) =
-        try_claim_intercepted_events(kb.vkCode, kb.scanCode, is_key_down)
-    {
-        for event in events {
-            sender(event);
+    let extended = (kb.flags & LLKHF_EXTENDED) != 0;
+    match try_route_hook_event(kb.vkCode, kb.scanCode, extended, is_key_down) {
+        Some(true) => 1,
+        Some(false) | None => {
+            // SAFETY: 未命中或被判定透传的按键按标准链路交回系统。
+            unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) }
         }
-        return 1;
     }
-
-    // SAFETY: 未匹配拦截集合的按键按标准链路透传。
-    unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) }
 }

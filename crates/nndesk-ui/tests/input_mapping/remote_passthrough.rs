@@ -5,8 +5,9 @@
 use nndesk_application::{KeyState, ModifierFlags, ReliableInputEvent};
 use nndesk_domain::AccessMode;
 use nndesk_ui::{
-    InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, REMOTE_CANVAS_CAPTURED_KEY_CONTEXT,
-    REMOTE_CANVAS_KEY_CONTEXT, REMOTE_TERMINAL_KEY_CONTEXT, encode_terminal_keystroke,
+    InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, REMOTE_APP_CAPTURED_KEY_CONTEXT,
+    REMOTE_APP_KEY_CONTEXT, REMOTE_CANVAS_CAPTURED_KEY_CONTEXT, REMOTE_CANVAS_KEY_CONTEXT,
+    REMOTE_TERMINAL_KEY_CONTEXT, encode_terminal_keystroke,
     gpui_kit::{Keystroke, Modifiers},
     gpui_pre::{KeyBinding, KeyContext, Keymap},
     remote_passthrough_key_bindings,
@@ -39,6 +40,9 @@ fn remote_contexts_suppress_root_navigation_and_copy() {
         .expect("parse captured canvas context");
     let terminal_ctx =
         KeyContext::parse(REMOTE_TERMINAL_KEY_CONTEXT).expect("parse terminal context");
+    let app_ctx = KeyContext::parse(REMOTE_APP_KEY_CONTEXT).expect("parse app context");
+    let app_captured_ctx =
+        KeyContext::parse(REMOTE_APP_CAPTURED_KEY_CONTEXT).expect("parse captured app context");
 
     for key in ["tab", "shift-tab", copy_key] {
         let input = [Keystroke::parse(key).expect("parse keystroke")];
@@ -50,7 +54,13 @@ fn remote_contexts_suppress_root_navigation_and_copy() {
             1,
             "Root 应保留 {key}"
         );
-        for remote in [&canvas_ctx, &canvas_captured_ctx, &terminal_ctx] {
+        for remote in [
+            &canvas_ctx,
+            &canvas_captured_ctx,
+            &terminal_ctx,
+            &app_ctx,
+            &app_captured_ctx,
+        ] {
             let stack = [root_ctx.clone(), remote.clone()];
             assert!(
                 keymap.bindings_for_input(&input, &stack).0.is_empty(),

@@ -1,6 +1,10 @@
-//! Windows 低级系统键盘钩子（`WH_KEYBOARD_LL`）：在远控画布聚焦且开启“接管系统快捷键”时，
-//! 拦截会被 Windows Shell/DWM 抢占的系统组合键（`Win`、`Alt+Tab`、`Alt+Esc`、`Ctrl+Esc`、
-//! `Alt+F4`、`PrintScreen`）并转发到远端，同时严格放行 NNDesk 本地保留快捷键与非本进程前台窗口。
+//! Windows 低级系统键盘钩子（`WH_KEYBOARD_LL`）：统一精确 HWND 绑定的物理键盘捕获模型。
+//!
+//! 设计原因：
+//! - 在桌面远控画布与 RemoteApp 窗口聚焦且满足捕获条件时，统一接管修饰键、`Ctrl/Alt/Win` 组合键与功能键，
+//!   经 `win_scancode_to_hid` 规范映射后按物理按下/抬起顺序转发到远端并抑制本地应用/热键/GPUI 重复消费；
+//! - 未修饰文本/导航键继续透传给 GPUI，保留中文 IME 与 Unicode 输入链路；
+//! - 保留 `classify_system_hook_key` / `resolve_intercepted_hook_events` 等旧纯函数供既有回归测试直接复用。
 //!
 //! @author kongweiguang
 
@@ -15,23 +19,33 @@ use std::{
 use nndesk_domain::SessionId;
 use nndesk_protocol::{KeyState, ModifierFlags, ReliableInputEvent};
 
+#[path = "win_key_hook_capture.rs"]
+mod capture;
+
+pub use capture::{
+    HookCaptureDecision, HookCaptureState, HookKeyDelivery, HookKeyRoute, HookLocalAction,
+    KeyboardCaptureMode, KeyboardCaptureTarget, classify_captured_key, is_modifier_hid,
+    is_paste_forward_event, is_paste_key_hid, is_win_modifier, modifier_flags_from_phys,
+    normalize_hook_scancode, vk_code_to_hid_usage,
+};
+
 /// 供 `win_key_hook` 转发拦截到的可靠键盘事件的回调类型。
-#[cfg(windows)]
 type InputSender = Arc<dyn Fn(ReliableInputEvent) + Send + Sync>;
 
-/// 单个已注册远控会话在全局钩子表中的运行状态。
+/// 本地保留动作回调（由组合根转换为 GPUI 主线程动作，钩子线程只投递不阻塞）。
+type LocalActionHandler = Arc<dyn Fn(HookLocalAction) + Send + Sync>;
+
+/// 单个已注册远控会话/窗口在全局钩子表中的运行状态。
 struct HookSessionEntry {
-    canvas_active: bool,
-    capture_system_combos: bool,
-    #[cfg(windows)]
+    target: KeyboardCaptureTarget,
     send_input: InputSender,
+    local_action: LocalActionHandler,
 }
 
-/// 进程级键盘钩子注册表与快速通路状态（按独立窗口注册句柄 ID 索引，避免单连接多屏拆窗覆盖主窗口钩子）。
+/// 进程级键盘钩子注册表与统一捕获状态机。
 struct HookRegistry {
     sessions: HashMap<u64, HookSessionEntry>,
-    #[cfg(windows)]
-    intercepted_down: HashMap<u32, u16>,
+    capture: HookCaptureState,
 }
 
 /// 全局单调递增的键盘钩子注册句柄 ID 生成器，确保同 `SessionId` 的主会话窗与拆出副屏窗独立注册、互不覆盖。
@@ -39,7 +53,7 @@ static NEXT_HOOK_REGISTRATION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 全局注册表互斥锁（所有临界区仅做极短内存读写，绝不持锁调用外部回调或阻塞）。
 static REGISTRY: OnceLock<Mutex<HookRegistry>> = OnceLock::new();
-/// 无锁快速通路标志：无任何活跃捕获会话时钩子回调单次原子读即刻透传。
+/// 无锁快速通路标志：无任何启用的捕获目标时钩子回调单次原子读即刻透传。
 static ANY_ACTIVE_CAPTURE: AtomicBool = AtomicBool::new(false);
 
 /// 获取或初始化进程级钩子注册表。
@@ -47,19 +61,55 @@ fn registry() -> &'static Mutex<HookRegistry> {
     REGISTRY.get_or_init(|| {
         Mutex::new(HookRegistry {
             sessions: HashMap::new(),
-            #[cfg(windows)]
-            intercepted_down: HashMap::new(),
+            capture: HookCaptureState::default(),
         })
     })
 }
 
-/// 根据注册表当前条目重新计算无锁快速通路标志。
+/// 根据注册表当前条目重新计算无锁快速通路标志（任一启用捕获目标即进入统一路由）。
 fn refresh_active_flag(reg: &HookRegistry) {
-    let any_active = reg
-        .sessions
-        .values()
-        .any(|entry| entry.canvas_active && entry.capture_system_combos);
+    let any_active = reg.sessions.values().any(|entry| entry.target.enabled);
     ANY_ACTIVE_CAPTURE.store(any_active, Ordering::Release);
+}
+
+/// 收集路由结果对应的发送器与本地动作处理器，保证调用外部回调前已释放注册表锁。
+struct PendingHookDispatch {
+    events: Vec<(InputSender, ReliableInputEvent)>,
+    local_action: Option<(LocalActionHandler, HookLocalAction)>,
+}
+
+impl PendingHookDispatch {
+    fn from_deliveries(
+        reg: &HookRegistry,
+        deliveries: &[HookKeyDelivery],
+        local_action_owner: Option<u64>,
+        local_action: Option<HookLocalAction>,
+    ) -> Self {
+        let mut events = Vec::with_capacity(deliveries.len());
+        for delivery in deliveries {
+            if let Some(entry) = reg.sessions.get(&delivery.owner) {
+                events.push((Arc::clone(&entry.send_input), delivery.event.clone()));
+            }
+        }
+        let local_action = local_action.and_then(|action| {
+            local_action_owner
+                .and_then(|owner| reg.sessions.get(&owner))
+                .map(|entry| (Arc::clone(&entry.local_action), action))
+        });
+        Self {
+            events,
+            local_action,
+        }
+    }
+
+    fn dispatch(self) {
+        for (sender, event) in self.events {
+            sender(event);
+        }
+        if let Some((handler, action)) = self.local_action {
+            handler(action);
+        }
+    }
 }
 
 /// 将钩子停用、切换会话或销毁前残留的已拦截按键列表转换为远端非修饰键释放事件：
@@ -81,135 +131,146 @@ pub fn build_non_modifier_release_events(
         .collect()
 }
 
-/// 在释放全局注册表锁后，向目标会话补发全部残留被拦截非修饰键的 `KeyState::Released` 事件。
-#[cfg(windows)]
-fn dispatch_non_modifier_releases(sender: &InputSender, drained_keys: &[(u32, u16)]) {
-    for event in build_non_modifier_release_events(drained_keys) {
-        sender(event);
-    }
-}
-
 /// 远控会话窗口持有的系统快捷键钩子句柄；Drop 时仅注销本窗口对应句柄，防止副屏关闭误删主窗钩子。
 pub struct KeyboardHookHandle {
     registration_id: u64,
 }
 
 impl KeyboardHookHandle {
-    /// 更新本会话的画布激活态与系统组合键接管开关；任一时刻最多只允许一个会话处于活跃接管态。
-    /// 当活跃会话退出接管或被另一会话抢占时，先取出残留已拦截按键并释放互斥锁，再补发非修饰键释放事件。
+    /// 兼容入口：仅更新画布激活态与系统组合键接管开关（保留已绑定的前台 HWND / 模式 / 代次）。
+    /// 任一时刻最多只允许一个会话处于活跃接管态；停用或抢占时释放其残留按键并补发屏障。
     pub fn update_state(&self, canvas_active: bool, capture_system_combos: bool) {
-        #[cfg(windows)]
-        let mut pending_release: Option<(InputSender, Vec<(u32, u16)>)> = None;
+        self.update_target_internal(None, None, None, canvas_active, capture_system_combos);
+    }
 
+    /// 更新精确捕获目标：精确前台 HWND、查看器模式（桌面/RemoteApp）与目标代次，同时同步启用态。
+    pub fn update_capture_target(
+        &self,
+        foreground_hwnd: isize,
+        mode: KeyboardCaptureMode,
+        generation: u64,
+        canvas_active: bool,
+        capture_system_combos: bool,
+    ) {
+        self.update_target_internal(
+            Some(foreground_hwnd),
+            Some(mode),
+            Some(generation),
+            canvas_active,
+            capture_system_combos,
+        );
+    }
+
+    /// 内部统一更新逻辑：在注册表锁内更新目标并收集需释放的按键，解锁后派发远端释放与屏障。
+    fn update_target_internal(
+        &self,
+        foreground_hwnd: Option<isize>,
+        mode: Option<KeyboardCaptureMode>,
+        generation: Option<u64>,
+        canvas_active: bool,
+        capture_system_combos: bool,
+    ) {
+        let mut pending: Vec<PendingHookDispatch> = Vec::new();
         if let Ok(mut reg) = registry().lock() {
-            let activating = canvas_active && capture_system_combos;
-            if activating {
-                #[cfg(windows)]
-                let mut displaced_sender: Option<InputSender> = None;
-                for (&other_id, entry) in reg.sessions.iter_mut() {
-                    if other_id != self.registration_id {
-                        #[cfg(windows)]
-                        if entry.canvas_active && entry.capture_system_combos {
-                            displaced_sender = Some(Arc::clone(&entry.send_input));
-                        }
-                        entry.canvas_active = false;
-                    }
-                }
-                #[cfg(windows)]
-                if let Some(sender) = displaced_sender {
-                    let drained: Vec<(u32, u16)> = reg.intercepted_down.drain().collect();
-                    if !drained.is_empty() {
-                        pending_release = Some((sender, drained));
-                    }
+            if canvas_active {
+                // 新查看器接管时释放其他会话遗留的按住键，避免旧远端卡键或把后续释放发错会话。
+                let drained = reg.capture.release_owners_except(self.registration_id);
+                if !drained.is_empty() {
+                    pending.push(PendingHookDispatch::from_deliveries(
+                        &reg, &drained, None, None,
+                    ));
                 }
             }
-
-            #[cfg(windows)]
-            let mut was_active = false;
-            #[cfg(windows)]
-            let mut self_sender: Option<InputSender> = None;
-
             if let Some(entry) = reg.sessions.get_mut(&self.registration_id) {
-                #[cfg(windows)]
-                {
-                    was_active = entry.canvas_active && entry.capture_system_combos;
-                    if !activating && was_active {
-                        self_sender = Some(Arc::clone(&entry.send_input));
-                    }
+                if let Some(hwnd) = foreground_hwnd {
+                    entry.target.foreground_hwnd = hwnd;
                 }
-                entry.canvas_active = canvas_active;
-                entry.capture_system_combos = capture_system_combos;
-            }
-            #[cfg(windows)]
-            if !activating && was_active {
-                let drained: Vec<(u32, u16)> = reg.intercepted_down.drain().collect();
-                if let Some(sender) = self_sender
-                    && !drained.is_empty()
-                {
-                    pending_release = Some((sender, drained));
+                if let Some(mode) = mode {
+                    entry.target.mode = mode;
+                }
+                if let Some(generation) = generation {
+                    entry.target.generation = generation;
+                }
+                let was_enabled = entry.target.enabled;
+                entry.target.enabled = canvas_active;
+                entry.target.capture_system_combos = capture_system_combos;
+                if was_enabled && !canvas_active {
+                    let drained = reg.capture.release_owner(self.registration_id);
+                    if !drained.is_empty() {
+                        pending.push(PendingHookDispatch::from_deliveries(
+                            &reg, &drained, None, None,
+                        ));
+                    }
                 }
             }
             refresh_active_flag(&reg);
         }
-
-        #[cfg(windows)]
-        if let Some((sender, drained)) = pending_release {
-            dispatch_non_modifier_releases(&sender, &drained);
+        for dispatch in pending {
+            dispatch.dispatch();
         }
     }
 }
 
 impl Drop for KeyboardHookHandle {
-    /// 销毁句柄时立即注销会话并清理活跃标志；若该会话正处于活跃接管态，解锁后补发残留非修饰键释放事件。
+    /// 销毁句柄时立即注销会话并清理活跃标志；释放该会话仍按住的物理键并发送屏障防远端卡键。
     fn drop(&mut self) {
-        #[cfg(windows)]
-        let mut pending_release: Option<(InputSender, Vec<(u32, u16)>)> = None;
-
+        let mut pending: Vec<PendingHookDispatch> = Vec::new();
         if let Ok(mut reg) = registry().lock() {
             let removed = reg.sessions.remove(&self.registration_id);
-            #[cfg(windows)]
-            if let Some(entry) = removed
-                && entry.canvas_active
-                && entry.capture_system_combos
-            {
-                let drained: Vec<(u32, u16)> = reg.intercepted_down.drain().collect();
-                if !drained.is_empty() {
-                    pending_release = Some((entry.send_input, drained));
-                }
+            let drained = reg.capture.release_owner(self.registration_id);
+            if !drained.is_empty() {
+                pending.push(PendingHookDispatch::from_deliveries(
+                    &reg, &drained, None, None,
+                ));
             }
-            #[cfg(not(windows))]
             let _ = removed;
             refresh_active_flag(&reg);
         }
-
-        #[cfg(windows)]
-        if let Some((sender, drained)) = pending_release {
-            dispatch_non_modifier_releases(&sender, &drained);
+        for dispatch in pending {
+            dispatch.dispatch();
         }
     }
 }
 
-/// 为指定远控会话窗口注册独立的系统组合键低级钩子句柄；Windows 下首次调用懒启动专用消息泵线程。
+/// 为指定远控会话窗口注册桌面模式的低级钩子句柄（兼容旧入口，使用空本地动作处理器）。
 pub fn register_session_keyboard_hook(
     session_id: SessionId,
     send_input: Arc<dyn Fn(ReliableInputEvent) + Send + Sync>,
 ) -> KeyboardHookHandle {
+    register_keyboard_capture_hook(
+        session_id,
+        KeyboardCaptureMode::Desktop,
+        send_input,
+        Arc::new(|_| {}),
+    )
+}
+
+/// 注册支持精确 HWND、桌面/RemoteApp 模式与本地动作回调的统一键盘捕获句柄；Windows 下懒启动消息泵线程。
+pub fn register_keyboard_capture_hook(
+    session_id: SessionId,
+    mode: KeyboardCaptureMode,
+    send_input: Arc<dyn Fn(ReliableInputEvent) + Send + Sync>,
+    local_action: LocalActionHandler,
+) -> KeyboardHookHandle {
     let _ = session_id;
     #[cfg(windows)]
     ensure_windows_hook_thread();
-
-    #[cfg(not(windows))]
-    let _ = send_input;
 
     let registration_id = NEXT_HOOK_REGISTRATION_ID.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut reg) = registry().lock() {
         reg.sessions.insert(
             registration_id,
             HookSessionEntry {
-                canvas_active: false,
-                capture_system_combos: false,
-                #[cfg(windows)]
+                target: KeyboardCaptureTarget {
+                    registration_id,
+                    foreground_hwnd: 0,
+                    generation: 0,
+                    mode,
+                    enabled: false,
+                    capture_system_combos: false,
+                },
                 send_input,
+                local_action,
             },
         );
         refresh_active_flag(&reg);
@@ -275,6 +336,12 @@ pub struct HookPhysicalModifiers {
     pub shift: bool,
     pub lwin: bool,
     pub rwin: bool,
+    pub lctrl: bool,
+    pub rctrl: bool,
+    pub lalt: bool,
+    pub ralt: bool,
+    pub lshift: bool,
+    pub rshift: bool,
 }
 
 /// 纯函数构造与当前拦截按键同步的 `ModifierFlags` 位图：
@@ -287,13 +354,13 @@ pub fn build_hook_modifiers(
     intercepted_down: &HashMap<u32, u16>,
 ) -> ModifierFlags {
     let mut flags = ModifierFlags::default();
-    if phys.shift {
+    if phys.shift || phys.lshift || phys.rshift {
         flags = flags.with(ModifierFlags::SHIFT);
     }
-    if phys.ctrl {
+    if phys.ctrl || phys.lctrl || phys.rctrl {
         flags = flags.with(ModifierFlags::CTRL);
     }
-    if phys.alt {
+    if phys.alt || phys.lalt || phys.ralt {
         flags = flags.with(ModifierFlags::ALT);
     }
     let meta_down = match vk_code {
@@ -312,7 +379,7 @@ pub fn build_hook_modifiers(
     flags
 }
 
-/// 纯函数执行单次低级键盘钩子拦截判定并生成待发送的 FIFO 可靠输入事件序列：
+/// 纯函数执行单次低级键盘钩子拦截判定并生成待发送的 FIFO 可靠输入事件序列（旧系统键回归兼容路径）：
 /// - `KeyDown`：命中系统组合键时记录至 `intercepted_down`；若为依赖 `Alt`/`Ctrl` 的组合键
 ///   （`Alt+Tab`/`Alt+F4`/`Alt+Esc`/`Ctrl+Esc`），在目标键之前同步前置幂等 `LCtrl(0xE0)`/`LAlt(0xE2)` 按下事件，
 ///   确保即使 GPUI UI 线程滞后半帧，远端也严格先看到修饰键再看到目标键；

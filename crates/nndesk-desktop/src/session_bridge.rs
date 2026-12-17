@@ -14,9 +14,12 @@ pub mod mouse_coalescer;
 #[path = "session_bridge_os.rs"]
 mod os_state;
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use crossbeam_channel::Sender;
@@ -39,7 +42,10 @@ use crate::{
     transfer_manager::TransferManager,
     viewer_session::LiveViewerSession,
     win_cursor_lock::{PointerLockHandle, new_pointer_lock_handle_with_callback},
-    win_key_hook::{KeyboardHookHandle, register_session_keyboard_hook},
+    win_key_hook::{
+        HookLocalAction, KeyboardCaptureMode, KeyboardHookHandle, is_paste_forward_event,
+        register_keyboard_capture_hook,
+    },
     win_taskbar_identity::{
         assign_session_window_taskbar_identity, clear_session_window_taskbar_identity,
     },
@@ -48,9 +54,70 @@ use crate::{
 
 const RELIABLE_INPUT_QUEUE_CAPACITY: usize = 512;
 
+/// 可靠输入序列屏障门控：钩子队列满溢时推进 epoch 并挂起屏障，泵端丢弃旧 epoch 事件后强制全释放。
+#[derive(Debug, Default)]
+pub struct ReliableInputSequenceGate {
+    epoch: AtomicU64,
+    barrier_pending: AtomicBool,
+}
+
+impl ReliableInputSequenceGate {
+    /// 构造初始 epoch=0 且无待处理屏障的门控。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 读取当前入队事件应携带的 epoch 快照。
+    pub fn snapshot_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// 队列满溢时推进 epoch 并登记强制键鼠释放屏障，使旧 epoch 队列事件全部失效。
+    pub fn mark_overflow(&self) -> u64 {
+        self.barrier_pending.store(true, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// 若存在待执行屏障则原子消费并返回当前 epoch。
+    pub fn take_barrier(&self) -> Option<u64> {
+        self.barrier_pending
+            .swap(false, Ordering::AcqRel)
+            .then(|| self.epoch.load(Ordering::Acquire))
+    }
+
+    /// 判断指定 epoch 的入队事件是否已过期（必须丢弃以避免屏障后重建按住键）。
+    pub fn is_stale(&self, item_epoch: u64) -> bool {
+        item_epoch < self.snapshot_epoch()
+    }
+
+    /// 当前是否存在尚未被泵消费的屏障标记。
+    pub fn barrier_pending(&self) -> bool {
+        self.barrier_pending.load(Ordering::Acquire)
+    }
+}
+
 pub(super) enum ReliableInputQueueItem {
-    Input(ReliableInputEvent),
-    ReleaseAllModifiers,
+    Input {
+        event: ReliableInputEvent,
+        epoch: u64,
+    },
+    PrePasteSync {
+        epoch: u64,
+    },
+    ReleaseAllModifiers {
+        epoch: u64,
+    },
+}
+
+impl ReliableInputQueueItem {
+    /// 返回入队时携带的序列 epoch，用于泵端识别满溢屏障前的陈旧事件。
+    fn epoch(&self) -> u64 {
+        match self {
+            Self::Input { epoch, .. }
+            | Self::PrePasteSync { epoch }
+            | Self::ReleaseAllModifiers { epoch } => *epoch,
+        }
+    }
 }
 
 /// 实现 `SessionCommandBridge`，驱动单会话或单连接副屏窗口的输入、窗口控制、多屏拆窗与工具路由。
@@ -63,8 +130,10 @@ pub struct DesktopSessionBridge {
     pub(super) ui_bridge: Option<Arc<dyn UiAppBridge>>,
     pub(super) window_target: Mutex<Option<SessionWindowTarget>>,
     pub(super) reliable_input_tx: mpsc::Sender<ReliableInputQueueItem>,
+    pub(super) input_sequence: Arc<ReliableInputSequenceGate>,
     pub(super) mouse_coalescer: Arc<MouseMoveCoalescer>,
     pub(super) pending_release_all: Arc<AtomicBool>,
+    pub(super) hook_generation: AtomicU64,
     pub(super) keyboard_hook: KeyboardHookHandle,
     pub(super) pointer_lock: PointerLockHandle,
     pub(super) local_cursor_hidden: AtomicBool,
@@ -141,6 +210,7 @@ impl DesktopSessionBridge {
         {
             warn!("为远控会话窗口设置统一任务栏分组 AppUserModelID 失败：{err}");
         }
+        self.hook_generation.fetch_add(1, Ordering::AcqRel);
         *self.window_target.lock().unwrap_or_else(|p| p.into_inner()) = Some(target);
     }
 
@@ -154,17 +224,53 @@ impl DesktopSessionBridge {
     ) -> Arc<Self> {
         let (tx, mut rx) = mpsc::channel::<ReliableInputQueueItem>(RELIABLE_INPUT_QUEUE_CAPACITY);
         let pending_release_all = Arc::new(AtomicBool::new(false));
+        let input_sequence = Arc::new(ReliableInputSequenceGate::new());
+        let bridge_slot: Arc<OnceLock<Weak<DesktopSessionBridge>>> = Arc::new(OnceLock::new());
         let orch = Arc::clone(&session.orchestrator);
         let release_flag = Arc::clone(&pending_release_all);
+        let sequence_for_pump = Arc::clone(&input_sequence);
+        let bridge_slot_for_pump = Arc::clone(&bridge_slot);
         session.runtime.spawn(async move {
-            while let Some(item) = rx.recv().await {
+            let mut deferred: VecDeque<ReliableInputQueueItem> = VecDeque::new();
+            loop {
+                let item = match deferred.pop_front() {
+                    Some(item) => item,
+                    None => match rx.recv().await {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
+                let latest = sequence_for_pump.snapshot_epoch();
+                let barrier = sequence_for_pump.take_barrier();
+                if barrier.is_some() || item.epoch() < latest {
+                    // 满溢屏障：丢弃所有旧 epoch 入队事件，保留新 epoch 事件待屏障后执行，
+                    // 避免陈旧按住事件在释放屏障后重建卡键。
+                    while let Ok(next) = rx.try_recv() {
+                        if next.epoch() >= latest {
+                            deferred.push_back(next);
+                        }
+                    }
+                    let _ = orch.release_all_modifiers().await;
+                    release_flag.store(false, Ordering::Release);
+                    if item.epoch() < latest {
+                        continue;
+                    }
+                }
+                if item.epoch() < sequence_for_pump.snapshot_epoch() {
+                    continue;
+                }
                 match item {
-                    ReliableInputQueueItem::Input(event) => {
+                    ReliableInputQueueItem::Input { event, .. } => {
                         if let Err(err) = orch.send_reliable_input(event).await {
                             warn!("串行 FIFO 泵发送可靠输入事件失败：{err}");
                         }
                     }
-                    ReliableInputQueueItem::ReleaseAllModifiers => {
+                    ReliableInputQueueItem::PrePasteSync { .. } => {
+                        if let Some(bridge) = bridge_slot_for_pump.get().and_then(Weak::upgrade) {
+                            bridge.pre_paste_clipboard_sync_impl();
+                        }
+                    }
+                    ReliableInputQueueItem::ReleaseAllModifiers { .. } => {
                         release_flag.store(false, Ordering::Release);
                         let _ = orch.release_all_modifiers().await;
                     }
@@ -173,7 +279,7 @@ impl DesktopSessionBridge {
                     let _ = orch.release_all_modifiers().await;
                 }
             }
-            if release_flag.swap(false, Ordering::AcqRel) {
+            if sequence_for_pump.barrier_pending() || release_flag.swap(false, Ordering::AcqRel) {
                 let _ = orch.release_all_modifiers().await;
             }
         });
@@ -200,12 +306,48 @@ impl DesktopSessionBridge {
 
         let hook_input_tx = tx.clone();
         let sess_for_hook = Arc::clone(&session);
-        let keyboard_hook = register_session_keyboard_hook(
+        let sequence_for_hook = Arc::clone(&input_sequence);
+        let hook_sender: Arc<dyn Fn(ReliableInputEvent) + Send + Sync> = Arc::new(move |ev| {
+            sess_for_hook.record_user_interaction();
+            let enqueue = |item: ReliableInputQueueItem| match hook_input_tx.try_send(item) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // 钩子回调绝不阻塞，只推进 epoch 登记屏障；由可靠输入泵丢弃旧序列并强制全释放。
+                    let _ = sequence_for_hook.mark_overflow();
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            };
+            let epoch = sequence_for_hook.snapshot_epoch();
+            if is_paste_forward_event(&ev) {
+                enqueue(ReliableInputQueueItem::PrePasteSync { epoch });
+            }
+            let epoch = sequence_for_hook.snapshot_epoch();
+            enqueue(ReliableInputQueueItem::Input { event: ev, epoch });
+        });
+        let hook_window_tx = window_cmd_tx.clone();
+        let hook_session_id = session.session_id();
+        let hook_local_action: Arc<dyn Fn(HookLocalAction) + Send + Sync> =
+            Arc::new(move |action| {
+                let Some(tx) = &hook_window_tx else {
+                    return;
+                };
+                let action = match action {
+                    HookLocalAction::LocalShortcut(action) => action,
+                    HookLocalAction::ToggleAppMenu
+                    | HookLocalAction::DetachWindow
+                    | HookLocalAction::ToggleAppFullscreen => return,
+                };
+                let _ = tx.send(WindowCommand::SessionLocalShortcut {
+                    session_id: hook_session_id,
+                    secondary_display_id,
+                    action,
+                });
+            });
+        let keyboard_hook = register_keyboard_capture_hook(
             session.session_id(),
-            Arc::new(move |ev| {
-                sess_for_hook.record_user_interaction();
-                let _ = hook_input_tx.try_send(ReliableInputQueueItem::Input(ev));
-            }),
+            KeyboardCaptureMode::Desktop,
+            hook_sender,
+            hook_local_action,
         );
 
         let raw_mouse_coalescer = Arc::clone(&mouse_coalescer);
@@ -219,7 +361,7 @@ impl DesktopSessionBridge {
         }));
 
         let initial_ack_seq = session.latest_system_control_ack_seq();
-        Arc::new(Self {
+        let bridge = Arc::new(Self {
             session,
             secondary_display_id,
             window_cmd_tx,
@@ -228,15 +370,19 @@ impl DesktopSessionBridge {
             ui_bridge,
             window_target: Mutex::new(None),
             reliable_input_tx: tx,
+            input_sequence,
             mouse_coalescer,
             pending_release_all,
+            hook_generation: AtomicU64::new(1),
             keyboard_hook,
             pointer_lock,
             local_cursor_hidden: AtomicBool::new(false),
             local_display_probed: AtomicBool::new(false),
             last_seen_ack_seq: AtomicU64::new(initial_ack_seq),
             reconnect_error: Arc::new(Mutex::new(None)),
-        })
+        });
+        let _ = bridge_slot.set(Arc::downgrade(&bridge));
+        bridge
     }
 
     /// 返回当前是否已由本窗口桥接隐藏本地系统光标。

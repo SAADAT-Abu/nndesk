@@ -185,12 +185,36 @@ pub fn active_console_session_id() -> Option<u32> {
     Some(0)
 }
 
-/// 查询指定 Windows 会话当前是否处于锁屏状态（`WTS_SESSIONSTATE_LOCK`）。
+/// 显式 Windows 会话锁屏状态：WTS 查询失败或返回异常字段时必须是 `Unknown`，
+/// 绝不静默视为已解锁；身份敏感的进程启动/附着/注入必须取得明确的 `Unlocked` 确认。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionLockState {
+    Unlocked,
+    Locked,
+    Unknown,
+}
+
+/// 将 WTS `WTSSessionInfoEx` 的 Level 与 SessionFlags 纯函数归类为显式锁屏态。
+/// 仅识别 `Level == 1` 且 flags 为 0（解锁）或 1（锁定），其余一律 Unknown。
+pub const fn parse_session_lock_state(level: u32, session_flags: i32) -> SessionLockState {
+    if level != 1 {
+        return SessionLockState::Unknown;
+    }
+    if session_flags == 0 {
+        SessionLockState::Unlocked
+    } else if session_flags == 1 {
+        SessionLockState::Locked
+    } else {
+        SessionLockState::Unknown
+    }
+}
+
+/// 查询指定 Windows 会话当前锁屏状态（WTS 查询失败返回 `SessionLockState::Unknown`）。
 #[cfg(windows)]
-pub fn is_session_locked(session_id: u32) -> bool {
+pub fn query_session_lock_state(session_id: u32) -> SessionLockState {
     use windows::Win32::System::RemoteDesktop::{
-        WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
-        WTSQuerySessionInformationW, WTSSessionInfoEx,
+        WTS_CURRENT_SERVER_HANDLE, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+        WTSSessionInfoEx,
     };
     use windows::core::PWSTR;
 
@@ -207,25 +231,39 @@ pub fn is_session_locked(session_id: u32) -> bool {
         )
     };
     if ok.is_err() || buffer.is_null() {
-        return false;
+        return SessionLockState::Unknown;
     }
-    let locked =
-        if usize::try_from(bytes_returned).unwrap_or(0) >= std::mem::size_of::<WTSINFOEXW>() {
-            // SAFETY: `bytes_returned` 已验证不小于 `WTSINFOEXW` 大小且 `buffer` 非空。
-            let info = unsafe { &*(buffer.0 as *const WTSINFOEXW) };
-            if info.Level == 1 {
-                // SAFETY: `Level == 1` 时 `Data.WTSInfoExLevel1` 联合体分支有效。
-                let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
-                flags == WTS_SESSIONSTATE_LOCK as i32
-            } else {
-                false
-            }
+    let state = if usize::try_from(bytes_returned).unwrap_or(0) >= std::mem::size_of::<WTSINFOEXW>()
+    {
+        // SAFETY: `bytes_returned` 已验证不小于 `WTSINFOEXW` 大小且 `buffer` 非空。
+        let info = unsafe { &*(buffer.0 as *const WTSINFOEXW) };
+        let level = info.Level;
+        if level == 1 {
+            // SAFETY: `Level == 1` 时 `Data.WTSInfoExLevel1` 联合体分支有效。
+            let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
+            parse_session_lock_state(level, flags)
         } else {
-            false
-        };
+            SessionLockState::Unknown
+        }
+    } else {
+        SessionLockState::Unknown
+    };
     // SAFETY: `buffer` 由 `WTSQuerySessionInformationW` 分配且仅释放一次。
     unsafe { WTSFreeMemory(buffer.0.cast()) };
-    locked
+    state
+}
+
+/// 非 Windows 平台无 Windows WTS 锁屏态语义，返回 `Unknown` 避免误判为已解锁。
+#[cfg(not(windows))]
+pub fn query_session_lock_state(_session_id: u32) -> SessionLockState {
+    SessionLockState::Unknown
+}
+
+/// 查询指定 Windows 会话当前是否处于锁屏状态（`WTS_SESSIONSTATE_LOCK`）；
+/// 向后兼容布尔接口：仅明确 `Locked` 返回 `true`，`Unknown` 不再被当作已解锁的授权依据。
+#[cfg(windows)]
+pub fn is_session_locked(session_id: u32) -> bool {
+    query_session_lock_state(session_id) == SessionLockState::Locked
 }
 
 /// 非 Windows 平台无法查询 Windows WTS 锁屏态，返回 `false`。
@@ -328,6 +366,8 @@ pub fn sync_current_thread_to_active_input_desktop() -> bool {
 /// 当前物理控制台已登录交互式用户的标准目录集合（供 `LocalSystem` 服务定位真实用户桌面/下载/文档目录）。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ActiveConsoleUserDirs {
+    /// 活动控制台登录用户的真实 SID（用于限制 ProfileList 兜底，禁止跨用户漂移）。
+    pub user_sid: Option<String>,
     pub profile: Option<PathBuf>,
     pub desktop: Option<PathBuf>,
     pub downloads: Option<PathBuf>,
@@ -424,9 +464,17 @@ pub fn resolve_active_console_user_known_dirs() -> Option<ActiveConsoleUserDirs>
         return None;
     }
     let token_guard = OwnedWinHandle(HANDLE(raw_token));
+    let user_sid = crate::platform::win_user_process::token_user_sid_string_raw(raw_token);
+    if !user_sid
+        .as_deref()
+        .is_some_and(crate::platform::win_user_process::is_interactive_user_sid)
+    {
+        return None;
+    }
     // SAFETY: `token_guard.0.0` 在整个查询期间存活有效。
     let dirs = unsafe {
         ActiveConsoleUserDirs {
+            user_sid,
             profile: query_folder(token_guard.0.0, &FOLDERID_PROFILE),
             desktop: query_folder(token_guard.0.0, &FOLDERID_DESKTOP),
             downloads: query_folder(token_guard.0.0, &FOLDERID_DOWNLOADS),
@@ -447,6 +495,29 @@ pub fn resolve_active_console_user_known_dirs() -> Option<ActiveConsoleUserDirs>
 /// 非 Windows 平台无 Windows 控制台会话令牌概念，返回 `None`。
 #[cfg(not(windows))]
 pub fn resolve_active_console_user_known_dirs() -> Option<ActiveConsoleUserDirs> {
+    None
+}
+
+/// 读取当前进程令牌所属 SID，仅当其为真实非 `SYSTEM` 交互用户时返回（用于限制 ProfileList 兜底）。
+#[cfg(windows)]
+pub fn current_process_non_system_user_sid() -> Option<String> {
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut raw_token = windows::Win32::Foundation::HANDLE::default();
+    // SAFETY: 打开当前进程只读查询令牌，成功后立即交由 `OwnedWinHandle` 关闭。
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+    if opened.is_err() || raw_token.is_invalid() {
+        return None;
+    }
+    let guard = OwnedWinHandle(raw_token);
+    let sid = crate::platform::win_user_process::token_user_sid_string_raw(guard.0.0)?;
+    crate::platform::win_user_process::is_interactive_user_sid(&sid).then_some(sid)
+}
+
+/// 非 Windows 平台不存在 Windows 登录 SID。
+#[cfg(not(windows))]
+pub fn current_process_non_system_user_sid() -> Option<String> {
     None
 }
 

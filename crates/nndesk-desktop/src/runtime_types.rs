@@ -74,6 +74,12 @@ pub enum WindowCommand {
     SyncIncomingHostState,
     /// 从桌面被控置顶胶囊点击「详情」唤醒主控制台并展开「本机被控中」面板。
     OpenBeingControlledConsole,
+    /// Windows 低级键盘钩子捕获本地保留快捷键后，在 GPUI 主线程派发给对应会话窗口执行。
+    SessionLocalShortcut {
+        session_id: SessionId,
+        secondary_display_id: Option<u16>,
+        action: nndesk_ui::LocalShortcutAction,
+    },
     QuitApplication,
 }
 

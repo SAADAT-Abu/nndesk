@@ -46,7 +46,9 @@ pub const MAX_DISCOVERED_APPS: usize = 500;
 
 /// 目录筛选和实际附着共用目标解析，快捷方式仍保留原入口用于稳定身份核验。
 pub fn standalone_target_path(path: &str) -> Option<String> {
-    let image = lnk::read_lnk_target_path(Path::new(path)).unwrap_or_else(|| path.to_owned());
+    let image = lnk::read_lnk(Path::new(path))
+        .and_then(|parsed| parsed.target_path)
+        .unwrap_or_else(|| path.to_owned());
     let image = normalize_win_path(&image);
     (image.ends_with(".exe") && Path::new(&image).is_absolute()).then_some(image)
 }
@@ -357,93 +359,107 @@ fn collect_windows_builtin_apps(local_app_data: Option<&Path>) -> Vec<InstalledA
 
 #[cfg(windows)]
 mod win_launch_impl {
-    use std::{os::windows::process::CommandExt, process::Command};
+    use std::path::Path;
 
-    use windows::{
-        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-        core::PCWSTR,
-    };
+    use super::lnk;
+    use crate::{error::InfraError, platform::win_user_process};
 
-    use crate::{error::InfraError, platform::win_session::quote_windows_command_arg};
-
-    /// Win32 `CREATE_NEW_PROCESS_GROUP` 标志，确保后台启动的子进程与宿主控制台彻底解耦。
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-
-    /// 非阻塞拉起 `.lnk` 或 `.exe` 应用：`.lnk` 直接走 `ShellExecuteW`，普通可执行文件优先走 `Command::spawn`
-    /// 并在遇到文件关联/提权错误时优雅回落 `ShellExecuteW`。
+    /// 以真实交互式登录用户身份启动远端应用：解析 `.lnk` 目标/参数/工作目录并用用户环境块展开，
+    /// 普通可执行文件直接 `CreateProcessAsUserW`，需要壳层关联的非 exe 目标在用户上下文用 `cmd start` 激活，
+    /// 绝不在 SYSTEM 身份下直接 `ShellExecuteW`。
     pub(super) fn spawn_detached(
         name: &str,
         executable_path: &str,
         args: &[String],
     ) -> Result<(), InfraError> {
-        let is_shell_target = executable_path.to_ascii_lowercase().ends_with(".lnk");
-        if is_shell_target {
-            return shell_execute_open(name, executable_path, args);
+        let context = win_user_process::InteractiveUserContext::resolve(None, None)
+            .map_err(InfraError::from)?;
+        let environment = context.environment();
+        let expanded_path = environment.expand_template(executable_path);
+        let path = Path::new(&expanded_path);
+        let is_lnk = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
+        if is_lnk {
+            if let Some(parsed) = lnk::read_lnk(path) {
+                let working_dir = parsed
+                    .working_directory
+                    .as_deref()
+                    .map(|v| environment.expand_template(v))
+                    .filter(|v| !v.trim().is_empty())
+                    .map(std::path::PathBuf::from);
+                let lnk_args = parsed
+                    .arguments
+                    .as_deref()
+                    .map(|v| environment.expand_template(v))
+                    .map(|v| win_user_process::split_windows_command_line(&v))
+                    .unwrap_or_default();
+                if let Some(target_raw) = parsed.target_path {
+                    let target = environment.expand_template(&target_raw);
+                    let target_path = Path::new(&target);
+                    let is_exe = target_path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+                    let mut combined_args = lnk_args;
+                    combined_args.extend(args.iter().cloned());
+                    if is_exe {
+                        return context
+                            .launch(
+                                target_path,
+                                &combined_args,
+                                working_dir.as_deref(),
+                                false,
+                                true,
+                            )
+                            .map(|_| ())
+                            .map_err(|err| map_launch_error(name, &target, err));
+                    }
+                    return context
+                        .launch_shell_activation(
+                            &target,
+                            &combined_args,
+                            working_dir.as_deref(),
+                            true,
+                            true,
+                        )
+                        .map(|_| ())
+                        .map_err(|err| map_launch_error(name, &target, err));
+                }
+            }
+            // 无法离线解析的 UWP/环境变量型快捷方式交由用户上下文的 cmd start 打开，绝不以 SYSTEM 执行。
+            return context
+                .launch_shell_activation(&expanded_path, args, None, true, true)
+                .map(|_| ())
+                .map_err(|err| map_launch_error(name, &expanded_path, err));
         }
 
-        match Command::new(executable_path)
-            .args(args)
-            .creation_flags(CREATE_NEW_PROCESS_GROUP)
-            .spawn()
-        {
-            Ok(_child) => Ok(()),
-            Err(err) if matches!(err.raw_os_error(), Some(193 | 740)) => {
-                shell_execute_open(name, executable_path, args)
-            }
-            Err(err) => Err(InfraError::SystemControl {
-                action: "launch_remote_app",
-                reason: format!("启动远端应用 {name}（{executable_path}）失败：{err}"),
-            }),
+        let is_exe = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        if is_exe {
+            return context
+                .launch(path, args, None, false, true)
+                .map(|_| ())
+                .map_err(|err| map_launch_error(name, &expanded_path, err));
         }
+        context
+            .launch_shell_activation(&expanded_path, args, None, true, true)
+            .map(|_| ())
+            .map_err(|err| map_launch_error(name, &expanded_path, err))
     }
 
-    /// 通过 Win32 `ShellExecuteW("open", ...)` 在当前桌面异步打开 `.lnk` 快捷方式或壳层关联目标。
-    fn shell_execute_open(
+    /// 将结构化用户启动错误统一映射为远端快速启动可读错误。
+    fn map_launch_error(
         name: &str,
-        executable_path: &str,
-        args: &[String],
-    ) -> Result<(), InfraError> {
-        let verb_w = to_wide_null("open");
-        let file_w = to_wide_null(executable_path);
-        let params_joined = if args.is_empty() {
-            None
-        } else {
-            let mut quoted = Vec::with_capacity(args.len());
-            for arg in args {
-                quoted.push(quote_windows_command_arg(arg, false)?);
-            }
-            Some(to_wide_null(&quoted.join(" ")))
-        };
-        let params_ptr = params_joined
-            .as_ref()
-            .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
-
-        // SAFETY: 所有宽字符串均以 NUL 结尾且在调用期间存活；`ShellExecuteW` 返回值 > 32 表示成功。
-        let hinst = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(verb_w.as_ptr()),
-                PCWSTR(file_w.as_ptr()),
-                params_ptr,
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        let code = hinst.0 as isize;
-        if code > 32 {
-            Ok(())
-        } else {
-            Err(InfraError::SystemControl {
-                action: "launch_remote_app",
-                reason: format!(
-                    "ShellExecuteW 启动远端应用 {name}（{executable_path}）失败（错误码 {code}）"
-                ),
-            })
+        target: &str,
+        error: win_user_process::UserLaunchError,
+    ) -> InfraError {
+        InfraError::SystemControl {
+            action: "launch_remote_app",
+            reason: format!("启动远端应用 {name}（{target}）失败：{error}"),
         }
-    }
-
-    /// 将 Rust 字符串编码为以 NUL 结尾的 UTF-16 宽字符缓冲区。
-    fn to_wide_null(value: &str) -> Vec<u16> {
-        value.encode_utf16().chain(std::iter::once(0)).collect()
     }
 }

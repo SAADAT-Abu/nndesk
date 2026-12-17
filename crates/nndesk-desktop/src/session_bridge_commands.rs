@@ -22,7 +22,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{DesktopSessionBridge, ReliableInputQueueItem, os_state::HIDDEN_CURSOR_OWNERS};
-use crate::runtime::WindowCommand;
+use crate::{runtime::WindowCommand, win_key_hook::KeyboardCaptureMode};
 
 /// 将手动重连失败转换为面向用户的可读中文原因，避免把内部状态前缀或中继预检提示包成嵌套技术错误。
 fn format_manual_reconnect_failure(err: &AppError) -> String {
@@ -52,9 +52,21 @@ impl SessionCommandBridge for DesktopSessionBridge {
         if matches!(event, ReliableInputEvent::MouseButton { pos: Some(_), .. }) {
             self.mouse_coalescer.clear_pending_absolute();
         }
-        self.reliable_input_tx
-            .try_send(ReliableInputQueueItem::Input(event))
-            .map_err(|_| "可靠输入发送队列已满或会话已关闭".to_owned())
+        let epoch = self.input_sequence.snapshot_epoch();
+        match self
+            .reliable_input_tx
+            .try_send(ReliableInputQueueItem::Input { event, epoch })
+        {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // 即使从 UI 直发路径入队失败，也必须推进序列 epoch 让泵端丢弃陈旧事件并强制释放按键。
+                let _ = self.input_sequence.mark_overflow();
+                Err("可靠输入发送队列已满或会话已关闭".to_owned())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err("可靠输入发送队列已满或会话已关闭".to_owned())
+            }
+        }
     }
 
     /// 覆写当前会话（或独立副屏窗口目标屏）的最新归一化鼠标绝对坐标，实现零排队滞后与 100% 停点保留。
@@ -77,13 +89,15 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
 
     fn release_all_modifiers(&self) -> Result<(), String> {
+        let epoch = self.input_sequence.snapshot_epoch();
         match self
             .reliable_input_tx
-            .try_send(ReliableInputQueueItem::ReleaseAllModifiers)
+            .try_send(ReliableInputQueueItem::ReleaseAllModifiers { epoch })
         {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.pending_release_all.store(true, Ordering::Release);
+                let _ = self.input_sequence.mark_overflow();
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Closed(_)) => Err("可靠输入发送通道已关闭".to_owned()),
@@ -486,8 +500,21 @@ impl SessionCommandBridge for DesktopSessionBridge {
         )
     }
     fn set_keyboard_hook_state(&self, canvas_active: bool, capture_system_combos: bool) {
-        self.keyboard_hook
-            .update_state(canvas_active, capture_system_combos);
+        let hwnd = self
+            .window_target
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .and_then(|target| target.win32_hwnd)
+            .unwrap_or(0);
+        let generation = self.hook_generation.load(Ordering::Acquire);
+        self.keyboard_hook.update_capture_target(
+            hwnd,
+            KeyboardCaptureMode::Desktop,
+            generation,
+            canvas_active,
+            capture_system_combos,
+        );
     }
     /// 切换锁鼠模式：退出锁鼠时同步清空残留的相对位移累加器，防止切回绝对模式后光标被旧相对增量拉偏。
     fn set_pointer_lock_active(&self, active: bool) {

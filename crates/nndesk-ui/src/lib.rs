@@ -20,8 +20,8 @@ pub mod theme;
 
 pub use app_window::{
     AppWindowCandidate, AppWindowInputEvent, AppWindowPauseReason, AppWindowQualityPreset,
-    StandaloneAppWindowBridge, StandaloneAppWindowSnapshot, StandaloneAppWindowStatus,
-    StandaloneAppWindowView,
+    StandaloneAppLocalAction, StandaloneAppWindowBridge, StandaloneAppWindowSnapshot,
+    StandaloneAppWindowStatus, StandaloneAppWindowView,
 };
 pub use bridge::{
     AccountSessionSnapshot, AssistAuthMode, AudioDeviceItem, ConsoleLinkDiagOutcome,
@@ -55,10 +55,11 @@ pub use session::{
     fullscreen_hud::{FULLSCREEN_INITIAL_REVEAL_DURATION, FullscreenHudState},
     input_bridge::{
         InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, LocalShortcutAction,
-        MAX_PINCH_STEPS_PER_EVENT, PINCH_MICRO_STEPS_PER_UNIT, REMOTE_CANVAS_CAPTURED_KEY_CONTEXT,
-        REMOTE_CANVAS_KEY_CONTEXT, REMOTE_TERMINAL_KEY_CONTEXT, bind_remote_passthrough_keys,
-        current_local_os, format_local_shortcut, format_shortcut_for_os, hid_to_wire_scancode,
-        is_modifier_hid, key_name_to_scancode, map_mouse_button, remote_passthrough_key_bindings,
+        MAX_PINCH_STEPS_PER_EVENT, PINCH_MICRO_STEPS_PER_UNIT, REMOTE_APP_CAPTURED_KEY_CONTEXT,
+        REMOTE_APP_KEY_CONTEXT, REMOTE_CANVAS_CAPTURED_KEY_CONTEXT, REMOTE_CANVAS_KEY_CONTEXT,
+        REMOTE_TERMINAL_KEY_CONTEXT, bind_remote_passthrough_keys, current_local_os,
+        format_local_shortcut, format_shortcut_for_os, hid_to_wire_scancode, is_modifier_hid,
+        key_name_to_scancode, map_mouse_button, remote_passthrough_key_bindings,
         resolve_key_name_to_hid, settings_shortcut_labels_for_os, to_modifier_flags,
     },
     video_canvas::{

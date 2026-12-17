@@ -163,7 +163,14 @@ fn windows_scan_dirs_reject_systemprofile_and_prefer_active_console_user() {
         process_appdata: Some(sys_roam),
         process_local_appdata: Some(sys_local),
         process_desktop: Some(sys_desk),
-        profile_sid_entries: vec![("S-1-5-21-1-2-3-1002".to_owned(), pb(r"C:\Users\bob"))],
+        expected_user_sid: Some("S-1-5-21-100-200-300-1001".to_owned()),
+        profile_sid_entries: vec![
+            ("S-1-5-21-1-2-3-1002".to_owned(), pb(r"C:\Users\bob")),
+            (
+                "S-1-5-21-100-200-300-1001".to_owned(),
+                pb(r"C:\Users\alice"),
+            ),
+        ],
     };
     let dirs = decide_app_scan_dirs(&inputs);
     assert!(dirs.iter().all(|d| !is_system_profile_path(d)));

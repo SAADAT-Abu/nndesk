@@ -1,20 +1,38 @@
 //! 独立应用窗口线程命令。
 //! @author kongweiguang
 
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc as std_mpsc,
+    },
+    time::Duration,
+};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, TitlebarOptions, WeakEntity, WindowBounds,
     WindowOptions, component::TitleBar, px, size,
 };
-use nndesk_application::ports::media::DecodedFrame;
+use nndesk_application::{ReliableInputEvent, ports::media::DecodedFrame};
 use nndesk_domain::SessionId;
 use nndesk_media::AtomicLatestFrameSlot;
-use nndesk_ui::{StandaloneAppWindowBridge, StandaloneAppWindowSnapshot, StandaloneAppWindowView};
+use nndesk_ui::{
+    AppWindowInputEvent, StandaloneAppLocalAction, StandaloneAppWindowBridge,
+    StandaloneAppWindowSnapshot, StandaloneAppWindowView,
+};
 use tracing::warn;
 
 use super::{SESSION_HEIGHT, SESSION_MIN_HEIGHT, SESSION_MIN_WIDTH, SESSION_WIDTH, WindowRegistry};
-use crate::{win_window_icon::WindowIconGuard, win_window_ops::SessionWindowTarget};
+use crate::{
+    win_key_hook::{
+        HookLocalAction, KeyboardCaptureMode, KeyboardHookHandle, register_keyboard_capture_hook,
+    },
+    win_window_icon::WindowIconGuard,
+    win_window_ops::SessionWindowTarget,
+};
 
 /// 本地窗口壳标识独立于远端窗口和流代次，重连后仍可复用。
 pub enum StandaloneCommand {
@@ -47,6 +65,9 @@ pub(crate) struct StandaloneWindow {
     icon: Option<WindowIconGuard>,
     icon_png: Option<Arc<[u8]>>,
     stream: Rc<RefCell<PresentedStream>>,
+    _hook: Arc<KeyboardHookHandle>,
+    bridge: Arc<Mutex<Arc<dyn StandaloneAppWindowBridge>>>,
+    target_generation: Arc<AtomicU64>,
 }
 
 /// 仅由窗口线程维护外壳与窗口绑定，网络线程只能投递命令。
@@ -67,10 +88,19 @@ pub(super) fn handle(
                 .borrow()
                 .standalone_windows
                 .get(&shell_id)
-                .map(|entry| (entry.handle, entry.view.clone()));
-            if let Some((handle, view)) = existing {
+                .map(|entry| {
+                    (
+                        entry.handle,
+                        entry.view.clone(),
+                        Arc::clone(&entry.target_generation),
+                    )
+                });
+            if let Some((handle, view, target_generation)) = existing {
                 let binding = snapshot.binding();
+                let snapshot_generation = snapshot.generation;
                 let icon_png = snapshot.icon_png.clone();
+                let shared_bridge = Arc::clone(&bridge);
+                target_generation.store(snapshot_generation, Ordering::Release);
                 let applied = handle.update(cx, |_, window, app| {
                     view.update(app, |view, cx| {
                         view.replace_bridge(bridge, window);
@@ -81,6 +111,10 @@ pub(super) fn handle(
                     if let Some(entry) = registry.borrow_mut().standalone_windows.get_mut(&shell_id)
                     {
                         *entry.stream.borrow_mut() = PresentedStream { binding, frames };
+                        *entry
+                            .bridge
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner()) = shared_bridge;
                         if entry.icon_png != icon_png {
                             entry.icon.take();
                             entry.icon = icon_png.as_deref().and_then(|png| {
@@ -157,6 +191,10 @@ fn open(
     let registry_for_close = Rc::clone(registry);
     let registry_for_open = Rc::clone(registry);
     let bridge_on_failure = Arc::clone(&bridge);
+    let shared_bridge = Arc::new(Mutex::new(bridge));
+    let target_generation = Arc::new(AtomicU64::new(binding.2));
+    let shared_bridge_for_window = Arc::clone(&shared_bridge);
+    let generation_for_window = Arc::clone(&target_generation);
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         let target = SessionWindowTarget::from_gpui_window(shell_id, None, window);
         if let Err(error) = crate::win_taskbar_identity::assign_standalone_app_taskbar_identity(
@@ -173,9 +211,66 @@ fn open(
                     None
                 }
             });
-        let entity = cx.new(|cx| StandaloneAppWindowView::new(snapshot, bridge, window, cx));
-        let registry_for_cleanup = Rc::clone(&registry_for_close);
+        let initial_bridge = shared_bridge
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let entity =
+            cx.new(|cx| StandaloneAppWindowView::new(snapshot, initial_bridge, window, cx));
+        let hwnd = target.win32_hwnd.unwrap_or(0);
+        let (action_tx, action_rx) = std_mpsc::channel::<StandaloneAppLocalAction>();
+        let hook_bridge = Arc::clone(&shared_bridge);
+        let hook_sender: Arc<dyn Fn(ReliableInputEvent) + Send + Sync> = Arc::new(move |ev| {
+            let event = match ev {
+                ReliableInputEvent::Key {
+                    scancode,
+                    hid_usage,
+                    state,
+                    modifiers,
+                } => AppWindowInputEvent::Key {
+                    scancode,
+                    hid_usage,
+                    state,
+                    modifiers,
+                },
+                ReliableInputEvent::UnicodeText { text } => AppWindowInputEvent::Text { text },
+                ReliableInputEvent::ReleaseAllModifiers => AppWindowInputEvent::ReleaseAllModifiers,
+                _ => return,
+            };
+            let bridge = hook_bridge
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            bridge.send_input(event);
+        });
+        let hook_local: Arc<dyn Fn(HookLocalAction) + Send + Sync> = Arc::new(move |action| {
+            let mapped = match action {
+                HookLocalAction::ToggleAppMenu => StandaloneAppLocalAction::ToggleMenu,
+                HookLocalAction::DetachWindow => StandaloneAppLocalAction::DetachWindow,
+                HookLocalAction::ToggleAppFullscreen => StandaloneAppLocalAction::ToggleFullscreen,
+                HookLocalAction::LocalShortcut(_) => return,
+            };
+            let _ = action_tx.send(mapped);
+        });
+        let hook = Arc::new(register_keyboard_capture_hook(
+            shell_id,
+            KeyboardCaptureMode::RemoteApp,
+            hook_sender,
+            hook_local,
+        ));
+        let hook_for_observer = Arc::clone(&hook);
+        let generation_for_observer = Arc::clone(&generation_for_window);
         entity.update(cx, |view, _| {
+            view.set_capture_observer(move |allowed| {
+                hook_for_observer.update_capture_target(
+                    hwnd,
+                    KeyboardCaptureMode::RemoteApp,
+                    generation_for_observer.load(Ordering::Acquire),
+                    allowed,
+                    false,
+                );
+            });
+            let registry_for_cleanup = Rc::clone(&registry_for_close);
             view.set_close_hook(move || {
                 crate::win_taskbar_identity::clear_session_window_taskbar_identity(&target);
                 registry_for_cleanup
@@ -197,6 +292,18 @@ fn open(
                 app.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
+                while let Ok(action) = action_rx.try_recv() {
+                    if window_handle
+                        .update(app, |_, window, app| {
+                            pump_view.update(app, |view, cx| {
+                                view.handle_local_action(action, window, cx);
+                            })
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 let (binding, frame) = {
                     let stream = stream_for_pump.borrow();
                     (
@@ -234,6 +341,9 @@ fn open(
                 icon,
                 icon_png,
                 stream,
+                _hook: hook,
+                bridge: shared_bridge_for_window,
+                target_generation,
             },
         );
         entity
