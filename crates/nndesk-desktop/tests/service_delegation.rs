@@ -2,7 +2,13 @@
 //!
 //! @author kongweiguang
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use crossbeam_channel::unbounded;
 use nndesk_application::ports::transport::TransportEndpoint;
@@ -595,4 +601,573 @@ async fn service_host_client_late_connect_reconciles_desired_codec_preference() 
     assert!(matches!(recorded[2], HostServiceRequest::GetSnapshot));
     assert!(client.is_online());
     assert_eq!(client.snapshot().hardware_codec, updated.hardware_codec);
+}
+
+#[cfg(windows)]
+fn legacy_snapshot() -> HostServiceSnapshot {
+    HostServiceSnapshot {
+        endpoint_id: EndpointIdentity::parse("c".repeat(64)).expect("endpoint"),
+        direct_addrs: Vec::new(),
+        relay_url: None,
+        relay_connected: false,
+        observed_public_addrs: 0,
+        relay_last_error: None,
+        host_name: "Legacy-Host".to_owned(),
+        current_pin: "111111".to_owned(),
+        allow_incoming: true,
+        allow_file_transfer: true,
+        identity_adopted: true,
+        incoming_controllers: Vec::new(),
+        hardware_codec: None,
+    }
+}
+
+#[cfg(windows)]
+fn spawn_pipe_responder<F, Fut>(
+    pipe_name: String,
+    handler: F,
+) -> (
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<()>,
+)
+where
+    F: Fn(nndesk_infrastructure::HostServiceRequest) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Option<nndesk_infrastructure::HostServiceResponse>>
+        + Send
+        + 'static,
+{
+    use nndesk_infrastructure::{
+        HostServiceRequest, create_host_control_pipe_server, read_host_ipc_frame,
+        verify_host_control_pipe_client, write_host_ipc_frame,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let cancel = CancellationToken::new();
+    let cancel_loop = cancel.clone();
+    let handler = Arc::new(handler);
+    // 首个管道实例同步创建完成，避免测试刚启动服务端就立刻轮询时因尚未绑定出现偶发连接失败。
+    let first_server = create_host_control_pipe_server(&pipe_name, true).expect("create test pipe");
+    let join = tokio::spawn(async move {
+        let mut pending_server = Some(first_server);
+        let mut tasks = Vec::new();
+        loop {
+            if cancel_loop.is_cancelled() {
+                break;
+            }
+            let mut server = match pending_server.take() {
+                Some(server) => server,
+                None => match create_host_control_pipe_server(&pipe_name, false) {
+                    Ok(server) => server,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        continue;
+                    }
+                },
+            };
+            tokio::select! {
+                _ = cancel_loop.cancelled() => break,
+                result = server.connect() => {
+                    if result.is_err() {
+                        continue;
+                    }
+                }
+            }
+            if verify_host_control_pipe_client(&server, true).is_err() {
+                continue;
+            }
+            let Ok(Some(request)) = read_host_ipc_frame::<_, HostServiceRequest>(&mut server).await
+            else {
+                continue;
+            };
+            let handler = Arc::clone(&handler);
+            tasks.push(tokio::spawn(async move {
+                if let Some(response) = handler(request).await {
+                    let _ = write_host_ipc_frame(&mut server, &response).await;
+                }
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    });
+    (cancel, join)
+}
+
+#[cfg(windows)]
+async fn stop_pipe_responder(
+    cancel: tokio_util::sync::CancellationToken,
+    join: tokio::task::JoinHandle<()>,
+) {
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn legacy_online_service_reconciles_once_across_multiple_polls() {
+    use nndesk_infrastructure::{HostServiceRequest, HostServiceResponse};
+
+    let pipe_name = format!(r"\\.\pipe\nndesk-test-legacy-once-{}", uuid::Uuid::new_v4());
+    let (tx, _rx) = unbounded();
+    let client = ServiceHostClient::from_test_snapshot(
+        pipe_name.clone(),
+        tokio::runtime::Handle::current(),
+        legacy_snapshot(),
+        tx,
+    );
+    assert!(
+        client
+            .sync_hardware_codec_preference_await(true)
+            .await
+            .is_err()
+    );
+    assert!(!client.is_online());
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_server = Arc::clone(&recorded);
+    let snapshot_for_server = legacy_snapshot();
+    let (cancel, join) = spawn_pipe_responder(pipe_name, move |request| {
+        recorded_server
+            .lock()
+            .expect("record")
+            .push(request.clone());
+        let response = match request {
+            HostServiceRequest::GetSnapshot => {
+                HostServiceResponse::Snapshot(Box::new(snapshot_for_server.clone()))
+            }
+            HostServiceRequest::UpdateConfig(patch) => {
+                assert_eq!(patch.hardware_codec_enabled, Some(true));
+                HostServiceResponse::Ok
+            }
+            other => panic!("unexpected request: {other:?}"),
+        };
+        async move { Some(response) }
+    });
+
+    for _ in 0..3 {
+        assert!(client.refresh_snapshot_now().await);
+    }
+    stop_pipe_responder(cancel, join).await;
+
+    let seen = recorded.lock().expect("record").clone();
+    let updates = seen
+        .iter()
+        .filter(|request| matches!(request, HostServiceRequest::UpdateConfig(_)))
+        .count();
+    assert_eq!(
+        updates, 1,
+        "旧版服务每次连接/偏好最多补同步一次，实际请求：{seen:?}"
+    );
+    assert_eq!(
+        seen.iter()
+            .filter(|request| matches!(request, HostServiceRequest::GetSnapshot))
+            .count(),
+        4,
+        "3 次轮询加 1 次首次对账回读，后续仅只读 GetSnapshot"
+    );
+    assert!(client.is_online());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn modern_degraded_service_with_matching_pref_emits_zero_reconcile_writes() {
+    use nndesk_infrastructure::{
+        HostHardwareCodecModeDto, HostServiceRequest, HostServiceResponse,
+    };
+
+    for mode in [
+        HostHardwareCodecModeDto::DisabledByEnvOrCli,
+        HostHardwareCodecModeDto::DriverFaultFallback,
+        HostHardwareCodecModeDto::ProbeUnavailable,
+    ] {
+        let pipe_name = format!(
+            r"\\.\pipe\nndesk-test-degraded-zero-{}",
+            uuid::Uuid::new_v4()
+        );
+        let snapshot = test_codec_snapshot(mode, true, false);
+        let (tx, _rx) = unbounded();
+        let client = ServiceHostClient::from_test_snapshot(
+            pipe_name.clone(),
+            tokio::runtime::Handle::current(),
+            snapshot.clone(),
+            tx,
+        );
+        assert!(
+            client
+                .sync_hardware_codec_preference_await(true)
+                .await
+                .is_err()
+        );
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_server = Arc::clone(&recorded);
+        let snapshot_for_server = snapshot.clone();
+        let (cancel, join) = spawn_pipe_responder(pipe_name, move |request| {
+            recorded_server
+                .lock()
+                .expect("record")
+                .push(request.clone());
+            let response = match request {
+                HostServiceRequest::GetSnapshot => {
+                    HostServiceResponse::Snapshot(Box::new(snapshot_for_server.clone()))
+                }
+                HostServiceRequest::UpdateConfig(_) => {
+                    panic!("degraded service with matching user_enabled must not get UpdateConfig")
+                }
+                other => panic!("unexpected request: {other:?}"),
+            };
+            async move { Some(response) }
+        });
+
+        for _ in 0..3 {
+            assert!(client.refresh_snapshot_now().await);
+        }
+        stop_pipe_responder(cancel, join).await;
+        let seen = recorded.lock().expect("record").clone();
+        assert_eq!(
+            seen.len(),
+            3,
+            "mode={mode:?} 只允许 3 次只读 GetSnapshot，实得 {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .all(|request| matches!(request, HostServiceRequest::GetSnapshot)),
+            "mode={mode:?} 必须零 UpdateConfig 写入，实得 {seen:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn failed_reconciliation_backs_off_instead_of_spamming_every_poll() {
+    use nndesk_infrastructure::{HostServiceRequest, HostServiceResponse};
+
+    let pipe_name = format!(
+        r"\\.\pipe\nndesk-test-reconcile-backoff-{}",
+        uuid::Uuid::new_v4()
+    );
+    let (tx, _rx) = unbounded();
+    let client = ServiceHostClient::from_test_snapshot(
+        pipe_name.clone(),
+        tokio::runtime::Handle::current(),
+        legacy_snapshot(),
+        tx,
+    );
+    assert!(
+        client
+            .sync_hardware_codec_preference_await(true)
+            .await
+            .is_err()
+    );
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_server = Arc::clone(&recorded);
+    let snapshot_for_server = legacy_snapshot();
+    let (cancel, join) = spawn_pipe_responder(pipe_name, move |request| {
+        recorded_server
+            .lock()
+            .expect("record")
+            .push(request.clone());
+        let response = match request {
+            HostServiceRequest::GetSnapshot => {
+                HostServiceResponse::Snapshot(Box::new(snapshot_for_server.clone()))
+            }
+            HostServiceRequest::UpdateConfig(_) => HostServiceResponse::Error {
+                message: "模拟服务端拒绝".to_owned(),
+            },
+            other => panic!("unexpected request: {other:?}"),
+        };
+        async move { Some(response) }
+    });
+
+    for _ in 0..4 {
+        assert!(client.refresh_snapshot_now().await);
+    }
+    stop_pipe_responder(cancel, join).await;
+
+    let seen = recorded.lock().expect("record").clone();
+    let update_count = seen
+        .iter()
+        .filter(|request| matches!(request, HostServiceRequest::UpdateConfig(_)))
+        .count();
+    assert_eq!(
+        update_count, 1,
+        "失败对账必须进入退避，不得在 4 次快速轮询中重复写配置：{seen:?}"
+    );
+    assert_eq!(
+        seen.iter()
+            .filter(|request| matches!(request, HostServiceRequest::GetSnapshot))
+            .count(),
+        4
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn stale_poll_response_and_stale_offline_error_cannot_overwrite_newer_mutation() {
+    use nndesk_infrastructure::{
+        HostHardwareCodecModeDto, HostServiceRequest, HostServiceResponse,
+    };
+    use tokio::sync::Notify;
+
+    // 阶段 A：延迟的旧 GetSnapshot 响应不得覆盖已完成硬件偏好同步的新快照。
+    let pipe_name = format!(
+        r"\\.\pipe\nndesk-test-stale-snapshot-{}",
+        uuid::Uuid::new_v4()
+    );
+    let old_snapshot = test_codec_snapshot(HostHardwareCodecModeDto::Active, true, true);
+    let mut new_snapshot =
+        test_codec_snapshot(HostHardwareCodecModeDto::DisabledByUser, false, false);
+    new_snapshot.current_pin = "222222".to_owned();
+    let (tx, _rx) = unbounded();
+    let client = ServiceHostClient::from_test_snapshot(
+        pipe_name.clone(),
+        tokio::runtime::Handle::current(),
+        old_snapshot.clone(),
+        tx,
+    );
+    let poll_received = Arc::new(Notify::new());
+    let release_poll = Arc::new(Notify::new());
+    let first_get = Arc::new(AtomicBool::new(false));
+    let old_for_server = old_snapshot.clone();
+    let new_for_server = new_snapshot.clone();
+    let poll_received_server = Arc::clone(&poll_received);
+    let release_poll_server = Arc::clone(&release_poll);
+    let (cancel, join) = spawn_pipe_responder(pipe_name, move |request| {
+        let first_get = Arc::clone(&first_get);
+        let poll_received = Arc::clone(&poll_received_server);
+        let release_poll = Arc::clone(&release_poll_server);
+        let old_snapshot = old_for_server.clone();
+        let new_snapshot = new_for_server.clone();
+        async move {
+            match request {
+                HostServiceRequest::GetSnapshot => {
+                    if !first_get.swap(true, Ordering::SeqCst) {
+                        poll_received.notify_one();
+                        release_poll.notified().await;
+                        Some(HostServiceResponse::Snapshot(Box::new(old_snapshot)))
+                    } else {
+                        Some(HostServiceResponse::Snapshot(Box::new(new_snapshot)))
+                    }
+                }
+                HostServiceRequest::UpdateConfig(_) => Some(HostServiceResponse::Ok),
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    });
+    let poll_client = Arc::clone(&client);
+    let poll_task = tokio::spawn(async move { poll_client.refresh_snapshot_now().await });
+    tokio::time::timeout(Duration::from_secs(3), poll_received.notified())
+        .await
+        .expect("poll request reaches server");
+    let synced = client
+        .sync_hardware_codec_preference_await(false)
+        .await
+        .expect("newer mutation completes");
+    assert_eq!(synced.current_pin, "222222");
+    assert_eq!(synced.hardware_codec, new_snapshot.hardware_codec);
+    release_poll.notify_one();
+    assert!(poll_task.await.expect("poll task"));
+    let after_poll = client.snapshot();
+    assert_eq!(after_poll.current_pin, "222222");
+    assert_eq!(after_poll.hardware_codec, new_snapshot.hardware_codec);
+    stop_pipe_responder(cancel, join).await;
+
+    // 阶段 B：延迟的旧 GetSnapshot 失败不得把已完成新变更的客户端翻转为离线。
+    let pipe_name = format!(
+        r"\\.\pipe\nndesk-test-stale-offline-{}",
+        uuid::Uuid::new_v4()
+    );
+    let old_snapshot = test_codec_snapshot(HostHardwareCodecModeDto::Active, true, true);
+    let mut new_snapshot =
+        test_codec_snapshot(HostHardwareCodecModeDto::DisabledByUser, false, false);
+    new_snapshot.current_pin = "444444".to_owned();
+    let (tx, _rx) = unbounded();
+    let client = ServiceHostClient::from_test_snapshot(
+        pipe_name.clone(),
+        tokio::runtime::Handle::current(),
+        old_snapshot,
+        tx,
+    );
+    let poll_received = Arc::new(Notify::new());
+    let release_offline = Arc::new(Notify::new());
+    let first_get = Arc::new(AtomicBool::new(false));
+    let new_for_server = new_snapshot.clone();
+    let poll_received_server = Arc::clone(&poll_received);
+    let release_offline_server = Arc::clone(&release_offline);
+    let (cancel, join) = spawn_pipe_responder(pipe_name, move |request| {
+        let first_get = Arc::clone(&first_get);
+        let poll_received = Arc::clone(&poll_received_server);
+        let release_offline = Arc::clone(&release_offline_server);
+        let new_snapshot = new_for_server.clone();
+        async move {
+            match request {
+                HostServiceRequest::GetSnapshot => {
+                    if !first_get.swap(true, Ordering::SeqCst) {
+                        poll_received.notify_one();
+                        release_offline.notified().await;
+                        None
+                    } else {
+                        Some(HostServiceResponse::Snapshot(Box::new(new_snapshot)))
+                    }
+                }
+                HostServiceRequest::UpdateConfig(_) => Some(HostServiceResponse::Ok),
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    });
+    let poll_client = Arc::clone(&client);
+    let poll_task = tokio::spawn(async move { poll_client.refresh_snapshot_now().await });
+    tokio::time::timeout(Duration::from_secs(3), poll_received.notified())
+        .await
+        .expect("stale poll request reaches server");
+    client
+        .sync_hardware_codec_preference_await(false)
+        .await
+        .expect("newer mutation completes");
+    release_offline.notify_one();
+    assert!(
+        !poll_task.await.expect("poll task"),
+        "延迟旧轮询因服务端断开而收到错误"
+    );
+    assert!(
+        client.is_online(),
+        "旧轮询错误不得在新变更已推进快照代次后翻转离线态"
+    );
+    assert!(!client.connection_failed());
+    assert_eq!(client.snapshot().current_pin, "444444");
+    assert_eq!(
+        client.snapshot().hardware_codec,
+        new_snapshot.hardware_codec
+    );
+    stop_pipe_responder(cancel, join).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn overlapping_retry_and_adopt_are_serialized_and_carry_latest_hardware_pref() {
+    use nndesk_infrastructure::{
+        HostHardwareCodecModeDto, HostServiceAdoptPayload, HostServiceConfigPatch,
+        HostServiceRequest, HostServiceResponse, encode_host_secret_b64,
+    };
+    use tokio::sync::Notify;
+
+    let pipe_name = format!(
+        r"\\.\pipe\nndesk-test-overlap-adopt-{}",
+        uuid::Uuid::new_v4()
+    );
+    let mut initial = legacy_snapshot();
+    initial.identity_adopted = false;
+    let mut updated = test_codec_snapshot(HostHardwareCodecModeDto::DisabledByUser, false, false);
+    updated.identity_adopted = true;
+    updated.current_pin = "343434".to_owned();
+
+    let payload = HostServiceAdoptPayload {
+        node_seed_b64: encode_host_secret_b64(&[0x11u8; 32]),
+        config: HostServiceConfigPatch {
+            hardware_codec_enabled: Some(true),
+            ..HostServiceConfigPatch::default()
+        },
+    };
+    let (tx, _rx) = unbounded();
+    let client = ServiceHostClient::from_test_snapshot_with_pending_adopt(
+        pipe_name.clone(),
+        tokio::runtime::Handle::current(),
+        initial.clone(),
+        payload,
+        Some(false),
+        tx,
+    );
+
+    let first_snapshot_seen = Arc::new(Notify::new());
+    let release_first_snapshot = Arc::new(Notify::new());
+    let second_snapshot_served = Arc::new(Notify::new());
+    let first_get = Arc::new(AtomicBool::new(false));
+    let second_get = Arc::new(AtomicBool::new(false));
+    let adopt_count = Arc::new(AtomicUsize::new(0));
+    let adopt_prefs = Arc::new(Mutex::new(Vec::new()));
+
+    let initial_for_server = initial.clone();
+    let updated_for_server = updated.clone();
+    let first_seen_for_server = Arc::clone(&first_snapshot_seen);
+    let release_first_for_server = Arc::clone(&release_first_snapshot);
+    let second_served_for_server = Arc::clone(&second_snapshot_served);
+    let adopt_count_for_server = Arc::clone(&adopt_count);
+    let adopt_prefs_for_server = Arc::clone(&adopt_prefs);
+    let (cancel, join) = spawn_pipe_responder(pipe_name, move |request| {
+        let first_get = Arc::clone(&first_get);
+        let second_get = Arc::clone(&second_get);
+        let first_snapshot_seen = Arc::clone(&first_seen_for_server);
+        let release_first_snapshot = Arc::clone(&release_first_for_server);
+        let second_snapshot_served = Arc::clone(&second_served_for_server);
+        let adopt_count = Arc::clone(&adopt_count_for_server);
+        let adopt_prefs = Arc::clone(&adopt_prefs_for_server);
+        let initial = initial_for_server.clone();
+        let updated = updated_for_server.clone();
+        async move {
+            match request {
+                HostServiceRequest::GetSnapshot => {
+                    if !first_get.swap(true, Ordering::SeqCst) {
+                        first_snapshot_seen.notify_one();
+                        release_first_snapshot.notified().await;
+                        Some(HostServiceResponse::Snapshot(Box::new(initial)))
+                    } else if !second_get.swap(true, Ordering::SeqCst) {
+                        second_snapshot_served.notify_one();
+                        Some(HostServiceResponse::Snapshot(Box::new(initial)))
+                    } else {
+                        Some(HostServiceResponse::Snapshot(Box::new(updated)))
+                    }
+                }
+                HostServiceRequest::AdoptAndSync(payload) => {
+                    adopt_count.fetch_add(1, Ordering::SeqCst);
+                    adopt_prefs
+                        .lock()
+                        .expect("adopt prefs")
+                        .push(payload.config.hardware_codec_enabled);
+                    Some(HostServiceResponse::Snapshot(Box::new(updated)))
+                }
+                HostServiceRequest::UpdateConfig(_) => Some(HostServiceResponse::Ok),
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    });
+
+    let retry_client = Arc::clone(&client);
+    let retry_task = tokio::spawn(async move { retry_client.retry_connect_await().await });
+    tokio::time::timeout(Duration::from_secs(3), first_snapshot_seen.notified())
+        .await
+        .expect("retry GetSnapshot reaches server");
+
+    let poll_client = Arc::clone(&client);
+    let poll_task = tokio::spawn(async move { poll_client.refresh_snapshot_now().await });
+    tokio::time::timeout(Duration::from_secs(3), second_snapshot_served.notified())
+        .await
+        .expect("poll GetSnapshot reaches server");
+    assert!(poll_task.await.expect("poll task"));
+    assert_eq!(
+        adopt_count.load(Ordering::SeqCst),
+        0,
+        "重试持有 mutation_lock 时轮询不得并发重复发送 AdoptAndSync"
+    );
+
+    release_first_snapshot.notify_one();
+    let returned = tokio::time::timeout(Duration::from_secs(3), retry_task)
+        .await
+        .expect("retry task finishes")
+        .expect("retry task join")
+        .expect("retry connect succeeds");
+    assert!(returned.identity_adopted);
+    assert_eq!(returned.current_pin, "343434");
+    assert_eq!(returned.hardware_codec, updated.hardware_codec);
+    assert_eq!(
+        adopt_count.load(Ordering::SeqCst),
+        1,
+        "重叠重试与轮询只允许发出一次 AdoptAndSync"
+    );
+    assert_eq!(
+        *adopt_prefs.lock().expect("adopt prefs"),
+        vec![Some(false)],
+        "发送 AdoptAndSync 前必须刷新为最新期望硬件偏好"
+    );
+    stop_pipe_responder(cancel, join).await;
 }

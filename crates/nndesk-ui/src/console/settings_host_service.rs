@@ -38,7 +38,6 @@ pub enum HostServiceTone {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostServiceActionKind {
     Enable,
-    Disable,
     RetryConnect,
 }
 
@@ -92,9 +91,14 @@ pub fn describe_host_service_setting(
             });
         }
         if !status.ipc_online {
+            let (status_label, tone) = if status.ipc_connection_failed {
+                ("连接异常", HostServiceTone::Warning)
+            } else {
+                ("连接中…", HostServiceTone::Muted)
+            };
             return Some(HostServiceRowPresentation {
-                status_label: "连接中…",
-                tone: HostServiceTone::Muted,
+                status_label,
+                tone,
                 action: Some(HostServiceActionPresentation {
                     kind: HostServiceActionKind::RetryConnect,
                     label: "重试连接",
@@ -174,7 +178,6 @@ pub(crate) fn render_host_service_row(
         };
         let button_id = match action.kind {
             HostServiceActionKind::Enable => "settings-host-service-enable",
-            HostServiceActionKind::Disable => "settings-host-service-disable",
             HostServiceActionKind::RetryConnect => "settings-host-service-retry-connect",
         };
         let mut button = Button::new(button_id)
@@ -188,13 +191,8 @@ pub(crate) fn render_host_service_row(
         }
         controls = controls.child(match action.kind {
             HostServiceActionKind::Enable => button.on_click(cx.listener(|view, _, window, cx| {
-                view.toggle_host_service_async(true, window, cx);
+                view.enable_host_service_async(window, cx);
             })),
-            HostServiceActionKind::Disable => {
-                button.on_click(cx.listener(|view, _, window, cx| {
-                    view.toggle_host_service_async(false, window, cx);
-                }))
-            }
             HostServiceActionKind::RetryConnect => {
                 button.on_click(cx.listener(|view, _, _, cx| {
                     view.retry_host_service_connection_async(cx);

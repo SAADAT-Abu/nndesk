@@ -26,6 +26,7 @@ fn service_status(
         delegated_active,
         ipc_online,
         starting,
+        ipc_connection_failed: false,
     }
 }
 
@@ -48,6 +49,31 @@ fn starting_row_shows_progress_without_action_buttons() {
     assert_eq!(row.status_label, "启动中…");
     assert_eq!(row.tone, HostServiceTone::Muted);
     assert!(row.action.is_none());
+
+    // 已确认 Running 且委派在线才能展示健康「运行中」，StartPending 绝不提前冒充已就绪。
+    let running = service_status(true, true, true, true, true, false);
+    let running_row = describe_host_service_setting(&running, None).expect("Windows 支持行应可见");
+    assert_eq!(running_row.status_label, "运行中");
+    assert_ne!(row.status_label, running_row.status_label);
+}
+
+#[test]
+fn failed_ipc_connection_shows_error_status_with_retry_connect_action() {
+    let mut status = service_status(true, true, true, true, false, false);
+    status.ipc_connection_failed = true;
+    let row = describe_host_service_setting(&status, None).expect("Windows 支持行应可见");
+    assert_eq!(row.status_label, "连接异常");
+    assert_eq!(row.tone, HostServiceTone::Warning);
+    let action = row.action.expect("连接异常必须提供重试连接按钮");
+    assert_eq!(action.kind, HostServiceActionKind::RetryConnect);
+    assert_eq!(action.label, "重试连接");
+    assert!(!action.primary);
+    assert!(!action.disabled);
+
+    let busy = describe_host_service_setting(&status, Some(HostServiceActionKind::RetryConnect))
+        .expect("Windows 支持行应可见");
+    assert_eq!(busy.status_label, "连接异常");
+    assert!(busy.action.expect("忙碌期保留按钮").disabled);
 }
 
 #[test]

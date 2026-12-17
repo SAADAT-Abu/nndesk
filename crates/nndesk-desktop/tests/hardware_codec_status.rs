@@ -24,6 +24,7 @@ fn local_snapshot(
         source: HardwareCodecSource::Local,
         service_delegated: false,
         service_connected: false,
+        service_legacy_no_codec_dto: false,
         fault_recorded_at_unix: None,
     }
 }
@@ -191,15 +192,84 @@ fn service_disconnected_never_claims_hardware_encoder_ready() {
 }
 
 #[test]
-fn legacy_service_without_hardware_codec_dto_degrades_honestly() {
+fn legacy_online_service_is_distinguished_from_disconnected_service() {
     let local = local_snapshot(HardwareCodecMode::Active, true, true);
     let service = service_snapshot(None);
-    let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
-    assert!(merged.service_delegated);
+    let legacy = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert!(legacy.service_delegated);
+    assert!(legacy.service_connected);
+    assert!(legacy.service_legacy_no_codec_dto);
+    assert!(!legacy.hw_encoder);
+    assert!(legacy.hw_decoder);
+    assert_eq!(legacy.mode, local.mode);
+
+    let offline = merge_hardware_codec_status(&local, true, false, Some(&service));
+    assert!(!offline.service_connected);
+    assert!(!offline.service_legacy_no_codec_dto);
+    assert!(!offline.hw_encoder);
+    assert!(offline.hw_decoder);
+    assert_ne!(legacy.service_connected, offline.service_connected);
+}
+
+#[test]
+fn local_external_disable_is_preserved_when_service_is_disconnected() {
+    let local = local_snapshot(HardwareCodecMode::DisabledByEnvOrCli, false, false);
+    let service = service_snapshot(Some(service_dto(HostHardwareCodecModeDto::Active, true)));
+    let merged = merge_hardware_codec_status(&local, true, false, Some(&service));
+    assert_eq!(merged.mode, HardwareCodecMode::DisabledByEnvOrCli);
+    assert_eq!(merged.source, HardwareCodecSource::Local);
     assert!(!merged.service_connected);
+    assert!(!merged.service_legacy_no_codec_dto);
     assert!(!merged.hw_encoder);
-    assert!(merged.hw_decoder);
-    assert_eq!(merged.mode, local.mode);
+    assert!(!merged.hw_decoder);
+}
+
+#[test]
+fn asymmetric_external_disable_preserves_healthy_role_capability() {
+    // 后台系统服务外部禁用，本机解码仍健康
+    let local = local_snapshot(HardwareCodecMode::Active, true, true);
+    let service = service_snapshot(Some(service_dto(
+        HostHardwareCodecModeDto::DisabledByEnvOrCli,
+        false,
+    )));
+    let service_disabled = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert_eq!(service_disabled.mode, HardwareCodecMode::DisabledByEnvOrCli);
+    assert_eq!(service_disabled.source, HardwareCodecSource::HostService);
+    assert!(!service_disabled.hw_encoder);
+    assert!(service_disabled.hw_decoder);
+    assert!(service_disabled.service_connected);
+
+    // 本机外部禁用，后台服务编码仍健康
+    let local_disabled = local_snapshot(HardwareCodecMode::DisabledByEnvOrCli, false, false);
+    let active_service =
+        service_snapshot(Some(service_dto(HostHardwareCodecModeDto::Active, true)));
+    let local_side =
+        merge_hardware_codec_status(&local_disabled, true, true, Some(&active_service));
+    assert_eq!(local_side.mode, HardwareCodecMode::DisabledByEnvOrCli);
+    assert_eq!(local_side.source, HardwareCodecSource::Local);
+    assert!(local_side.hw_encoder);
+    assert!(!local_side.hw_decoder);
+    assert!(local_side.service_connected);
+}
+
+#[test]
+fn local_driver_fault_is_not_lost_when_service_has_transient_probe_timeout() {
+    let mut local = local_snapshot(HardwareCodecMode::DriverFaultFallback, false, false);
+    local.fault_code_hex = Some("0xC0000005".to_owned());
+    local.fault_reason = Some("本机解码探测异常".to_owned());
+    local.freshly_tripped_fault = true;
+    local.fault_recorded_at_unix = Some(1_760_000_222);
+    let mut dto = service_dto(HostHardwareCodecModeDto::ProbeUnavailable, false);
+    dto.fault_reason = Some("硬件编解码探测在 15s 内未响应".to_owned());
+    let service = service_snapshot(Some(dto));
+    let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert_eq!(merged.mode, HardwareCodecMode::DriverFaultFallback);
+    assert_eq!(merged.source, HardwareCodecSource::Both);
+    assert_eq!(merged.fault_code_hex.as_deref(), Some("0xC0000005"));
+    assert!(merged.freshly_tripped_fault);
+    assert_eq!(merged.fault_recorded_at_unix, Some(1_760_000_222));
+    assert!(!merged.hw_encoder);
+    assert!(!merged.hw_decoder);
 }
 
 #[test]

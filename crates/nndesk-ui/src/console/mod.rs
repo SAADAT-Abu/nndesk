@@ -7,6 +7,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
 use gpui_kit::{
@@ -111,6 +112,14 @@ pub struct ConsoleNotice {
     pub text: String,
 }
 
+/// 控制台轻提示自动消失时长：启动故障提示与交互提示统一复用同一 2.8s 过期计时。
+pub const CONSOLE_NOTICE_DURATION: Duration = Duration::from_millis(2800);
+
+/// 判断到期定时器是否仍应清除当前轻提示：仅当代次匹配时清除，防止旧定时器误清后续新提示。
+pub fn console_notice_should_expire(current: Option<&ConsoleNotice>, generation: u64) -> bool {
+    current.is_some_and(|item| item.generation == generation)
+}
+
 /// 主控制台窗口根视图，面向 `UiAppBridge` 契约维护设备列表、账号状态、草稿与浮层状态。
 pub struct MainConsoleView {
     pub(crate) bridge: Arc<dyn UiAppBridge>,
@@ -131,7 +140,7 @@ pub struct MainConsoleView {
     pub(crate) host_service_status: crate::bridge::HostServiceStatusSnapshot,
     pub(crate) host_service_busy: Option<settings_host_service::HostServiceActionKind>,
     pub(crate) hardware_codec_status: crate::bridge::HardwareCodecStatusSnapshot,
-    pub(crate) hardware_codec_reprobe_busy: bool,
+    pub(crate) hardware_codec_busy: Option<settings_hw_codec::HardwareCodecBusyKind>,
     pub(crate) last_hardware_codec_fault_notice_key:
         Option<settings_hw_codec::HardwareCodecFaultNoticeKey>,
     pub(crate) peripheral_drivers: PeripheralDriverSnapshot,
@@ -151,6 +160,8 @@ pub struct MainConsoleView {
     pub(crate) settings_committed_revision: u64,
     pub(crate) settings_ui_sync_dirty: bool,
     pub(crate) settings_save_error: Option<String>,
+    /// 委派服务同步警告/错误（与本地自动保存失败分离，保存成功时不加「自动保存失败」前缀）。
+    pub(crate) settings_sync_error: Option<String>,
     pub(crate) settings_status_note: Option<String>,
     pub(crate) settings_tab: settings_view::SettingsTab,
     pub(crate) ui_prefs: UiExtraPreferences,
@@ -236,12 +247,7 @@ impl MainConsoleView {
             settings_hw_codec::take_new_hardware_codec_fault_notice(&hardware_codec_status, None);
         let last_hardware_codec_fault_notice_key =
             initial_fault.as_ref().map(|(key, _)| key.clone());
-        let initial_fault_notice = initial_fault.map(|(_, text)| ConsoleNotice {
-            generation: 1,
-            kind: NoticeKind::Info,
-            text,
-        });
-        let initial_notice_gen = u64::from(initial_fault_notice.is_some());
+        let initial_fault_text = initial_fault.map(|(_, text)| text);
         let peripheral_drivers = bridge.peripheral_driver_snapshot();
         let ui_prefs = bridge.ui_preferences();
         let committed_revision = settings.revision;
@@ -391,7 +397,7 @@ impl MainConsoleView {
         let update_panel =
             update_panel::UpdatePanelUiState::from_initial_snapshot(&update_status, false);
 
-        Self {
+        let mut view = Self {
             bridge,
             node_status,
             permission_state,
@@ -410,7 +416,7 @@ impl MainConsoleView {
             host_service_status,
             host_service_busy: None,
             hardware_codec_status,
-            hardware_codec_reprobe_busy: false,
+            hardware_codec_busy: None,
             last_hardware_codec_fault_notice_key,
             peripheral_drivers,
             peripheral_driver_busy: None,
@@ -429,6 +435,7 @@ impl MainConsoleView {
             settings_committed_revision: committed_revision,
             settings_ui_sync_dirty: false,
             settings_save_error: None,
+            settings_sync_error: None,
             settings_status_note: None,
             settings_tab: settings_view::SettingsTab::General,
             ui_prefs,
@@ -483,12 +490,17 @@ impl MainConsoleView {
             editing_custom_relay,
             link_diag: crate::link_diagnostics_panel::LinkDiagViewState::default(),
             link_diag_has_remote: false,
-            notice: initial_fault_notice,
-            notice_generation: initial_notice_gen,
+            notice: None,
+            notice_generation: 0,
             focus_handle,
             pending_root_focus: false,
             _appearance_sub: appearance_sub,
             _input_subs: input_subs,
+        };
+        if let Some(text) = initial_fault_text {
+            // 启动故障提示必须与普通提示共享同一代次感知 2.8s 过期计时，绝不永久滞留。
+            view.show_notice(NoticeKind::Info, text, cx);
         }
+        view
     }
 }

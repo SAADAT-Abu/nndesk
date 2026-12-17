@@ -2,41 +2,68 @@
 //!
 //! 设计原因与约束：
 //! - 委派模式下后台系统服务是「被控端硬件编码器」的唯一事实源，桌面端本地探针仅代表「主控端硬件解码器」；
-//!   必须把两侧能力/故障诚实合并为单一 UI 快照，绝不拿本机探针绿灯覆盖已掉线的服务或服务侧驱动故障；
+//!   必须把两侧能力/故障按角色诚实合并为单一 UI 快照，绝不拿本机探针绿灯覆盖已掉线的服务或服务侧驱动故障；
+//! - 旧版服务已连通但缺失 `hardware_codec` DTO 时必须与「服务未连接」区分：保持 `service_connected = true`、
+//!   `service_legacy_no_codec_dto = true`，仅诚实报告本机解码能力且绝不宣称硬编可用；
+//! - 外部禁用（`DisabledByEnvOrCli`）按角色保留健康一侧能力，服务离线时也保留本机外部禁用态；
+//! - 混合故障优先保留本机 `DriverFaultFallback` 崩溃证据，绝不被服务侧 `ProbeUnavailable` 覆盖；
 //! - 合并函数为纯函数、零 I/O、零锁跨模块调用，供 `DesktopRuntime::hardware_codec_status()` 0ms 内存读取，
-//!   并可在 `tests/` 中完全确定性覆盖所有分叉分支；
-//! - 服务未连接或旧版服务缺少 `hardware_codec` DTO 时绝不宣称硬编可用，仅保留本机已确认的解码能力。
+//!   并可在 `tests/` 中完全确定性覆盖所有分叉分支。
 //!
 //! @author kongweiguang
 
 use nndesk_infrastructure::{HostHardwareCodecModeDto, HostServiceSnapshot};
 use nndesk_ui::{HardwareCodecMode, HardwareCodecStatusSnapshot, bridge::HardwareCodecSource};
 
-/// 服务未连接/旧版服务缺失 DTO 时的诚实降级快照：保留本机解码能力，但禁止宣称服务硬编就绪。
+/// 本机解码角色只有在 `Active` 且报告硬解能力时才视为就绪。
+fn local_decoder_ready(local: &HardwareCodecStatusSnapshot) -> bool {
+    local.mode == HardwareCodecMode::Active && local.hw_decoder
+}
+
+/// 服务未连接时的诚实降级快照：保留本机外部禁用/故障态，但禁止宣称服务硬编可用。
 fn disconnected_delegated_snapshot(
     local: &HardwareCodecStatusSnapshot,
+    local_hw_decoder: bool,
 ) -> HardwareCodecStatusSnapshot {
     HardwareCodecStatusSnapshot {
         mode: local.mode,
         hw_encoder: false,
-        hw_decoder: local.hw_decoder,
+        hw_decoder: local_hw_decoder,
         fault_code_hex: local.fault_code_hex.clone(),
         fault_reason: local.fault_reason.clone(),
         freshly_tripped_fault: local.freshly_tripped_fault,
         source: local.source,
         service_delegated: true,
         service_connected: false,
+        service_legacy_no_codec_dto: false,
         fault_recorded_at_unix: local.fault_recorded_at_unix,
     }
 }
 
-/// 策略禁用（外部/CLI 优先于用户主动关闭）合并快照：任一侧被禁用即统一收敛到禁用态。
-fn disabled_snapshot(
-    mode: HardwareCodecMode,
-    source: HardwareCodecSource,
+/// 旧版服务已连通但缺失 `hardware_codec` DTO：服务在线为真但编码能力未知，保留本机解码与故障状态。
+fn legacy_online_delegated_snapshot(
+    local: &HardwareCodecStatusSnapshot,
+    local_hw_decoder: bool,
 ) -> HardwareCodecStatusSnapshot {
     HardwareCodecStatusSnapshot {
-        mode,
+        mode: local.mode,
+        hw_encoder: false,
+        hw_decoder: local_hw_decoder,
+        fault_code_hex: local.fault_code_hex.clone(),
+        fault_reason: local.fault_reason.clone(),
+        freshly_tripped_fault: local.freshly_tripped_fault,
+        source: local.source,
+        service_delegated: true,
+        service_connected: true,
+        service_legacy_no_codec_dto: true,
+        fault_recorded_at_unix: local.fault_recorded_at_unix,
+    }
+}
+
+/// 用户主动关闭合并快照：两侧均收敛到禁用态。
+fn disabled_by_user_snapshot(source: HardwareCodecSource) -> HardwareCodecStatusSnapshot {
+    HardwareCodecStatusSnapshot {
+        mode: HardwareCodecMode::DisabledByUser,
         hw_encoder: false,
         hw_decoder: false,
         fault_code_hex: None,
@@ -45,6 +72,7 @@ fn disabled_snapshot(
         source,
         service_delegated: true,
         service_connected: true,
+        service_legacy_no_codec_dto: false,
         fault_recorded_at_unix: None,
     }
 }
@@ -52,12 +80,13 @@ fn disabled_snapshot(
 /// 纯函数合并本机探针快照与后台系统服务权威硬件状态。
 ///
 /// 合并优先级（从高到低）：
-/// 1. 非委派模式：直接返回本机快照；
-/// 2. 服务离线或旧版服务缺失 DTO：诚实标记 `service_connected = false` 且 `hw_encoder = false`；
-/// 3. 外部/CLI/配置禁用 `DisabledByEnvOrCli` 高于用户关闭 `DisabledByUser`；
-/// 4. 服务侧驱动熔断 / 临时探测失败必须优先透出（并区分 `HostService` 与 `Both` 来源）；
-/// 5. 本机解码器故障优先于服务健康编码能力透出（`source = Local`）；
-/// 6. 两侧均健康时按真实能力组合 `硬编 / 硬解`、`硬编 / 软解` 或 `软编 / 硬解`。
+/// 1. 非委派模式：直接返回本机快照并清空服务标志；
+/// 2. 服务离线：诚实标记 `service_connected = false`，保留本机外部禁用/故障态且不宣称硬编；
+/// 3. 旧版服务在线但缺失 DTO：标记 `service_connected = true` 与 `service_legacy_no_codec_dto = true`；
+/// 4. 外部禁用按角色保留健康侧能力并用 `source` 标明禁用侧（服务离线时仍保留本机外部禁用）；
+/// 5. 用户关闭收敛到禁用态；
+/// 6. 驱动崩溃优先于临时探测失败：保留本机 `DriverFaultFallback` 证据与 `freshly_tripped_fault`；
+/// 7. 其余两侧能力按角色组合 `硬编 / 硬解`、`硬编 / 软解` 或 `软编 / 硬解`。
 pub fn merge_hardware_codec_status(
     local: &HardwareCodecStatusSnapshot,
     service_delegated: bool,
@@ -69,43 +98,76 @@ pub fn merge_hardware_codec_status(
             source: HardwareCodecSource::Local,
             service_delegated: false,
             service_connected: false,
+            service_legacy_no_codec_dto: false,
             ..local.clone()
         };
     }
+    let local_hw_decoder = local_decoder_ready(local);
     let service = if service_online {
         service_snapshot.and_then(|snap| snap.hardware_codec.as_ref())
     } else {
         None
     };
     let Some(service) = service else {
-        return disconnected_delegated_snapshot(local);
+        if service_online && service_snapshot.is_some() {
+            return legacy_online_delegated_snapshot(local, local_hw_decoder);
+        }
+        return disconnected_delegated_snapshot(local, local_hw_decoder);
     };
 
-    if service.mode == HostHardwareCodecModeDto::DisabledByEnvOrCli
-        || local.mode == HardwareCodecMode::DisabledByEnvOrCli
-    {
-        let source = if service.mode == HostHardwareCodecModeDto::DisabledByEnvOrCli {
-            HardwareCodecSource::HostService
-        } else {
-            HardwareCodecSource::Local
+    let service_external = service.mode == HostHardwareCodecModeDto::DisabledByEnvOrCli;
+    let local_external = local.mode == HardwareCodecMode::DisabledByEnvOrCli;
+    if service_external || local_external {
+        let source = match (service_external, local_external) {
+            (true, true) => HardwareCodecSource::Both,
+            (true, false) => HardwareCodecSource::HostService,
+            (false, true) => HardwareCodecSource::Local,
+            (false, false) => unreachable!("由外层条件保证至少一侧外部禁用"),
         };
-        return disabled_snapshot(HardwareCodecMode::DisabledByEnvOrCli, source);
+        let service_hw_encoder =
+            service.mode == HostHardwareCodecModeDto::Active && service.hw_encoder;
+        return HardwareCodecStatusSnapshot {
+            mode: HardwareCodecMode::DisabledByEnvOrCli,
+            hw_encoder: if service_external {
+                false
+            } else {
+                service_hw_encoder
+            },
+            hw_decoder: if local_external {
+                false
+            } else {
+                local_hw_decoder
+            },
+            fault_code_hex: None,
+            fault_reason: None,
+            freshly_tripped_fault: false,
+            source,
+            service_delegated: true,
+            service_connected: true,
+            service_legacy_no_codec_dto: false,
+            fault_recorded_at_unix: None,
+        };
     }
-    if service.mode == HostHardwareCodecModeDto::DisabledByUser
-        || local.mode == HardwareCodecMode::DisabledByUser
-    {
-        let source = if service.mode == HostHardwareCodecModeDto::DisabledByUser {
+
+    let service_user_disabled = service.mode == HostHardwareCodecModeDto::DisabledByUser;
+    let local_user_disabled = local.mode == HardwareCodecMode::DisabledByUser;
+    if service_user_disabled || local_user_disabled {
+        let source = if service_user_disabled && local_user_disabled {
+            HardwareCodecSource::Both
+        } else if service_user_disabled {
             HardwareCodecSource::HostService
         } else {
             HardwareCodecSource::Local
         };
-        return disabled_snapshot(HardwareCodecMode::DisabledByUser, source);
+        return disabled_by_user_snapshot(source);
     }
 
     let service_hw_encoder = service.mode == HostHardwareCodecModeDto::Active && service.hw_encoder;
+    let service_driver_fault = service.mode == HostHardwareCodecModeDto::DriverFaultFallback;
+    let local_driver_fault = local.mode == HardwareCodecMode::DriverFaultFallback;
 
-    if service.mode == HostHardwareCodecModeDto::DriverFaultFallback {
-        let source = if local.mode == HardwareCodecMode::DriverFaultFallback {
+    if service_driver_fault {
+        let source = if local_driver_fault {
             HardwareCodecSource::Both
         } else {
             HardwareCodecSource::HostService
@@ -113,23 +175,46 @@ pub fn merge_hardware_codec_status(
         return HardwareCodecStatusSnapshot {
             mode: HardwareCodecMode::DriverFaultFallback,
             hw_encoder: false,
-            hw_decoder: local.hw_decoder,
+            hw_decoder: local_hw_decoder,
             fault_code_hex: service.fault_code_hex.clone(),
             fault_reason: service.fault_reason.clone(),
             freshly_tripped_fault: service.freshly_tripped_fault
-                || (local.mode == HardwareCodecMode::DriverFaultFallback
-                    && local.freshly_tripped_fault),
+                || (local_driver_fault && local.freshly_tripped_fault),
             source,
             service_delegated: true,
             service_connected: true,
+            service_legacy_no_codec_dto: false,
             fault_recorded_at_unix: service.fault_recorded_at_unix,
         };
     }
+    if local_driver_fault {
+        // 本机驱动崩溃优先于服务侧临时探测超时，绝不静默丢弃崩溃证据或首次熔断标记。
+        let service_probe_unavailable = service.mode == HostHardwareCodecModeDto::ProbeUnavailable;
+        let source = if service_probe_unavailable {
+            HardwareCodecSource::Both
+        } else {
+            HardwareCodecSource::Local
+        };
+        return HardwareCodecStatusSnapshot {
+            mode: HardwareCodecMode::DriverFaultFallback,
+            hw_encoder: if service_probe_unavailable {
+                false
+            } else {
+                service_hw_encoder
+            },
+            hw_decoder: false,
+            fault_code_hex: local.fault_code_hex.clone(),
+            fault_reason: local.fault_reason.clone(),
+            freshly_tripped_fault: local.freshly_tripped_fault,
+            source,
+            service_delegated: true,
+            service_connected: true,
+            service_legacy_no_codec_dto: false,
+            fault_recorded_at_unix: local.fault_recorded_at_unix,
+        };
+    }
     if service.mode == HostHardwareCodecModeDto::ProbeUnavailable {
-        let source = if matches!(
-            local.mode,
-            HardwareCodecMode::DriverFaultFallback | HardwareCodecMode::ProbeUnavailable
-        ) {
+        let source = if local.mode == HardwareCodecMode::ProbeUnavailable {
             HardwareCodecSource::Both
         } else {
             HardwareCodecSource::HostService
@@ -137,23 +222,20 @@ pub fn merge_hardware_codec_status(
         return HardwareCodecStatusSnapshot {
             mode: HardwareCodecMode::ProbeUnavailable,
             hw_encoder: false,
-            hw_decoder: local.hw_decoder,
+            hw_decoder: local_hw_decoder,
             fault_code_hex: service.fault_code_hex.clone(),
             fault_reason: service.fault_reason.clone(),
             freshly_tripped_fault: service.freshly_tripped_fault,
             source,
             service_delegated: true,
             service_connected: true,
+            service_legacy_no_codec_dto: false,
             fault_recorded_at_unix: service.fault_recorded_at_unix,
         };
     }
-
-    if matches!(
-        local.mode,
-        HardwareCodecMode::DriverFaultFallback | HardwareCodecMode::ProbeUnavailable
-    ) {
+    if local.mode == HardwareCodecMode::ProbeUnavailable {
         return HardwareCodecStatusSnapshot {
-            mode: local.mode,
+            mode: HardwareCodecMode::ProbeUnavailable,
             hw_encoder: service_hw_encoder,
             hw_decoder: false,
             fault_code_hex: local.fault_code_hex.clone(),
@@ -162,11 +244,11 @@ pub fn merge_hardware_codec_status(
             source: HardwareCodecSource::Local,
             service_delegated: true,
             service_connected: true,
+            service_legacy_no_codec_dto: false,
             fault_recorded_at_unix: local.fault_recorded_at_unix,
         };
     }
 
-    let local_hw_decoder = local.mode == HardwareCodecMode::Active && local.hw_decoder;
     if service_hw_encoder || local_hw_decoder {
         HardwareCodecStatusSnapshot {
             mode: HardwareCodecMode::Active,
@@ -178,6 +260,7 @@ pub fn merge_hardware_codec_status(
             source: HardwareCodecSource::Local,
             service_delegated: true,
             service_connected: true,
+            service_legacy_no_codec_dto: false,
             fault_recorded_at_unix: None,
         }
     } else {
@@ -191,6 +274,7 @@ pub fn merge_hardware_codec_status(
             source: HardwareCodecSource::Local,
             service_delegated: true,
             service_connected: true,
+            service_legacy_no_codec_dto: false,
             fault_recorded_at_unix: None,
         }
     }

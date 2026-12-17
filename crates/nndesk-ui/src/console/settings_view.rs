@@ -216,23 +216,74 @@ fn render_tabs_bar(
     bar.into_any_element()
 }
 
-/// 固定高度自动保存状态提示：失败告警并保留草稿，正常显示修订号，「关于」分页保持同高静默占位防止切换抖动。
+/// 设置页顶部状态条语义色调分类。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettingsBannerTone {
+    Danger,
+    Warning,
+    Success,
+    Subtle,
+}
+
+/// 设置页顶部状态条纯展示模型（用于外置测试确定性验证保存失败与委派同步失败的分离）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettingsStatusBanner {
+    pub tone: SettingsBannerTone,
+    pub text: String,
+}
+
+/// 纯函数：区分本地自动保存失败（带「已保留草稿」）与委派服务同步警告/错误。
+///
+/// 优先级：本地保存失败 > 委派服务同步异常 > 最近操作成功提示 > 修订号默认占位。
+pub fn describe_settings_status_banner(
+    save_error: Option<&str>,
+    sync_error: Option<&str>,
+    status_note: Option<&str>,
+    committed_revision: u64,
+) -> SettingsStatusBanner {
+    if let Some(err) = save_error {
+        return SettingsStatusBanner {
+            tone: SettingsBannerTone::Danger,
+            text: format!("自动保存失败（已保留草稿）：{err}"),
+        };
+    }
+    if let Some(err) = sync_error {
+        return SettingsStatusBanner {
+            tone: SettingsBannerTone::Warning,
+            text: err.to_owned(),
+        };
+    }
+    if let Some(note) = status_note {
+        return SettingsStatusBanner {
+            tone: SettingsBannerTone::Success,
+            text: note.to_owned(),
+        };
+    }
+    SettingsStatusBanner {
+        tone: SettingsBannerTone::Subtle,
+        text: format!("修订号 #{committed_revision} · 修改自动保存"),
+    }
+}
+
+/// 固定高度自动保存/同步状态提示：失败告警并保留草稿，正常显示修订号，「关于」分页保持同高静默占位防止切换抖动。
 fn render_save_status_banner(view: &MainConsoleView, theme: ThemeTokens) -> AnyElement {
-    if view.settings_tab == SettingsTab::About && view.settings_save_error.is_none() {
+    if view.settings_tab == SettingsTab::About
+        && view.settings_save_error.is_none()
+        && view.settings_sync_error.is_none()
+    {
         return div().h(px(20.0)).into_any_element();
     }
-    let (color, text) = if let Some(err) = &view.settings_save_error {
-        (theme.danger, format!("自动保存失败（已保留草稿）：{err}"))
-    } else if let Some(note) = &view.settings_status_note {
-        (theme.success, note.clone())
-    } else {
-        (
-            theme.subtle,
-            format!(
-                "修订号 #{} · 修改自动保存",
-                view.settings_committed_revision
-            ),
-        )
+    let banner = describe_settings_status_banner(
+        view.settings_save_error.as_deref(),
+        view.settings_sync_error.as_deref(),
+        view.settings_status_note.as_deref(),
+        view.settings_committed_revision,
+    );
+    let color = match banner.tone {
+        SettingsBannerTone::Danger => theme.danger,
+        SettingsBannerTone::Warning => theme.warning,
+        SettingsBannerTone::Success => theme.success,
+        SettingsBannerTone::Subtle => theme.subtle,
     };
 
     div()
@@ -241,7 +292,7 @@ fn render_save_status_banner(view: &MainConsoleView, theme: ThemeTokens) -> AnyE
         .items_center()
         .text_size(theme.text_xs)
         .text_color(color)
-        .child(text)
+        .child(banner.text)
         .into_any_element()
 }
 

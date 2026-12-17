@@ -7,15 +7,16 @@
 #[path = "actions_launch.rs"]
 mod launch;
 
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 use gpui_kit::Context;
 use nndesk_domain::{Device, DeviceId};
 
 pub use super::actions_settings::relay_policy_matches_url;
 use crate::console::{
-    ConsoleNav, ConsoleNotice, MainConsoleView, NoticeKind,
-    controlled_view::reconcile_controlled_nav_transition, modals::ConsoleModal, settings_hw_codec,
+    CONSOLE_NOTICE_DURATION, ConsoleNav, ConsoleNotice, MainConsoleView, NoticeKind,
+    console_notice_should_expire, controlled_view::reconcile_controlled_nav_transition,
+    modals::ConsoleModal, settings_hw_codec,
 };
 
 /// 统一清理主控台切换导航时必须关闭的全部瞬态模态弹层、设备菜单与抽屉标志（纯函数，供测试锁死防残留契约）。
@@ -160,6 +161,16 @@ impl MainConsoleView {
         let next_hardware_codec = self.bridge.hardware_codec_status();
         if next_hardware_codec != self.hardware_codec_status {
             self.hardware_codec_status = next_hardware_codec;
+            ui_changed = true;
+        }
+        if self.settings_sync_error.is_some()
+            && settings_hw_codec::settings_sync_error_recovered(
+                &self.host_service_status,
+                &self.hardware_codec_status,
+                self.ui_prefs.hardware_codec_enabled,
+            )
+        {
+            self.settings_sync_error = None;
             ui_changed = true;
         }
         let new_fault_notice = settings_hw_codec::take_new_hardware_codec_fault_notice(
@@ -399,14 +410,10 @@ impl MainConsoleView {
         });
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(2800))
+                .timer(CONSOLE_NOTICE_DURATION)
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view
-                    .notice
-                    .as_ref()
-                    .is_some_and(|item| item.generation == generation)
-                {
+                if console_notice_should_expire(view.notice.as_ref(), generation) {
                     view.notice = None;
                     cx.notify();
                 }

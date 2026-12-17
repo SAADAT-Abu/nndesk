@@ -318,13 +318,15 @@ impl DesktopUiBridge {
             .map_err(|err| format!("发送打开远程终端窗口指令失败：{err}"))
     }
 
-    /// 保存 UI 扩展偏好并立即同步被控端鉴权模式、文件传输开关、同账号免密策略、硬件编解码开关与首选虚拟外设驱动偏好。
+    /// 保存普通 UI 扩展偏好并同步被控端鉴权模式、文件传输开关、同账号策略与首选驱动偏好。
+    ///
+    /// 设计约束：硬件编解码开关是独立协调闭环，普通偏好保存必须保留磁盘上的权威
+    /// `hardware_codec_enabled` 字段，且绝不触发本机/服务侧编解码切换，避免在途开关被旧快照回退。
     pub(super) fn save_ui_preferences_impl(
         &self,
         prefs: nndesk_ui::UiExtraPreferences,
     ) -> Result<(), String> {
         let prev_prefs = self.runtime.prefs.ui_preferences();
-        let hw_changed = prev_prefs.hardware_codec_enabled != prefs.hardware_codec_enabled;
         let keep_vdd_changed = prev_prefs.keep_virtual_displays_on_disconnect
             != prefs.keep_virtual_displays_on_disconnect;
         // 服务托管模式下切换「断开远控后保留虚拟显示器」需同步等待服务确认，失败直接报错回滚 UI 开关。
@@ -340,14 +342,17 @@ impl DesktopUiBridge {
                 .block_on(svc.update_config(patch))
                 .map_err(|err| format!("同步「断开远控后保留虚拟显示器」至系统服务失败：{err}"))?;
         }
-        self.runtime.prefs.save_ui_preferences(prefs.clone())?;
+        let applied = self
+            .runtime
+            .prefs
+            .update_ui_preferences_preserving_hardware_codec(prefs)?;
         self.runtime
             .host_orchestrator
-            .set_assist_auth_mode(super::map_ui_assist_auth_mode(prefs.assist_auth_mode));
+            .set_assist_auth_mode(super::map_ui_assist_auth_mode(applied.assist_auth_mode));
         self.runtime
             .host_orchestrator
-            .set_keep_virtual_displays_on_disconnect(prefs.keep_virtual_displays_on_disconnect);
-        if keep_vdd_changed && !prefs.keep_virtual_displays_on_disconnect {
+            .set_keep_virtual_displays_on_disconnect(applied.keep_virtual_displays_on_disconnect);
+        if keep_vdd_changed && !applied.keep_virtual_displays_on_disconnect {
             let _enter = self.runtime.runtime_handle.enter();
             let _ = self
                 .runtime
@@ -355,28 +360,23 @@ impl DesktopUiBridge {
                 .reclaim_deferred_headless_display_if_idle();
         }
         self.runtime
-            .set_allow_file_transfer(prefs.allow_assist_file_transfer);
+            .set_allow_file_transfer(applied.allow_assist_file_transfer);
         self.runtime.apply_preferred_drivers(
-            prefs.preferred_virtual_display_driver.clone(),
-            prefs.preferred_virtual_audio_driver.clone(),
+            applied.preferred_virtual_display_driver.clone(),
+            applied.preferred_virtual_audio_driver.clone(),
         );
-        if hw_changed {
-            self.runtime
-                .apply_hardware_codec_preference(prefs.hardware_codec_enabled);
-        }
         self.runtime
             .account_sync
-            .set_allow_same_account_control(prefs.allow_same_account_control)?;
+            .set_allow_same_account_control(applied.allow_same_account_control)?;
         if let Some(ref svc) = self.runtime.service_host {
             svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
                 assist_auth_mode: Some(crate::service_host_client::map_ui_auth_mode_to_dto(
-                    prefs.assist_auth_mode,
+                    applied.assist_auth_mode,
                 )),
-                allow_file_transfer: Some(prefs.allow_assist_file_transfer),
-                allow_same_account: Some(prefs.allow_same_account_control),
-                hardware_codec_enabled: hw_changed.then_some(prefs.hardware_codec_enabled),
+                allow_file_transfer: Some(applied.allow_assist_file_transfer),
+                allow_same_account: Some(applied.allow_same_account_control),
                 keep_virtual_displays_on_disconnect: (!keep_vdd_changed)
-                    .then_some(prefs.keep_virtual_displays_on_disconnect),
+                    .then_some(applied.keep_virtual_displays_on_disconnect),
                 ..nndesk_infrastructure::HostServiceConfigPatch::default()
             });
         }

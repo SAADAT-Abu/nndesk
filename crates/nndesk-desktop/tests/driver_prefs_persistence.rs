@@ -78,3 +78,40 @@ fn desktop_prefs_persists_normalizes_and_migrates_driver_preferences() {
     assert!(!reloaded_sw.hardware_codec_enabled);
     assert!(reloaded_sw.keep_virtual_displays_on_disconnect);
 }
+
+/// 验证在途硬件编解码开关已落盘时，普通偏好保存即使基于旧 UI 快照也不会回退该开关。
+#[test]
+fn unrelated_preference_save_preserves_in_flight_hardware_codec_toggle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mgr = DesktopPrefsManager::load_with_isolation(dir.path(), true);
+    let stale_ui_snapshot = mgr.ui_preferences();
+    assert!(stale_ui_snapshot.hardware_codec_enabled);
+
+    // 模拟后台硬件开关先落盘为关闭，此时 UI 仍持有旧快照（hardware_codec_enabled = true）。
+    let toggled = mgr
+        .set_hardware_codec_enabled(false)
+        .expect("persist hardware toggle");
+    assert!(!toggled.hardware_codec_enabled);
+
+    // 用户随后切换无关偏好（防止电脑休眠），普通保存必须保留权威硬件开关值。
+    let mut unrelated = stale_ui_snapshot;
+    unrelated.prevent_sleep = true;
+    let applied = mgr
+        .update_ui_preferences_preserving_hardware_codec(unrelated)
+        .expect("save unrelated pref");
+    assert!(applied.prevent_sleep);
+    assert!(
+        !applied.hardware_codec_enabled,
+        "普通偏好保存必须保留在途硬件开关的最新持久化值"
+    );
+    let current = mgr.ui_preferences();
+    assert!(current.prevent_sleep);
+    assert!(!current.hardware_codec_enabled);
+
+    let reloaded = DesktopPrefsManager::load_with_isolation(dir.path(), true).ui_preferences();
+    assert!(reloaded.prevent_sleep);
+    assert!(
+        !reloaded.hardware_codec_enabled,
+        "重载磁盘后硬件开关不得被旧 UI 快照回退"
+    );
+}

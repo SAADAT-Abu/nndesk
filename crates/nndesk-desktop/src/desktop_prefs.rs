@@ -138,6 +138,8 @@ pub struct DesktopPrefsManager {
     auto_start: Arc<dyn AutoStartPort>,
     sleep_inhibitor: Arc<dyn SleepInhibitPort>,
     has_explicit_ui_prefs: AtomicBool,
+    /// 串行化全部界面偏好读改写（普通偏好保存与硬件编解码开关并发时互不覆盖）。
+    prefs_mutation: Mutex<()>,
     prefs: Mutex<UiExtraPreferences>,
     recent_targets: Mutex<Vec<String>>,
     port_forward_rules: Mutex<Vec<PersistedPortForwardRule>>,
@@ -184,6 +186,7 @@ impl DesktopPrefsManager {
             auto_start,
             sleep_inhibitor,
             has_explicit_ui_prefs: AtomicBool::new(has_explicit_ui_prefs),
+            prefs_mutation: Mutex::new(()),
             prefs: Mutex::new(prefs.clone()),
             recent_targets: Mutex::new(recent),
             port_forward_rules: Mutex::new(persisted_rules),
@@ -207,14 +210,75 @@ impl DesktopPrefsManager {
         self.has_explicit_ui_prefs.load(Ordering::Acquire)
     }
 
-    /// 原子保存扩展界面偏好并立即投影防休眠状态（底层防休眠调用失败时真实回报错误）。
-    pub fn save_ui_preferences(&self, next: UiExtraPreferences) -> Result<(), String> {
+    /// 持有专用偏好变更锁时落盘并投影防休眠状态；调用方必须已持有 `prefs_mutation`。
+    fn persist_ui_preferences_locked(&self, next: &UiExtraPreferences) -> Result<(), String> {
         self.apply_prevent_sleep(next.prevent_sleep)?;
-        let persisted = PersistedUiPrefs::from(&next);
+        let persisted = PersistedUiPrefs::from(next);
         write_json_atomic(&self.root_dir.join(UI_PREFS_FILE), &persisted)?;
         self.has_explicit_ui_prefs.store(true, Ordering::Release);
-        *self.prefs.lock().unwrap_or_else(|p| p.into_inner()) = next;
+        *self.prefs.lock().unwrap_or_else(|p| p.into_inner()) = next.clone();
         Ok(())
+    }
+
+    /// 原子保存扩展界面偏好并立即投影防休眠状态（底层防休眠调用失败时真实回报错误）。
+    pub fn save_ui_preferences(&self, next: UiExtraPreferences) -> Result<(), String> {
+        let _guard = self
+            .prefs_mutation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.persist_ui_preferences_locked(&next)
+    }
+
+    /// 在专用变更锁内原子执行「读当前快照 → 局部修改 → 落盘」，避免并发保存丢弃彼此更新。
+    pub fn update_ui_preferences(
+        &self,
+        mutate: impl FnOnce(&mut UiExtraPreferences),
+    ) -> Result<UiExtraPreferences, String> {
+        let _guard = self
+            .prefs_mutation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut next = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        mutate(&mut next);
+        self.persist_ui_preferences_locked(&next)?;
+        Ok(next)
+    }
+
+    /// 保存普通界面偏好但强制保留磁盘上的权威 `hardware_codec_enabled` 字段。
+    ///
+    /// 设计原因：硬件编解码开关由 `set_hardware_codec_enabled` 独立协调持久化，
+    /// 普通偏好（如防休眠）保存时即使持有旧 UI 快照，也绝不能把在途硬件开关回退覆盖。
+    pub fn update_ui_preferences_preserving_hardware_codec(
+        &self,
+        next: UiExtraPreferences,
+    ) -> Result<UiExtraPreferences, String> {
+        let _guard = self
+            .prefs_mutation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut merged = next;
+        merged.hardware_codec_enabled = self
+            .prefs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .hardware_codec_enabled;
+        self.persist_ui_preferences_locked(&merged)?;
+        Ok(merged)
+    }
+
+    /// 在专用变更锁内原子切换硬件编解码开关偏好，未变化时不重复落盘。
+    pub fn set_hardware_codec_enabled(&self, enabled: bool) -> Result<UiExtraPreferences, String> {
+        let _guard = self
+            .prefs_mutation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut next = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if next.hardware_codec_enabled == enabled {
+            return Ok(next);
+        }
+        next.hardware_codec_enabled = enabled;
+        self.persist_ui_preferences_locked(&next)?;
+        Ok(next)
     }
 
     /// 解析未显式指定目录时的默认文件接收落盘目录：

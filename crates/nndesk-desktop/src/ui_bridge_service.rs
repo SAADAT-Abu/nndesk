@@ -65,6 +65,7 @@ pub fn map_host_service_state_to_snapshot_with_ipc(
             delegated_active: false,
             ipc_online: false,
             starting: false,
+            ipc_connection_failed: false,
         },
         HostServiceRuntimeState::NotInstalled => HostServiceStatusSnapshot {
             supported: true,
@@ -73,6 +74,7 @@ pub fn map_host_service_state_to_snapshot_with_ipc(
             delegated_active,
             ipc_online: false,
             starting: false,
+            ipc_connection_failed: false,
         },
         HostServiceRuntimeState::Stopped | HostServiceRuntimeState::StopPending => {
             HostServiceStatusSnapshot {
@@ -82,6 +84,7 @@ pub fn map_host_service_state_to_snapshot_with_ipc(
                 delegated_active,
                 ipc_online: false,
                 starting: false,
+                ipc_connection_failed: false,
             }
         }
         HostServiceRuntimeState::Running => HostServiceStatusSnapshot {
@@ -91,6 +94,7 @@ pub fn map_host_service_state_to_snapshot_with_ipc(
             delegated_active,
             ipc_online,
             starting: false,
+            ipc_connection_failed: false,
         },
         HostServiceRuntimeState::StartPending => HostServiceStatusSnapshot {
             supported: true,
@@ -99,6 +103,7 @@ pub fn map_host_service_state_to_snapshot_with_ipc(
             delegated_active,
             ipc_online: false,
             starting: true,
+            ipc_connection_failed: false,
         },
     }
 }
@@ -141,6 +146,7 @@ pub fn probe_host_service_snapshot(delegated_active: bool) -> HostServiceStatusS
                 delegated_active,
                 ipc_online: false,
                 starting: false,
+                ipc_connection_failed: false,
             }
         }
     }
@@ -194,6 +200,11 @@ impl DesktopUiBridge {
             .service_host
             .as_ref()
             .is_some_and(|svc| svc.is_online());
+        let live_ipc_failed = self
+            .runtime
+            .service_host
+            .as_ref()
+            .is_some_and(|svc| svc.connection_failed());
         let cached = {
             let mut guard = self
                 .runtime
@@ -203,7 +214,11 @@ impl DesktopUiBridge {
             let mut live = guard.clone();
             if live.supported {
                 live.delegated_active = live_delegated;
-                live.ipc_online = live_ipc_online;
+                // SCM 尚未确认 Running 或处于 StartPending 时不可宣称 IPC 已就绪。
+                let scm_confirmed_running = live.running && !live.starting;
+                live.ipc_online = live_ipc_online && scm_confirmed_running;
+                live.ipc_connection_failed =
+                    !live.ipc_online && scm_confirmed_running && live_ipc_failed;
                 if live != *guard {
                     *guard = live.clone();
                 }
@@ -229,12 +244,20 @@ impl DesktopUiBridge {
                 self.runtime.runtime_handle.spawn(async move {
                     let delegated = rt.is_service_delegated();
                     let ipc_online = rt.service_host.as_ref().is_some_and(|svc| svc.is_online());
+                    let ipc_connection_failed = rt
+                        .service_host
+                        .as_ref()
+                        .is_some_and(|svc| svc.connection_failed());
                     let fresh = tokio::task::spawn_blocking(move || {
                         probe_host_service_snapshot_with_ipc(delegated, ipc_online)
                     })
                     .await;
                     match fresh {
-                        Ok(Ok(fresh)) => {
+                        Ok(Ok(mut fresh)) => {
+                            let scm_confirmed_running = fresh.running && !fresh.starting;
+                            fresh.ipc_online = fresh.ipc_online && scm_confirmed_running;
+                            fresh.ipc_connection_failed =
+                                !fresh.ipc_online && scm_confirmed_running && ipc_connection_failed;
                             let changed = {
                                 let mut guard = rt
                                     .cached_host_service_status
@@ -267,8 +290,17 @@ impl DesktopUiBridge {
     /// 受控 UAC 提权安装并启动 Windows 后台系统服务，回读 SCM 确认运行后自动重启桌面端切入服务委派模式；
     /// 若服务已在运行而当前实例尚未切入委派态（如用户从外部启动了服务），免提权直接重启生效。
     pub(super) fn enable_host_service_impl(&self) -> Result<String, String> {
-        let current = probe_host_service_snapshot(self.runtime.is_service_delegated());
-        if current.running && !self.runtime.is_service_delegated() && !is_isolated_runtime() {
+        let delegated = self.runtime.is_service_delegated();
+        let current = probe_host_service_snapshot(delegated);
+        if current.starting {
+            *self
+                .runtime
+                .cached_host_service_status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = current;
+            return Ok("后台系统服务正在启动，请稍候…".to_owned());
+        }
+        if current.running && !delegated && !is_isolated_runtime() {
             *self
                 .runtime
                 .cached_host_service_status
@@ -277,17 +309,37 @@ impl DesktopUiBridge {
             if schedule_self_relaunch_and_quit(&self.runtime.window_cmd_tx) {
                 return Ok("后台系统服务已就绪，正在重启应用切换至服务托管模式…".to_owned());
             }
+            return Err(
+                "后台系统服务已在运行，但自动重启未成功；请手动重启 nnDesk 以切换至服务托管模式"
+                    .to_owned(),
+            );
+        }
+        if current.running && delegated {
+            *self
+                .runtime
+                .cached_host_service_status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = current;
+            return Ok("后台系统服务已启用并运行".to_owned());
         }
         launch_elevated_host_driver_setup(DriverSetupAction::InstallHostService)
             .map_err(|err| format!("启用后台系统服务失败：{err}"))?;
-        let delegated = self.runtime.is_service_delegated();
         let ipc_online = self
             .runtime
             .service_host
             .as_ref()
             .is_some_and(|svc| svc.is_online());
-        let fresh = probe_host_service_snapshot_with_ipc(delegated, ipc_online)
+        let ipc_connection_failed = self
+            .runtime
+            .service_host
+            .as_ref()
+            .is_some_and(|svc| svc.connection_failed());
+        let mut fresh = probe_host_service_snapshot_with_ipc(delegated, ipc_online)
             .map_err(|err| format!("启用后查询后台系统服务状态失败：{err}"))?;
+        let scm_confirmed_running = fresh.running && !fresh.starting;
+        fresh.ipc_online = fresh.ipc_online && scm_confirmed_running;
+        fresh.ipc_connection_failed =
+            !fresh.ipc_online && scm_confirmed_running && ipc_connection_failed;
         *self
             .runtime
             .cached_host_service_status
@@ -298,6 +350,9 @@ impl DesktopUiBridge {
             return Err(
                 "后台系统服务未能进入运行态，请检查系统事件日志或以管理员身份重试".to_owned(),
             );
+        }
+        if fresh.starting {
+            return Ok("后台系统服务正在启动，请稍候…".to_owned());
         }
         if !self.runtime.is_service_delegated()
             && !is_isolated_runtime()
@@ -389,8 +444,17 @@ impl DesktopUiBridge {
             .service_host
             .as_ref()
             .is_some_and(|svc| svc.is_online());
+        let ipc_connection_failed = self
+            .runtime
+            .service_host
+            .as_ref()
+            .is_some_and(|svc| svc.connection_failed());
         match probe_host_service_snapshot_with_ipc(delegated, ipc_online) {
-            Ok(fresh) => {
+            Ok(mut fresh) => {
+                let scm_confirmed_running = fresh.running && !fresh.starting;
+                fresh.ipc_online = fresh.ipc_online && scm_confirmed_running;
+                fresh.ipc_connection_failed =
+                    !fresh.ipc_online && scm_confirmed_running && ipc_connection_failed;
                 *self
                     .runtime
                     .cached_host_service_status

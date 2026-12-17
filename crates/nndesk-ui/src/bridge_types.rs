@@ -221,8 +221,10 @@ pub struct HardwareCodecStatusSnapshot {
     pub source: HardwareCodecSource,
     /// 当前桌面实例是否已进入后台系统服务委派模式。
     pub service_delegated: bool,
-    /// 委派模式下是否已与服务控制面连通且拿到含 `hardware_codec` 的权威快照。
+    /// 委派模式下是否已与服务控制面连通（旧版服务已连通但缺失 `hardware_codec` DTO 时也为 `true`）。
     pub service_connected: bool,
+    /// 委派服务已在线但快照缺失 `hardware_codec` DTO（旧版服务），区别于「服务未连接」。
+    pub service_legacy_no_codec_dto: bool,
     /// 驱动故障首次落盘记录时间戳（Unix 秒），供主控制台按故障事件去重提示。
     pub fault_recorded_at_unix: Option<u64>,
 }
@@ -240,6 +242,7 @@ impl Default for HardwareCodecStatusSnapshot {
             source: HardwareCodecSource::Local,
             service_delegated: false,
             service_connected: false,
+            service_legacy_no_codec_dto: false,
             fault_recorded_at_unix: None,
         }
     }
@@ -354,6 +357,8 @@ pub struct HostServiceStatusSnapshot {
     pub ipc_online: bool,
     /// Windows SCM 报告服务处于 `StartPending` 启动过渡态。
     pub starting: bool,
+    /// 委派 IPC 最近一次连接尝试失败，用于区分初始「连接中…」与失败后的「连接异常」。
+    pub ipc_connection_failed: bool,
 }
 
 /// 主控台「设置 → 网络」单机网络预检快照（严格区分静态未测态与已完成公网 STUN 实测态）。

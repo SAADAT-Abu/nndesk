@@ -33,6 +33,7 @@ pub(super) fn map_guard_state_to_ui_snapshot(
             source: HardwareCodecSource::Local,
             service_delegated: false,
             service_connected: false,
+            service_legacy_no_codec_dto: false,
             fault_recorded_at_unix: None,
         },
         HardwareCodecGuardState::SoftwareOnlyNoHardware => HardwareCodecStatusSnapshot {
@@ -45,6 +46,7 @@ pub(super) fn map_guard_state_to_ui_snapshot(
             source: HardwareCodecSource::Local,
             service_delegated: false,
             service_connected: false,
+            service_legacy_no_codec_dto: false,
             fault_recorded_at_unix: None,
         },
         HardwareCodecGuardState::DisabledByUser => HardwareCodecStatusSnapshot {
@@ -57,6 +59,7 @@ pub(super) fn map_guard_state_to_ui_snapshot(
             source: HardwareCodecSource::Local,
             service_delegated: false,
             service_connected: false,
+            service_legacy_no_codec_dto: false,
             fault_recorded_at_unix: None,
         },
         HardwareCodecGuardState::DisabledByEnv | HardwareCodecGuardState::DisabledByCli => {
@@ -70,6 +73,7 @@ pub(super) fn map_guard_state_to_ui_snapshot(
                 source: HardwareCodecSource::Local,
                 service_delegated: false,
                 service_connected: false,
+                service_legacy_no_codec_dto: false,
                 fault_recorded_at_unix: None,
             }
         }
@@ -83,6 +87,7 @@ pub(super) fn map_guard_state_to_ui_snapshot(
             source: HardwareCodecSource::Local,
             service_delegated: false,
             service_connected: false,
+            service_legacy_no_codec_dto: false,
             fault_recorded_at_unix: Some(fault.recorded_at_unix),
         },
         HardwareCodecGuardState::ProbeUnavailable { reason, .. } => HardwareCodecStatusSnapshot {
@@ -95,6 +100,7 @@ pub(super) fn map_guard_state_to_ui_snapshot(
             source: HardwareCodecSource::Local,
             service_delegated: false,
             service_connected: false,
+            service_legacy_no_codec_dto: false,
             fault_recorded_at_unix: None,
         },
     }
@@ -169,12 +175,9 @@ impl DesktopRuntime {
     }
 
     /// 仅持久化用户「硬件编解码加速」开关偏好，不触发任何非协调的异步 IPC 同步。
+    /// 通过 `DesktopPrefsManager` 专用变更锁原子读改写，避免与普通偏好保存互相覆盖。
     pub fn persist_hardware_codec_preference(&self, enabled: bool) -> Result<(), String> {
-        let mut prefs = self.prefs.ui_preferences();
-        if prefs.hardware_codec_enabled != enabled {
-            prefs.hardware_codec_enabled = enabled;
-            self.prefs.save_ui_preferences(prefs)?;
-        }
+        self.prefs.set_hardware_codec_enabled(enabled)?;
         Ok(())
     }
 
@@ -203,7 +206,9 @@ impl DesktopRuntime {
         }
     }
 
-    /// 热应用用户「硬件编解码加速」偏好变更：关闭时立即切换软编解能力声明，开启时等待隔离重测更新。
+    /// 本机侧热切换「硬件编解码加速」关闭路径：立即切换软编解能力声明并同步活跃会话。
+    ///
+    /// 普通偏好保存不得调用该入口；只有 `set_hardware_codec_enabled` 协调闭环可触发。
     pub fn apply_hardware_codec_preference(&self, enabled: bool) -> HardwareCodecStatusSnapshot {
         let viewer_pref = enabled && self.codec_report().has_hardware_decoder();
         if !self.isolated_env {

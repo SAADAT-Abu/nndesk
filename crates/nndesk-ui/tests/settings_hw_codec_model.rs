@@ -1,12 +1,21 @@
-//! 「设置 → 常规」硬件编解码加速状态呈现模型、服务/本机混合角色文案与启动故障轻提示去重外置回归测试。
+//! 「设置 → 常规」硬件编解码加速状态呈现模型、服务/本机混合角色文案、结果提示与
+//! 启动故障轻提示去重/过期及保存/同步状态条分离外置回归测试。
 //!
 //! @author kongweiguang
 
+use std::time::Duration;
+
 use nndesk_ui::{
-    HardwareCodecMode, HardwareCodecStatusSnapshot, HardwareCodecTone,
+    HardwareCodecMode, HardwareCodecStatusSnapshot, HardwareCodecTone, HostServiceStatusSnapshot,
     bridge::HardwareCodecSource,
-    console::settings_hw_codec::{
-        hardware_codec_fault_notice_key, take_new_hardware_codec_fault_notice,
+    console::{
+        CONSOLE_NOTICE_DURATION, ConsoleNotice, NoticeKind, console_notice_should_expire,
+        settings_hw_codec::{
+            HardwareCodecBusyKind, describe_hardware_codec_outcome_notice,
+            hardware_codec_fault_notice_key, settings_sync_error_recovered,
+            take_new_hardware_codec_fault_notice,
+        },
+        settings_view::{SettingsBannerTone, describe_settings_status_banner},
     },
     describe_hardware_codec_setting, startup_driver_fault_notice_text,
 };
@@ -24,12 +33,24 @@ fn snapshot(
     }
 }
 
+fn host_service(running: bool, starting: bool, ipc_online: bool) -> HostServiceStatusSnapshot {
+    HostServiceStatusSnapshot {
+        supported: true,
+        installed: true,
+        running,
+        delegated_active: true,
+        ipc_online,
+        starting,
+        ipc_connection_failed: false,
+    }
+}
+
 /// 验证全部 6 种硬件编解码运行态的文案、指示色调、开关禁用态与「重新检测」按钮可见性严格自洽。
 #[test]
 fn hardware_codec_setting_presentation_covers_all_modes_accurately() {
     // 1. 正常就绪（硬编 / 硬解）
     let active = snapshot(HardwareCodecMode::Active, true, true);
-    let active_view = describe_hardware_codec_setting(&active, true, false);
+    let active_view = describe_hardware_codec_setting(&active, true, None);
     assert_eq!(active_view.status_label, "已就绪");
     assert_eq!(active_view.tone, HardwareCodecTone::Success);
     assert_eq!(
@@ -47,7 +68,7 @@ fn hardware_codec_setting_presentation_covers_all_modes_accurately() {
     fault.fault_reason =
         Some("硬件编解码探测异常退出：0xC0000094（显卡驱动整数除零异常）".to_owned());
     fault.freshly_tripped_fault = true;
-    let fault_view = describe_hardware_codec_setting(&fault, true, false);
+    let fault_view = describe_hardware_codec_setting(&fault, true, None);
     assert_eq!(fault_view.status_label, "已保护降级");
     assert_eq!(fault_view.tone, HardwareCodecTone::Warning);
     assert!(fault_view.subtitle.contains("0xC0000094"));
@@ -68,23 +89,32 @@ fn hardware_codec_setting_presentation_covers_all_modes_accurately() {
 
     // 3. 用户主动关闭
     let user_off = snapshot(HardwareCodecMode::DisabledByUser, false, false);
-    let user_off_view = describe_hardware_codec_setting(&user_off, false, false);
+    let user_off_view = describe_hardware_codec_setting(&user_off, false, None);
     assert_eq!(user_off_view.status_label, "软件模式");
     assert_eq!(user_off_view.tone, HardwareCodecTone::Muted);
     assert!(!user_off_view.switch_checked);
     assert!(!user_off_view.switch_disabled);
     assert!(!user_off_view.show_reprobe_button);
 
-    // 3b. 从软件模式切回开启后的后台重测态：开关立即保持 checked=true 绝不回弹闪烁，同时禁用防连点
-    let reprobing_view = describe_hardware_codec_setting(&user_off, true, true);
+    // 3b. 从软件模式切回开启后的后台检测态：开关立即保持 checked=true 绝不回弹闪烁，同时禁用防连点
+    let reprobing_view =
+        describe_hardware_codec_setting(&user_off, true, Some(HardwareCodecBusyKind::Reprobing));
     assert_eq!(reprobing_view.status_label, "检测中…");
+    assert_eq!(
+        reprobing_view.subtitle,
+        "正在检测本机与后台服务的硬件编解码能力…"
+    );
     assert!(reprobing_view.switch_checked);
     assert!(reprobing_view.switch_disabled);
-    assert!(reprobing_view.subtitle.contains("正在隔离检测"));
+    assert!(
+        !reprobing_view.show_reprobe_button,
+        "检测中必须隐藏重复的重新检测按钮，避免出现两个「检测中…」"
+    );
+    assert!(!reprobing_view.subtitle.contains("检测中…"));
 
     // 4. 外部环境变量或 CLI 强制禁用（开关必须置灰只读）
     let env_off = snapshot(HardwareCodecMode::DisabledByEnvOrCli, false, false);
-    let env_off_view = describe_hardware_codec_setting(&env_off, true, false);
+    let env_off_view = describe_hardware_codec_setting(&env_off, true, None);
     assert_eq!(env_off_view.status_label, "外部禁用");
     assert!(!env_off_view.switch_checked);
     assert!(env_off_view.switch_disabled);
@@ -92,7 +122,7 @@ fn hardware_codec_setting_presentation_covers_all_modes_accurately() {
 
     // 5. 未检测到硬件编解码器
     let no_hw = snapshot(HardwareCodecMode::NoHardwareDetected, false, false);
-    let no_hw_view = describe_hardware_codec_setting(&no_hw, true, false);
+    let no_hw_view = describe_hardware_codec_setting(&no_hw, true, None);
     assert_eq!(no_hw_view.status_label, "软件兜底");
     assert!(no_hw_view.show_reprobe_button);
 }
@@ -102,7 +132,7 @@ fn hardware_codec_setting_presentation_covers_all_modes_accurately() {
 fn transient_probe_failure_offers_retry_without_driver_crash_claim() {
     let mut transient = snapshot(HardwareCodecMode::ProbeUnavailable, false, false);
     transient.fault_reason = Some("硬件编解码探测在 15s 内未响应（疑似驱动初始化超时）".to_owned());
-    let view = describe_hardware_codec_setting(&transient, true, false);
+    let view = describe_hardware_codec_setting(&transient, true, None);
     assert_eq!(view.status_label, "检测未完成");
     assert_eq!(view.tone, HardwareCodecTone::Warning);
     assert!(view.switch_checked);
@@ -119,7 +149,7 @@ fn transient_probe_failure_offers_retry_without_driver_crash_claim() {
     );
 
     // 用户主动关闭开关时，临时探测失败态不冒充外部锁定，仍允许按用户偏好保持关闭。
-    let user_off_view = describe_hardware_codec_setting(&transient, false, false);
+    let user_off_view = describe_hardware_codec_setting(&transient, false, None);
     assert!(!user_off_view.switch_checked);
     assert!(!user_off_view.switch_disabled);
     assert!(!user_off_view.show_reprobe_button);
@@ -128,7 +158,7 @@ fn transient_probe_failure_offers_retry_without_driver_crash_claim() {
 #[test]
 fn mixed_role_labels_and_retry_visibility_are_accurate() {
     let encoder_only = snapshot(HardwareCodecMode::Active, true, false);
-    let view = describe_hardware_codec_setting(&encoder_only, true, false);
+    let view = describe_hardware_codec_setting(&encoder_only, true, None);
     assert_eq!(view.status_label, "部分加速");
     assert_eq!(view.tone, HardwareCodecTone::Success);
     assert_eq!(
@@ -139,21 +169,20 @@ fn mixed_role_labels_and_retry_visibility_are_accurate() {
 
     let mut decoder_only_embedded = snapshot(HardwareCodecMode::Active, false, true);
     decoder_only_embedded.service_delegated = false;
-    let embedded_view = describe_hardware_codec_setting(&decoder_only_embedded, true, false);
+    let embedded_view = describe_hardware_codec_setting(&decoder_only_embedded, true, None);
     assert_eq!(embedded_view.status_label, "部分加速");
     assert_eq!(embedded_view.subtitle, "仅本机硬件解码可用（软编 / 硬解）");
     assert!(
         embedded_view.show_reprobe_button,
         "仅本机硬解可用且用户启用硬编时必须提供重新检测入口"
     );
-    let disabled_switch_view =
-        describe_hardware_codec_setting(&decoder_only_embedded, false, false);
+    let disabled_switch_view = describe_hardware_codec_setting(&decoder_only_embedded, false, None);
     assert!(!disabled_switch_view.show_reprobe_button);
 
     let mut decoder_only_delegated = snapshot(HardwareCodecMode::Active, false, true);
     decoder_only_delegated.service_delegated = true;
     decoder_only_delegated.service_connected = true;
-    let delegated_view = describe_hardware_codec_setting(&decoder_only_delegated, true, false);
+    let delegated_view = describe_hardware_codec_setting(&decoder_only_delegated, true, None);
     assert_eq!(delegated_view.status_label, "部分加速");
     assert_eq!(
         delegated_view.subtitle,
@@ -167,7 +196,7 @@ fn service_connecting_state_suppresses_reprobe_and_shows_honest_sync_copy() {
     let mut status = snapshot(HardwareCodecMode::Active, false, true);
     status.service_delegated = true;
     status.service_connected = false;
-    let view = describe_hardware_codec_setting(&status, true, false);
+    let view = describe_hardware_codec_setting(&status, true, None);
     assert_eq!(view.status_label, "服务连接中");
     assert_eq!(view.tone, HardwareCodecTone::Muted);
     assert_eq!(
@@ -179,7 +208,7 @@ fn service_connecting_state_suppresses_reprobe_and_shows_honest_sync_copy() {
     let mut no_decoder = snapshot(HardwareCodecMode::Active, false, false);
     no_decoder.service_delegated = true;
     no_decoder.service_connected = false;
-    let view = describe_hardware_codec_setting(&no_decoder, true, false);
+    let view = describe_hardware_codec_setting(&no_decoder, true, None);
     assert_eq!(view.status_label, "服务连接中");
     assert!(view.subtitle.contains("正在连接后台系统服务"));
     assert!(!view.show_reprobe_button);
@@ -196,7 +225,7 @@ fn service_driver_fault_and_timeout_wording_distinguishes_backend_from_local() {
     service_fault.fault_recorded_at_unix = Some(1_760_000_123);
     service_fault.freshly_tripped_fault = true;
 
-    let fault_view = describe_hardware_codec_setting(&service_fault, true, false);
+    let fault_view = describe_hardware_codec_setting(&service_fault, true, None);
     assert_eq!(fault_view.status_label, "已保护降级");
     assert_eq!(fault_view.tone, HardwareCodecTone::Warning);
     assert!(
@@ -218,7 +247,7 @@ fn service_driver_fault_and_timeout_wording_distinguishes_backend_from_local() {
     service_timeout.service_delegated = true;
     service_timeout.service_connected = true;
     service_timeout.fault_reason = Some("硬件编解码探测在 15s 内未响应".to_owned());
-    let timeout_view = describe_hardware_codec_setting(&service_timeout, true, false);
+    let timeout_view = describe_hardware_codec_setting(&service_timeout, true, None);
     assert_eq!(timeout_view.status_label, "检测未完成");
     assert_eq!(timeout_view.tone, HardwareCodecTone::Warning);
     assert!(timeout_view.subtitle.contains("后台系统服务"));
@@ -265,4 +294,234 @@ fn startup_and_first_snapshot_fault_notice_deduplicates_same_fault_event() {
         take_new_hardware_codec_fault_notice(&historical, None).is_none(),
         "复用历史熔断记录不得产生启动轻提示刷屏"
     );
+}
+
+#[test]
+fn legacy_online_service_is_unknown_instead_of_connecting() {
+    let mut legacy = snapshot(HardwareCodecMode::Active, false, true);
+    legacy.service_delegated = true;
+    legacy.service_connected = true;
+    legacy.service_legacy_no_codec_dto = true;
+    let view = describe_hardware_codec_setting(&legacy, true, None);
+    assert_eq!(view.status_label, "状态未知");
+    assert_ne!(view.status_label, "服务连接中");
+    assert_eq!(view.tone, HardwareCodecTone::Muted);
+    assert!(
+        view.subtitle.contains("当前服务版本无法报告硬件编码能力"),
+        "旧版在线服务必须诚实说明无法报告硬件编码能力：{}",
+        view.subtitle
+    );
+    assert!(!view.switch_disabled);
+    assert!(!view.show_reprobe_button);
+
+    let (kind, text) = describe_hardware_codec_outcome_notice(&legacy);
+    assert_eq!(kind, NoticeKind::Info);
+    assert!(text.contains("无法报告硬件编码能力"));
+    assert!(!text.contains("已就绪"));
+}
+
+#[test]
+fn role_aware_outcome_notices_reserve_full_ready_for_both_roles() {
+    let full = snapshot(HardwareCodecMode::Active, true, true);
+    let (kind, text) = describe_hardware_codec_outcome_notice(&full);
+    assert_eq!(kind, NoticeKind::Success);
+    assert_eq!(text, "硬件编解码加速已就绪");
+
+    let mut encoder_only = snapshot(HardwareCodecMode::Active, false, true);
+    encoder_only.service_delegated = true;
+    encoder_only.service_connected = true;
+    let (kind, text) = describe_hardware_codec_outcome_notice(&encoder_only);
+    assert_eq!(kind, NoticeKind::Info);
+    assert!(text.contains("硬件加速部分可用"));
+    assert!(text.contains("后台暂用软件编码"));
+    assert!(text.contains("本机硬件解码可用"));
+    assert!(!text.contains("硬件编解码加速已就绪"));
+
+    let mut decoder_only = snapshot(HardwareCodecMode::Active, true, false);
+    decoder_only.service_delegated = true;
+    decoder_only.service_connected = true;
+    let (_, text) = describe_hardware_codec_outcome_notice(&decoder_only);
+    assert!(text.contains("后台硬件编码可用"));
+    assert!(text.contains("本机暂用软件解码"));
+    assert!(!text.contains("硬件编解码加速已就绪"));
+
+    let mut offline = snapshot(HardwareCodecMode::Active, false, true);
+    offline.service_delegated = true;
+    offline.service_connected = false;
+    let (kind, text) = describe_hardware_codec_outcome_notice(&offline);
+    assert_eq!(kind, NoticeKind::Info);
+    assert_eq!(text, "本机检测已完成，后台系统服务尚未连接");
+}
+
+#[test]
+fn asymmetric_external_disable_and_offline_local_disable_remain_readonly() {
+    // 后台系统服务外部禁用但本机硬解健康：保留健康侧能力说明并保持开关只读
+    let mut service_disabled = snapshot(HardwareCodecMode::DisabledByEnvOrCli, false, true);
+    service_disabled.service_delegated = true;
+    service_disabled.service_connected = true;
+    service_disabled.source = HardwareCodecSource::HostService;
+    let view = describe_hardware_codec_setting(&service_disabled, true, None);
+    assert_eq!(view.status_label, "外部禁用");
+    assert!(!view.switch_checked);
+    assert!(view.switch_disabled);
+    assert!(view.subtitle.contains("后台系统服务"));
+    assert!(view.subtitle.contains("本机硬件解码可用"));
+    let (_, notice) = describe_hardware_codec_outcome_notice(&service_disabled);
+    assert!(notice.contains("禁用"));
+    assert!(notice.contains("后台系统服务"));
+    assert!(notice.contains("本机硬件解码可用"));
+
+    // 服务离线时本机外部禁用仍必须保持只读，绝不误报为「服务连接中」且允许开关开启
+    let mut local_disabled_offline = snapshot(HardwareCodecMode::DisabledByEnvOrCli, false, false);
+    local_disabled_offline.service_delegated = true;
+    local_disabled_offline.service_connected = false;
+    local_disabled_offline.source = HardwareCodecSource::Local;
+    let view = describe_hardware_codec_setting(&local_disabled_offline, true, None);
+    assert_eq!(view.status_label, "外部禁用");
+    assert!(!view.switch_checked);
+    assert!(view.switch_disabled);
+    assert_ne!(view.status_label, "服务连接中");
+}
+
+#[test]
+fn mixed_local_driver_fault_and_service_timeout_preserve_crash_evidence() {
+    let mut mixed = snapshot(HardwareCodecMode::DriverFaultFallback, false, false);
+    mixed.service_delegated = true;
+    mixed.service_connected = true;
+    mixed.source = HardwareCodecSource::Both;
+    mixed.fault_code_hex = Some("0xC0000005".to_owned());
+    mixed.freshly_tripped_fault = true;
+    let view = describe_hardware_codec_setting(&mixed, true, None);
+    assert_eq!(view.status_label, "已保护降级");
+    assert_eq!(view.tone, HardwareCodecTone::Warning);
+    assert!(view.show_reprobe_button);
+    assert!(view.subtitle.contains("0xC0000005"));
+    assert!(view.subtitle.contains("本机与后台系统服务"));
+
+    let (kind, text) = describe_hardware_codec_outcome_notice(&mixed);
+    assert_eq!(kind, NoticeKind::Error);
+    assert!(text.contains("0xC0000005"));
+    assert!(text.contains("显卡驱动异常"));
+    assert!(!text.contains("已就绪"));
+}
+
+#[test]
+fn busy_states_use_distinct_labels_without_duplicate_detecting() {
+    let base = snapshot(HardwareCodecMode::Active, true, true);
+
+    let enabling =
+        describe_hardware_codec_setting(&base, true, Some(HardwareCodecBusyKind::Enabling));
+    assert_eq!(enabling.status_label, "启用中…");
+    assert_eq!(enabling.subtitle, "正在启用硬件编解码加速并同步后台服务…");
+    assert!(enabling.switch_disabled);
+    assert!(!enabling.show_reprobe_button);
+
+    let disabling =
+        describe_hardware_codec_setting(&base, false, Some(HardwareCodecBusyKind::Disabling));
+    assert_eq!(disabling.status_label, "关闭中…");
+    assert_eq!(disabling.subtitle, "正在关闭硬件编解码加速并同步后台服务…");
+    assert!(disabling.switch_disabled);
+    assert!(!disabling.show_reprobe_button);
+
+    let reprobing =
+        describe_hardware_codec_setting(&base, true, Some(HardwareCodecBusyKind::Reprobing));
+    assert_eq!(reprobing.status_label, "检测中…");
+    assert_eq!(
+        reprobing.subtitle,
+        "正在检测本机与后台服务的硬件编解码能力…"
+    );
+    assert!(reprobing.switch_disabled);
+    assert!(
+        !reprobing.show_reprobe_button,
+        "重测忙碌态必须隐藏重复的重新检测按钮"
+    );
+    assert!(!reprobing.subtitle.contains("检测中…"));
+}
+
+#[test]
+fn startup_toast_expiration_and_save_vs_sync_banner_are_separated() {
+    assert_eq!(CONSOLE_NOTICE_DURATION, Duration::from_millis(2800));
+
+    let first = ConsoleNotice {
+        generation: 1,
+        kind: NoticeKind::Info,
+        text: "启动驱动故障提示".to_owned(),
+    };
+    assert!(console_notice_should_expire(Some(&first), 1));
+    let newer = ConsoleNotice {
+        generation: 2,
+        kind: NoticeKind::Info,
+        text: "后续提示".to_owned(),
+    };
+    assert!(
+        !console_notice_should_expire(Some(&newer), 1),
+        "旧启动定时器不得误清后续新代次提示"
+    );
+    assert!(!console_notice_should_expire(None, 1));
+
+    let save_banner = describe_settings_status_banner(Some("磁盘只读"), None, None, 3);
+    assert_eq!(save_banner.tone, SettingsBannerTone::Danger);
+    assert_eq!(save_banner.text, "自动保存失败（已保留草稿）：磁盘只读");
+
+    let sync_banner = describe_settings_status_banner(
+        None,
+        Some("已保存本机设置，但同步后台系统服务硬件编解码开关失败：超时"),
+        Some("已自动保存偏好设置"),
+        4,
+    );
+    assert_eq!(sync_banner.tone, SettingsBannerTone::Warning);
+    assert!(sync_banner.text.starts_with("已保存本机设置，但"));
+    assert!(
+        !sync_banner.text.contains("自动保存失败"),
+        "本地保存已成功时同步错误不得前置自动保存失败文案"
+    );
+    assert!(!sync_banner.text.contains("已保留草稿"));
+
+    let note_banner = describe_settings_status_banner(None, None, Some("已自动保存偏好设置"), 5);
+    assert_eq!(note_banner.tone, SettingsBannerTone::Success);
+    assert_eq!(note_banner.text, "已自动保存偏好设置");
+
+    let default_banner = describe_settings_status_banner(None, None, None, 7);
+    assert_eq!(default_banner.tone, SettingsBannerTone::Subtle);
+    assert!(default_banner.text.contains("#7"));
+}
+
+#[test]
+fn settings_sync_error_recovery_requires_online_converged_service() {
+    let active = snapshot(HardwareCodecMode::Active, true, true);
+    assert!(!settings_sync_error_recovered(
+        &host_service(true, false, false),
+        &active,
+        true
+    ));
+    assert!(!settings_sync_error_recovered(
+        &host_service(true, true, true),
+        &active,
+        true
+    ));
+
+    let mut connected = snapshot(HardwareCodecMode::Active, true, true);
+    connected.service_delegated = true;
+    connected.service_connected = true;
+    assert!(settings_sync_error_recovered(
+        &host_service(true, false, true),
+        &connected,
+        true
+    ));
+
+    // 用户已关闭但合并快照仍显示 Active 时不得提前判为已收敛
+    assert!(!settings_sync_error_recovered(
+        &host_service(true, false, true),
+        &connected,
+        false
+    ));
+    let mut user_off = connected.clone();
+    user_off.mode = HardwareCodecMode::DisabledByUser;
+    user_off.hw_encoder = false;
+    user_off.hw_decoder = false;
+    assert!(settings_sync_error_recovered(
+        &host_service(true, false, true),
+        &user_off,
+        false
+    ));
 }

@@ -11,10 +11,12 @@ use nndesk_application::ports::{storage::AppSettings, transport::RelayPolicy};
 use nndesk_domain::{DeviceId, TransferId};
 
 use crate::{
-    bridge::{HardwareCodecMode, HardwareCodecStatusSnapshot, UiExtraPreferences},
+    bridge::{HardwareCodecStatusSnapshot, UiExtraPreferences},
     console::{
-        MainConsoleView, NoticeKind, modals::ConsoleModal,
+        MainConsoleView, NoticeKind,
+        modals::ConsoleModal,
         settings_host_service::HostServiceActionKind,
+        settings_hw_codec::{self, HardwareCodecBusyKind},
     },
     theme::apply_theme_preference,
 };
@@ -65,26 +67,31 @@ impl MainConsoleView {
         ok
     }
 
-    /// 修改扩展界面偏好后立即保存至桥接；返回是否落盘成功，失败时回滚至持久化快照并反馈真实原因。
+    /// 修改扩展界面偏好后立即保存至桥接；返回是否落盘成功，失败时回滚至权威持久化快照并反馈真实原因。
+    ///
+    /// 成功后重新从桥接读取 `ui_preferences()`，确保本地 UI 不会在硬件开关后台落盘途中因旧快照覆盖而回退。
     pub(crate) fn commit_ui_prefs_change(
         &mut self,
         mutator: impl FnOnce(&mut UiExtraPreferences),
         cx: &mut Context<Self>,
     ) -> bool {
-        let previous = self.ui_prefs.clone();
-        let mut next = previous.clone();
+        let mut next = self.ui_prefs.clone();
         mutator(&mut next);
-        let ok = match self.bridge.save_ui_preferences(next.clone()) {
+        let ok = match self.bridge.save_ui_preferences(next) {
             Ok(()) => {
-                self.ui_prefs = next;
+                self.ui_prefs = self.bridge.ui_preferences();
                 self.settings_save_error = None;
                 self.settings_status_note = Some("已自动保存偏好设置".to_owned());
                 true
             }
             Err(err) => {
-                self.ui_prefs = previous;
-                self.settings_save_error = Some(err);
+                self.ui_prefs = self.bridge.ui_preferences();
                 self.settings_status_note = None;
+                if is_delegated_service_sync_error(&err) {
+                    self.settings_sync_error = Some(err);
+                } else {
+                    self.settings_save_error = Some(err);
+                }
                 false
             }
         };
@@ -186,6 +193,7 @@ impl MainConsoleView {
                     }
                     Err(err) => {
                         view.settings_save_error = Some(err.clone());
+                        view.settings_status_note = None;
                         view.show_notice(NoticeKind::Error, err, cx);
                     }
                 }
@@ -194,34 +202,23 @@ impl MainConsoleView {
         .detach();
     }
 
-    /// 在后台线程执行启用或停用 Windows 后台系统服务（受控 UAC 提权，避免阻塞 GPUI 渲染线程）。
-    pub(crate) fn toggle_host_service_async(
+    /// 在后台线程执行启用 Windows 后台系统服务（受控 UAC 提权，避免阻塞 GPUI 渲染线程）。
+    pub(crate) fn enable_host_service_async(
         &mut self,
-        enable: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.host_service_busy.is_some() {
             return;
         }
-        self.host_service_busy = Some(if enable {
-            HostServiceActionKind::Enable
-        } else {
-            HostServiceActionKind::Disable
-        });
+        self.host_service_busy = Some(HostServiceActionKind::Enable);
         cx.notify();
 
         let bridge = Arc::clone(&self.bridge);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    if enable {
-                        bridge.enable_host_service()
-                    } else {
-                        bridge.disable_host_service()
-                    }
-                })
+                .spawn(async move { bridge.enable_host_service() })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.host_service_busy = None;
@@ -230,11 +227,13 @@ impl MainConsoleView {
                 match result {
                     Ok(msg) => {
                         view.settings_save_error = None;
+                        view.settings_sync_error = None;
                         view.settings_status_note = Some(msg.clone());
                         view.show_notice(NoticeKind::Success, msg, cx);
                     }
                     Err(err) => {
-                        view.settings_save_error = Some(err.clone());
+                        view.settings_status_note = None;
+                        view.settings_sync_error = Some(err.clone());
                         view.show_notice(NoticeKind::Error, err, cx);
                     }
                 }
@@ -262,13 +261,20 @@ impl MainConsoleView {
                 view.host_service_status = view.bridge.host_service_status();
                 view.hardware_codec_status = view.bridge.hardware_codec_status();
                 match result {
-                    Ok(_) => {
+                    Ok(_) if view.host_service_status.ipc_online => {
                         view.settings_save_error = None;
+                        view.settings_sync_error = None;
                         view.settings_status_note = Some("已重新连接后台系统服务".to_owned());
                         view.show_notice(NoticeKind::Success, "已重新连接后台系统服务", cx);
                     }
+                    Ok(_) => {
+                        view.settings_status_note = None;
+                        view.settings_sync_error = Some("后台系统服务尚未连接".to_owned());
+                        view.show_notice(NoticeKind::Info, "后台系统服务尚未连接，请稍后重试", cx);
+                    }
                     Err(err) => {
-                        view.settings_save_error = Some(err.clone());
+                        view.settings_status_note = None;
+                        view.settings_sync_error = Some(err.clone());
                         view.show_notice(NoticeKind::Error, err, cx);
                     }
                 }
@@ -376,10 +382,14 @@ impl MainConsoleView {
 
     /// 协调切换「硬件编解码加速」全局开关：后台落盘偏好、本机安全切换、串行等待服务同步并据实提示。
     pub(crate) fn toggle_hardware_codec_async(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.hardware_codec_reprobe_busy {
+        if self.hardware_codec_busy.is_some() {
             return;
         }
-        self.hardware_codec_reprobe_busy = true;
+        self.hardware_codec_busy = Some(if enabled {
+            HardwareCodecBusyKind::Enabling
+        } else {
+            HardwareCodecBusyKind::Disabling
+        });
         cx.notify();
         let bridge = Arc::clone(&self.bridge);
         cx.spawn(async move |this, cx| {
@@ -388,7 +398,7 @@ impl MainConsoleView {
                 .spawn(async move { bridge.set_hardware_codec_enabled(enabled) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.hardware_codec_reprobe_busy = false;
+                view.hardware_codec_busy = None;
                 // 偏好已由桥接持久化（即使服务 IPC 失败也保留用户意图），始终以落盘快照回显。
                 view.ui_prefs = view.bridge.ui_preferences();
                 view.hardware_codec_status = view.bridge.hardware_codec_status();
@@ -396,6 +406,7 @@ impl MainConsoleView {
                     Ok(status) => {
                         view.hardware_codec_status = status.clone();
                         view.settings_save_error = None;
+                        view.settings_sync_error = None;
                         view.settings_status_note = Some("已自动保存偏好设置".to_owned());
                         if enabled {
                             view.show_hardware_codec_outcome_notice(&status, cx);
@@ -408,8 +419,13 @@ impl MainConsoleView {
                         }
                     }
                     Err(err) => {
-                        view.settings_save_error = Some(err.clone());
                         view.settings_status_note = None;
+                        if is_local_hardware_codec_save_error(&err) {
+                            view.settings_save_error = Some(err.clone());
+                        } else {
+                            view.settings_save_error = None;
+                            view.settings_sync_error = Some(err.clone());
+                        }
                         view.show_notice(NoticeKind::Error, err, cx);
                     }
                 }
@@ -419,65 +435,22 @@ impl MainConsoleView {
         .detach();
     }
 
-    /// 按权威状态模式向主控制台给出与真实降级原因一致的提示，绝不把失败包装成成功。
+    /// 按权威状态角色与时真实提示结果，绝不对部分加速/旧版服务/离线服务宣称完整就绪。
     fn show_hardware_codec_outcome_notice(
         &mut self,
         status: &HardwareCodecStatusSnapshot,
         cx: &mut Context<Self>,
     ) {
-        match status.mode {
-            HardwareCodecMode::Active => {
-                self.show_notice(
-                    NoticeKind::Success,
-                    "硬件编解码加速已检测就绪，新会话自动启用",
-                    cx,
-                );
-            }
-            HardwareCodecMode::DriverFaultFallback => {
-                let code = status
-                    .fault_code_hex
-                    .as_deref()
-                    .map(|c| format!("（{c}）"))
-                    .unwrap_or_default();
-                self.show_notice(
-                    NoticeKind::Error,
-                    format!("显卡驱动仍存在异常{code}，已继续保持软件编解码防崩溃保护"),
-                    cx,
-                );
-            }
-            HardwareCodecMode::NoHardwareDetected => {
-                self.show_notice(
-                    NoticeKind::Info,
-                    "未检测到可用 GPU 硬件编解码器，当前使用软件编解码",
-                    cx,
-                );
-            }
-            HardwareCodecMode::ProbeUnavailable => {
-                self.show_notice(
-                    NoticeKind::Info,
-                    "硬件编解码能力检测暂时未完成，已临时使用软件编解码，可稍后再次点击「重新检测」重试",
-                    cx,
-                );
-            }
-            HardwareCodecMode::DisabledByUser => {
-                self.show_notice(NoticeKind::Info, "当前保持软件编解码模式", cx);
-            }
-            HardwareCodecMode::DisabledByEnvOrCli => {
-                self.show_notice(
-                    NoticeKind::Info,
-                    "硬件编解码加速已被启动参数或环境变量禁用，当前使用软件编解码",
-                    cx,
-                );
-            }
-        }
+        let (kind, text) = settings_hw_codec::describe_hardware_codec_outcome_notice(status);
+        self.show_notice(kind, text, cx);
     }
 
     /// 在后台线程触发强制跨进程硬件编解码重新检测，完成后更新设置状态并给出明确中文反馈。
     pub(crate) fn reprobe_hardware_codecs_async(&mut self, cx: &mut Context<Self>) {
-        if self.hardware_codec_reprobe_busy {
+        if self.hardware_codec_busy.is_some() {
             return;
         }
-        self.hardware_codec_reprobe_busy = true;
+        self.hardware_codec_busy = Some(HardwareCodecBusyKind::Reprobing);
         cx.notify();
         let bridge = Arc::clone(&self.bridge);
         cx.spawn(async move |this, cx| {
@@ -486,16 +459,20 @@ impl MainConsoleView {
                 .spawn(async move { bridge.reprobe_hardware_codecs() })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.hardware_codec_reprobe_busy = false;
+                view.hardware_codec_busy = None;
                 // 即使服务侧重测失败，也先同步已刷新的本机权威状态。
                 view.hardware_codec_status = view.bridge.hardware_codec_status();
                 match res {
                     Ok(status) => {
                         view.hardware_codec_status = status.clone();
                         view.settings_save_error = None;
+                        view.settings_sync_error = None;
+                        view.settings_status_note = Some("已重新检测硬件编解码能力".to_owned());
                         view.show_hardware_codec_outcome_notice(&status, cx);
                     }
                     Err(err) => {
+                        view.settings_status_note = None;
+                        view.settings_sync_error = Some(err.clone());
                         view.show_notice(
                             NoticeKind::Error,
                             format!("重新检测硬件编解码失败：{err}"),
@@ -532,6 +509,16 @@ impl MainConsoleView {
         })
         .detach();
     }
+}
+
+/// 判断错误是否属于本机硬件编解码偏好落盘失败（区别于委派服务同步失败）。
+fn is_local_hardware_codec_save_error(err: &str) -> bool {
+    err.contains("保存硬件编解码加速偏好失败")
+}
+
+/// 判断错误是否属于委派后台系统服务同步/连接失败而非本地偏好落盘失败。
+fn is_delegated_service_sync_error(err: &str) -> bool {
+    err.contains("后台系统服务") || err.starts_with("同步「")
 }
 
 /// 判断当前中继策略是否已启用指定自建中继地址（忽略首尾空白与末尾斜杠及大小写差异）。
