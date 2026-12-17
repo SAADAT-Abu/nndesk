@@ -65,6 +65,14 @@ pub(super) fn map_guard_state_to_ui_snapshot(
             fault_reason: Some(fault.reason.clone()),
             freshly_tripped_fault,
         },
+        HardwareCodecGuardState::ProbeUnavailable { reason, .. } => HardwareCodecStatusSnapshot {
+            mode: HardwareCodecMode::ProbeUnavailable,
+            hw_encoder: false,
+            hw_decoder: false,
+            fault_code_hex: None,
+            fault_reason: Some(reason.clone()),
+            freshly_tripped_fault: false,
+        },
     }
 }
 

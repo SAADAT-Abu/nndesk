@@ -87,6 +87,8 @@ pub struct HeadlessHostRuntime {
     pub(crate) loopback_only: bool,
     pub(crate) allow_file_transfer: Arc<AtomicBool>,
     pub(crate) prefer_hardware_encoder: Arc<AtomicBool>,
+    /// 启动配置原始硬件编码偏好（不随运行期临时回退变化，供重测时防止误启用）。
+    pub(crate) configured_prefer_hardware_encoder: bool,
     pub(crate) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
     pub(crate) runtime_prefs: std::sync::Mutex<HostRuntimePrefs>,
     pump_deps: SessionPumpDeps,
@@ -408,7 +410,9 @@ impl HeadlessHostRuntime {
             download_dir: config.layout.root().join("downloads"),
             allow_file_transfer: effective_allow_file_transfer,
             prefer_hardware_encoder: resolved_prefer_hw,
-            prefer_vram_zero_copy: config.prefer_vram_zero_copy && resolved_prefer_hw,
+            // 保留原始配置偏好；入站会话构建 effective_deps 时再与运行期 hw_enabled 动态叠加，
+            // 避免启动期临时软件回退永久锁死同进程后续重测恢复的显存零拷贝能力。
+            prefer_vram_zero_copy: config.prefer_vram_zero_copy,
             enable_audio_capture: config.enable_audio_capture,
             capturer_factory,
             injector_factory,
@@ -460,6 +464,7 @@ impl HeadlessHostRuntime {
             loopback_only: config.loopback_only,
             allow_file_transfer,
             prefer_hardware_encoder,
+            configured_prefer_hardware_encoder: config.prefer_hardware_encoder,
             preferred_virtual_mic,
             runtime_prefs: std::sync::Mutex::new(persisted_prefs),
             pump_deps,
@@ -496,5 +501,27 @@ impl HeadlessHostRuntime {
             "NNDesk 无头被控端主机已就绪并开始监听入站连接"
         );
         Ok(host)
+    }
+
+    /// 返回启动配置中的原始硬件编码偏好（用于重测时约束显式关闭硬编的主机）。
+    pub fn configured_prefer_hardware_encoder(&self) -> bool {
+        self.configured_prefer_hardware_encoder
+    }
+
+    /// 返回启动配置中的原始显存零拷贝偏好（不因运行期硬件回退而丢失）。
+    pub fn configured_prefer_vram_zero_copy(&self) -> bool {
+        self.pump_deps.prefer_vram_zero_copy
+    }
+
+    /// 计算下一条入站会话实际生效的硬件编码偏好：运行期探测结果再叠加全局护盾门控。
+    pub fn effective_session_prefer_hardware_encoder(&self) -> bool {
+        self.prefer_hardware_encoder
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && nndesk_media::is_hardware_codec_allowed()
+    }
+
+    /// 计算下一条入站会话实际生效的显存零拷贝偏好：动态叠加运行期硬件编码可用态。
+    pub fn effective_session_prefer_vram_zero_copy(&self) -> bool {
+        self.pump_deps.prefer_vram_zero_copy && self.effective_session_prefer_hardware_encoder()
     }
 }

@@ -59,7 +59,8 @@ pub fn describe_hardware_codec_setting(
             switch_checked: user_enabled,
             switch_disabled: true,
             show_reprobe_button: status.mode == HardwareCodecMode::DriverFaultFallback
-                || status.mode == HardwareCodecMode::NoHardwareDetected,
+                || status.mode == HardwareCodecMode::NoHardwareDetected
+                || status.mode == HardwareCodecMode::ProbeUnavailable,
         };
     }
     match status.mode {
@@ -105,6 +106,15 @@ pub fn describe_hardware_codec_setting(
                 .to_owned(),
             status_label: "软件兜底",
             tone: HardwareCodecTone::Muted,
+            switch_checked: user_enabled,
+            switch_disabled: false,
+            show_reprobe_button: user_enabled,
+        },
+        HardwareCodecMode::ProbeUnavailable => HardwareCodecRowPresentation {
+            subtitle: "本机硬件编解码能力检测暂时超时或未完成，当前临时使用 OpenH264 软件编解码；可点击「重新检测」安全重试"
+                .to_owned(),
+            status_label: "检测未完成",
+            tone: HardwareCodecTone::Warning,
             switch_checked: user_enabled,
             switch_disabled: false,
             show_reprobe_button: user_enabled,

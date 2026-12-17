@@ -3,11 +3,20 @@
 //!
 //! @author kongweiguang
 
+use std::time::Instant;
+
 use nndesk_domain::VideoCodecKind;
 use nndesk_protocol::CodecCapabilities;
 use serde::{Deserialize, Serialize};
 
-use crate::codec::hw_guard::is_hardware_codec_allowed;
+#[cfg(windows)]
+use crate::codec::probe_admission::{
+    AdmittedMfEncoderInfo, admit_validated_hardware_encoders_dedup,
+};
+use crate::codec::{
+    hw_guard::is_hardware_codec_allowed,
+    probe_admission::update_admitted_native_nvenc_codecs_from_report,
+};
 
 /// 编解码实现后端标识，供工厂择优选择并在 HUD 中如实展示硬件加速来源。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -341,14 +350,10 @@ pub fn admit_validated_hardware_encoders(
         .collect()
 }
 
-/// 按注册后端验证描述真实性：NVENC 描述必须由原生 NVENC 构造器成功激活，
-/// MF 描述必须由 MF 构造器成功激活，避免只是枚举到但无法初始化的 MFT 继续影响选择。
+/// 按后端验证描述真实性（已由 `probe_admission` 去重调用，仅保留供旧路径或独立验证复用）。
 #[cfg(all(feature = "desktop", windows))]
-fn validate_hardware_encoder_baseline_for(
-    backend: CodecBackendKind,
-    codec: VideoCodecKind,
-) -> bool {
-    let config = nndesk_application::ports::media::EncoderConfig {
+fn baseline_admission_encoder_config() -> nndesk_application::ports::media::EncoderConfig {
+    nndesk_application::ports::media::EncoderConfig {
         width: 1280,
         height: 720,
         target_fps: 30,
@@ -356,43 +361,96 @@ fn validate_hardware_encoder_baseline_for(
         chroma: nndesk_domain::ChromaSubsampling::Yuv420,
         color_depth: nndesk_domain::ColorDepth::Bit8,
         intra_refresh: false,
-    };
-    match backend {
-        CodecBackendKind::NvencNative => crate::codec::win_nvenc_native::NvencNativeEncoder::new(
-            codec, config,
-        )
-        .is_ok_and(|encoder| {
-            nndesk_application::ports::media::VideoEncoder::is_hardware(&encoder)
-                && nndesk_application::ports::media::VideoEncoder::kind(&encoder) == codec
-        }),
-        _ => match crate::codec::win_mf_enc::MfHardwareEncoder::new(codec, config) {
-            Ok(encoder) => {
-                nndesk_application::ports::media::VideoEncoder::is_hardware(&encoder)
-                    && nndesk_application::ports::media::VideoEncoder::kind(&encoder) == codec
-                    && encoder.backend() == backend
-            }
-            Err(_) => false,
-        },
     }
+}
+
+/// 使用真实 1280×720 基线配置验证原生 NVENC 编码器能否激活并匹配目标编码标准。
+#[cfg(all(feature = "desktop", windows))]
+fn validate_native_nvenc_baseline_for(codec: VideoCodecKind) -> bool {
+    let started = Instant::now();
+    let result = match crate::codec::win_nvenc_native::NvencNativeEncoder::new(
+        codec,
+        baseline_admission_encoder_config(),
+    ) {
+        Ok(encoder) => {
+            let valid = nndesk_application::ports::media::VideoEncoder::is_hardware(&encoder)
+                && nndesk_application::ports::media::VideoEncoder::kind(&encoder) == codec;
+            drop(encoder);
+            valid
+        }
+        Err(_) => false,
+    };
+    tracing::debug!(
+        ?codec,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        admitted = result,
+        "原生 NVENC 基线准入完成"
+    );
+    result
+}
+
+/// 每个编码标准最多构造一次 `MfHardwareEncoder` 并返回真实胜出后端与友好名，
+/// 立即释放编码器以触发 MFT 排空，再进入下一编码标准，避免重复激活与重复排空开销。
+#[cfg(all(feature = "desktop", windows))]
+fn probe_mf_hardware_baseline_for(codec: VideoCodecKind) -> Option<AdmittedMfEncoderInfo> {
+    let started = Instant::now();
+    let result = match crate::codec::win_mf_enc::MfHardwareEncoder::new(
+        codec,
+        baseline_admission_encoder_config(),
+    ) {
+        Ok(encoder) => {
+            let valid = nndesk_application::ports::media::VideoEncoder::is_hardware(&encoder)
+                && nndesk_application::ports::media::VideoEncoder::kind(&encoder) == codec;
+            let info = valid
+                .then(|| AdmittedMfEncoderInfo::new(encoder.backend(), encoder.friendly_name()));
+            drop(encoder);
+            info
+        }
+        Err(_) => None,
+    };
+    tracing::debug!(
+        ?codec,
+        backend = ?result.as_ref().map(|info| info.backend),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        admitted = result.is_some(),
+        "MF 硬件编码器基线准入完成"
+    );
+    result
 }
 
 /// 执行本机硬件与软件编解码能力探测，并按优先级降序生成 `CodecProbeReport`。
 /// 当全局硬件编解码护盾处于禁用或驱动异常熔断态时，立即 0ms 返回纯软件编解码报告，绝不触碰显卡驱动。
 pub fn probe_local_codecs() -> CodecProbeReport {
     if !is_hardware_codec_allowed() {
-        return software_only_codec_probe_report();
+        let report = software_only_codec_probe_report();
+        update_admitted_native_nvenc_codecs_from_report(&report);
+        return report;
     }
     probe_local_codecs_with_stages(|_| {})
 }
 
 /// 带阶段上报回调的底层硬件编解码探测实现，供隔离探针子进程精确定位任意原生驱动崩溃阶段。
 pub(crate) fn probe_local_codecs_with_stages(mut on_stage: impl FnMut(&str)) -> CodecProbeReport {
+    let probe_started = Instant::now();
+    let mut last_stage_at = probe_started;
+    let mut mark_stage = |stage: &str| {
+        let now = Instant::now();
+        tracing::debug!(
+            stage,
+            phase_ms = now.duration_since(last_stage_at).as_millis() as u64,
+            total_ms = now.duration_since(probe_started).as_millis() as u64,
+            "硬件编解码探测阶段开始"
+        );
+        last_stage_at = now;
+        on_stage(stage);
+    };
+
     let mut encoders = Vec::new();
     let mut decoders = Vec::new();
 
     #[cfg(windows)]
     {
-        on_stage("nvenc_native");
+        mark_stage("nvenc_native");
         if let Some(nv_caps) = crate::codec::win_nvenc_native::probe_native_nvenc_capabilities() {
             if nv_caps.supports_hevc {
                 encoders.push(CodecDescriptor {
@@ -413,23 +471,19 @@ pub(crate) fn probe_local_codecs_with_stages(mut on_stage: impl FnMut(&str)) -> 
                 });
             }
         }
-        on_stage("mf_enumerate");
+        mark_stage("mf_enumerate");
         if let Ok((hw_enc, hw_dec)) = crate::codec::win_mf_common::enumerate_hardware_mfts() {
             encoders.extend(hw_enc);
             decoders.extend(hw_dec);
         }
-        on_stage("hardware_encoder_admission");
-        // 按后端逐项验证，避免同一编码标准里 MF 成功就把无法初始化的原生 NVENC 描述一并放行。
-        let mut admitted: Vec<CodecDescriptor> = Vec::with_capacity(encoders.len());
-        for descriptor in encoders {
-            if !descriptor.is_hardware
-                || validate_hardware_encoder_baseline_for(descriptor.backend, descriptor.codec)
-            {
-                admitted.push(descriptor);
-            }
-        }
-        encoders = admitted;
-        on_stage("d3d11va_hevc_probe");
+        mark_stage("hardware_encoder_admission");
+        // 按编码标准去重准入：原生 NVENC 与 MF 各自最多激活一次，避免同编码标准重复构造与排空。
+        encoders = admit_validated_hardware_encoders_dedup(
+            encoders,
+            validate_native_nvenc_baseline_for,
+            probe_mf_hardware_baseline_for,
+        );
+        mark_stage("d3d11va_hevc_probe");
         let d3d_hevc = crate::codec::win_d3d11va_hevc::probe_d3d11va_hevc_support();
         if d3d_hevc.main_nv12 || d3d_hevc.main_444_ayuv {
             decoders.push(CodecDescriptor {
@@ -448,7 +502,7 @@ pub(crate) fn probe_local_codecs_with_stages(mut on_stage: impl FnMut(&str)) -> 
 
     #[cfg(target_os = "macos")]
     {
-        on_stage("macos_videotoolbox");
+        mark_stage("macos_videotoolbox");
         let vt = crate::codec::mac_vt_ffi::probe_macos_vt_codecs();
         let vt_score = CodecBackendKind::VideoToolbox.priority_score();
         if vt.hevc_encoder {
@@ -491,7 +545,7 @@ pub(crate) fn probe_local_codecs_with_stages(mut on_stage: impl FnMut(&str)) -> 
 
     #[cfg(target_os = "linux")]
     {
-        on_stage("linux_hw_probe");
+        mark_stage("linux_hw_probe");
         let _linux_diag = crate::codec::linux_probe::probe_linux_hardware_codecs();
     }
 
@@ -528,9 +582,9 @@ pub(crate) fn probe_local_codecs_with_stages(mut on_stage: impl FnMut(&str)) -> 
         capabilities,
         preprobed_format_support: None,
     };
-    on_stage("host_encoder_format_probe");
+    mark_stage("host_encoder_format_probe");
     let host_caps = report.host_capabilities();
-    on_stage("viewer_decoder_format_probe");
+    mark_stage("viewer_decoder_format_probe");
     let viewer_caps = report.viewer_capabilities();
     report.preprobed_format_support = Some(PreprobedFormatSupport {
         host_hdr10: host_caps.supports_hdr10,
@@ -548,7 +602,8 @@ pub(crate) fn probe_local_codecs_with_stages(mut on_stage: impl FnMut(&str)) -> 
         host_caps.supports_true_opus && viewer_caps.supports_true_opus;
     report.capabilities.audio_output_devices = host_caps.audio_output_devices;
     report.capabilities.audio_input_devices = host_caps.audio_input_devices;
-    on_stage("done");
+    mark_stage("done");
+    update_admitted_native_nvenc_codecs_from_report(&report);
     report
 }
 

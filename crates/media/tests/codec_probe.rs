@@ -5,8 +5,10 @@
 
 use nndesk_domain::VideoCodecKind;
 use nndesk_media::{
-    CodecBackendKind, CodecDescriptor, CodecProbeReport, PreprobedFormatSupport,
-    admit_validated_hardware_encoders, build_capabilities_from_descriptors, probe_local_codecs,
+    AdmittedMfEncoderInfo, CodecBackendKind, CodecDescriptor, CodecProbeReport,
+    PreprobedFormatSupport, admit_validated_hardware_encoders,
+    admit_validated_hardware_encoders_dedup, build_capabilities_from_descriptors,
+    probe_local_codecs,
 };
 
 /// 验证启动期探测报告结构合法、排序严格单调，并始终包含 OpenH264 软件兜底。
@@ -354,6 +356,319 @@ fn reprobe_replaces_stale_capability_generation() {
     let host = fresh.host_capabilities();
     assert!(!host.supported_codecs.contains(&VideoCodecKind::Hevc));
     assert!(!host.supports_hdr10 && !host.supports_yuv444);
+}
+
+/// 同一编码标准内多个 MF 候选只允许触发一次真实构造，且只保留与胜出后端匹配的唯一描述。
+#[test]
+fn mf_baseline_selected_once_per_codec() {
+    let descriptors = vec![
+        CodecDescriptor {
+            codec: VideoCodecKind::Hevc,
+            backend: CodecBackendKind::MfNvenc,
+            friendly_name: "NVIDIA MF HEVC".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfNvenc.priority_score(),
+        },
+        CodecDescriptor {
+            codec: VideoCodecKind::Hevc,
+            backend: CodecBackendKind::MfAmf,
+            friendly_name: "AMD MF HEVC".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfAmf.priority_score(),
+        },
+        CodecDescriptor {
+            codec: VideoCodecKind::Hevc,
+            backend: CodecBackendKind::MfQsv,
+            friendly_name: "Intel MF HEVC".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfQsv.priority_score(),
+        },
+        CodecDescriptor {
+            codec: VideoCodecKind::H264,
+            backend: CodecBackendKind::MfNvenc,
+            friendly_name: "NVIDIA MF H264".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfNvenc.priority_score(),
+        },
+        CodecDescriptor {
+            codec: VideoCodecKind::H264,
+            backend: CodecBackendKind::MfQsv,
+            friendly_name: "Intel MF H264".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfQsv.priority_score(),
+        },
+        CodecDescriptor {
+            codec: VideoCodecKind::H264,
+            backend: CodecBackendKind::OpenH264Software,
+            friendly_name: "OpenH264".to_owned(),
+            is_hardware: false,
+            score: CodecBackendKind::OpenH264Software.priority_score(),
+        },
+    ];
+    let mut native_calls = 0usize;
+    let mut mf_probe_calls: Vec<VideoCodecKind> = Vec::new();
+    let admitted = admit_validated_hardware_encoders_dedup(
+        descriptors,
+        |_| {
+            native_calls += 1;
+            true
+        },
+        |codec| {
+            mf_probe_calls.push(codec);
+            Some(AdmittedMfEncoderInfo::new(
+                CodecBackendKind::MfQsv,
+                format!("Intel QSV Actual {codec:?}"),
+            ))
+        },
+    );
+    assert_eq!(
+        native_calls, 0,
+        "无原生 NVENC 描述时不得额外调用 NVENC 验证"
+    );
+    assert_eq!(
+        mf_probe_calls
+            .iter()
+            .filter(|codec| **codec == VideoCodecKind::Hevc)
+            .count(),
+        1,
+        "HEVC 多个 MF 枚举描述只能构造一次"
+    );
+    assert_eq!(
+        mf_probe_calls
+            .iter()
+            .filter(|codec| **codec == VideoCodecKind::H264)
+            .count(),
+        1,
+        "H264 多个 MF 枚举描述只能构造一次"
+    );
+    let hevc_hw: Vec<_> = admitted
+        .iter()
+        .filter(|d| d.is_hardware && d.codec == VideoCodecKind::Hevc)
+        .collect();
+    assert_eq!(hevc_hw.len(), 1);
+    assert_eq!(hevc_hw[0].backend, CodecBackendKind::MfQsv);
+    assert_eq!(hevc_hw[0].friendly_name, "Intel QSV Actual Hevc");
+    assert_eq!(hevc_hw[0].score, CodecBackendKind::MfQsv.priority_score());
+    let h264_hw: Vec<_> = admitted
+        .iter()
+        .filter(|d| d.is_hardware && d.codec == VideoCodecKind::H264)
+        .collect();
+    assert_eq!(h264_hw.len(), 1);
+    assert_eq!(h264_hw[0].backend, CodecBackendKind::MfQsv);
+    assert_eq!(h264_hw[0].friendly_name, "Intel QSV Actual H264");
+    assert!(
+        admitted
+            .iter()
+            .any(|d| !d.is_hardware && d.backend == CodecBackendKind::OpenH264Software),
+        "OpenH264 软兜底必须原样保留"
+    );
+}
+
+/// 同一探针内某编码标准 MF 选择失败后必须缓存失败结果，不得为后续同标准描述重复构造。
+#[test]
+fn failed_mf_selection_is_cached() {
+    let descriptors = vec![
+        CodecDescriptor {
+            codec: VideoCodecKind::Hevc,
+            backend: CodecBackendKind::MfNvenc,
+            friendly_name: "NVIDIA MF HEVC".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfNvenc.priority_score(),
+        },
+        CodecDescriptor {
+            codec: VideoCodecKind::Hevc,
+            backend: CodecBackendKind::MfAmf,
+            friendly_name: "AMD MF HEVC".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfAmf.priority_score(),
+        },
+        CodecDescriptor {
+            codec: VideoCodecKind::H264,
+            backend: CodecBackendKind::MfQsv,
+            friendly_name: "Intel MF H264".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfQsv.priority_score(),
+        },
+        CodecDescriptor {
+            codec: VideoCodecKind::H264,
+            backend: CodecBackendKind::OpenH264Software,
+            friendly_name: "OpenH264".to_owned(),
+            is_hardware: false,
+            score: CodecBackendKind::OpenH264Software.priority_score(),
+        },
+    ];
+    let mut mf_calls = Vec::new();
+    let admitted = admit_validated_hardware_encoders_dedup(
+        descriptors,
+        |_| false,
+        |codec| {
+            mf_calls.push(codec);
+            None
+        },
+    );
+    assert_eq!(
+        mf_calls
+            .iter()
+            .filter(|codec| **codec == VideoCodecKind::Hevc)
+            .count(),
+        1,
+        "MF 失败结果必须按编码标准缓存，绝不因同标准第二条描述重试"
+    );
+    assert_eq!(
+        mf_calls
+            .iter()
+            .filter(|codec| **codec == VideoCodecKind::H264)
+            .count(),
+        1
+    );
+    assert!(admitted.iter().all(|d| !d.is_hardware));
+    assert_eq!(admitted.len(), 1);
+}
+
+/// 原生 NVENC 验证结果与 MF 硬件准入互相独立：任一失败不得连带剔除另一已真实激活的后端。
+#[test]
+fn native_and_mf_admission_are_independent() {
+    fn descriptor(codec: VideoCodecKind, backend: CodecBackendKind, name: &str) -> CodecDescriptor {
+        CodecDescriptor {
+            codec,
+            backend,
+            friendly_name: name.to_owned(),
+            is_hardware: true,
+            score: backend.priority_score(),
+        }
+    }
+
+    // 场景 1：原生 NVENC 验证失败，但 MF 真实构造成功 -> MF 描述保留
+    let descriptors = vec![
+        descriptor(
+            VideoCodecKind::Hevc,
+            CodecBackendKind::NvencNative,
+            "NVENC HEVC",
+        ),
+        descriptor(
+            VideoCodecKind::Hevc,
+            CodecBackendKind::MfNvenc,
+            "MF NVENC HEVC",
+        ),
+        descriptor(
+            VideoCodecKind::H264,
+            CodecBackendKind::NvencNative,
+            "NVENC H264",
+        ),
+        descriptor(VideoCodecKind::H264, CodecBackendKind::MfQsv, "MF QSV H264"),
+    ];
+    let mut native_calls = Vec::new();
+    let mut mf_calls = Vec::new();
+    let admitted = admit_validated_hardware_encoders_dedup(
+        descriptors.clone(),
+        |codec| {
+            native_calls.push(codec);
+            false
+        },
+        |codec| {
+            mf_calls.push(codec);
+            (codec == VideoCodecKind::Hevc)
+                .then(|| AdmittedMfEncoderInfo::new(CodecBackendKind::MfNvenc, "MF HEVC OK"))
+        },
+    );
+    assert_eq!(native_calls.len(), 2);
+    assert_eq!(mf_calls.len(), 2);
+    assert!(
+        admitted
+            .iter()
+            .all(|d| d.backend != CodecBackendKind::NvencNative)
+    );
+    let hevc_mf = admitted
+        .iter()
+        .find(|d| d.codec == VideoCodecKind::Hevc && d.is_hardware)
+        .expect("MF HEVC 必须独立准入");
+    assert_eq!(hevc_mf.backend, CodecBackendKind::MfNvenc);
+    assert!(
+        !admitted
+            .iter()
+            .any(|d| d.codec == VideoCodecKind::H264 && d.is_hardware)
+    );
+
+    // 场景 2：MF 构造失败，但原生 NVENC 基线验证成功 -> 原生描述保留
+    let admitted_native_only = admit_validated_hardware_encoders_dedup(
+        descriptors,
+        |codec| codec == VideoCodecKind::Hevc,
+        |_| None,
+    );
+    let native = admitted_native_only
+        .iter()
+        .find(|d| d.is_hardware && d.codec == VideoCodecKind::Hevc)
+        .expect("原生 NVENC 必须独立准入");
+    assert_eq!(native.backend, CodecBackendKind::NvencNative);
+    assert!(
+        !admitted_native_only
+            .iter()
+            .any(|d| d.is_hardware && d.codec == VideoCodecKind::H264)
+    );
+}
+
+/// 只允许宣告真实构造胜出的 MF 后端描述，其他高优先级但未胜出的枚举后端不得对外声明。
+#[test]
+fn nonwinning_mf_backend_is_not_advertised() {
+    let descriptors = vec![
+        CodecDescriptor {
+            codec: VideoCodecKind::Hevc,
+            backend: CodecBackendKind::MfNvenc,
+            friendly_name: "NVIDIA MF HEVC".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfNvenc.priority_score(),
+        },
+        CodecDescriptor {
+            codec: VideoCodecKind::Hevc,
+            backend: CodecBackendKind::MfAmf,
+            friendly_name: "AMD MF HEVC".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfAmf.priority_score(),
+        },
+        CodecDescriptor {
+            codec: VideoCodecKind::Hevc,
+            backend: CodecBackendKind::MfQsv,
+            friendly_name: "Intel MF HEVC".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::MfQsv.priority_score(),
+        },
+    ];
+    let admitted = admit_validated_hardware_encoders_dedup(
+        descriptors.clone(),
+        |_| false,
+        |_| {
+            Some(AdmittedMfEncoderInfo::new(
+                CodecBackendKind::MfQsv,
+                "Intel QSV Winner",
+            ))
+        },
+    );
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].backend, CodecBackendKind::MfQsv);
+    assert_eq!(admitted[0].friendly_name, "Intel QSV Winner");
+    assert!(
+        !admitted
+            .iter()
+            .any(|d| d.backend == CodecBackendKind::MfNvenc)
+    );
+    assert!(
+        !admitted
+            .iter()
+            .any(|d| d.backend == CodecBackendKind::MfAmf)
+    );
+
+    // 实际构造出的后端不在枚举描述中时，不得把任何不一致的枚举后端冒充胜出者。
+    let unmatched = admit_validated_hardware_encoders_dedup(
+        descriptors,
+        |_| false,
+        |_| {
+            Some(AdmittedMfEncoderInfo::new(
+                CodecBackendKind::MfGenericHardware,
+                "Unexpected Backend",
+            ))
+        },
+    );
+    assert!(unmatched.is_empty());
 }
 
 /// 验证跨平台 `CodecBackendKind` 优先级分值单调序与 H.264 软解 `prefers_constrained_baseline` 治本规则。

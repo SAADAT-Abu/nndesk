@@ -96,7 +96,9 @@ pub(crate) async fn start_host_media_runner_with_request(
         #[cfg(windows)]
         if prefer_vram && prefer_hw && !nndesk_media::is_windows_remote_session() {
             let mut skip_mf_vram = false;
-            if nndesk_media::is_native_nvenc_dll_available() {
+            if nndesk_media::is_native_nvenc_dll_available()
+                && nndesk_media::is_native_nvenc_admitted_for(codec)
+            {
                 match nndesk_media::NvencNativeEncoder::new_with_profile_hint(
                     codec,
                     enc_cfg.clone(),

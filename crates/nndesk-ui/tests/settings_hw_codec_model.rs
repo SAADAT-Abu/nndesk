@@ -107,3 +107,37 @@ fn hardware_codec_setting_presentation_covers_all_modes_accurately() {
     assert_eq!(no_hw_view.status_label, "软件兜底");
     assert!(no_hw_view.show_reprobe_button);
 }
+
+/// 回归：临时探测失败/超时不得冒充驱动崩溃，仅诚实提示临时软件编解码并提供重新检测入口。
+#[test]
+fn transient_probe_failure_offers_retry_without_driver_crash_claim() {
+    let transient = HardwareCodecStatusSnapshot {
+        mode: HardwareCodecMode::ProbeUnavailable,
+        hw_encoder: false,
+        hw_decoder: false,
+        fault_code_hex: None,
+        fault_reason: Some("硬件编解码探测在 15s 内未响应（疑似驱动初始化超时）".to_owned()),
+        freshly_tripped_fault: false,
+    };
+    let view = describe_hardware_codec_setting(&transient, true, false);
+    assert_eq!(view.status_label, "检测未完成");
+    assert_eq!(view.tone, HardwareCodecTone::Warning);
+    assert!(view.switch_checked);
+    assert!(!view.switch_disabled);
+    assert!(view.show_reprobe_button);
+    assert!(view.subtitle.contains("重新检测"));
+    assert!(view.subtitle.contains("软件编解码"));
+    assert!(!view.subtitle.contains("驱动异常"));
+    assert!(!view.subtitle.contains("崩溃"));
+    assert_eq!(
+        startup_driver_fault_notice_text(&transient),
+        None,
+        "临时探测失败不得生成驱动崩溃启动轻提示"
+    );
+
+    // 用户主动关闭开关时，临时探测失败态不冒充外部锁定，仍允许按用户偏好保持关闭。
+    let user_off_view = describe_hardware_codec_setting(&transient, false, false);
+    assert!(!user_off_view.switch_checked);
+    assert!(!user_off_view.switch_disabled);
+    assert!(!user_off_view.show_reprobe_button);
+}

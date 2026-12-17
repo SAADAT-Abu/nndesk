@@ -18,8 +18,8 @@ use nndesk_media::{
     PreprobedFormatSupport, build_capabilities_from_descriptors, current_gpu_driver_fingerprint,
     describe_probe_exit_code, driver_fault_guard_path, format_exit_code_hex,
     hardware_codec_block_reason, is_codec_probe_child_args, is_hardware_codec_allowed,
-    load_driver_fault_record, parse_last_probe_stage, parse_truthy_env_flag,
-    probe_local_codecs_isolated_with_executable, save_driver_fault_record,
+    is_hardware_codec_driver_fault_tripped, load_driver_fault_record, parse_last_probe_stage,
+    parse_truthy_env_flag, probe_local_codecs_isolated_with_executable, save_driver_fault_record,
     score_dxgi_hardware_adapter_candidate, select_encoder, set_hardware_codec_disabled_by_cli,
     set_hardware_codec_driver_fault, set_hardware_codec_user_enabled,
     should_reuse_driver_fault_record, software_only_codec_probe_report,
@@ -359,14 +359,29 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
     assert!(cli_disabled.guard_state.is_externally_forced_disabled());
     set_hardware_codec_disabled_by_cli(false);
 
-    // 6. 模拟驱动卡死超时：超时强杀子进程 -> 自动落盘超时熔断 -> `force_reprobe = true` 恢复
+    // 6. 模拟驱动探测临时超时：不得落盘永久熔断，仅置位进程内临时门控；下次启动自动重试恢复
     let hung_outcome = run_simulated_hang_probe(state_dir);
-    assert!(hung_outcome.freshly_tripped_fault);
-    assert!(hung_outcome.guard_state.is_driver_fault_tripped());
+    assert!(!hung_outcome.freshly_tripped_fault);
+    assert!(!hung_outcome.guard_state.is_driver_fault_tripped());
+    assert!(matches!(
+        &hung_outcome.guard_state,
+        HardwareCodecGuardState::ProbeUnavailable { .. }
+    ));
     assert!(!hung_outcome.report.has_hardware_encoder());
-    let recovered = run_simulated_ok_probe(&ok_json_path, state_dir, true);
+    assert!(!is_hardware_codec_allowed());
+    let transient_block_reason =
+        hardware_codec_block_reason().expect("临时探测未完成态应返回明确拒绝原因");
+    assert!(transient_block_reason.contains("重新检测"));
+    assert!(!transient_block_reason.contains("驱动异常"));
+    assert!(
+        !driver_fault_guard_path(state_dir).exists(),
+        "超时等临时探测失败绝不能写入持久化驱动异常熔断文件"
+    );
+    // 无持久化记录时，下次启动（非强制重测）自动重试并恢复硬件编解码
+    let recovered = run_simulated_ok_probe(&ok_json_path, state_dir, false);
     assert!(!recovered.freshly_tripped_fault);
     assert!(recovered.report.has_hardware_encoder());
+    assert!(is_hardware_codec_allowed());
 
     // 7. 验证 `software_only_codec_probe_report` 结构与 `HardwareCodecFaultRecord` 反序列化完备
     let sw = software_only_codec_probe_report();
@@ -380,6 +395,199 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
         &HardwareCodecFaultRecord::default(),
         "windows:any"
     ));
+}
+
+/// 回归：历史旧版本将超时以 `exit_code: null` 落盘为永久熔断；同指纹新版本启动必须自动删除旧文件并正常探测成功。
+#[test]
+fn legacy_null_exit_code_self_heals() {
+    let _lock = GLOBAL_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _reset = GuardResetOnDrop;
+    let temp = TempTestDir::create("hw_guard_legacy_null");
+    let state_dir = temp.path();
+    let ok_report = sample_hardware_probe_report();
+    let ok_json_path = state_dir.join("ok_report.json");
+    std::fs::write(
+        &ok_json_path,
+        serde_json::to_string(&ok_report).expect("serialize ok report"),
+    )
+    .expect("write ok report");
+    let legacy = HardwareCodecFaultRecord {
+        exit_code: None,
+        exit_code_hex: None,
+        stage: "hardware_encoder_admission".to_owned(),
+        reason: "硬件编解码探测在 6s 内未响应".to_owned(),
+        gpu_fingerprint: current_gpu_driver_fingerprint(),
+        recorded_at_unix: 1,
+    };
+    assert!(!should_reuse_driver_fault_record(
+        &legacy,
+        &current_gpu_driver_fingerprint()
+    ));
+    save_driver_fault_record(state_dir, &legacy).expect("write legacy guard");
+    set_hardware_codec_driver_fault(Some(legacy));
+
+    let outcome = run_simulated_ok_probe(&ok_json_path, state_dir, false);
+    assert!(!outcome.freshly_tripped_fault);
+    assert!(outcome.report.has_hardware_encoder());
+    assert!(!outcome.guard_state.is_driver_fault_tripped());
+    assert!(is_hardware_codec_allowed());
+    assert!(
+        !driver_fault_guard_path(state_dir).exists(),
+        "历史 null 退出码熔断文件必须被自动清理"
+    );
+}
+
+/// 回归：历史旧版本将异常退出码 `Some(0)` 落盘为熔断时，也必须自动清理并恢复探测。
+#[test]
+fn legacy_zero_exit_code_self_heals() {
+    let _lock = GLOBAL_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _reset = GuardResetOnDrop;
+    let temp = TempTestDir::create("hw_guard_legacy_zero");
+    let state_dir = temp.path();
+    let ok_report = sample_hardware_probe_report();
+    let ok_json_path = state_dir.join("ok_report.json");
+    std::fs::write(
+        &ok_json_path,
+        serde_json::to_string(&ok_report).expect("serialize ok report"),
+    )
+    .expect("write ok report");
+    let legacy = HardwareCodecFaultRecord {
+        exit_code: Some(0),
+        exit_code_hex: Some("0x00000000".to_owned()),
+        stage: "hardware_encoder_admission".to_owned(),
+        reason: "旧版本误判退出码 0".to_owned(),
+        gpu_fingerprint: current_gpu_driver_fingerprint(),
+        recorded_at_unix: 1,
+    };
+    assert!(!should_reuse_driver_fault_record(
+        &legacy,
+        &current_gpu_driver_fingerprint()
+    ));
+    save_driver_fault_record(state_dir, &legacy).expect("write legacy guard");
+    set_hardware_codec_driver_fault(Some(legacy));
+
+    let outcome = run_simulated_ok_probe(&ok_json_path, state_dir, false);
+    assert!(!outcome.freshly_tripped_fault);
+    assert!(outcome.report.has_hardware_encoder());
+    assert!(is_hardware_codec_allowed());
+    assert!(!driver_fault_guard_path(state_dir).exists());
+}
+
+/// 回归：子进程返回非 JSON 垃圾输出属于临时失败，只能置位进程内临时门控，绝不写熔断文件。
+#[test]
+fn invalid_json_does_not_trip_guard() {
+    let _lock = GLOBAL_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _reset = GuardResetOnDrop;
+    let temp = TempTestDir::create("hw_guard_invalid_json");
+    let state_dir = temp.path();
+
+    #[cfg(windows)]
+    let outcome = probe_local_codecs_isolated_with_executable(
+        Some(Path::new("cmd.exe")),
+        &["/C", "echo not-valid-json"],
+        Some(state_dir),
+        false,
+        Duration::from_secs(4),
+    );
+    #[cfg(not(windows))]
+    let outcome = probe_local_codecs_isolated_with_executable(
+        Some(Path::new("/bin/sh")),
+        &["-c", "printf 'not-valid-json'"],
+        Some(state_dir),
+        false,
+        Duration::from_secs(4),
+    );
+
+    assert!(!outcome.freshly_tripped_fault);
+    assert!(!outcome.guard_state.is_driver_fault_tripped());
+    assert!(matches!(
+        &outcome.guard_state,
+        HardwareCodecGuardState::ProbeUnavailable { .. }
+    ));
+    assert!(!is_hardware_codec_allowed());
+    assert!(!driver_fault_guard_path(state_dir).exists());
+}
+
+/// 回归：探针可执行文件启动失败（spawn error）属于临时失败，不落盘熔断且进程内阻止工厂重试。
+#[test]
+fn spawn_failure_is_transient() {
+    let _lock = GLOBAL_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _reset = GuardResetOnDrop;
+    let temp = TempTestDir::create("hw_guard_spawn_failure");
+    let state_dir = temp.path();
+    let missing = state_dir.join("missing_probe_executable");
+    let outcome = probe_local_codecs_isolated_with_executable(
+        Some(&missing),
+        &[],
+        Some(state_dir),
+        false,
+        Duration::from_secs(1),
+    );
+    assert!(!outcome.freshly_tripped_fault);
+    assert!(!outcome.guard_state.is_driver_fault_tripped());
+    assert!(matches!(
+        &outcome.guard_state,
+        HardwareCodecGuardState::ProbeUnavailable { stage, .. } if stage == "spawn_probe_child"
+    ));
+    assert!(!is_hardware_codec_allowed());
+    assert!(!driver_fault_guard_path(state_dir).exists());
+}
+
+/// 回归：强制重测遇到超时等临时失败时，必须原样保留此前已落盘的有效原生崩溃熔断记录；
+/// 只有后续替换探针成功才允许清理旧记录。
+#[test]
+fn failed_reprobe_preserves_previous_native_crash_guard() {
+    let _lock = GLOBAL_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _reset = GuardResetOnDrop;
+    let temp = TempTestDir::create("hw_guard_preserve_on_failed_reprobe");
+    let state_dir = temp.path();
+    let ok_report = sample_hardware_probe_report();
+    let ok_json_path = state_dir.join("ok_report.json");
+    std::fs::write(
+        &ok_json_path,
+        serde_json::to_string(&ok_report).expect("serialize ok report"),
+    )
+    .expect("write ok report");
+
+    let crash_outcome = run_simulated_crash_probe(state_dir);
+    assert!(crash_outcome.guard_state.is_driver_fault_tripped());
+    let previous = load_driver_fault_record(state_dir).expect("persisted native crash guard");
+    assert!(should_reuse_driver_fault_record(
+        &previous,
+        &current_gpu_driver_fingerprint()
+    ));
+
+    let failed_reprobe = run_simulated_hang_probe(state_dir);
+    assert!(!failed_reprobe.freshly_tripped_fault);
+    assert_eq!(
+        failed_reprobe.guard_state,
+        HardwareCodecGuardState::TrippedByDriverFault(previous.clone()),
+        "替换探针超时后必须恢复并保留此前有效崩溃熔断态"
+    );
+    assert!(failed_reprobe.guard_state.is_driver_fault_tripped());
+    assert!(is_hardware_codec_driver_fault_tripped());
+    assert!(!is_hardware_codec_allowed());
+    assert_eq!(
+        load_driver_fault_record(state_dir),
+        Some(previous),
+        "重测失败前绝不能删除或覆盖既有有效熔断文件"
+    );
+    assert!(driver_fault_guard_path(state_dir).is_file());
+
+    let recovered = run_simulated_ok_probe(&ok_json_path, state_dir, true);
+    assert!(recovered.report.has_hardware_encoder());
+    assert!(is_hardware_codec_allowed());
+    assert!(!driver_fault_guard_path(state_dir).exists());
 }
 
 #[cfg(windows)]

@@ -401,6 +401,13 @@ impl MainConsoleView {
                                     cx,
                                 );
                             }
+                            HardwareCodecMode::ProbeUnavailable => {
+                                view.show_notice(
+                                    NoticeKind::Info,
+                                    "硬件编解码能力检测暂时未完成，已临时使用软件编解码，可稍后再次点击「重新检测」重试",
+                                    cx,
+                                );
+                            }
                             HardwareCodecMode::DisabledByUser
                             | HardwareCodecMode::DisabledByEnvOrCli => {}
                         }

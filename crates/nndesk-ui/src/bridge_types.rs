@@ -189,6 +189,8 @@ pub enum HardwareCodecMode {
     DisabledByEnvOrCli,
     /// 隔离探针捕获显卡驱动异常，已自动熔断降级至 OpenH264 软件编解码。
     DriverFaultFallback,
+    /// 隔离探针本次因超时、启动失败或输出异常等临时因素未完成判定，当前临时使用软件编解码。
+    ProbeUnavailable,
 }
 
 /// 面向「设置 → 常规」与主控制台轻提示的本机硬件编解码状态快照。

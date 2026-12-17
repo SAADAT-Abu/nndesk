@@ -63,12 +63,20 @@ pub enum HardwareCodecGuardState {
     DisabledByUser,
     /// 隔离探针捕获显卡驱动异常，已自动熔断降级至 OpenH264 软件编解码。
     TrippedByDriverFault(HardwareCodecFaultRecord),
+    /// 隔离探针本次因超时、子进程启动失败或输出解析异常等临时因素未完成判定，
+    /// 仅在当前进程内临时降级至软件编解码，不落盘、下次启动自动重测。
+    ProbeUnavailable { stage: String, reason: String },
 }
 
 impl HardwareCodecGuardState {
-    /// 返回是否处于因显卡驱动异常触发的自动保护降级态。
+    /// 返回是否因显卡驱动异常触发的自动保护降级态。
     pub fn is_driver_fault_tripped(&self) -> bool {
         matches!(self, Self::TrippedByDriverFault(_))
+    }
+
+    /// 返回是否处于进程内临时探测未完成降级态。
+    pub fn is_probe_unavailable(&self) -> bool {
+        matches!(self, Self::ProbeUnavailable { .. })
     }
 
     /// 若当前处于驱动异常自动熔断态，返回故障详情记录。
@@ -88,6 +96,7 @@ impl HardwareCodecGuardState {
 static HW_CODEC_DISABLED_BY_CLI: AtomicBool = AtomicBool::new(false);
 static HW_CODEC_USER_ENABLED: AtomicBool = AtomicBool::new(true);
 static HW_CODEC_DRIVER_FAULT_TRIPPED: AtomicBool = AtomicBool::new(false);
+static HW_CODEC_PROBE_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 static GUARD_STATE_SNAPSHOT: OnceLock<Mutex<HardwareCodecGuardState>> = OnceLock::new();
 
 /// 访问进程级最近一次裁决/探测写入的硬件编解码护盾状态槽。
@@ -136,17 +145,35 @@ pub fn is_hardware_codec_user_enabled() -> bool {
     HW_CODEC_USER_ENABLED.load(Ordering::SeqCst)
 }
 
-/// 更新进程内显卡驱动异常自动熔断状态；传入 `None` 表示解除熔断。
+/// 更新进程内显卡驱动异常自动熔断状态；传入 `None` 表示解除熔断并同步清除临时探测失败门控。
 pub fn set_hardware_codec_driver_fault(record: Option<HardwareCodecFaultRecord>) {
     match record {
         Some(fault) => {
             HW_CODEC_DRIVER_FAULT_TRIPPED.store(true, Ordering::SeqCst);
+            HW_CODEC_PROBE_UNAVAILABLE.store(false, Ordering::SeqCst);
             set_guard_state_snapshot(HardwareCodecGuardState::TrippedByDriverFault(fault));
         }
         None => {
             HW_CODEC_DRIVER_FAULT_TRIPPED.store(false, Ordering::SeqCst);
+            HW_CODEC_PROBE_UNAVAILABLE.store(false, Ordering::SeqCst);
         }
     }
+}
+
+/// 标记当前进程因临时探测失败而暂时禁用硬件编解码（不写 `hw_codec_guard.json`，成功重测即解除）。
+pub fn set_hardware_codec_probe_unavailable(stage: String, reason: String) {
+    HW_CODEC_PROBE_UNAVAILABLE.store(true, Ordering::SeqCst);
+    set_guard_state_snapshot(HardwareCodecGuardState::ProbeUnavailable { stage, reason });
+}
+
+/// 清除当前进程的临时探测不可用门控；后续硬件编解码是否可用仍由持久熔断与环境/用户开关决定。
+pub fn clear_hardware_codec_probe_unavailable() {
+    HW_CODEC_PROBE_UNAVAILABLE.store(false, Ordering::SeqCst);
+}
+
+/// 返回当前进程是否处于临时探测不可用门控态。
+pub fn is_hardware_codec_probe_unavailable() -> bool {
+    HW_CODEC_PROBE_UNAVAILABLE.load(Ordering::SeqCst)
 }
 
 /// 返回当前进程是否处于显卡驱动异常自动熔断保护态。
@@ -154,12 +181,13 @@ pub fn is_hardware_codec_driver_fault_tripped() -> bool {
     HW_CODEC_DRIVER_FAULT_TRIPPED.load(Ordering::SeqCst)
 }
 
-/// 进程级统一门控：仅当环境变量、CLI、用户偏好与驱动熔断四重检查均放行时才允许接触硬件编解码驱动。
+/// 进程级统一门控：仅当环境变量、CLI、用户偏好、驱动熔断与临时探测失败门控均放行时才允许接触硬件编解码驱动。
 pub fn is_hardware_codec_allowed() -> bool {
     !is_hardware_codec_disabled_by_env()
         && !is_hardware_codec_disabled_by_cli()
         && is_hardware_codec_user_enabled()
         && !is_hardware_codec_driver_fault_tripped()
+        && !is_hardware_codec_probe_unavailable()
 }
 
 /// 当进程级硬件编解码护盾禁止启用硬件加速时，返回面向用户的清晰中文拒绝原因；放行时返回 `None`。
@@ -188,6 +216,9 @@ pub fn hardware_codec_block_reason() -> Option<String> {
                 "被控端显卡驱动异常{code}，已启用软件编解码防崩溃保护，请更新驱动后重新检测"
             ))
         }
+        HardwareCodecGuardState::ProbeUnavailable { stage, reason } => Some(format!(
+            "被控端硬件编解码探测暂时未完成（{stage}）：{reason}，已临时使用软件编解码，请点击「重新检测」重试"
+        )),
         HardwareCodecGuardState::Active { .. }
         | HardwareCodecGuardState::SoftwareOnlyNoHardware => {
             Some("被控端当前硬件编解码不可用，已保持软件编解码".to_owned())
@@ -240,12 +271,44 @@ pub fn driver_fault_guard_path(state_dir: &Path) -> PathBuf {
     state_dir.join(HW_CODEC_GUARD_FILENAME)
 }
 
+/// 仅当子进程以原生硬件异常/信号等真实崩溃方式退出时返回 `true`；
+/// 超时无退出码、普通错误退出码（0/1）与命令未找到（127）一律归为可自愈的临时探测失败。
+pub fn is_genuine_native_crash_exit_code(exit_code: Option<i32>) -> bool {
+    let Some(code) = exit_code else {
+        return false;
+    };
+    if code == 0 || code == 1 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let unsigned = code as u32;
+        // Windows NTSTATUS 硬件异常区间、断点异常、C++ 异常及负退出码视为真实原生崩溃。
+        matches!(unsigned, 0x8000_0003 | 0xE06D_7363)
+            || (0xC000_0000..=0xC000_FFFF).contains(&unsigned)
+            || code < 0
+    }
+    #[cfg(not(windows))]
+    {
+        // Unix 负值编码信号终止或 shell 风格 128+sig；127 表示命令找不到，不视为崩溃。
+        code < 0 || ((128..=255).contains(&code) && code != 127)
+    }
+}
+
+/// 判断持久化熔断记录是否来自真实原生崩溃（用于拒绝历史超时/普通错误落盘的旧记录）。
+pub fn is_genuine_native_crash_record(record: &HardwareCodecFaultRecord) -> bool {
+    is_genuine_native_crash_exit_code(record.exit_code)
+}
+
 /// 判断已落盘的驱动异常熔断记录对当前 GPU 指纹是否仍然有效：
-/// 指纹非空且一致时直接复用熔断免重复触发崩溃；用户更新显卡驱动导致指纹变更时自动失效重测。
+/// 仅真实原生崩溃退出且指纹非空一致时才复用熔断；历史超时/零退出码等旧记录即使指纹一致也自动失效并清理。
 pub fn should_reuse_driver_fault_record(
     record: &HardwareCodecFaultRecord,
     current_fingerprint: &str,
 ) -> bool {
+    if !is_genuine_native_crash_exit_code(record.exit_code) {
+        return false;
+    }
     let saved = record.gpu_fingerprint.trim();
     let current = current_fingerprint.trim();
     !saved.is_empty() && saved == current

@@ -21,6 +21,8 @@ pub mod mac_vt_policy;
 #[cfg(feature = "desktop")]
 pub mod probe;
 #[cfg(feature = "desktop")]
+pub mod probe_admission;
+#[cfg(feature = "desktop")]
 pub mod probe_isolated;
 #[cfg(feature = "desktop")]
 pub mod sw_openh264;
@@ -74,15 +76,17 @@ pub use fallback::{
 #[cfg(feature = "desktop")]
 pub use hw_guard::{
     DISABLE_HW_CODEC_ENV_VAR, HW_CODEC_GUARD_FILENAME, HardwareCodecFaultRecord,
-    HardwareCodecGuardState, clear_driver_fault_record, current_gpu_driver_fingerprint,
-    current_guard_state_snapshot, describe_probe_exit_code, driver_fault_guard_path,
-    format_exit_code_hex, hardware_codec_block_reason, is_hardware_codec_allowed,
+    HardwareCodecGuardState, clear_driver_fault_record, clear_hardware_codec_probe_unavailable,
+    current_gpu_driver_fingerprint, current_guard_state_snapshot, describe_probe_exit_code,
+    driver_fault_guard_path, format_exit_code_hex, hardware_codec_block_reason,
+    is_genuine_native_crash_exit_code, is_genuine_native_crash_record, is_hardware_codec_allowed,
     is_hardware_codec_disabled_by_cli, is_hardware_codec_disabled_by_env,
-    is_hardware_codec_driver_fault_tripped, is_hardware_codec_user_enabled,
-    load_driver_fault_record, parse_truthy_env_flag, save_driver_fault_record,
-    score_dxgi_hardware_adapter_candidate, set_guard_state_snapshot,
+    is_hardware_codec_driver_fault_tripped, is_hardware_codec_probe_unavailable,
+    is_hardware_codec_user_enabled, load_driver_fault_record, parse_truthy_env_flag,
+    save_driver_fault_record, score_dxgi_hardware_adapter_candidate, set_guard_state_snapshot,
     set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
-    set_hardware_codec_user_enabled, should_reuse_driver_fault_record,
+    set_hardware_codec_probe_unavailable, set_hardware_codec_user_enabled,
+    should_reuse_driver_fault_record,
 };
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub use mac_vt_enc::{
@@ -102,6 +106,13 @@ pub use probe::{
     CodecBackendKind, CodecDescriptor, CodecProbeReport, PreprobedFormatSupport,
     admit_validated_hardware_encoders, build_capabilities_from_descriptors, probe_local_codecs,
     software_only_codec_probe_report,
+};
+#[cfg(feature = "desktop")]
+pub use probe_admission::{
+    AdmittedMfEncoderInfo, admit_validated_hardware_encoders_dedup,
+    clear_admitted_native_nvenc_codecs, is_mf_hardware_backend, is_native_nvenc_admitted_for,
+    should_attempt_native_nvenc, try_create_native_nvenc_if_admitted,
+    update_admitted_native_nvenc_codecs_from_report,
 };
 #[cfg(feature = "desktop")]
 pub use probe_isolated::{
@@ -149,12 +160,14 @@ impl EncoderFactory {
         }
         #[cfg(windows)]
         if matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
-            match win_nvenc_native::NvencNativeEncoder::new_with_profile_hint(
-                codec,
-                config.clone(),
-                h264_profile_hint,
-            ) {
-                Ok(native) => {
+            match probe_admission::try_create_native_nvenc_if_admitted(codec, || {
+                win_nvenc_native::NvencNativeEncoder::new_with_profile_hint(
+                    codec,
+                    config.clone(),
+                    h264_profile_hint,
+                )
+            }) {
+                Some(Ok(native)) => {
                     let backend = native.backend();
                     info!(
                         ?codec,
@@ -165,10 +178,16 @@ impl EncoderFactory {
                     );
                     return Ok((backend, Box::new(native)));
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     warn!(
                         ?codec,
                         "原生 NVENC 初始化未命中，自动回退 Media Foundation 硬件 MFT：{err}"
+                    );
+                }
+                None => {
+                    info!(
+                        ?codec,
+                        "本机硬件探测未准入原生 NVENC，跳过原生路径直接尝试 Media Foundation 硬件 MFT"
                     );
                 }
             }

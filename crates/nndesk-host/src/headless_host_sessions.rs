@@ -84,10 +84,9 @@ impl HeadlessHostRuntime {
         }
         let mut effective_deps = self.pump_deps.clone();
         effective_deps.allow_file_transfer = self.allow_file_transfer.load(Ordering::Relaxed);
-        let hw_enabled = self.prefer_hardware_encoder.load(Ordering::Relaxed)
-            && nndesk_media::is_hardware_codec_allowed();
+        let hw_enabled = self.effective_session_prefer_hardware_encoder();
         effective_deps.prefer_hardware_encoder = hw_enabled;
-        effective_deps.prefer_vram_zero_copy = effective_deps.prefer_vram_zero_copy && hw_enabled;
+        effective_deps.prefer_vram_zero_copy = self.pump_deps.prefer_vram_zero_copy && hw_enabled;
         if !self.loopback_only {
             effective_deps.download_dir =
                 resolve_runtime_download_dir(&self.pump_deps.download_dir);

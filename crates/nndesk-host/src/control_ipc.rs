@@ -641,6 +641,26 @@ async fn refresh_drivers_and_broadcast(host: &HeadlessHostRuntime) {
     }
 }
 
+/// 将一次权威硬件编解码重测报告应用到运行中的服务宿主：
+/// 必须同时叠加用户偏好与启动配置 `configured_prefer_hardware_encoder`，
+/// 避免显式关闭硬编的主机在重测时被意外启用，同时允许临时回退的主机在同进程内恢复硬件编码与显存零拷贝。
+pub fn apply_hardware_codec_reprobe_report(
+    host: &HeadlessHostRuntime,
+    report: &nndesk_media::CodecProbeReport,
+) {
+    let hw_pref = host
+        .runtime_prefs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .hardware_codec_enabled;
+    let allow_hw =
+        hw_pref && host.configured_prefer_hardware_encoder && report.has_hardware_encoder();
+    host.prefer_hardware_encoder
+        .store(allow_hw, Ordering::Relaxed);
+    host.orchestrator
+        .update_host_capabilities(report.host_capabilities());
+}
+
 /// 按当前硬件加速偏好与驱动熔断状态在阻塞线程重新隔离探测硬件编解码能力，
 /// 即时更新系统服务被控端的 `prefer_hardware_encoder` 与对外声明的 `CodecCapabilities`。
 async fn reprobe_hardware_codecs_and_refresh(host: &HeadlessHostRuntime, force_reprobe: bool) {
@@ -649,10 +669,11 @@ async fn reprobe_hardware_codecs_and_refresh(host: &HeadlessHostRuntime, force_r
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .hardware_codec_enabled;
+    let configured_pref = host.configured_prefer_hardware_encoder;
     let loopback_only = host.loopback_only;
     let root = host.layout.root().to_path_buf();
     if let Ok(report) = tokio::task::spawn_blocking(move || {
-        if !hw_pref {
+        if !hw_pref || !configured_pref {
             nndesk_media::software_only_codec_probe_report()
         } else if loopback_only {
             nndesk_media::probe_local_codecs()
@@ -662,11 +683,7 @@ async fn reprobe_hardware_codecs_and_refresh(host: &HeadlessHostRuntime, force_r
     })
     .await
     {
-        let allow_hw = hw_pref && report.has_hardware_encoder();
-        host.prefer_hardware_encoder
-            .store(allow_hw, Ordering::Relaxed);
-        host.orchestrator
-            .update_host_capabilities(report.host_capabilities());
+        apply_hardware_codec_reprobe_report(host, &report);
     }
 }
 
