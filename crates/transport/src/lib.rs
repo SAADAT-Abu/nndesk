@@ -31,7 +31,7 @@ pub mod oob_punch_wire;
 pub mod oob_quic_sidecar;
 pub mod p2p_upgrade_actor;
 mod p2p_upgrade_round;
-pub(crate) mod path_addr;
+pub mod path_addr;
 pub mod proxy;
 pub mod quic_adapter;
 pub(crate) mod relay_policy_utils;
@@ -117,11 +117,12 @@ pub use nndesk_application::ports::transport::{
 };
 pub use proxy::{normalize_http_proxy_url, parse_windows_proxy_server, resolve_system_http_proxy};
 pub use stats::{
-    BASELINE_MIN_RTT_WINDOW, ConnectionPathSnapshot, SHORT_MIN_RTT_WINDOW, SlidingMinRttTracker,
-    aggregate_sliding_loss_pct, classify_ip_path_kind, common_prefix_bits, compute_window_loss_pct,
+    BASELINE_MIN_RTT_WINDOW, ConnectionPathSnapshot, IpAddressScope, SHORT_MIN_RTT_WINDOW,
+    SlidingMinRttTracker, aggregate_sliding_loss_pct, classify_ip_address_scope,
+    classify_ip_path_kind, common_prefix_bits, compute_window_loss_pct,
     duration_to_ceil_millis_u32, duration_to_millis_f32, effective_path_packet_counters,
-    format_display_ip, has_lan_direct_addr, inspect_connection_path, select_local_display_ip,
-    select_local_display_ip_for_remote, smooth_rtt_jitter_ms,
+    format_display_ip, has_lan_direct_addr, inspect_connection_path, is_cgnat_shared_ipv4,
+    select_local_display_ip, select_local_display_ip_for_remote, smooth_rtt_jitter_ms,
 };
 pub use stun::{
     DEFAULT_DOMESTIC_STUN_SERVERS, FALLBACK_OVERSEAS_STUN_SERVERS, StunNatProbeResult,
@@ -132,7 +133,8 @@ pub use stun::{
     probe_stun_topology_with_servers, select_cone_external_addr,
 };
 pub use udp_socket::{
-    bind_resilient_udp_socket, disable_udp_connreset, is_transient_udp_recv_error, try_set_low_ttl,
+    bind_resilient_udp_socket, disable_udp_connreset, is_transient_udp_recv_error,
+    restore_unicast_ttl, try_get_unicast_ttl, try_set_low_ttl,
 };
 pub use video_display_hub::{
     DISPLAY_SLOT_IDLE_RETIRE, DisplayIdrNeededCallback, DisplaySlotBackpressureHandle,

@@ -50,13 +50,14 @@ async fn native_direct_is_never_reserved() {
     assert!(!client.trigger_p2p_upgrade());
 }
 
-/// 前四轮主动拒绝，第五轮人工触发真实直连；回退后必须自动从首轮策略重新开始。
+/// 连续失败不永久耗尽：进入冷却后自动维护重试成功，回退再重置失败预算。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exhaustion_allows_manual_success_and_resets_retry_budget() {
+async fn continuous_maintenance_retry_succeeds_and_resets_budget() {
     let mut config = EndpointConfig::loopback();
     config.oob_timing.exercise_loopback_relay = true;
     config.oob_timing.initial_delay = Duration::from_millis(30);
     config.oob_timing.backoff = [Duration::from_millis(30); 3];
+    config.oob_timing.maintenance_interval = Duration::from_millis(40);
     let (_viewer, _host, client, server) = pair(config).await;
     let mut pumps = tokio::task::JoinSet::new();
     let (modes, mut observed) = tokio::sync::mpsc::unbounded_channel();
@@ -93,11 +94,13 @@ async fn exhaustion_allows_manual_success_and_resets_retry_budget() {
         for _ in 0..4 {
             observed.recv().await.unwrap();
         }
-        while client.p2p_upgrade_phase() != P2pUpgradePhase::Exhausted {
+        while client.p2p_upgrade_phase() != P2pUpgradePhase::Cooldown {
             tokio::task::yield_now().await;
         }
-        assert!(client.trigger_p2p_upgrade());
-        observed.recv().await.unwrap();
+        // 不人工干预也会在维护间隔后自动再试第 5 轮并成功。
+        assert!(observed.recv().await.is_some());
+        // 手动触发在冷却期间立即重排，不会与在途轮次重复。
+        let _ = client.trigger_p2p_upgrade();
         while client.p2p_upgrade_phase() != P2pUpgradePhase::UpgradedDirect {
             tokio::task::yield_now().await;
         }
@@ -106,4 +109,30 @@ async fn exhaustion_allows_manual_success_and_resets_retry_budget() {
     })
     .await
     .unwrap();
+}
+
+/// 强制中继在探测/握手在途时立即撤销许可，阻止旧轮次发布直连路由。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_relay_revocation_cancels_inflight_upgrade() {
+    let mut config = EndpointConfig::loopback();
+    config.oob_timing.exercise_loopback_relay = true;
+    config.oob_timing.initial_delay = Duration::from_millis(10);
+    let (_viewer, _host, client, server) = pair(config).await;
+    client.configure_p2p_upgrade(FEAT_OOB_P2P_UPGRADE);
+    server.configure_p2p_upgrade(FEAT_OOB_P2P_UPGRADE);
+    // 不泵送应答方信令，制造等待回复的在途升级窗口。
+    assert!(client.trigger_p2p_upgrade());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.p2p_upgrade_phase() != P2pUpgradePhase::Probing {
+            tokio::task::yield_now().await;
+        }
+        client.set_p2p_force_relay(true);
+        while client.p2p_upgrade_phase() != P2pUpgradePhase::Unavailable {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!client.trigger_p2p_upgrade());
+    assert!(!client.close_direct_path());
 }

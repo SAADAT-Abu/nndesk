@@ -56,6 +56,8 @@ pub(crate) struct StoredAccountSession {
     pub(crate) relay_stun_ports: Option<[u16; 2]>,
     #[serde(default)]
     pub(crate) relay_quic_cert_pem: Option<String>,
+    #[serde(default)]
+    pub(crate) nat_discovery: Option<nndesk_infrastructure::cloud::server_client::NatDiscovery>,
 }
 
 /// 最近一次从 `/api/v1/health` 发现的自建中继元信息（含 QAD UDP 端口与证书固定 PEM）。
@@ -65,6 +67,7 @@ pub(crate) struct DiscoveredRelayInfo {
     pub(crate) relay_stun_ports: Option<[u16; 2]>,
     pub(crate) relay_quic_port: Option<u16>,
     pub(crate) relay_quic_cert_pem: Option<String>,
+    pub(crate) nat_discovery: Option<nndesk_infrastructure::cloud::server_client::NatDiscovery>,
 }
 
 /// 账号同步运行时共享内存状态。
@@ -154,6 +157,7 @@ impl AccountSyncManager {
                 relay_quic_port: stored.relay_quic_port,
                 relay_stun_ports: stored.relay_stun_ports,
                 relay_quic_cert_pem: stored.relay_quic_cert_pem.clone(),
+                nat_discovery: stored.nat_discovery.clone(),
             };
             guard.session = Some(stored.clone());
         }
@@ -196,18 +200,33 @@ impl AccountSyncManager {
                         guard.controller_endpoints.len()
                     )
                 };
+                let advertised_relay_url = sess
+                    .relay_url
+                    .clone()
+                    .or_else(|| guard.discovered_relay.relay_url.clone());
+                let qad_port = advertised_relay_url.as_deref().and_then(|url| {
+                    sess.nat_discovery
+                        .as_ref()
+                        .and_then(|discovery| discovery.qad_for_relay(url))
+                        .map(|entry| entry.port)
+                        .or_else(|| {
+                            guard
+                                .discovered_relay
+                                .nat_discovery
+                                .as_ref()
+                                .and_then(|discovery| discovery.qad_for_relay(url))
+                                .map(|entry| entry.port)
+                        })
+                });
                 AccountSessionSnapshot {
                     signed_in: true,
                     username: Some(sess.username.clone()),
                     server_url: sess.server_url.clone(),
                     sync_summary,
                     last_synced_at: guard.last_synced_at.clone(),
-                    advertised_relay_url: sess
-                        .relay_url
-                        .clone()
-                        .or_else(|| guard.discovered_relay.relay_url.clone()),
-                    relay_quic_port: sess
-                        .relay_quic_port
+                    advertised_relay_url,
+                    relay_quic_port: qad_port
+                        .or(sess.relay_quic_port)
                         .or(guard.discovered_relay.relay_quic_port),
                 }
             }
@@ -299,7 +318,9 @@ impl AccountSyncManager {
     ) -> Result<ServerProbeResult, String> {
         let (health, latency_ms) = self.api.health(server_url).await?;
         self.record_discovered_health(&health);
-        let relay_status = match (&health.relay_url, health.relay_quic_port) {
+        let effective_qad_port =
+            health.effective_qad_port_for(health.relay_url.as_deref().unwrap_or_default());
+        let relay_status = match (&health.relay_url, effective_qad_port) {
             (Some(url), Some(port)) => format!(
                 "中继可用：{url}（QAD UDP {port} · 注册模式：{}）",
                 health.registration_mode
@@ -316,7 +337,7 @@ impl AccountSyncManager {
             latency_ms,
             relay_status,
             relay_url: health.relay_url,
-            relay_quic_port: health.relay_quic_port,
+            relay_quic_port: effective_qad_port,
         })
     }
 

@@ -142,6 +142,7 @@ fn config(local: &str, remote: &str, target: SocketAddr, mode: PunchMode) -> Oob
         remote_cert_sha256: if remote == "A" { [1; 32] } else { [2; 32] },
         mode,
         remote_candidates: vec![target],
+        allow_loopback: true,
         ..Default::default()
     }
 }

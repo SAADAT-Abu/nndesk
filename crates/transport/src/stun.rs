@@ -92,7 +92,7 @@ async fn probe_routes(
         return primary;
     }
     let fallback = probe_stun_on_socket(socket, overseas).await;
-    if fallback.topology == StunNatTopology::Unknown {
+    if fallback.external_addr.is_none() && fallback.topology == StunNatTopology::Unknown {
         primary
     } else {
         fallback

@@ -27,6 +27,8 @@ pub const FEAT_STANDALONE_APP: u64 = 1 << 7;
 pub const FEAT_APP_ICONS: u64 = 1 << 8;
 /// 特性位：支持按宿主单应用启动规则筛选的独立应用目录。
 pub const FEAT_STANDALONE_APP_CATALOG: u64 = 1 << 9;
+/// 特性位：双方先交换当前套接字 NAT 观测再提交协同打洞计划（Traversal V2）。
+pub const FEAT_TRAVERSAL_V2: u64 = 1 << 10;
 /// 当前版本已定义的全部特性位（未来新增位只许追加更高位）。
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER
@@ -37,7 +39,8 @@ pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_OOB_P2P_UPGRADE
     | FEAT_STANDALONE_APP
     | FEAT_APP_ICONS
-    | FEAT_STANDALONE_APP_CATALOG;
+    | FEAT_STANDALONE_APP_CATALOG
+    | FEAT_TRAVERSAL_V2;
 
 pub const MAX_APP_ICONS: usize = 32;
 pub const MAX_APP_ICON_BYTES: usize = 64 * 1024;
@@ -207,6 +210,31 @@ pub enum P2pUpgradeMessage {
     ResumePrimary {
         session_nonce: u64,
         acknowledged: u64,
+    },
+    /// Traversal V2：携带本轮实际打洞套接字的新鲜 NAT 观测与直连候选（仅双端均声明 V2 时发送）。
+    TraversalV2Offer {
+        session_nonce: u64,
+        cert_sha256: [u8; 32],
+        profile: nndesk_domain::NatProfile,
+        #[serde(deserialize_with = "deserialize_bounded_candidates")]
+        direct_candidates: Vec<String>,
+    },
+    /// Traversal V2 应答：提交应答侧新鲜观测，随后由发起方计算并下发明确计划。
+    TraversalV2Answer {
+        session_nonce: u64,
+        cert_sha256: [u8; 32],
+        profile: nndesk_domain::NatProfile,
+        #[serde(deserialize_with = "deserialize_bounded_candidates")]
+        direct_candidates: Vec<String>,
+    },
+    /// Traversal V2 计划：在双方观测齐备后确定角色、策略与速率/套接字预算。
+    TraversalV2Plan {
+        session_nonce: u64,
+        plan: nndesk_domain::TraversalPlan,
+    },
+    /// Traversal V2 就绪：应答方已按计划完成套接字准备，可同时开始打洞。
+    TraversalV2Ready {
+        session_nonce: u64,
     },
 }
 

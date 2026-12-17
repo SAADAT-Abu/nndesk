@@ -249,7 +249,6 @@ pub enum P2pUpgradePhase {
     Probing,
     UpgradedDirect,
     Cooldown,
-    Exhausted,
 }
 
 /// 端到端实时遥测快照，直接驱动会话顶栏信号格、网络详情浮层与性能监控 HUD。

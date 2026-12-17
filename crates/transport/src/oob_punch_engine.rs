@@ -1,16 +1,19 @@
-//! 一轮探测由一个 future 独占全部 socket。读、写、限速与交接共享生命周期。
+//! 一轮探测由一个 future 独占全部 socket；读、写、限速与交接共享生命周期。
+//! 角色在双方观测交换后确定：稳定端单套接字有界猜端口/预测，困难端多套接字集中访问稳定端点。
 //! @author kongweiguang
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::poll_fn,
     io,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     task::Poll,
     time::Duration,
 };
 
+use crate::{IpAddressScope, classify_ip_address_scope};
 use nndesk_application::AppError;
+use nndesk_domain::{PunchRole, TraversalStrategy};
 use nndesk_protocol::{MAX_P2P_UPGRADE_CANDIDATES, PunchMode};
 use tokio::{
     io::ReadBuf,
@@ -24,16 +27,25 @@ use crate::{
         BIRTHDAY_TARGETS, PACKET_LEN, PunchKind, STRIDE_WINDOW, build_birthday_target_ports,
         build_stride_targets, decode_punch_packet, derive_punch_key, encode_punch_packet,
     },
-    udp_socket::{bind_resilient_udp_socket, is_transient_udp_recv_error, try_set_low_ttl},
+    udp_socket::{
+        bind_resilient_udp_socket, is_transient_udp_recv_error, restore_unicast_ttl,
+        try_get_unicast_ttl, try_set_low_ttl,
+    },
 };
 
 const MAX_SOCKETS: usize = 128;
 const MAX_RATE: u32 = 150;
-const GRACE: Duration = Duration::from_millis(60);
+const GRACE: Duration = Duration::from_millis(50);
+/// 单候选若在窗口内收不到可确认证据即降权，继续扫描备选，防止单向候选垄断整轮。
+const TENTATIVE_DEADLINE: Duration = Duration::from_millis(320);
+/// 已认证但对端来源不在已通告候选内的 peer-reflexive 候选上限。
+const MAX_PEER_REFLEXIVE: usize = 4;
+const CHALLENGE_INTERVAL: Duration = Duration::from_millis(120);
 // 协调端选定一条实测路径后才置位，解决多对端口同时命中时双端各自选胜的问题。
 const NOMINATED: u16 = 1 << 15;
 // 同一公网地址下可能收到自己的探测，以发起方向区分 NAT 回环与有效对端。
 const FOLLOWER: u16 = 1 << 14;
+const REPLY_QUEUE_CAP: usize = 48;
 type Path = (usize, SocketAddr);
 
 pub struct OobPunchConfig {
@@ -49,10 +61,20 @@ pub struct OobPunchConfig {
     pub birthday_socket_count: usize,
     pub max_packets_per_sec: u32,
     pub enable_low_ttl_prewarm: bool,
+    /// 双端观测交换后由规划器确定的显式计划；旧协议兼容路径为 `None`。
+    pub plan: Option<nndesk_domain::TraversalPlan>,
+    /// 本端在本轮计划中的角色，必须由会话层按计划填写。
+    pub role: Option<PunchRole>,
+    /// 由远端 NAT 档案推导出的预测端口窗口（最多 64 个，仅对公网 IPv4 展开）。
+    pub remote_predicted_ports: Vec<u16>,
+    /// 远端实测公网 IPv4 观测 IP（可覆盖测试/模拟器入口，正常由 NAT 档案填充）。
+    pub remote_public_ipv4: Vec<Ipv4Addr>,
+    /// 允许测试在环回别名上验证端口预测/生日调度；生产与默认均关闭。
+    pub allow_loopback: bool,
 }
 
 impl Default for OobPunchConfig {
-    /// 默认预算限制单轮持续时间与连接跟踪开销，身份和候选由本轮信令填充。
+    /// 默认禁用无条件低 TTL 预热，速率与预算落在生产安全范围。
     fn default() -> Self {
         Self {
             session_nonce: 0,
@@ -65,8 +87,13 @@ impl Default for OobPunchConfig {
             remote_port_stride: None,
             timeout: Duration::from_secs(3),
             birthday_socket_count: MAX_SOCKETS,
-            max_packets_per_sec: MAX_RATE,
-            enable_low_ttl_prewarm: true,
+            max_packets_per_sec: 80,
+            enable_low_ttl_prewarm: false,
+            plan: None,
+            role: None,
+            remote_predicted_ports: Vec::new(),
+            remote_public_ipv4: Vec::new(),
+            allow_loopback: false,
         }
     }
 }
@@ -79,7 +106,7 @@ pub struct OobPunchSuccess {
     pub mode: PunchMode,
 }
 
-/// 生日模式使用独立端口维持多个 NAT 映射，其他模式复用单端口。
+/// 生日模式使用独立端口维持多个 NAT 映射，其他模式复用单端口；池受限时按可用数量优雅降级。
 pub async fn bind_punch_sockets(
     mode: PunchMode,
     birthday_count: usize,
@@ -97,7 +124,19 @@ pub async fn bind_punch_sockets(
     };
     let mut sockets = Vec::with_capacity(count);
     for _ in 0..count {
-        sockets.push(bind_resilient_udp_socket(addr).await.map_err(transport)?);
+        match bind_resilient_udp_socket(addr).await {
+            Ok(socket) => sockets.push(socket),
+            Err(err) if !sockets.is_empty() => {
+                tracing::warn!(
+                    desired = count,
+                    bound = sockets.len(),
+                    %err,
+                    "NAT 套接字池受系统限制已降级，继续使用已绑定套接字"
+                );
+                break;
+            }
+            Err(err) => return Err(transport(err)),
+        }
     }
     Ok(sockets)
 }
@@ -107,50 +146,511 @@ fn transport(error: io::Error) -> AppError {
     AppError::Transport(error.to_string())
 }
 
-/// 实测候选优先，各 IP 的预测端口按列交错，避免首个地址占满整轮预算。
-fn targets(config: &OobPunchConfig) -> Vec<SocketAddr> {
-    let mut result = Vec::new();
-    let mut seen = HashSet::new();
-    let mut predictions = Vec::new();
-    let ports = build_birthday_target_ports(
-        config.session_nonce,
-        if config.mode == PunchMode::BirthdaySpray {
-            BIRTHDAY_TARGETS
-        } else {
-            0
-        },
-    );
-    for &base in &config.remote_candidates {
-        if seen.insert(base) {
-            result.push(base);
-        }
-        predictions.push(match config.mode {
-            PunchMode::LinearStride => config
-                .remote_port_stride
-                .filter(|s| *s != 0)
-                .map(|stride| build_stride_targets(base, stride, STRIDE_WINDOW))
-                .unwrap_or_default(),
-            PunchMode::BirthdaySpray => ports
-                .iter()
-                .map(|port| {
-                    let mut addr = base;
-                    addr.set_port(*port);
-                    addr
-                })
-                .collect(),
-            PunchMode::ConeDirect => Vec::new(),
-        });
+/// 直接候选优先级：LAN/环回优先、其次公网 IPv6 与普通公网 IPv4 Reflexive，最后 CGNAT。
+fn direct_target_priority(ip: IpAddr) -> u8 {
+    match classify_ip_address_scope(ip) {
+        IpAddressScope::Loopback => 0,
+        IpAddressScope::PrivateLan | IpAddressScope::LinkLocal => 1,
+        IpAddressScope::GlobalUnicast if ip.is_ipv6() => 2,
+        IpAddressScope::GlobalUnicast => 3,
+        IpAddressScope::CarrierGradeNat => 4,
+        IpAddressScope::TunnelFake => 5,
     }
-    for column in 0..predictions.iter().map(Vec::len).max().unwrap_or(0) {
-        for row in &predictions {
-            if let Some(&addr) = row.get(column)
-                && seen.insert(addr)
-            {
-                result.push(addr);
+}
+
+/// 判断候选是否可作为端口扩张目标；只允许公网 IPv4（测试显式允许环回别名）。
+fn is_expansion_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_link_local()
+                && (matches!(
+                    classify_ip_address_scope(IpAddr::V4(v4)),
+                    IpAddressScope::GlobalUnicast
+                ) || (allow_loopback && v4.is_loopback()))
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// 有序探测路径计划：在绑定时一次性生成确定序列，纯测试可直接遍历同一计划统计预算。
+#[derive(Clone, Debug, Default)]
+pub struct PunchSchedule {
+    sequence: Vec<(usize, SocketAddr)>,
+    cursor: usize,
+}
+
+impl PunchSchedule {
+    /// 按配置与套接字地址族生成有序计划；调用方与测试共用同一调度真值源。
+    pub fn new(config: &OobPunchConfig, socket_is_ipv6: &[bool]) -> Self {
+        let strategy = effective_strategy(config);
+        let role = effective_role(config);
+        let first_v4 = socket_is_ipv6.iter().position(|v6| !*v6);
+        let first_v6 = socket_is_ipv6.iter().position(|v6| *v6);
+        let direct_pairs = build_direct_pairs(config, socket_is_ipv6, first_v4, first_v6);
+        let mut sequence = Vec::new();
+        let expansion_ips = expansion_ips(config);
+        let v4_socket = first_v4.or(first_v6);
+
+        match strategy {
+            TraversalStrategy::DirectCandidates | TraversalStrategy::RelayMaintenance => {
+                sequence.extend(direct_pairs);
+            }
+            TraversalStrategy::PredictableStride => {
+                if role == PunchRole::Difficult {
+                    let pool: Vec<usize> = socket_is_ipv6
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, v6)| (!*v6).then_some(index))
+                        .collect();
+                    append_pool_sequence(
+                        &mut sequence,
+                        &direct_pairs,
+                        &pool,
+                        &stable_peer_targets(config, &expansion_ips),
+                    );
+                } else if let Some(socket) = v4_socket {
+                    let predicted = divisible_targets(config, &expansion_ips);
+                    append_single_socket_sequence(&mut sequence, &direct_pairs, socket, &predicted);
+                } else {
+                    sequence.extend(direct_pairs);
+                }
+            }
+            TraversalStrategy::DualPredictable => {
+                if let Some(socket) = v4_socket {
+                    let predicted = divisible_targets(config, &expansion_ips);
+                    append_single_socket_sequence(&mut sequence, &direct_pairs, socket, &predicted);
+                } else {
+                    sequence.extend(direct_pairs);
+                }
+            }
+            TraversalStrategy::AsymmetricBirthday => {
+                if role == PunchRole::Difficult {
+                    let pool: Vec<usize> = socket_is_ipv6
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, v6)| (!*v6).then_some(index))
+                        .collect();
+                    let targets = stable_peer_targets(config, &expansion_ips);
+                    append_pool_sequence(&mut sequence, &direct_pairs, &pool, &targets);
+                } else if let Some(socket) = v4_socket {
+                    let guesses = birthday_targets(config, &expansion_ips);
+                    append_single_socket_sequence(&mut sequence, &direct_pairs, socket, &guesses);
+                } else {
+                    sequence.extend(direct_pairs);
+                }
+            }
+        }
+        Self {
+            sequence,
+            cursor: 0,
+        }
+    }
+
+    /// 暴露完整有序计划供统计回归直接验证映射创建与互异端口预算。
+    pub fn sequence(&self) -> &[(usize, SocketAddr)] {
+        &self.sequence
+    }
+}
+
+impl Iterator for PunchSchedule {
+    type Item = (usize, SocketAddr);
+
+    /// 顺序取下一项；序列循环使用但稳定端第一遍保证覆盖全部互异猜测端口。
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.sequence.is_empty() {
+            return None;
+        }
+        let item = self.sequence[self.cursor % self.sequence.len()];
+        self.cursor = self.cursor.wrapping_add(1);
+        Some(item)
+    }
+}
+
+fn effective_strategy(config: &OobPunchConfig) -> TraversalStrategy {
+    if let Some(plan) = &config.plan {
+        return plan.strategy;
+    }
+    match config.mode {
+        PunchMode::ConeDirect => TraversalStrategy::DirectCandidates,
+        PunchMode::LinearStride => TraversalStrategy::PredictableStride,
+        PunchMode::BirthdaySpray => TraversalStrategy::AsymmetricBirthday,
+    }
+}
+
+fn effective_role(config: &OobPunchConfig) -> PunchRole {
+    config.role.unwrap_or(PunchRole::Stable)
+}
+
+/// 提取远端可扩张公网 IPv4；显式字段优先，其次仅取公网单播/测试允许的环回别名，绝不含 LAN 与 IPv6。
+fn expansion_ips(config: &OobPunchConfig) -> Vec<Ipv4Addr> {
+    let mut ips = Vec::new();
+    for ip in &config.remote_public_ipv4 {
+        if is_expansion_ip(IpAddr::V4(*ip), config.allow_loopback)
+            && !ips.contains(ip)
+            && ips.len() < nndesk_domain::MAX_OBSERVED_PUBLIC_ADDRS
+        {
+            ips.push(*ip);
+        }
+    }
+    if !ips.is_empty() {
+        return ips;
+    }
+    let mut sorted = config.remote_candidates.clone();
+    sorted.sort_by_key(|addr| direct_target_priority(addr.ip()));
+    for addr in sorted {
+        if let IpAddr::V4(v4) = addr.ip()
+            && is_expansion_ip(addr.ip(), config.allow_loopback)
+            && !ips.contains(&v4)
+            && ips.len() < nndesk_domain::MAX_OBSERVED_PUBLIC_ADDRS
+        {
+            ips.push(v4);
+        }
+    }
+    ips
+}
+
+/// 直接候选去重排序并按地址族匹配持久套接字；IPv6/LAN 永不附加端口预测。
+fn build_direct_pairs(
+    config: &OobPunchConfig,
+    _socket_is_ipv6: &[bool],
+    first_v4: Option<usize>,
+    first_v6: Option<usize>,
+) -> Vec<(usize, SocketAddr)> {
+    let mut targets = config.remote_candidates.clone();
+    targets.sort_by_key(|addr| (direct_target_priority(addr.ip()), addr.port()));
+    targets.dedup();
+    let mut pairs = Vec::with_capacity(targets.len());
+    for addr in targets {
+        let socket = if addr.is_ipv6() { first_v6 } else { first_v4 };
+        if let Some(socket) = socket {
+            pairs.push((socket, addr));
+        }
+    }
+    pairs
+}
+
+/// 稳定端向远端公网 IPv4 发送预测窗口；无预测端口时回退旧 `remote_port_stride` 候选基址。
+fn divisible_targets(config: &OobPunchConfig, expansion_ips: &[Ipv4Addr]) -> Vec<SocketAddr> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    if !config.remote_predicted_ports.is_empty() {
+        for ip in expansion_ips {
+            for &port in &config.remote_predicted_ports {
+                if port == 0 {
+                    continue;
+                }
+                let addr = SocketAddr::new(IpAddr::V4(*ip), port);
+                if seen.insert(addr) && targets.len() < 64 {
+                    targets.push(addr);
+                }
             }
         }
     }
-    result
+    if targets.is_empty()
+        && let Some(stride) = config.remote_port_stride.filter(|s| *s != 0)
+    {
+        for base in &config.remote_candidates {
+            if !is_expansion_ip(base.ip(), config.allow_loopback) {
+                continue;
+            }
+            for addr in build_stride_targets(*base, stride, STRIDE_WINDOW) {
+                if seen.insert(addr) && targets.len() < 64 {
+                    targets.push(addr);
+                }
+            }
+        }
+    }
+    targets
+}
+
+/// 稳定端有界互素步长猜端口；总量来自计划（192/256/320）或旧协议默认 256，跨 IP 按预算均分。
+fn birthday_targets(config: &OobPunchConfig, expansion_ips: &[Ipv4Addr]) -> Vec<SocketAddr> {
+    let total = config
+        .plan
+        .as_ref()
+        .map(|plan| usize::from(plan.stable_guess_count))
+        .filter(|count| *count > 0)
+        .unwrap_or(BIRTHDAY_TARGETS);
+    if expansion_ips.is_empty() {
+        return Vec::new();
+    }
+    let per_ip = (total / expansion_ips.len()).max(1);
+    let mut targets = Vec::with_capacity(total);
+    let mut seen = HashSet::new();
+    for ip in expansion_ips {
+        let ports = build_birthday_target_ports(config.session_nonce, per_ip);
+        for port in ports {
+            let addr = SocketAddr::new(IpAddr::V4(*ip), port);
+            if seen.insert(addr) {
+                targets.push(addr);
+                if targets.len() >= total {
+                    return targets;
+                }
+            }
+        }
+    }
+    targets
+}
+
+/// 困难端瞄准的同一批稳定对端精确端点：远端公网 IPv4 的观测候选地址，按预算截断。
+fn stable_peer_targets(config: &OobPunchConfig, expansion_ips: &[Ipv4Addr]) -> Vec<SocketAddr> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    let matches_public = |addr: &SocketAddr| {
+        expansion_ips.is_empty()
+            || matches!(addr.ip(), IpAddr::V4(v4) if expansion_ips.contains(&v4))
+    };
+    let mut candidates = config.remote_candidates.clone();
+    candidates.sort_by_key(|addr| (direct_target_priority(addr.ip()), addr.port()));
+    for addr in &candidates {
+        if addr.is_ipv4() && matches_public(addr) && seen.insert(*addr) {
+            targets.push(*addr);
+            if targets.len() >= 4 {
+                return targets;
+            }
+        }
+    }
+    if targets.is_empty() {
+        for addr in candidates {
+            if addr.is_ipv4() && seen.insert(addr) {
+                targets.push(addr);
+                if targets.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    targets
+}
+
+/// 单持久套接字：先快速覆盖直接候选，再覆盖互异猜测/预测，两者交错保留 LAN/IPv6 自愈机会。
+fn append_single_socket_sequence(
+    sequence: &mut Vec<(usize, SocketAddr)>,
+    direct_pairs: &[(usize, SocketAddr)],
+    socket: usize,
+    expansion_targets: &[SocketAddr],
+) {
+    for &pair in direct_pairs {
+        sequence.push(pair);
+    }
+    if expansion_targets.is_empty() {
+        return;
+    }
+    for (index, addr) in expansion_targets.iter().enumerate() {
+        sequence.push((socket, *addr));
+        if (index + 1) % 16 == 0 && !direct_pairs.is_empty() {
+            sequence.push(direct_pairs[(index / 16) % direct_pairs.len()]);
+        }
+    }
+}
+
+/// 困难端：每个池套接字轮流瞄准同一批稳定端点，并保留低频直接候选探测。
+fn append_pool_sequence(
+    sequence: &mut Vec<(usize, SocketAddr)>,
+    direct_pairs: &[(usize, SocketAddr)],
+    pool: &[usize],
+    stable_targets: &[SocketAddr],
+) {
+    for &pair in direct_pairs {
+        sequence.push(pair);
+    }
+    if pool.is_empty() || stable_targets.is_empty() {
+        return;
+    }
+    let mut emitted = 0usize;
+    for round in 0..4 {
+        for &socket in pool {
+            for &target in stable_targets {
+                if let Some(&pair) = direct_pairs.get(emitted % direct_pairs.len().max(1))
+                    && emitted % 32 == 31
+                    && !direct_pairs.is_empty()
+                {
+                    sequence.push(pair);
+                }
+                sequence.push((socket, target));
+                emitted += 1;
+            }
+        }
+        if round == 3 {
+            break;
+        }
+    }
+    // 循环边界再补一次池首套接字，保证短预算轮也能让每个套接字至少创建映射。
+    if let (Some(&socket), Some(&target)) = (pool.first(), stable_targets.first())
+        && !sequence.contains(&(socket, target))
+    {
+        sequence.push((socket, target));
+    }
+}
+
+/// 对端身份候选或观测公网 IP 的任意端口均视为已通告可达端点；跨 IP 别名走认证 peer-reflexive。
+fn is_known_remote(source: SocketAddr, config: &OobPunchConfig) -> bool {
+    config.remote_candidates.contains(&source)
+}
+
+struct PathEvidence {
+    saw_ping: bool,
+    replied: bool,
+    samples: u8,
+    rtt: Duration,
+    routable: bool,
+    peer_reflexive: bool,
+    peer_nominated: bool,
+    nomination_replied: bool,
+    created: Instant,
+    last_challenge: Option<Instant>,
+    challenge_validated: bool,
+}
+
+impl Default for PathEvidence {
+    fn default() -> Self {
+        Self {
+            saw_ping: false,
+            replied: false,
+            samples: 0,
+            rtt: Duration::ZERO,
+            routable: false,
+            peer_reflexive: false,
+            peer_nominated: false,
+            nomination_replied: false,
+            created: Instant::now(),
+            last_challenge: None,
+            challenge_validated: false,
+        }
+    }
+}
+
+struct Pending {
+    sent: Instant,
+    target: SocketAddr,
+}
+
+struct Attempt {
+    leader: bool,
+    focus: Option<(Path, Instant)>,
+    winner: Option<(Path, Instant)>,
+    paths: HashMap<Path, PathEvidence>,
+    pending: HashMap<(usize, u16), Pending>,
+    replies: VecDeque<(Path, u16)>,
+    peer_reflexive_count: usize,
+    probe_counter: u64,
+}
+
+impl Attempt {
+    /// 构造只接受当前轮方向标记的对端探测，leader 负责提名。
+    fn new(leader: bool) -> Self {
+        Self {
+            leader,
+            focus: None,
+            winner: None,
+            paths: HashMap::new(),
+            pending: HashMap::new(),
+            replies: VecDeque::new(),
+            peer_reflexive_count: 0,
+            probe_counter: 0,
+        }
+    }
+
+    /// 插入路径证据；对 peer-reflexive 严格应用上限并在满池时淘汰最早未验证候选。
+    fn insert_path(&mut self, path: Path, routable: bool, peer_reflexive: bool, now: Instant) {
+        if self.paths.contains_key(&path) {
+            return;
+        }
+        if peer_reflexive {
+            if self.peer_reflexive_count >= MAX_PEER_REFLEXIVE {
+                let eviction = self
+                    .paths
+                    .iter()
+                    .filter(|(_, ev)| ev.peer_reflexive && !ev.routable)
+                    .min_by_key(|(_, ev)| ev.created)
+                    .map(|(p, _)| *p);
+                let Some(evict) = eviction else {
+                    return;
+                };
+                if self.paths.remove(&evict).is_some() {
+                    self.peer_reflexive_count = self.peer_reflexive_count.saturating_sub(1);
+                }
+            }
+            self.peer_reflexive_count += 1;
+        }
+        self.paths.insert(
+            path,
+            PathEvidence {
+                routable,
+                peer_reflexive,
+                created: now,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// 仅排队有效响应的最短去重队列，满时丢弃重复而非阻塞后续反探。
+    fn queue_reply(&mut self, path: Path, seq: u16) {
+        if self.replies.len() < REPLY_QUEUE_CAP && !self.replies.contains(&(path, seq)) {
+            self.replies.push_back((path, seq));
+        }
+    }
+
+    /// 到期清空 tentative focus 证据；继续保留扫描预算探测其他候选。
+    fn expire_focus(&mut self, now: Instant) {
+        if let Some((_, deadline)) = self.focus
+            && now >= deadline
+        {
+            self.focus = None;
+        }
+    }
+
+    /// 选择下一条 Ping 路径：挑战优先于轮换，focus 占 3/4 探测但每 4 次必让出一次备选扫描。
+    fn next_probe_path(
+        &mut self,
+        schedule: &mut PunchSchedule,
+        retired: &[bool],
+        now: Instant,
+    ) -> Option<(usize, SocketAddr, bool)> {
+        self.probe_counter = self.probe_counter.wrapping_add(1);
+        let challenge = self
+            .paths
+            .iter()
+            .filter(|(_, ev)| {
+                ev.peer_reflexive
+                    && !ev.routable
+                    && ev.last_challenge.is_none_or(|sent| {
+                        now.saturating_duration_since(sent) >= CHALLENGE_INTERVAL
+                    })
+            })
+            .min_by_key(|(_, ev)| ev.created)
+            .map(|(path, _)| *path);
+        if let Some(path) = challenge
+            && self.probe_counter.is_multiple_of(2)
+            && !retired.get(path.0).copied().unwrap_or(false)
+        {
+            if let Some(ev) = self.paths.get_mut(&path) {
+                ev.last_challenge = Some(now);
+            }
+            return Some((path.0, path.1, false));
+        }
+        let focus_active = self
+            .focus
+            .filter(|(_, deadline)| now < *deadline)
+            .map(|(path, _)| path);
+        if let Some(path) = focus_active
+            && self.probe_counter % 4 != 3
+            && !retired.get(path.0).copied().unwrap_or(false)
+        {
+            return Some((path.0, path.1, true));
+        }
+        // 跳过已退役套接字的调度项，最多尝试整个序列一轮。
+        let len = schedule.sequence().len();
+        for _ in 0..len {
+            let (socket, addr) = schedule.next()?;
+            if retired.get(socket).copied().unwrap_or(false) {
+                continue;
+            }
+            let is_focus = focus_active.is_some_and(|focus| focus == (socket, addr));
+            return Some((socket, addr, is_focus));
+        }
+        None
+    }
 }
 
 /// 借用 socket 注册同一个 waker，取消即解除所有读操作，无需后台任务或 Arc 回收。
@@ -175,117 +675,39 @@ async fn receive(
     .await
 }
 
-#[derive(Default)]
-struct Evidence {
-    samples: u8,
-    rtt: Duration,
-    saw_ping: bool,
-    replied: bool,
-}
-
-/// 同一个序号只消费一次，限定路径与真实发送时间，拒绝重复或猜测的 Pong。
-struct Attempt {
-    leader: bool,
-    focus: Option<Path>,
-    observed: Option<Path>,
-    replies: VecDeque<(Path, u16)>,
-    pending: HashMap<(Path, u16), Instant>,
-    evidence: HashMap<Path, Evidence>,
-    winner: Option<(Path, Instant)>,
-}
-
-struct Scan {
-    targets: Vec<SocketAddr>,
-    ipv6: Vec<bool>,
-    cursor: usize,
-    warmed: Vec<bool>,
-    retry: Option<Path>,
-}
-
-impl Scan {
-    /// 先覆盖完整候选域，再轮换套接字相位，有限预算不会反复扫描同一段端口。
-    fn next_path(&mut self) -> Result<Path, AppError> {
-        let cycle = self.targets.len() * self.ipv6.len();
-        for _ in 0..cycle {
-            let column = self.cursor % self.targets.len();
-            let index = (column + self.cursor / self.targets.len()) % self.ipv6.len();
-            self.cursor = (self.cursor + 1) % cycle;
-            let addr = self.targets[column];
-            if self.ipv6[index] == addr.is_ipv6() {
-                return Ok((index, addr));
-            }
-        }
-        Err(AppError::InvalidState("候选与绑定地址族不匹配".into()))
-    }
-}
-
-impl Attempt {
-    /// Ping 只改变观察路径；多端口同时可达时由身份序较小的一端提名。
-    fn on_ping(&mut self, path: Path, seq: u16) {
-        if self.focus.is_some_and(|focus| focus != path) {
-            return;
-        }
-        if self.leader || seq & NOMINATED != 0 {
-            self.focus = Some(path);
-        }
-        self.observed = Some(path);
-        self.evidence.entry(path).or_default().saw_ping = true;
-        if self.replies.len() < 16 && !self.replies.contains(&(path, seq)) {
-            self.replies.push_back((path, seq));
-        }
-    }
-
-    /// 胜出后继续服务对端 60ms，保证最后一个 RTT 样本也能在对端闭合。
-    fn on_pong(&mut self, path: Path, seq: u16, now: Instant) {
-        let Some(sent) = self.pending.remove(&(path, seq)) else {
-            return;
-        };
-        if self.focus.is_some_and(|focus| focus != path) {
-            return;
-        }
-        let evidence = self.evidence.entry(path).or_default();
-        evidence.samples = evidence.samples.saturating_add(1);
-        evidence.rtt = now - sent;
-        self.observed = Some(path);
-        if self.leader {
-            self.focus = Some(path);
-        }
-        if evidence.samples >= 2 && (self.focus == Some(path) || !evidence.saw_ping) {
-            self.winner.get_or_insert((path, now + GRACE));
-        }
-    }
-
-    /// 每次只安排一个等长数据报。连续 Ping 最多占用一半回包时隙，防止反探饿死。
-    fn next_packet(
-        &mut self,
-        scan: &mut Scan,
-        just_replied: bool,
-        seq: &mut u16,
-    ) -> Result<(Path, PunchKind, u16), AppError> {
-        if !just_replied && let Some((path, number)) = self.replies.pop_front() {
-            return Ok((path, PunchKind::Pong, number));
-        }
-        let path = match self.focus.or(self.observed).or_else(|| scan.retry.take()) {
-            Some(path) => path,
-            None => scan.next_path()?,
-        };
-        *seq = seq.wrapping_add(1) & !(NOMINATED | FOLLOWER);
-        let direction = if self.leader { 0 } else { FOLLOWER };
-        let nomination = if self.leader && self.focus.is_some() {
-            NOMINATED
-        } else {
-            0
-        };
-        Ok((path, PunchKind::Ping, *seq | direction | nomination))
-    }
-}
-
-/// 在统一截止时间内驱动整个轮次；调用方直接丢弃 future 也会同步释放所有 socket。
+/// 统一入口：直接网络 socket 发送。
 pub async fn execute_oob_punch(
-    mut local_sockets: Vec<UdpSocket>,
+    local_sockets: Vec<UdpSocket>,
     config: OobPunchConfig,
     cancel: CancellationToken,
 ) -> Result<OobPunchSuccess, AppError> {
+    type DirectHook = fn(usize, SocketAddr, &[u8], SocketAddr) -> io::Result<usize>;
+    execute_oob_punch_internal::<DirectHook>(local_sockets, config, cancel, None).await
+}
+
+/// 可注入确定性发送钩子的入口：钩子参数为（套接字下标、本机源地址、报文、目标地址）。
+/// 生产路径使用直接 socket，NAT 模拟器用它转发到网关状态机而不改变引擎调度与收包路径。
+pub async fn execute_oob_punch_with_sender<F>(
+    local_sockets: Vec<UdpSocket>,
+    config: OobPunchConfig,
+    cancel: CancellationToken,
+    send_hook: F,
+) -> Result<OobPunchSuccess, AppError>
+where
+    F: FnMut(usize, SocketAddr, &[u8], SocketAddr) -> io::Result<usize>,
+{
+    execute_oob_punch_internal(local_sockets, config, cancel, Some(send_hook)).await
+}
+
+async fn execute_oob_punch_internal<F>(
+    mut local_sockets: Vec<UdpSocket>,
+    config: OobPunchConfig,
+    cancel: CancellationToken,
+    send_hook: Option<F>,
+) -> Result<OobPunchSuccess, AppError>
+where
+    F: FnMut(usize, SocketAddr, &[u8], SocketAddr) -> io::Result<usize>,
+{
     if local_sockets.is_empty()
         || local_sockets.len() > MAX_SOCKETS
         || config.remote_candidates.is_empty()
@@ -300,15 +722,23 @@ pub async fn execute_oob_punch(
             addr.port() == 0
                 || addr.ip().is_unspecified()
                 || addr.ip().is_multicast()
-                || addr.ip() == std::net::Ipv4Addr::BROADCAST
+                || addr.ip() == IpAddr::V4(Ipv4Addr::BROADCAST)
         })
     {
         return Err(AppError::InvalidState("无效的打洞身份、候选或预算".into()));
     }
+    if let Some(plan) = &config.plan
+        && let Err(reason) = plan.validate()
+    {
+        return Err(AppError::InvalidState(format!("无效打洞计划：{reason}")));
+    }
     let (path, rtt) = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(AppError::Cancelled("带外打洞".into())),
-        result = tokio::time::timeout(config.timeout, drive(&local_sockets, &config)) => result.map_err(|_| AppError::Timeout("带外打洞".into()))??,
+        result = tokio::time::timeout(
+            config.timeout,
+            drive(&local_sockets, &config, send_hook),
+        ) => result.map_err(|_| AppError::Timeout("带外打洞".into()))??,
     };
     let socket = local_sockets
         .swap_remove(path.0)
@@ -324,11 +754,15 @@ pub async fn execute_oob_punch(
     })
 }
 
-/// 按实际发送时刻推进全局节拍；延迟调度不追赶积压，回复、反向探测和预热均占同一预算。
-async fn drive(
+/// 按实际发送时刻推进全局节拍；回复、挑战、反向探测和预热均占同一预算。
+async fn drive<F>(
     sockets: &[UdpSocket],
     config: &OobPunchConfig,
-) -> Result<(Path, Duration), AppError> {
+    mut send_hook: Option<F>,
+) -> Result<(Path, Duration), AppError>
+where
+    F: FnMut(usize, SocketAddr, &[u8], SocketAddr) -> io::Result<usize>,
+{
     let key = derive_punch_key(
         config.session_nonce,
         &config.local_id,
@@ -336,70 +770,148 @@ async fn drive(
         &config.local_cert_sha256,
         &config.remote_cert_sha256,
     );
-    let ipv6 = sockets
+    let socket_is_ipv6: Vec<bool> = sockets
         .iter()
         .map(|socket| socket.local_addr().map(|addr| addr.is_ipv6()))
         .collect::<io::Result<Vec<_>>>()
         .map_err(transport)?;
-    let interval = Duration::from_nanos(
-        1_000_000_000u64.div_ceil(u64::from(config.max_packets_per_sec.min(MAX_RATE))),
-    );
-    let mut attempt = Attempt {
-        leader: config.local_id < config.remote_id,
-        focus: None,
-        observed: None,
-        replies: VecDeque::new(),
-        pending: HashMap::new(),
-        evidence: HashMap::new(),
-        winner: None,
-    };
-    let mut scan = Scan {
-        targets: targets(config),
-        ipv6,
-        cursor: 0,
-        warmed: vec![false; sockets.len()],
-        retry: None,
-    };
+    let socket_addrs: Vec<SocketAddr> = sockets
+        .iter()
+        .map(|socket| socket.local_addr().map_err(transport))
+        .collect::<Result<_, _>>()?;
+    let mut schedule = PunchSchedule::new(config, &socket_is_ipv6);
+    if schedule.sequence().is_empty() {
+        return Err(AppError::InvalidState("候选与绑定地址族不匹配".into()));
+    }
+    let plan_rate = config
+        .plan
+        .as_ref()
+        .map(|plan| u32::from(plan.max_packets_per_sec));
+    let rate = config
+        .max_packets_per_sec
+        .min(plan_rate.unwrap_or(MAX_RATE))
+        .clamp(1, MAX_RATE);
+    let interval = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(rate)));
+    let mut attempt = Attempt::new(config.local_id < config.remote_id);
+    let mut retired = vec![false; sockets.len()];
+    let mut warmed = vec![false; sockets.len()];
     let mut next = Instant::now();
     let mut receive_cursor = 0;
     let mut seq = 0u16;
     let mut just_replied = false;
     let mut buffer = [0; PACKET_LEN + 1];
+
     loop {
+        let now = Instant::now();
         if let Some((path, until)) = attempt.winner
-            && Instant::now() >= until
+            && now >= until
         {
-            let evidence = &attempt.evidence[&path];
-            if (!evidence.saw_ping || evidence.replied)
-                && !attempt.replies.iter().any(|(queued, _)| *queued == path)
-            {
-                return Ok((path, evidence.rtt));
-            }
+            let rtt = attempt
+                .paths
+                .get(&path)
+                .map(|evidence| evidence.rtt)
+                .unwrap_or_default();
+            return Ok((path, rtt));
         }
+        attempt.expire_focus(now);
+
         tokio::select! {
             biased;
             _ = sleep_until(next) => {
-                let (path, kind, number) = attempt.next_packet(&mut scan, just_replied, &mut seq)?;
-                let socket = &sockets[path.0];
-                let warm = config.enable_low_ttl_prewarm && config.mode != PunchMode::ConeDirect
-                    && kind == PunchKind::Ping && !std::mem::replace(&mut scan.warmed[path.0], true)
-                    && try_set_low_ttl(socket, 3);
-                let packet = encode_punch_packet(kind, number, config.session_nonce, &key);
-                let result = socket.send_to(&packet, path.1).await;
-                if warm {
-                    scan.retry = Some(path);
-                    if !try_set_low_ttl(socket, 64) { tracing::debug!("带外预热后恢复跳数失败"); }
-                }
                 let now = Instant::now();
-                just_replied = kind == PunchKind::Pong;
-                next = now + interval;
-                match result {
-                    Ok(_) if kind == PunchKind::Ping => {
-                        attempt.pending.retain(|_, sent| now.duration_since(*sent) <= Duration::from_secs(3));
-                        attempt.pending.insert((path, number), now);
+                let reply = if !just_replied {
+                    attempt.replies.pop_front()
+                } else {
+                    None
+                };
+                if let Some((path, number)) = reply {
+                    let packet = encode_punch_packet(PunchKind::Pong, number, config.session_nonce, &key);
+                    let result = send_with(sockets, &mut send_hook, &socket_addrs, path.0, &packet, path.1).await;
+                    just_replied = true;
+                    match result {
+                        Ok(_) => {
+                            if let Some(ev) = attempt.paths.get_mut(&path) {
+                                ev.replied = true;
+                                if number & NOMINATED != 0 {
+                                    ev.nomination_replied = true;
+                                    if !attempt.leader && ev.routable && attempt.winner.is_none() {
+                                        attempt.winner = Some((path, now + GRACE));
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) if transient_send_error(&err) => (),
+                        Err(err) => return Err(transport(err)),
                     }
-                    Ok(_) => attempt.evidence.entry(path).or_default().replied = true,
-                    Err(err) if is_transient_udp_recv_error(&err) || matches!(err.kind(), io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable) => (),
+                    next = Instant::now() + interval;
+                    continue;
+                }
+                if attempt.winner.is_some() {
+                    // 已提名后停止一切新探测，只在宽限期内处理残留响应。
+                    next = Instant::now() + interval;
+                    continue;
+                }
+                let Some((socket_index, target, focus_probe)) =
+                    attempt.next_probe_path(&mut schedule, &retired, now)
+                else {
+                    next = now + interval;
+                    continue;
+                };
+                seq = seq.wrapping_add(1) & !(NOMINATED | FOLLOWER);
+                let direction = if attempt.leader { 0 } else { FOLLOWER };
+                let nomination = if attempt.leader && focus_probe { NOMINATED } else { 0 };
+                let packet = encode_punch_packet(
+                    PunchKind::Ping,
+                    seq | direction | nomination,
+                    config.session_nonce,
+                    &key,
+                );
+                let socket = &sockets[socket_index];
+                let mut prewarm_original = None;
+                if config.enable_low_ttl_prewarm
+                    && !warmed[socket_index]
+                    && let Some(original) = try_get_unicast_ttl(socket)
+                {
+                    warmed[socket_index] = true;
+                    if try_set_low_ttl(socket, 3) {
+                        prewarm_original = Some(original);
+                    }
+                }
+                let result = send_with(
+                    sockets,
+                    &mut send_hook,
+                    &socket_addrs,
+                    socket_index,
+                    &packet,
+                    target,
+                )
+                .await;
+                if let Some(original) = prewarm_original
+                    && !restore_unicast_ttl(socket, original)
+                {
+                    tracing::warn!(
+                        socket = socket_index,
+                        "低 TTL 预热后恢复原始跳数失败，弃用该套接字"
+                    );
+                    retired[socket_index] = true;
+                }
+                just_replied = false;
+                let sent_at = Instant::now();
+                next = sent_at + interval;
+                match result {
+                    Ok(_) => {
+                        attempt.pending.retain(|_, pending| {
+                            sent_at.saturating_duration_since(pending.sent) <= Duration::from_secs(3)
+                        });
+                        attempt.pending.insert(
+                            (socket_index, seq | direction | nomination),
+                            Pending {
+                                sent: sent_at,
+                                target,
+                            },
+                        );
+                    }
+                    Err(err) if transient_send_error(&err) => (),
                     Err(err) => return Err(transport(err)),
                 }
             }
@@ -410,15 +922,110 @@ async fn drive(
                     Err(err) => return Err(transport(err)),
                 };
                 receive_cursor = (path.0 + 1) % sockets.len();
-                if !config.remote_candidates.iter().any(|addr| addr.ip() == path.1.ip()) { continue; }
-                if let Some(packet) = decode_punch_packet(&buffer[..size], config.session_nonce, &key) {
-                    match packet.kind {
-                        PunchKind::Ping if (packet.seq & FOLLOWER != 0) == attempt.leader => attempt.on_ping(path, packet.seq),
-                        PunchKind::Ping => (),
-                        PunchKind::Pong => attempt.on_pong(path, packet.seq, Instant::now()),
+                // 关键顺序：先验证 MAC/轮次，再把来源作为 peer-reflexive 候选，绝不先按 IP 白名单丢弃。
+                let Some(packet) = decode_punch_packet(&buffer[..size], config.session_nonce, &key) else {
+                    continue;
+                };
+                let now = Instant::now();
+                match packet.kind {
+                    PunchKind::Ping => {
+                        if (packet.seq & FOLLOWER != 0) != attempt.leader {
+                            continue;
+                        }
+                        if !attempt.paths.contains_key(&path) {
+                            let known = is_known_remote(path.1, config);
+                            attempt.insert_path(path, known, !known, now);
+                        }
+                        if let Some(ev) = attempt.paths.get_mut(&path) {
+                            ev.saw_ping = true;
+                            if packet.seq & NOMINATED != 0 {
+                                ev.peer_nominated = true;
+                                if !attempt.leader {
+                                    attempt.focus = Some((path, now + TENTATIVE_DEADLINE));
+                                }
+                            }
+                        }
+                        attempt.queue_reply(path, packet.seq);
+                    }
+                    PunchKind::Pong => {
+                        let Some(pending) = attempt.pending.remove(&(path.0, packet.seq)) else {
+                            continue;
+                        };
+                        let known = is_known_remote(path.1, config);
+                        if !attempt.paths.contains_key(&path) {
+                            attempt.insert_path(path, false, !known, now);
+                        }
+                        if !attempt.paths.contains_key(&path) {
+                            // 上限已满且无可淘汰项时仍视作一次性 RTT 响应，不建立可提名候选。
+                            continue;
+                        }
+                        let rtt = now.saturating_duration_since(pending.sent);
+                        let nominated_pong = packet.seq & NOMINATED != 0;
+                        // 只有直发候选或发往该新来源的挑战收到应答才具备可返回性；跨 IP Pong 本身不越过挑战。
+                        let validated = known || pending.target == path.1;
+                        if !validated {
+                            continue;
+                        }
+                        let mut follower_winner = false;
+                        if let Some(ev) = attempt.paths.get_mut(&path) {
+                            ev.routable = true;
+                            ev.challenge_validated = true;
+                            ev.samples = ev.samples.saturating_add(1);
+                            ev.rtt = rtt;
+                            if !attempt.leader
+                                && ev.peer_nominated
+                                && ev.nomination_replied
+                                && attempt.winner.is_none()
+                            {
+                                follower_winner = true;
+                            }
+                        }
+                        if attempt.leader {
+                            if nominated_pong && attempt.winner.is_none() {
+                                attempt.winner = Some((path, now + GRACE));
+                            } else if !nominated_pong && attempt.winner.is_none() {
+                                let should_focus = match attempt.focus {
+                                    None => true,
+                                    Some((focus, deadline)) => focus != path && now >= deadline,
+                                };
+                                if should_focus {
+                                    attempt.focus = Some((path, now + TENTATIVE_DEADLINE));
+                                }
+                            }
+                        } else if follower_winner && attempt.winner.is_none() {
+                            attempt.winner = Some((path, now + GRACE));
+                        }
+                        let _ = pending.target;
                     }
                 }
             }
         }
+    }
+}
+
+fn transient_send_error(err: &io::Error) -> bool {
+    is_transient_udp_recv_error(err)
+        || matches!(
+            err.kind(),
+            io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable
+        )
+}
+
+/// 统一直接发送与测试钩子发送；钩子存在时仍按真实套接字源地址记账。
+async fn send_with<F>(
+    sockets: &[UdpSocket],
+    send_hook: &mut Option<F>,
+    socket_addrs: &[SocketAddr],
+    socket_index: usize,
+    bytes: &[u8],
+    target: SocketAddr,
+) -> io::Result<usize>
+where
+    F: FnMut(usize, SocketAddr, &[u8], SocketAddr) -> io::Result<usize>,
+{
+    if let Some(hook) = send_hook.as_mut() {
+        hook(socket_index, socket_addrs[socket_index], bytes, target)
+    } else {
+        sockets[socket_index].send_to(bytes, target).await
     }
 }

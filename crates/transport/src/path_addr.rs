@@ -3,11 +3,13 @@
 //!
 //! @author kongweiguang
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 
 use nndesk_domain::TransportPathKind;
 
-use crate::net_env::{is_tun_fake_ipv4, is_tun_virtual_ip, is_unusable_direct_ip};
+use crate::net_env::{
+    is_tun_fake_ipv4, is_tun_virtual_ip, is_tun_virtual_ipv6, is_unusable_direct_ip,
+};
 
 /// 判断给定候选直连地址列表是否包含至少一个真实可用的局域网/环回直连地址（剔除 `198.18.0.0/15` 等无效 TUN 地址）：
 /// 存在真实局域网直连地址时，拨号无需先阻塞等待海外/公网中继上线，可立即并发发起毫秒级直连。
@@ -22,47 +24,91 @@ pub fn has_lan_direct_addr(direct_addrs: &[String]) -> bool {
     })
 }
 
-/// 判断给定 IP 地址是否属于局域网/内网/虚拟隧道地址段（环回、RFC1918、链路本地、CGNAT、ULA、TUN Fake-IP）。
-pub fn classify_ip_path_kind(ip: IpAddr) -> TransportPathKind {
+/// 地址作用域分类：把 CGNAT 共享地址段从局域网中独立出来，避免被误判为可达 LAN 候选。
+///
+/// 硬边界：运营商级 NAT（`100.64.0.0/10`）虽然不可从公网直接路由，但不属于本地二层局域网，
+/// 其可达性仍取决于映射与打洞；把它当 LAN 会误导 HUD、优先级与直连候选筛选。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum IpAddressScope {
+    Loopback,
+    TunnelFake,
+    LinkLocal,
+    PrivateLan,
+    CarrierGradeNat,
+    GlobalUnicast,
+}
+
+/// 判定 IPv4 是否属于 RFC 6598 运营商级共享地址空间 `100.64.0.0/10`。
+pub const fn is_cgnat_shared_ipv4(addr: Ipv4Addr) -> bool {
+    let octets = addr.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000
+}
+
+/// 按 RFC 语义细分单个 IP 的作用域，供候选筛选与局域网判定共同使用。
+pub fn classify_ip_address_scope(ip: IpAddr) -> IpAddressScope {
     match ip {
         IpAddr::V4(v4) => {
-            if is_lan_ipv4(v4) {
-                TransportPathKind::DirectLan
+            if v4.is_loopback() {
+                IpAddressScope::Loopback
+            } else if is_tun_fake_ipv4(v4) {
+                IpAddressScope::TunnelFake
+            } else if v4.is_link_local() {
+                IpAddressScope::LinkLocal
+            } else if is_cgnat_shared_ipv4(v4) {
+                IpAddressScope::CarrierGradeNat
+            } else if v4.is_private() {
+                IpAddressScope::PrivateLan
+            } else if v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.octets()[0] == 0
+                || v4.octets()[0] >= 240
+            {
+                IpAddressScope::TunnelFake
             } else {
-                TransportPathKind::DirectWan
+                IpAddressScope::GlobalUnicast
             }
         }
         IpAddr::V6(v6) => {
-            if is_lan_ipv6(v6) {
-                TransportPathKind::DirectLan
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return classify_ip_address_scope(IpAddr::V4(mapped));
+            }
+            let segments = v6.segments();
+            if v6.is_loopback() {
+                IpAddressScope::Loopback
+            } else if is_tun_virtual_ipv6(v6) {
+                IpAddressScope::TunnelFake
+            } else if v6.is_unicast_link_local() {
+                IpAddressScope::LinkLocal
+            } else if (segments[0] & 0xfe00) == 0xfc00 {
+                IpAddressScope::PrivateLan
+            } else if v6.is_unspecified()
+                || v6.is_multicast()
+                || (segments[0] == 0x0100
+                    && segments[1] == 0
+                    && segments[2] == 0
+                    && segments[3] == 0)
+            {
+                IpAddressScope::TunnelFake
             } else {
-                TransportPathKind::DirectWan
+                IpAddressScope::GlobalUnicast
             }
         }
     }
 }
 
-/// 判定 IPv4 是否位于环回、私有内网、链路本地、运营商级内网段或 Clash/Mihomo/Surge TUN Fake-IP 段。
-///
-/// 根因修复：`198.18.0.0/15`（RFC 2544 基准测试段，被代理 TUN 用作 Fake-IP）并非公网可路由地址，
-/// 旧实现把 `198.18.0.1` 误判为 `DirectWan`，导致 HUD 显示“公网直连”且 ABR 选择错误的 WAN 预算。
-fn is_lan_ipv4(addr: Ipv4Addr) -> bool {
-    let octets = addr.octets();
-    addr.is_loopback()
-        || addr.is_private()
-        || addr.is_link_local()
-        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000)
-        || is_tun_fake_ipv4(addr)
-}
-
-/// 判定 IPv6 是否位于环回、唯一本地地址（ULA `fc00::/7`，含 `fdfe:dcba:9876::/48` TUN 段）、
-/// 链路本地或映射的内网 IPv4。
-fn is_lan_ipv6(addr: Ipv6Addr) -> bool {
-    if let Some(mapped) = addr.to_ipv4_mapped() {
-        return is_lan_ipv4(mapped);
+/// 判断给定 IP 地址是否属于局域网/内网/虚拟隧道地址段（环回、RFC1918、链路本地、ULA、TUN Fake-IP）。
+/// CGNAT 共享地址不属于 LAN，按其打洞属性归入广域直连路径类别并保留独立作用域分类。
+pub fn classify_ip_path_kind(ip: IpAddr) -> TransportPathKind {
+    match classify_ip_address_scope(ip) {
+        IpAddressScope::Loopback
+        | IpAddressScope::TunnelFake
+        | IpAddressScope::LinkLocal
+        | IpAddressScope::PrivateLan => TransportPathKind::DirectLan,
+        IpAddressScope::CarrierGradeNat | IpAddressScope::GlobalUnicast => {
+            TransportPathKind::DirectWan
+        }
     }
-    let segments = addr.segments();
-    addr.is_loopback() || (segments[0] & 0xfe00) == 0xfc00 || (segments[0] & 0xffc0) == 0xfe80
 }
 
 /// 将 `IpAddr` 归一化为面向界面展示的清晰 IP 文本：自动解包双栈套接字产生的 `::ffff:x.x.x.x` 为标准 IPv4。
@@ -129,7 +175,7 @@ fn min_matching_prefix_bits(remote: IpAddr) -> u32 {
                 12
             } else if o[0] == 192 && o[1] == 168 {
                 16
-            } else if o[0] == 100 && (o[1] & 0b1100_0000) == 0b0100_0000 {
+            } else if is_cgnat_shared_ipv4(v4) {
                 10
             } else {
                 1

@@ -246,6 +246,33 @@ pub struct P2pUpgradeActionModel {
     pub status_text: &'static str,
     pub button_label: &'static str,
     pub button_disabled: bool,
+    /// 由最近一轮脱敏遥测诊断提炼的单短语，避免向界面透传地址或冗长底层错误。
+    pub diagnostic: &'static str,
+}
+
+/// 将遥测末尾的脱敏诊断压缩为稳定短语；无法归类时保持空，不伪造失败原因。
+fn concise_p2p_diagnostic(raw: &str) -> &'static str {
+    let tail = raw.rsplit(" · ").next().unwrap_or(raw).trim();
+    if tail.is_empty() || tail == "原生路径" || tail == "P2P 升级路径" {
+        return "";
+    }
+    if tail.contains("撤销") || tail.contains("强制中继") {
+        "策略已撤销"
+    } else if tail.contains("超时") {
+        "本轮探测超时"
+    } else if tail.contains("信令") || tail.contains("无效") {
+        "候选或信令无效"
+    } else if tail.contains("维护") || tail.contains("继续") {
+        "后台维护复查"
+    } else if tail.contains("传输") {
+        "传输验证失败"
+    } else if tail.contains("取消") {
+        "本轮已取消"
+    } else if tail.contains("探测") || tail.contains("握手") {
+        "正在探测对端"
+    } else {
+        ""
+    }
 }
 
 impl P2pUpgradeActionModel {
@@ -262,8 +289,7 @@ impl P2pUpgradeActionModel {
             P2pUpgradePhase::Unavailable => return None,
             _ if optimistic_probing => ("后台穿透中…", "穿透中…", true),
             P2pUpgradePhase::Probing => ("后台穿透中…", "穿透中…", true),
-            P2pUpgradePhase::Exhausted => ("自动尝试已暂停", "尝试切换 P2P", false),
-            P2pUpgradePhase::Cooldown => ("后台将自动重试", "尝试切换 P2P", false),
+            P2pUpgradePhase::Cooldown => ("后台维护重试中", "尝试切换 P2P", false),
             P2pUpgradePhase::Idle | P2pUpgradePhase::UpgradedDirect => {
                 ("直连未建立", "尝试切换 P2P", false)
             }
@@ -272,6 +298,7 @@ impl P2pUpgradeActionModel {
             status_text,
             button_label,
             button_disabled,
+            diagnostic: concise_p2p_diagnostic(&telemetry.p2p_diagnostics),
         })
     }
 }
@@ -440,7 +467,7 @@ impl NetworkPopoverModel {
 
     /// 生成便于粘贴反馈或排查网络问题的结构化单段纯文本摘要（一键复制功能单一真值）。
     pub fn format_copy_summary(&self) -> String {
-        format!(
+        let mut summary = format!(
             "网络延时：{} | 帧延时：{} | 帧率：{} | 带宽占用：{} | 丢包率：{}\n加密通道：{}{} | {}{} | 控制端 IP：{}\n客户端版本：{} | 控制端系统：{} | 被控端系统：{}\n画面分辨率：{} | 编解码器：{} | 编码模式：{} | 采集方式：{}",
             self.rtt_label,
             self.frame_delay_label,
@@ -459,6 +486,17 @@ impl NetworkPopoverModel {
             self.codec_accel_label,
             self.codec_mode_label,
             self.capture_method_label,
-        )
+        );
+        // 仅在有可读诊断时追加一行，保持复制文本既有格式与长度预算。
+        if let Some(diagnostic) = self
+            .p2p_upgrade_action
+            .as_ref()
+            .map(|action| action.diagnostic)
+            .filter(|diagnostic| !diagnostic.is_empty())
+        {
+            summary.push_str("\nP2P 探测诊断：");
+            summary.push_str(diagnostic);
+        }
+        summary
     }
 }

@@ -23,6 +23,8 @@ pub struct StoredHostAccountSession {
     pub relay_stun_ports: Option<[u16; 2]>,
     #[serde(default)]
     pub relay_quic_cert_pem: Option<String>,
+    #[serde(default)]
+    pub nat_discovery: Option<nndesk_infrastructure::cloud::server_client::NatDiscovery>,
 }
 
 impl StoredHostAccountSession {
@@ -43,11 +45,39 @@ impl StoredHostAccountSession {
         {
             return CustomRelayHint::default();
         }
-        CustomRelayHint {
-            quic_port: self.relay_quic_port,
+        let advertised = self.relay_url.as_deref().unwrap_or_default();
+        let mut hint = CustomRelayHint {
+            quic_port: self
+                .nat_discovery
+                .as_ref()
+                .and_then(|discovery| discovery.qad_for_relay(advertised))
+                .map(|entry| entry.port)
+                .or(self.relay_quic_port),
             extra_root_certs_der: parse_pem_certs_to_der(self.relay_quic_cert_pem.as_deref()),
-            ..CustomRelayHint::from_stun_ports(self.relay_url.as_deref(), self.relay_stun_ports)
+            ..Default::default()
+        };
+        if let Some(discovery) = self
+            .nat_discovery
+            .as_ref()
+            .filter(|discovery| discovery.is_v2())
+        {
+            for site in discovery.stun_sites.iter().take(8) {
+                hint.add_stun_site(&site.host, site.ports);
+            }
         }
+        if hint.stun_addrs.is_empty() && hint.stun_hosts.is_empty() {
+            hint = CustomRelayHint {
+                ..CustomRelayHint::from_stun_ports(self.relay_url.as_deref(), self.relay_stun_ports)
+            };
+            hint.quic_port = self
+                .nat_discovery
+                .as_ref()
+                .and_then(|discovery| discovery.qad_for_relay(advertised))
+                .map(|entry| entry.port)
+                .or(self.relay_quic_port);
+            hint.extra_root_certs_der = parse_pem_certs_to_der(self.relay_quic_cert_pem.as_deref());
+        }
+        hint
     }
 }
 
@@ -91,12 +121,14 @@ impl HostCloudSyncManager {
             let changed = stored.relay_url != health.relay_url
                 || stored.relay_quic_port != health.relay_quic_port
                 || stored.relay_stun_ports != health.relay_stun_ports
-                || stored.relay_quic_cert_pem != health.relay_quic_cert_pem;
+                || stored.relay_quic_cert_pem != health.relay_quic_cert_pem
+                || stored.nat_discovery != health.nat_discovery;
             if changed {
                 stored.relay_url = health.relay_url;
                 stored.relay_quic_port = health.relay_quic_port;
                 stored.relay_stun_ports = health.relay_stun_ports;
                 stored.relay_quic_cert_pem = health.relay_quic_cert_pem;
+                stored.nat_discovery = health.nat_discovery.clone();
                 self.state.lock().unwrap_or_else(|p| p.into_inner()).session = Some(stored.clone());
                 match serde_json::to_vec(&stored) {
                     Ok(encoded) => {

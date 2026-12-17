@@ -17,14 +17,14 @@ pub use crate::control_ext::{
     AppCatalogEntryV2, AppIconPayload, AppLaunchStatus, AppWindowInputEvent, AppWindowPauseReason,
     FEAT_APP_ICONS, FEAT_APPS_CATALOG_V2, FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_DIAG_PROBE,
     FEAT_MOBILE_VIEWPORT_FIT, FEAT_OOB_P2P_UPGRADE, FEAT_REMOTE_FILE_OFFER, FEAT_STANDALONE_APP,
-    FEAT_STANDALONE_APP_CATALOG, FEAT_WEBRTC_SIGNAL, KNOWN_FEATURE_BITS, MAX_APP_ICON_BYTES,
-    MAX_APP_ICONS, MAX_APP_PATH_BYTES, MAX_DIAG_PROBE_PAYLOAD_BYTES, MAX_P2P_UPGRADE_CANDIDATES,
-    MAX_P2P_UPGRADE_REASON_BYTES, MAX_VIRTUAL_FILE_TREE_ENTRIES, MobileViewportFitParams,
-    OfferedRemoteFile, P2pUpgradeMessage, PeerCapabilitiesExtInfo, PunchMode,
-    RemoteAppWindowCommand, RemoteAppWindowDescriptor, RemoteAppWindowKind, RemoteAppWindowState,
-    VirtualClipboardTopItem, VirtualClipboardTreeEntry, WebRtcSignalKind, fill_xorshift64_payload,
-    negotiate_virtual_files_offer_for_peer, validate_wire_virtual_relative_path,
-    xorshift64_payload,
+    FEAT_STANDALONE_APP_CATALOG, FEAT_TRAVERSAL_V2, FEAT_WEBRTC_SIGNAL, KNOWN_FEATURE_BITS,
+    MAX_APP_ICON_BYTES, MAX_APP_ICONS, MAX_APP_PATH_BYTES, MAX_DIAG_PROBE_PAYLOAD_BYTES,
+    MAX_P2P_UPGRADE_CANDIDATES, MAX_P2P_UPGRADE_REASON_BYTES, MAX_VIRTUAL_FILE_TREE_ENTRIES,
+    MobileViewportFitParams, OfferedRemoteFile, P2pUpgradeMessage, PeerCapabilitiesExtInfo,
+    PunchMode, RemoteAppWindowCommand, RemoteAppWindowDescriptor, RemoteAppWindowKind,
+    RemoteAppWindowState, VirtualClipboardTopItem, VirtualClipboardTreeEntry, WebRtcSignalKind,
+    fill_xorshift64_payload, negotiate_virtual_files_offer_for_peer,
+    validate_wire_virtual_relative_path, xorshift64_payload,
 };
 pub use crate::control_types::{
     AuthMethod, AuthProof, ClipboardPayload, CodecCapabilities, CursorShapeUpdate,
@@ -342,6 +342,12 @@ impl ControlMessage {
             Self::ListAppsCatalogV2 | Self::AppsCatalogV2 { .. } => FEAT_APPS_CATALOG_V2,
             Self::WebRtcSignal { .. } => FEAT_WEBRTC_SIGNAL,
             Self::ClipboardVirtualFilesOffer { .. } => FEAT_BIDIR_VIRTUAL_FILE_TREE,
+            Self::P2pUpgradeSignal(
+                P2pUpgradeMessage::TraversalV2Offer { .. }
+                | P2pUpgradeMessage::TraversalV2Answer { .. }
+                | P2pUpgradeMessage::TraversalV2Plan { .. }
+                | P2pUpgradeMessage::TraversalV2Ready { .. },
+            ) => FEAT_OOB_P2P_UPGRADE | FEAT_TRAVERSAL_V2,
             Self::P2pUpgradeSignal(_) => FEAT_OOB_P2P_UPGRADE,
             Self::GetAppIcons { .. } | Self::AppIconsResponse { .. } => FEAT_APP_ICONS,
             Self::ListStandaloneApps { .. } | Self::StandaloneApps { .. } => {
@@ -464,6 +470,50 @@ impl ControlMessage {
             Self::P2pUpgradeSignal(P2pUpgradeMessage::Abort { reason, .. }) => {
                 check(reason.len(), MAX_P2P_UPGRADE_REASON_BYTES)
             }
+            Self::P2pUpgradeSignal(
+                P2pUpgradeMessage::TraversalV2Offer {
+                    profile,
+                    direct_candidates,
+                    ..
+                }
+                | P2pUpgradeMessage::TraversalV2Answer {
+                    profile,
+                    direct_candidates,
+                    ..
+                },
+            ) => {
+                if profile.observed_public_addrs.len() > nndesk_domain::MAX_OBSERVED_PUBLIC_ADDRS {
+                    return Err(ProtocolError::InvalidPayload {
+                        reason: "NAT 观测地址数量超出上限".to_owned(),
+                    });
+                }
+                for addr in &profile.observed_public_addrs {
+                    if addr.port() == 0
+                        || addr.ip().is_unspecified()
+                        || addr.ip().is_multicast()
+                        || addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
+                    {
+                        return Err(ProtocolError::InvalidPayload {
+                            reason: "NAT 观测地址无效".to_owned(),
+                        });
+                    }
+                }
+                check(direct_candidates.len(), MAX_P2P_UPGRADE_CANDIDATES)?;
+                for candidate in direct_candidates {
+                    if candidate.is_empty() {
+                        return Err(ProtocolError::InvalidPayload {
+                            reason: "直连候选地址为空".to_owned(),
+                        });
+                    }
+                    check(candidate.len(), crate::control_ext::MAX_CANDIDATE_BYTES)?;
+                }
+                Ok(())
+            }
+            Self::P2pUpgradeSignal(P2pUpgradeMessage::TraversalV2Plan { plan, .. }) => plan
+                .validate()
+                .map_err(|reason| ProtocolError::InvalidPayload {
+                    reason: reason.to_owned(),
+                }),
             _ => Ok(()),
         }
     }

@@ -114,7 +114,7 @@ pub(crate) async fn bind_raw_endpoint(
         Some((sock, report)) => (Some(sock), report),
         None => (None, StunTopologyProbe::default()),
     };
-    let candidates = stun_report.predicted_external_addrs();
+    let candidates = stun_report.initial_candidate_addrs();
     let endpoint = if !candidates.is_empty() {
         // 先在持有 `stun_socket` 期间完成全部 Builder 构造（含代理与证书加载），
         // 仅在 `builder.bind()` 前一瞬释放套接字，最大化消灭端口抢占窗口。

@@ -14,6 +14,7 @@ pub(crate) enum WriteOp {
         epoch: u32,
         stream: noq::SendStream,
         connection: noq::Connection,
+        permit: crate::p2p_upgrade_actor::CutoverPermit,
     },
     Failback(u64),
 }
@@ -46,7 +47,12 @@ impl ControlWriter {
                             epoch,
                             stream,
                             connection,
-                        } => control.cutover(nonce, epoch, stream, connection).await,
+                            permit,
+                        } => {
+                            control
+                                .cutover(nonce, epoch, stream, connection, &permit)
+                                .await
+                        }
                         WriteOp::Failback(nonce) => control.failback(nonce).await,
                     };
                     if let Some(completion) = completion {

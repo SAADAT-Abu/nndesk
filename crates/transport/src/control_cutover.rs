@@ -20,28 +20,45 @@ fn failed(err: impl std::fmt::Display) -> AppError {
 }
 
 impl ControlPlane {
-    /// 业务顺序锁将栅栏与路由发布连为一次操作，主流锁只保护实际帧写入。
+    /// 业务顺序锁将栅栏与路由发布连为一次操作；每次写入与发布前均核验升级代次许可，
+    /// 保证排队期间已取消或切为强制中继的轮次绝不发布过时直连写端。
     pub(crate) async fn cutover(
         &self,
         nonce: u64,
         epoch: u32,
         stream: noq::SendStream,
         connection: noq::Connection,
+        permit: &crate::p2p_upgrade_actor::CutoverPermit,
     ) -> Result<(), AppError> {
         let mut direct = self.business_write_lock.lock().await;
         let marker = ControlMessage::P2pUpgradeSignal(Signal::DirectSwitchReady {
             session_nonce: nonce,
             switch_epoch: epoch,
         });
-        self.write_primary(&encode_control_frame(&marker)?).await?;
-        *direct = Some(DirectWriter {
-            nonce,
-            stream,
-            connection,
-            acknowledged: 0,
-            pending: VecDeque::new(),
-            bytes: 0,
-        });
+        {
+            let mut guard = self.send.lock().await;
+            permit
+                .if_current(|| ())
+                .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
+            guard
+                .as_mut()
+                .ok_or_else(|| failed("主流不可用"))?
+                .write_all(&encode_control_frame(&marker)?)
+                .await
+                .map_err(failed)?;
+        }
+        permit
+            .if_current(|| {
+                *direct = Some(DirectWriter {
+                    nonce,
+                    stream,
+                    connection,
+                    acknowledged: 0,
+                    pending: VecDeque::new(),
+                    bytes: 0,
+                });
+            })
+            .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
         Ok(())
     }
 

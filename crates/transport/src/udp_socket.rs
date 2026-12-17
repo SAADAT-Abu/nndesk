@@ -81,3 +81,28 @@ pub fn try_set_low_ttl(socket: &tokio::net::UdpSocket, ttl: u32) -> bool {
         })
         .is_ok()
 }
+
+/// 读取当前单播 TTL/Hop Limit，供可选低 TTL 预热在结束后恢复系统原值而非硬编码。
+pub fn try_get_unicast_ttl(socket: &tokio::net::UdpSocket) -> Option<u32> {
+    let options = socket2::SockRef::from(socket);
+    let addr = socket.local_addr().ok()?;
+    match addr {
+        SocketAddr::V4(_) => options.ttl_v4().ok(),
+        SocketAddr::V6(_) => options.unicast_hops_v6().ok(),
+    }
+}
+
+/// 恢复先前记录的原始 TTL；失败时调用方必须弃用该套接字，避免带错误跳数继续发包或交接。
+pub fn restore_unicast_ttl(socket: &tokio::net::UdpSocket, ttl: u32) -> bool {
+    if !(1..=255).contains(&ttl) {
+        return false;
+    }
+    let options = socket2::SockRef::from(socket);
+    socket
+        .local_addr()
+        .and_then(|addr| match addr {
+            SocketAddr::V4(_) => options.set_ttl_v4(ttl),
+            SocketAddr::V6(_) => options.set_unicast_hops_v6(ttl),
+        })
+        .is_ok()
+}
