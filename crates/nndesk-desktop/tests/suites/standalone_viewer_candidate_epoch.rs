@@ -181,6 +181,8 @@ async fn revoke_clears_connection_scoped_state_for_manual_reconnect() {
         cancel: CancellationToken::new(),
         done,
         profile: nndesk_domain::StreamProfile::balanced(),
+        hard_pauses: BTreeMap::new(),
+        pending_activation: None,
     };
 
     actor.revoke_bindings();

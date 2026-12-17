@@ -83,13 +83,65 @@ pub fn focus_gate(focused: bool, visible: bool, press: bool) -> Result<(), Pause
     }
 }
 
-/// 仅显式命令允许一次激活请求；不能绕过系统前台锁。
-pub fn activate(token: &WindowInstanceToken, restore: bool) {
-    unsafe {
-        if restore || IsIconic(hwnd(token)).as_bool() {
-            let _ = ShowWindowAsync(hwnd(token), SW_RESTORE);
+/// 窗口输入被阻止的软原因，不解除视频流也不销毁解码器。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputBlockReason {
+    FocusLost,
+    Occluded,
+    IntegrityDenied,
+}
+
+/// 单次窗口输入校验/注入的结构化结果；区分可恢复软阻塞与必须停流的硬屏障。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowInputOutcome {
+    Injected,
+    Ignored,
+    GeometryChanged,
+    InputBlocked(InputBlockReason),
+    HardPause(Pause),
+}
+
+impl WindowInputOutcome {
+    /// 按线缆协议语义映射软阻塞（UIPI 仍归为遮挡，避免误报安全桌面）。
+    pub fn wire_pause(self) -> Option<Pause> {
+        match self {
+            Self::InputBlocked(InputBlockReason::FocusLost) => Some(Pause::FocusLost),
+            Self::InputBlocked(InputBlockReason::Occluded | InputBlockReason::IntegrityDenied) => {
+                Some(Pause::Occluded)
+            }
+            Self::HardPause(reason) => Some(reason),
+            Self::Injected | Self::Ignored | Self::GeometryChanged => None,
         }
-        let _ = SetForegroundWindow(hwnd(token));
+    }
+
+    /// 是否已经真正写入系统输入队列。
+    pub const fn injected(self) -> bool {
+        matches!(self, Self::Injected)
+    }
+}
+
+/// 将旧暂停枚举归类为软输入阻塞或硬视频屏障。
+fn outcome_from_pause(reason: Pause) -> WindowInputOutcome {
+    match reason {
+        Pause::FocusLost => WindowInputOutcome::InputBlocked(InputBlockReason::FocusLost),
+        Pause::Occluded => WindowInputOutcome::InputBlocked(InputBlockReason::Occluded),
+        Pause::Minimized
+        | Pause::UacOrSecureDesktop
+        | Pause::Locked
+        | Pause::BudgetSuspended
+        | Pause::CaptureError => WindowInputOutcome::HardPause(reason),
+    }
+}
+
+/// 判断事件是否可能申请输入归属：被动悬停、抬起、空滚轮与强制释放永不抢归属。
+pub fn claims_input_ownership(event: &Event) -> bool {
+    match event {
+        Event::Pointer { .. } | Event::ReleaseAll => false,
+        Event::Key { state, .. } | Event::Button { state, .. } => *state == KeyState::Pressed,
+        Event::Text { text } => !text.is_empty(),
+        Event::Wheel {
+            delta_x, delta_y, ..
+        } => *delta_x != 0 || *delta_y != 0,
     }
 }
 
@@ -103,7 +155,7 @@ pub struct InputTarget {
 
 impl InputTarget {
     /// 授权只延伸至已校准且当前仍属于目标的菜单和模态框，不接受同进程任意兄弟窗口。
-    fn allows(&self, handle: HWND) -> bool {
+    pub(super) fn allows(&self, handle: HWND) -> bool {
         let parent = hwnd(&self.window.token);
         handle == parent
             || self.owned.iter().any(|token| {
@@ -113,21 +165,39 @@ impl InputTarget {
             })
     }
 
-    /// 不依赖缓存的前台或窗口几何；移动期间宁可丢弃事件也不重定向。
-    fn check(&self, pixel: Option<(i32, i32)>, press: bool) -> Result<(), Pause> {
-        (self.desktop)()?;
+    /// 核验桌面安全、令牌仍有效、未最小化与几何仍一致；几何变动单独分类以便重新发现。
+    fn check_base(&self) -> Result<(), WindowInputOutcome> {
+        (self.desktop)().map_err(outcome_from_pause)?;
         let token = &self.window.token;
         if !self.discovery.validate(token) {
-            return Err(Pause::CaptureError);
+            return Err(WindowInputOutcome::HardPause(Pause::CaptureError));
         }
         if unsafe { IsIconic(hwnd(token)) }.as_bool() {
-            return Err(Pause::Minimized);
+            return Err(WindowInputOutcome::HardPause(Pause::Minimized));
+        }
+        classify_geometry(bounds(token, true), self.window.rect)
+    }
+
+    /// 键盘/文本只核验前台归属与前台 UIPI，不因窗口中心被遮挡而拒绝键盘。
+    pub(super) fn check_keyboard(&self) -> Result<(), WindowInputOutcome> {
+        self.check_base()?;
+        if !self.allows(unsafe { GetForegroundWindow() }) {
+            return Err(WindowInputOutcome::InputBlocked(
+                InputBlockReason::FocusLost,
+            ));
         }
         let mut probe = UipiTargetProbe::new();
-        let focused = self.allows(unsafe { GetForegroundWindow() });
-        if bounds(token, true) != Some(self.window.rect) {
-            return Err(Pause::Occluded);
-        }
+        probe
+            .check_foreground()
+            .map_err(|_| WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied))
+    }
+
+    /// 位置类事件按真实目标像素命中测试，仅接受目标根窗及其已验证子控件/受控弹层。
+    pub(super) fn check_positional(
+        &self,
+        pixel: Option<(i32, i32)>,
+    ) -> Result<(), WindowInputOutcome> {
+        self.check_base()?;
         let client = self.window.client_rect;
         let (left, top) = pixel.unwrap_or_else(|| {
             (
@@ -135,12 +205,74 @@ impl InputTarget {
                 client.y.saturating_add(client.height / 2),
             )
         });
+        let mut probe = UipiTargetProbe::new();
         probe
             .check_point(left, top)
-            .map_err(|_| Pause::UacOrSecureDesktop)?;
-        let visible = self
-            .allows(unsafe { GetAncestor(WindowFromPoint(POINT { x: left, y: top }), GA_ROOT) });
-        focus_gate(focused, visible, press)
+            .map_err(|_| WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied))?;
+        let raw = unsafe { WindowFromPoint(POINT { x: left, y: top }) };
+        if raw.0.is_null() {
+            return Err(WindowInputOutcome::InputBlocked(InputBlockReason::Occluded));
+        }
+        let root = unsafe { GetAncestor(raw, GA_ROOT) };
+        let root = if root.0.is_null() { raw } else { root };
+        if !self.allows(root) {
+            return Err(WindowInputOutcome::InputBlocked(InputBlockReason::Occluded));
+        }
+        if !self.allows(unsafe { GetForegroundWindow() }) {
+            return Err(WindowInputOutcome::InputBlocked(
+                InputBlockReason::FocusLost,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 几何与缓存外框不一致只归类为需要重新发现，不能误报遮挡或暂停视频。
+fn classify_geometry(actual: Option<Rect>, expected: Rect) -> Result<(), WindowInputOutcome> {
+    if actual == Some(expected) {
+        Ok(())
+    } else {
+        Err(WindowInputOutcome::GeometryChanged)
+    }
+}
+
+/// 需要执行的目标校验类型。
+#[derive(Clone, Copy)]
+enum CheckKind {
+    Keyboard,
+    Positional(Option<(i32, i32)>),
+}
+
+impl InputTarget {
+    /// 按事件类型运行对应校验并返回实际目标像素。
+    fn check_event(
+        &self,
+        event: &Event,
+    ) -> Result<(CheckKind, Option<(i32, i32)>), WindowInputOutcome> {
+        match event {
+            Event::Key { .. } | Event::Text { .. } => {
+                self.check_keyboard()?;
+                Ok((CheckKind::Keyboard, None))
+            }
+            Event::Pointer { pos } | Event::Button { pos, .. } | Event::Wheel { pos, .. } => {
+                let point = map_point(self.window.rect, *pos, query_virtual_desktop_bounds())
+                    .map(|(pixel, _)| pixel);
+                if point.is_none() {
+                    return Err(WindowInputOutcome::InputBlocked(InputBlockReason::Occluded));
+                }
+                self.check_positional(point)?;
+                Ok((CheckKind::Positional(point), point))
+            }
+            Event::ReleaseAll => Ok((CheckKind::Keyboard, None)),
+        }
+    }
+
+    /// 供最终注入线程复核的闭包使用，保持同类校验与真实目标像素一致。
+    fn verify_kind(&self, kind: CheckKind) -> Result<(), WindowInputOutcome> {
+        match kind {
+            CheckKind::Keyboard => self.check_keyboard(),
+            CheckKind::Positional(point) => self.check_positional(point),
+        }
     }
 }
 
@@ -272,14 +404,18 @@ impl InputCoordinator {
             &mut HashSet<ResolvedWinKey>,
             &mut HashSet<MouseButton>,
         ) -> Result<(), AppError>,
-        inject: impl FnOnce(&mut WindowInputEngine) -> Result<(), Pause>,
-    ) -> Result<(), Pause> {
+        inject: impl FnOnce(&mut WindowInputEngine) -> WindowInputOutcome,
+    ) -> WindowInputOutcome {
         if self.owner != *owner {
             if *event == Event::ReleaseAll || !eligible {
-                return Ok(());
+                return WindowInputOutcome::Ignored;
             }
-            self.transition_with(owner, &mut release_app, &mut release_desktop)
-                .map_err(|_| Pause::UacOrSecureDesktop)?;
+            if self
+                .transition_with(owner, &mut release_app, &mut release_desktop)
+                .is_err()
+            {
+                return WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied);
+            }
         }
         inject(&mut self.app)
     }
@@ -393,25 +529,26 @@ pub fn inject_window_input(
     slot: u16,
     generation: u64,
     event: Event,
-) -> Result<(), Pause> {
+) -> WindowInputOutcome {
     let mut inner = coordinator();
-    let press = matches!(
-        event,
-        Event::Key {
-            state: KeyState::Pressed,
-            ..
-        } | Event::Button {
-            state: KeyState::Pressed,
-            ..
+    if inner.owner != owner {
+        let window_id = target.window.window_id;
+        if session.bound(window_id, slot, generation) != Some(&target.window) {
+            return WindowInputOutcome::Ignored;
         }
-    );
-    // 已经持有归属时不做任何预检；只有可能驱逐其他归属时才校验目标前台/可见性。
-    let eligible = inner.owner == owner || target.check(None, press).is_ok();
+        if !claims_input_ownership(&event) {
+            return WindowInputOutcome::Ignored;
+        }
+        // 只有可能驱逐其他归属时才按事件类型核验真实目标；绝不把悬停/抬起变成暂停。
+        if let Err(outcome) = target.check_event(&event) {
+            return outcome;
+        }
+    }
     let inject_event = event.clone();
     inner.dispatch_app_event_with(
         &owner,
         &event,
-        eligible,
+        true,
         |app| app.release_all_modifiers(),
         |app, keys, buttons| app.release_snapshot(keys, buttons),
         |app| app.inject(session, target, slot, generation, inject_event),
@@ -422,12 +559,32 @@ pub fn inject_window_input(
 pub fn inspect_window_input(
     session_id: SessionId,
     target: Option<&InputTarget>,
-) -> Result<(), Pause> {
+) -> WindowInputOutcome {
     let mut inner = coordinator();
     if !inner.owner.is_app_window_of(session_id) {
-        return Ok(());
+        return WindowInputOutcome::Ignored;
     }
     inner.app.inspect(target)
+}
+
+/// 将 worker 屏障错误转回普通 AppError，保持释放重试路径兼容。
+fn outcome_to_app_error(outcome: WindowInputOutcome) -> AppError {
+    match outcome {
+        WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied) => {
+            AppError::PermissionDenied("窗口输入被系统完整性隔离拦截".into())
+        }
+        other => AppError::Media(format!("窗口输入未完成：{other:?}")),
+    }
+}
+
+/// 释放失败只在无法归还旧归属时升级为硬屏障，绝不误报安全桌面。
+fn release_error_outcome(error: AppError) -> WindowInputOutcome {
+    match error {
+        AppError::PermissionDenied(_) => {
+            WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied)
+        }
+        _ => WindowInputOutcome::HardPause(Pause::CaptureError),
+    }
 }
 
 /// 返回当前属于该单应用会话的持键绑定三元组，其他归属持键不会泄漏给本会话。
@@ -475,33 +632,52 @@ impl WindowInputEngine {
             .map(|(id, slot, generation, _)| (id, slot, generation))
     }
 
-    /// 先核验绑定，再检测桌面和遮挡；失败立即释放，不等待下一次键盘消息。
-    pub fn inspect(&mut self, target: Option<&InputTarget>) -> Result<(), Pause> {
+    /// 先核验绑定，再检测桌面和遮挡；失败立即释放但不误将软失焦升级为硬停流。
+    pub fn inspect(&mut self, target: Option<&InputTarget>) -> WindowInputOutcome {
         let Some((_, _, _, point)) = self.held else {
-            return Ok(());
+            return WindowInputOutcome::Ignored;
         };
-        let status = target
-            .ok_or(Pause::FocusLost)
-            .and_then(|target| target.check(point, false));
-        self.recover(status, |worker, batch| worker.guarded(batch, || true))
+        let status = match target {
+            None => Err(WindowInputOutcome::InputBlocked(
+                InputBlockReason::FocusLost,
+            )),
+            Some(target) => {
+                if self.buttons.is_empty() {
+                    target.check_keyboard()
+                } else {
+                    target.check_positional(point)
+                }
+            }
+        };
+        if status.is_ok() && !self.retry {
+            return WindowInputOutcome::Ignored;
+        }
+        let released = self.release_with(|worker, batch| {
+            worker
+                .guarded(batch, || Ok(()))
+                .map_err(outcome_to_app_error)
+        });
+        match (status, released) {
+            (Ok(()), Ok(())) => WindowInputOutcome::Ignored,
+            (Ok(()), Err(error)) => release_error_outcome(error),
+            (Err(outcome), Ok(())) => outcome,
+            (Err(outcome), Err(error)) => {
+                if matches!(outcome, WindowInputOutcome::HardPause(_)) {
+                    outcome
+                } else {
+                    release_error_outcome(error)
+                }
+            }
+        }
     }
 
     /// 失败保留原集合并锁住后续注入，限定重试次数避免关停卡死。
     pub fn release_all_modifiers(&mut self) -> Result<(), AppError> {
-        self.release_with(|worker, batch| worker.guarded(batch, || true))
-    }
-
-    /// 巡检错误与释放错误分开处理，只有真实释放成功才解除重试锁。
-    fn recover(
-        &mut self,
-        status: Result<(), Pause>,
-        send: impl FnMut(&WinSendInputWorker, Vec<INPUT>) -> Result<(), AppError>,
-    ) -> Result<(), Pause> {
-        if self.retry || status.is_err() {
-            self.release_with(send)
-                .map_err(|_| Pause::UacOrSecureDesktop)?;
-        }
-        status
+        self.release_with(|worker, batch| {
+            worker
+                .guarded(batch, || Ok(()))
+                .map_err(outcome_to_app_error)
+        })
     }
 
     /// 允许测试替换系统调用，生产与回归共用同一份原子持键记账。
@@ -537,10 +713,10 @@ impl WindowInputEngine {
         slot: u16,
         generation: u64,
         event: Event,
-    ) -> Result<(), Pause> {
+    ) -> WindowInputOutcome {
         let id = target.window.window_id;
         if session.bound(id, slot, generation) != Some(&target.window) {
-            return Ok(());
+            return WindowInputOutcome::Ignored;
         }
         if self.retry
             || self
@@ -548,79 +724,54 @@ impl WindowInputEngine {
                 .is_some_and(|old| old != (id, slot, generation))
             || event == Event::ReleaseAll
         {
-            self.release_all_modifiers()
-                .map_err(|_| Pause::UacOrSecureDesktop)?;
+            if let Err(error) = self.release_all_modifiers() {
+                return release_error_outcome(error);
+            }
             if event == Event::ReleaseAll {
-                return Ok(());
+                return WindowInputOutcome::Injected;
             }
         }
-        let result = self.send(target, slot, generation, event);
-        if result.is_err() {
-            self.release_all_modifiers()
-                .map_err(|_| Pause::UacOrSecureDesktop)?;
+        let outcome = self.send(target, slot, generation, event);
+        if !matches!(
+            outcome,
+            WindowInputOutcome::Injected | WindowInputOutcome::Ignored
+        ) && let Err(error) = self.release_all_modifiers()
+        {
+            tracing::warn!(%error, "窗口输入受阻后释放持键失败");
         }
-        result
+        outcome
     }
 
-    /// 单批次原子提交移动与点击，绝不构造相对输入。
+    /// 单批次原子提交移动与点击，绝不构造相对输入；最终屏障结果原样向上传递。
     fn send(
         &mut self,
         target: InputTarget,
         slot: u16,
         generation: u64,
         event: Event,
-    ) -> Result<(), Pause> {
+    ) -> WindowInputOutcome {
         let id = target.window.window_id;
         let mut batch = Vec::new();
-        let point = match &event {
-            Event::Pointer { pos } | Event::Button { pos, .. } | Event::Wheel { pos, .. } => {
-                let (pixel, (left, top)) =
-                    map_point(target.window.rect, *pos, query_virtual_desktop_bounds())
-                        .ok_or(Pause::Occluded)?;
-                batch.push(build_mouse_input(
-                    left,
-                    top,
-                    0,
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                ));
-                Some(pixel)
-            }
-            _ => None,
-        };
-        let press = matches!(
-            event,
-            Event::Button {
-                state: KeyState::Pressed,
-                ..
-            }
-        );
-        if let Err(reason) = target.check(point, press) {
-            if reason == Pause::FocusLost
-                && press
-                && self.held.is_none()
-                && (target.desktop)().is_ok()
-                && target.discovery.validate(&target.window.token)
-            {
-                unsafe {
-                    let _ = SetForegroundWindow(hwnd(&target.window.token));
-                }
-            }
-            return Err(reason);
-        }
+        let mut point = None;
+        let kind;
         let mut key_change = None;
         let mut button_change = None;
-        match event {
+
+        match &event {
             Event::Key {
                 scancode,
                 hid_usage,
                 state,
-                mut modifiers,
+                modifiers,
             } => {
-                let key = resolve_win_key(scancode, hid_usage).ok_or(Pause::FocusLost)?;
-                let pressed = state == KeyState::Pressed;
+                let Some(key) = resolve_win_key(*scancode, *hid_usage) else {
+                    return WindowInputOutcome::Ignored;
+                };
+                let pressed = *state == KeyState::Pressed;
                 if !pressed && !self.keys.contains(&key) {
-                    return Ok(());
+                    return WindowInputOutcome::Ignored;
                 }
+                let mut modifiers = *modifiers;
                 for (code, flag, vk) in [
                     (0x38, Mods::ALT, VK_MENU),
                     (0x1d, Mods::CTRL, VK_CONTROL),
@@ -635,52 +786,147 @@ impl WindowInputEngine {
                     }
                 }
                 if pressed && blocked_key(key, modifiers) {
-                    return Err(Pause::FocusLost);
+                    return WindowInputOutcome::Ignored;
+                }
+                if let Err(outcome) = target.check_keyboard() {
+                    return outcome;
                 }
                 batch.push(win_key_action_to_input(WinKeyAction { key, pressed }));
                 key_change = Some((key, pressed));
+                kind = CheckKind::Keyboard;
             }
-            Event::Button { button, .. } => {
-                if !press && !self.buttons.contains(&button) {
-                    return Ok(());
+            Event::Text { text } => {
+                if text.is_empty() {
+                    return WindowInputOutcome::Ignored;
                 }
-                let (flags, data) = encode_mouse_button_flags(button, press);
+                if let Err(outcome) = target.check_keyboard() {
+                    return outcome;
+                }
+                batch = build_unicode_input_batch(&plan_unicode_text_inputs(text));
+                if batch.is_empty() {
+                    return WindowInputOutcome::Ignored;
+                }
+                kind = CheckKind::Keyboard;
+            }
+            Event::Pointer { pos } => {
+                let passive_pointer = self.buttons.is_empty();
+                let Some((pixel, (left, top))) =
+                    map_point(target.window.rect, *pos, query_virtual_desktop_bounds())
+                else {
+                    return if passive_pointer {
+                        WindowInputOutcome::Ignored
+                    } else {
+                        WindowInputOutcome::InputBlocked(InputBlockReason::Occluded)
+                    };
+                };
+                if let Err(outcome) = target.check_positional(Some(pixel)) {
+                    return if passive_pointer {
+                        match outcome {
+                            WindowInputOutcome::InputBlocked(_) => WindowInputOutcome::Ignored,
+                            other => other,
+                        }
+                    } else {
+                        outcome
+                    };
+                }
+                batch.push(build_mouse_input(
+                    left,
+                    top,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ));
+                point = Some(pixel);
+                kind = CheckKind::Positional(Some(pixel));
+            }
+            Event::Button { pos, button, state } => {
+                let pressed = *state == KeyState::Pressed;
+                if !pressed && !self.buttons.contains(button) {
+                    return WindowInputOutcome::Ignored;
+                }
+                let Some((pixel, (left, top))) =
+                    map_point(target.window.rect, *pos, query_virtual_desktop_bounds())
+                else {
+                    return WindowInputOutcome::InputBlocked(InputBlockReason::Occluded);
+                };
+                if let Err(outcome) = target.check_positional(Some(pixel)) {
+                    return outcome;
+                }
+                batch.push(build_mouse_input(
+                    left,
+                    top,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ));
+                let (flags, data) = encode_mouse_button_flags(*button, pressed);
                 batch.push(build_mouse_input(0, 0, data, flags));
-                button_change = Some((button, press));
+                button_change = Some((*button, pressed));
+                point = Some(pixel);
+                kind = CheckKind::Positional(Some(pixel));
             }
             Event::Wheel {
+                pos,
                 delta_x,
                 delta_y,
                 high_resolution,
-                ..
             } => {
-                for (delta, flags) in [(delta_x, MOUSEEVENTF_HWHEEL), (delta_y, MOUSEEVENTF_WHEEL)]
-                {
+                if *delta_x == 0 && *delta_y == 0 {
+                    return WindowInputOutcome::Ignored;
+                }
+                let Some((pixel, (left, top))) =
+                    map_point(target.window.rect, *pos, query_virtual_desktop_bounds())
+                else {
+                    return WindowInputOutcome::InputBlocked(InputBlockReason::Occluded);
+                };
+                if let Err(outcome) = target.check_positional(Some(pixel)) {
+                    return outcome;
+                }
+                batch.push(build_mouse_input(
+                    left,
+                    top,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ));
+                for (delta, flags) in [
+                    (*delta_x, MOUSEEVENTF_HWHEEL),
+                    (*delta_y, MOUSEEVENTF_WHEEL),
+                ] {
                     if delta != 0 {
                         batch.push(build_mouse_input(
                             0,
                             0,
-                            compute_wheel_mouse_data(delta, high_resolution) as u32,
+                            compute_wheel_mouse_data(delta, *high_resolution) as u32,
                             flags,
                         ));
                     }
                 }
+                point = Some(pixel);
+                kind = CheckKind::Positional(Some(pixel));
             }
-            Event::Text { text } => {
-                batch = build_unicode_input_batch(&plan_unicode_text_inputs(&text))
-            }
-            Event::Pointer { .. } => {}
-            Event::ReleaseAll => unreachable!(),
+            Event::ReleaseAll => unreachable!("ReleaseAll 已在 inject 中处理"),
         }
-        self.worker
-            .guarded(batch, move || target.check(point, false).is_ok())
-            .map_err(|_| Pause::FocusLost)?;
-        if let Some((key, pressed)) = key_change {
-            held::commit(&mut self.keys, key, pressed, Ok(())).map_err(|_| Pause::FocusLost)?;
+
+        let guard_target = target;
+        let outcome = match self
+            .worker
+            .guarded(batch, move || guard_target.verify_kind(kind))
+        {
+            Ok(()) => WindowInputOutcome::Injected,
+            Err(outcome) => outcome,
+        };
+        if outcome != WindowInputOutcome::Injected {
+            return outcome;
         }
-        if let Some((button, pressed)) = button_change {
-            held::commit(&mut self.buttons, button, pressed, Ok(()))
-                .map_err(|_| Pause::FocusLost)?;
+        if let Some((key, pressed)) = key_change
+            && let Err(error) = held::commit(&mut self.keys, key, pressed, Ok(()))
+        {
+            tracing::error!(%error, "提交窗口按键记账失败");
+            return WindowInputOutcome::HardPause(Pause::CaptureError);
+        }
+        if let Some((button, pressed)) = button_change
+            && let Err(error) = held::commit(&mut self.buttons, button, pressed, Ok(()))
+        {
+            tracing::error!(%error, "提交窗口鼠标记账失败");
+            return WindowInputOutcome::HardPause(Pause::CaptureError);
         }
         let drag = if self.buttons.is_empty() {
             None
@@ -689,7 +935,7 @@ impl WindowInputEngine {
         };
         self.held = (!self.keys.is_empty() || !self.buttons.is_empty())
             .then_some((id, slot, generation, drag));
-        Ok(())
+        WindowInputOutcome::Injected
     }
 }
 

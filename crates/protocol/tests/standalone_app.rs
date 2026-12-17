@@ -90,6 +90,12 @@ fn standalone_messages_round_trip() {
     ];
     assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 69);
     assert_eq!((FEAT_STANDALONE_APP, FEAT_APP_ICONS), (128, 256));
+    assert_eq!(FEAT_STANDALONE_LIVE_PREVIEW, 1 << 11);
+    let bits = KNOWN_FEATURE_BITS;
+    assert_eq!(
+        bits & FEAT_STANDALONE_LIVE_PREVIEW,
+        FEAT_STANDALONE_LIVE_PREVIEW
+    );
     for (index, message) in messages.into_iter().enumerate() {
         let wire = encode_control_frame(&message).unwrap();
         assert_eq!(wire[4], 56 + index as u8);

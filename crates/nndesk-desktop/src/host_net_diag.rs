@@ -122,6 +122,13 @@ pub fn default_platform_capture_backend_label() -> &'static str {
     }
 }
 
+/// 主控端握手期能力决定软暂停是否走原地预览恢复，避免支持新版的主控端被误判为旧版而重建流。
+pub(crate) fn peer_supports_live_preview(
+    caps: Option<&nndesk_protocol::PeerCapabilitiesExtInfo>,
+) -> bool {
+    caps.is_some_and(|info| info.supports(nndesk_protocol::FEAT_STANDALONE_LIVE_PREVIEW))
+}
+
 /// 构造被控端握手完成后或软硬编热切后向主控端发送的权威 `ControlMessage::PeerCapabilitiesExt`。
 pub fn build_host_peer_capabilities_ext(hw_encode: bool, capture_backend: &str) -> ControlMessage {
     ControlMessage::PeerCapabilitiesExt {
@@ -130,7 +137,8 @@ pub fn build_host_peer_capabilities_ext(hw_encode: bool, capture_backend: &str) 
         } else {
             HOST_EXT_FEATURE_BITS
                 & !(nndesk_protocol::FEAT_STANDALONE_APP
-                    | nndesk_protocol::FEAT_STANDALONE_APP_CATALOG)
+                    | nndesk_protocol::FEAT_STANDALONE_APP_CATALOG
+                    | nndesk_protocol::FEAT_STANDALONE_LIVE_PREVIEW)
         },
         hw_encode,
         capture_backend: capture_backend.to_owned(),

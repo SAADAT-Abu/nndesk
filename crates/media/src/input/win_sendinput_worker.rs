@@ -22,7 +22,7 @@ use std::{
 };
 
 use nndesk_application::AppError;
-use nndesk_protocol::MouseButton;
+use nndesk_protocol::{AppWindowPauseReason as Pause, MouseButton};
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -44,6 +44,7 @@ pub use crate::input::win_desktop_attach::{
 use crate::input::{
     DesktopRect, NNDESK_INJECTED_EXTRA_INFO, VirtualDesktopBounds,
     win_desktop_attach::ThreadDesktopAttachment,
+    win_window_input::{InputBlockReason, WindowInputOutcome},
 };
 
 /// 专用零窗口输入注入 OS 线程标准名称。
@@ -326,8 +327,8 @@ pub struct WorkerThreadProbe {
 enum WorkerCommand {
     Guarded {
         inputs: Vec<INPUT>,
-        guard: Box<dyn FnOnce() -> bool + Send>,
-        reply_tx: SyncSender<Result<(), AppError>>,
+        guard: Box<dyn FnOnce() -> Result<(), WindowInputOutcome> + Send>,
+        reply_tx: SyncSender<Result<(), WindowInputOutcome>>,
     },
     Dispatch {
         inputs: Vec<INPUT>,
@@ -355,19 +356,22 @@ impl WinSendInputWorker {
     pub(super) fn guarded(
         &self,
         inputs: Vec<INPUT>,
-        guard: impl FnOnce() -> bool + Send + 'static,
-    ) -> Result<(), AppError> {
+        guard: impl FnOnce() -> Result<(), WindowInputOutcome> + Send + 'static,
+    ) -> Result<(), WindowInputOutcome> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.ensure_worker_sender()?
+        let sender = self
+            .ensure_worker_sender()
+            .map_err(|_| WindowInputOutcome::HardPause(Pause::CaptureError))?;
+        sender
             .send(WorkerCommand::Guarded {
                 inputs,
                 guard: Box::new(guard),
                 reply_tx,
             })
-            .map_err(|_| AppError::Media("窗口输入线程已关闭".into()))?;
+            .map_err(|_| WindowInputOutcome::HardPause(Pause::CaptureError))?;
         reply_rx
             .recv()
-            .map_err(|_| AppError::Media("窗口输入回执丢失".into()))?
+            .map_err(|_| WindowInputOutcome::HardPause(Pause::CaptureError))?
     }
     /// 创建尚未派生后台 OS 线程的轻量管理器（纯拓扑查询场景零线程开销）。
     pub fn new() -> Self {
@@ -453,15 +457,19 @@ fn win_input_worker_loop(rx: Receiver<WorkerCommand>) {
                 guard,
                 reply_tx,
             } => {
-                let result = if !guard() {
-                    Err(AppError::PermissionDenied("窗口授权已失效".into()))
-                } else if inputs.is_empty()
-                    || unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize
-                        == inputs.len()
-                {
+                let result = match guard() {
+                    Err(outcome) => Err(outcome),
                     Ok(())
-                } else {
-                    Err(AppError::Media("窗口输入未完整投递".into()))
+                        if inputs.is_empty()
+                            || unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) }
+                                as usize
+                                == inputs.len() =>
+                    {
+                        Ok(())
+                    }
+                    Ok(()) => Err(WindowInputOutcome::InputBlocked(
+                        InputBlockReason::IntegrityDenied,
+                    )),
                 };
                 let _ = reply_tx.send(result);
             }

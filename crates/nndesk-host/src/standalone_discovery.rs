@@ -639,14 +639,15 @@ impl Discovery {
         let (window, discovery) = self.windows.get(&id)?;
         let owned = self
             .windows
-            .values()
-            .filter(|(child, _)| {
+            .iter()
+            .filter(|(child_id, (child, _))| {
                 child.parent_window_id == Some(id)
+                    && !self.selected.contains(child_id)
                     && (child.kind == Kind::ModalDialog
                         || (child.kind == Kind::TransientPopup
                             && child.token.pid == window.token.pid))
             })
-            .map(|(child, _)| child.token.clone())
+            .map(|(_, (child, _))| child.token.clone())
             .collect();
         Some(InputTarget {
             window: window.clone(),

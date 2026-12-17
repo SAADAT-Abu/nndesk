@@ -232,3 +232,67 @@ fn launch_requires_successful_discovery_and_a_missing_main_window() {
         LaunchDiscoveryDecision::Attach
     );
 }
+
+/// 独立推流的模态对话框不得进入父壳 owned 白名单，避免父窗口点击穿透到子模态。
+#[test]
+fn independently_streamed_modal_is_excluded_from_parent_input_scope() {
+    use nndesk_application::{DiscoveredWindowRect, NativeWindowHandle, WindowInstanceToken};
+    let rect = DiscoveredWindowRect {
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 300,
+    };
+    let token = |handle| WindowInstanceToken {
+        handle: NativeWindowHandle(handle),
+        pid: 42,
+        process_create_time_100ns: 99,
+        class_name: "App".into(),
+    };
+    let parent = Window {
+        window_id: 1,
+        parent_window_id: None,
+        token: token(1001),
+        app_id: "app".into(),
+        title: "parent".into(),
+        kind: Kind::Main,
+        rect,
+        client_rect: rect,
+        dpi_scale_percent: 100,
+        minimized: false,
+        maximized: false,
+        focused: true,
+        z_order: 0,
+    };
+    let modal = Window {
+        window_id: 2,
+        parent_window_id: Some(1),
+        token: token(1002),
+        app_id: "app".into(),
+        title: "modal".into(),
+        kind: Kind::ModalDialog,
+        rect,
+        client_rect: rect,
+        dpi_scale_percent: 100,
+        minimized: false,
+        maximized: false,
+        focused: false,
+        z_order: 1,
+    };
+    let adapter: Arc<dyn WindowDiscoveryPort> = Arc::new(WinWindowDiscoveryAdapter::default());
+    let mut discovery = Discovery::default();
+    discovery
+        .windows
+        .insert(1, (parent.clone(), adapter.clone()));
+    discovery.windows.insert(2, (modal, adapter));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    discovery.selected = HashSet::from([1]);
+    let parent_only = discovery.input(1, &cancel).expect("parent target");
+    assert_eq!(parent_only.owned.len(), 1, "未独立推流的模态属于父壳");
+    discovery.selected.insert(2);
+    let separately_streamed = discovery.input(1, &cancel).expect("parent target");
+    assert!(
+        separately_streamed.owned.is_empty(),
+        "独立推流的模态必须从父壳点击白名单排除"
+    );
+}

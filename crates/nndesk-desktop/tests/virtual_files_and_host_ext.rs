@@ -38,9 +38,9 @@ use nndesk_infrastructure::{
 };
 use nndesk_protocol::{
     BulkFrame, DatagramPacket, FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT,
-    FEAT_REMOTE_FILE_OFFER, FEAT_STANDALONE_APP, FEAT_STANDALONE_APP_CATALOG, FEAT_WEBRTC_SIGNAL,
-    FileTransferFrame, MobileViewportFitParams, OfferedRemoteFile, PeerCapabilitiesExtInfo,
-    VideoFrameHeader,
+    FEAT_REMOTE_FILE_OFFER, FEAT_STANDALONE_APP, FEAT_STANDALONE_APP_CATALOG,
+    FEAT_STANDALONE_LIVE_PREVIEW, FEAT_WEBRTC_SIGNAL, FileTransferFrame, MobileViewportFitParams,
+    OfferedRemoteFile, PeerCapabilitiesExtInfo, VideoFrameHeader,
 };
 
 struct MockFileBulkStream {
@@ -301,8 +301,12 @@ fn virtual_descriptors_filter_unsafe_names_and_host_ext_declares_all_features() 
     let interactive = cfg!(windows) && interactive_app_desktop();
     assert_eq!(ext.supports(FEAT_STANDALONE_APP), interactive);
     assert_eq!(ext.supports(FEAT_STANDALONE_APP_CATALOG), interactive);
+    assert_eq!(ext.supports(FEAT_STANDALONE_LIVE_PREVIEW), interactive);
     assert_eq!(
-        ext.feature_bits | FEAT_STANDALONE_APP | FEAT_STANDALONE_APP_CATALOG,
+        ext.feature_bits
+            | FEAT_STANDALONE_APP
+            | FEAT_STANDALONE_APP_CATALOG
+            | FEAT_STANDALONE_LIVE_PREVIEW,
         HOST_EXT_FEATURE_BITS
     );
     assert!(ext.supports(FEAT_DIAG_PROBE));

@@ -4,7 +4,7 @@
 mod launch;
 mod pending_input;
 pub use launch::{LAUNCH_TIMEOUT_MS, LaunchBook, LaunchPermit, ReattachContinuity};
-pub use pending_input::{PointerCoalescer, is_coalescible_pointer};
+pub use pending_input::{PointerCoalescer, input_matches_binding, is_coalescible_pointer};
 
 use crate::{ControlMessage as Message, DiscoveredWindow as Window, DiscoveredWindowKind as Kind};
 use nndesk_protocol::{
@@ -108,9 +108,16 @@ impl WindowSession {
             })
     }
 
-    /// 设备自动重试不应改变用户的焦点顺序。
+    /// 设备自动重试只清除媒体捕获失败，不能借此解除锁屏或安全桌面等硬阻塞。
     pub fn retry(&mut self, id: u64) {
-        self.blocked.remove(&id);
+        self.clear_block_if(id, |reason| *reason == Pause::CaptureError);
+    }
+
+    /// 仅清除指定原因的硬阻塞，保留其他安全或资源屏障。
+    pub fn clear_block_if(&mut self, id: u64, predicate: impl FnOnce(&Pause) -> bool) {
+        if self.blocked.get(&id).is_some_and(predicate) {
+            self.blocked.remove(&id);
+        }
     }
     /// 只有本次校准中仍存在且代次一致的窗口才能接受命令，包括暂停窗口。
     pub fn target(&self, id: u64, generation: u64) -> Option<&Window> {
@@ -150,11 +157,24 @@ impl WindowSession {
         )
     }
 
-    /// 显式聚焦也提升优先级，不依赖 Windows 是否准许抢前台。
-    pub fn focus(&mut self, id: u64) {
+    /// 只调整流预算优先级，不重建健康流也不解除任何硬阻塞。
+    pub fn prioritize(&mut self, id: u64) {
         self.clock += 1;
         self.priorities.insert(id, self.clock);
-        self.blocked.remove(&id);
+    }
+
+    /// 被动发现的前台变化只提升预算顺序，绝不清理锁屏/捕获失败等硬阻塞。
+    pub fn observe_foreground(&mut self, id: u64) {
+        self.prioritize(id);
+    }
+
+    /// 兼容旧调用名：显式聚焦只提升优先级，健康流保留槽位与代次。
+    pub fn focus(&mut self, id: u64) {
+        self.prioritize(id);
+    }
+
+    /// 仅旧版观看端明确需要恢复时，显式为本窗分配全新流槽并换代。
+    pub fn rebind_for_legacy_recovery(&mut self, id: u64) {
         if self
             .catalog
             .get(&id)
@@ -172,7 +192,7 @@ impl WindowSession {
     /// 只有显式重新附着才恢复被本地关闭的窗口壳。
     pub fn attach(&mut self, id: u64) {
         self.detached.remove(&id);
-        self.focus(id);
+        self.prioritize(id);
     }
 
     /// 保留排除标记，防止下次系统事件把刚摘除的窗口自动加回。
@@ -192,10 +212,10 @@ impl WindowSession {
                 continue;
             }
             if window.focused && !self.windows.get(&id).is_some_and(|old| old.focused) {
-                self.focus(id);
+                self.observe_foreground(id);
             }
             if !window.minimized && self.windows.get(&id).is_some_and(|old| old.minimized) {
-                self.blocked.remove(&id);
+                self.clear_block_if(id, |reason| *reason == Pause::Minimized);
             }
             next.insert(id, window);
         }

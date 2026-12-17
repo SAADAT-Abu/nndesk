@@ -14,7 +14,8 @@ use nndesk_application::{
 };
 use nndesk_domain::{AccessMode, DeviceId, SessionId};
 use nndesk_protocol::{
-    FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_STANDALONE_APP, PeerCapabilitiesExtInfo, StreamNegotiation,
+    FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_STANDALONE_APP, FEAT_STANDALONE_LIVE_PREVIEW,
+    PeerCapabilitiesExtInfo, StreamNegotiation,
 };
 use nndesk_transport::PeerConnectOptions;
 use std::{
@@ -146,6 +147,7 @@ pub(crate) async fn connect(
             &transport,
             &ControlMessage::PeerCapabilitiesExt {
                 feature_bits: FEAT_STANDALONE_APP
+                    | FEAT_STANDALONE_LIVE_PREVIEW
                     | FEAT_BIDIR_VIRTUAL_FILE_TREE
                     | nndesk_protocol::FEAT_APP_ICONS,
                 hw_encode: false,

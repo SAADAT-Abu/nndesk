@@ -80,6 +80,7 @@ impl StandaloneAppWindowView {
         } else if self.interaction.menu_open
             || !self.interaction.streaming()
             || self.waiting_for_frame()
+            || self.soft_recovery_blocked().is_some()
         {
             let actions = self.actions();
             if key == "escape" && self.interaction.menu_open {

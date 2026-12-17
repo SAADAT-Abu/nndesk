@@ -56,6 +56,24 @@ impl InputPumpState {
         }
     }
 
+    /// 仅失效指定绑定的待发指针移动，保留兄弟窗口排队事件与顺序屏障。
+    #[cfg(windows)]
+    pub(crate) fn remove_pointers_binding(
+        &self,
+        window_id: u64,
+        stream_slot: u16,
+        generation: u64,
+    ) {
+        let _gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.pointers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove_binding(window_id, stream_slot, generation);
+    }
+
     /// 工作线程与提交方共用同一门锁，保证取出的最新指针不会越过已入队的点击/按键。
     /// 只有 Windows 窗口工作者会在自建消息循环里摘取合并指针，其他平台没有调用方。
     #[cfg(windows)]

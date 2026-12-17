@@ -29,6 +29,8 @@ pub const FEAT_APP_ICONS: u64 = 1 << 8;
 pub const FEAT_STANDALONE_APP_CATALOG: u64 = 1 << 9;
 /// 特性位：双方先交换当前套接字 NAT 观测再提交协同打洞计划（Traversal V2）。
 pub const FEAT_TRAVERSAL_V2: u64 = 1 << 10;
+/// 特性位：独立应用支持软暂停保活与实时画幅预览，暂停软提示不销毁视频流。
+pub const FEAT_STANDALONE_LIVE_PREVIEW: u64 = 1 << 11;
 /// 当前版本已定义的全部特性位（未来新增位只许追加更高位）。
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER
@@ -40,7 +42,8 @@ pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_STANDALONE_APP
     | FEAT_APP_ICONS
     | FEAT_STANDALONE_APP_CATALOG
-    | FEAT_TRAVERSAL_V2;
+    | FEAT_TRAVERSAL_V2
+    | FEAT_STANDALONE_LIVE_PREVIEW;
 
 pub const MAX_APP_ICONS: usize = 32;
 pub const MAX_APP_ICON_BYTES: usize = 64 * 1024;

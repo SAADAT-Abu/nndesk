@@ -11,6 +11,33 @@ pub struct AppWindowCandidate {
     pub title: String,
 }
 
+/// 软输入阻塞原因，独立于视频流状态，用于保留实时画面并显示紧凑恢复入口。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppWindowInputBlock {
+    #[default]
+    FocusLost,
+    Occluded,
+    ObstructionPersistent,
+}
+
+/// 独立窗口当前的控制资格；Background 为后台预览，Ready 才允许转发输入。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppWindowControlState {
+    #[default]
+    Background,
+    Activating,
+    Ready,
+    Blocked(AppWindowInputBlock),
+}
+
+/// 画布按下手势的处理结果：正常发送按下、触发一次激活并吞掉整次点击，或静默吞掉。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanvasPressOutcome {
+    Sent,
+    Activate,
+    Consumed,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AppWindowQualityPreset {
     #[default]
@@ -112,6 +139,7 @@ pub struct StandaloneAppWindowSnapshot {
     pub remote_height: u32,
     pub dpi_scale_percent: u16,
     pub can_restore_original_bounds: bool,
+    pub control_state: AppWindowControlState,
 }
 
 impl StandaloneAppWindowSnapshot {
@@ -219,8 +247,11 @@ impl WindowInteraction {
         }
     }
 
-    /// 保留同一推流代次的绘制许可，避免每次遥测刷新都阻断按键。
+    /// 保留同一推流代次的绘制许可，避免每次遥测刷新都阻断按键；仅离开 Ready 控制态时释放一次。
     pub fn apply_snapshot(&mut self, next: StandaloneAppWindowSnapshot) -> bool {
+        let was_streaming = self.streaming();
+        let old_control = self.snapshot.control_state;
+        let old_accepts = self.accepts_input();
         let reset =
             self.snapshot.binding() != next.binding() || self.snapshot.status != next.status;
         if reset {
@@ -229,10 +260,102 @@ impl WindowInteraction {
             }
             self.presentation = Presentation::default();
             self.menu_open = false;
+        } else if !self.closed && self.snapshot.status == StandaloneAppWindowStatus::Streaming {
+            let leaving_ready = old_control == AppWindowControlState::Ready
+                && next.control_state != AppWindowControlState::Ready;
+            let will_accept = next.status == StandaloneAppWindowStatus::Streaming
+                && self.focused
+                && !self.menu_open
+                && next.control_state == AppWindowControlState::Ready
+                && self.presentation.is_painted();
+            if leaving_ready || (old_accepts && !will_accept) {
+                self.release();
+            }
         }
         self.snapshot = next;
         self.notify_capture_observer();
+        if !was_streaming
+            && self.streaming()
+            && self.focused
+            && self.snapshot.control_state == AppWindowControlState::Background
+        {
+            self.begin_activation();
+        }
         reset
+    }
+
+    /// 本地活跃且已呈现画面时的软恢复胶囊状态；后台非活跃窗口保持纯实时预览无提示。
+    pub fn soft_recovery_block(
+        &self,
+        waiting_for_frame: bool,
+        activation_hint_visible: bool,
+    ) -> Option<Option<AppWindowInputBlock>> {
+        if !self.streaming() || waiting_for_frame || !self.focused {
+            return None;
+        }
+        match self.snapshot.control_state {
+            AppWindowControlState::Activating if activation_hint_visible => Some(None),
+            AppWindowControlState::Background => Some(Some(AppWindowInputBlock::FocusLost)),
+            AppWindowControlState::Blocked(block) => Some(Some(block)),
+            _ => None,
+        }
+    }
+
+    /// 当前控制态是否允许自动激活或恢复（后台或软阻塞）。
+    pub fn can_request_activation(&self) -> bool {
+        self.streaming()
+            && matches!(
+                self.snapshot.control_state,
+                AppWindowControlState::Background | AppWindowControlState::Blocked(_)
+            )
+    }
+
+    /// 本地显式激活只发一次意图并立即置为激活态，避免连续点击重复请求。
+    pub fn begin_activation(&mut self) -> bool {
+        if !self.can_request_activation() {
+            return false;
+        }
+        self.snapshot.control_state = AppWindowControlState::Activating;
+        self.bridge.request_focus();
+        self.notify_capture_observer();
+        true
+    }
+
+    /// 是否处于本地激活进行态，供 UI 消费点击手势而不重复请求。
+    pub fn activating(&self) -> bool {
+        self.snapshot.control_state == AppWindowControlState::Activating
+    }
+
+    /// 当前控制资格快照，供状态测试与渲染门禁读取。
+    pub fn control_state(&self) -> AppWindowControlState {
+        self.snapshot.control_state
+    }
+
+    /// 画布按下统一决策：就绪即发，首次激活只发一次请求并吞掉配对抬起，激活中不重复请求。
+    pub fn canvas_press(
+        &mut self,
+        pos: Option<nndesk_application::NormalizedCoord>,
+        button: nndesk_application::MouseButton,
+        painted: bool,
+        local_active: bool,
+    ) -> CanvasPressOutcome {
+        if self.accepts_input() {
+            if let Some(pos) = pos
+                && self.press_button(pos, button)
+            {
+                return CanvasPressOutcome::Sent;
+            }
+            return CanvasPressOutcome::Consumed;
+        }
+        if self.streaming() && painted && local_active && self.focused && self.begin_activation() {
+            return CanvasPressOutcome::Activate;
+        }
+        CanvasPressOutcome::Consumed
+    }
+
+    /// 本地系统窗口是否已激活并拥有输入资格观察者。
+    pub fn focused(&self) -> bool {
+        self.focused
     }
 
     /// 只为活跃推流提供当前绘制许可，暂停期的迟到帧不能开启输入。
@@ -245,9 +368,13 @@ impl WindowInteraction {
         !self.closed && self.snapshot.status == StandaloneAppWindowStatus::Streaming
     }
 
-    /// 焦点、遮罩与首帧缺一不可，窗口激活本身不等于画面就绪。
+    /// 焦点、遮罩、首帧与控制就绪缺一不可，窗口激活本身不等于画面就绪。
     pub fn accepts_input(&self) -> bool {
-        self.streaming() && self.focused && !self.menu_open && self.presentation.0.get()
+        self.streaming()
+            && self.focused
+            && !self.menu_open
+            && self.presentation.0.get()
+            && self.snapshot.control_state == AppWindowControlState::Ready
     }
 
     /// 普通按下只投递当前绑定，主动申请焦点会触发换代并丢失这次按键。

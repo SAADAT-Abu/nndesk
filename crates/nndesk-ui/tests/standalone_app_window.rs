@@ -19,6 +19,8 @@ struct Recorder {
     inputs: Mutex<Vec<Input>>,
     candidates: Mutex<Vec<u64>>,
     closes: AtomicUsize,
+    focus_calls: AtomicUsize,
+    keyframe_calls: AtomicUsize,
 }
 
 impl Recorder {
@@ -37,9 +39,13 @@ impl StandaloneAppWindowBridge for Recorder {
     fn request_resize(&self, _: u32, _: u32, _: bool) {
         panic!("意外调整尺寸");
     }
-    /// 暂停不得自动抢占焦点。
+    /// 仅记录激活请求次数，由用例断言只在显式本地边沿发生。
     fn request_focus(&self) {
-        panic!("自动抢占焦点");
+        self.focus_calls.fetch_add(1, Ordering::SeqCst);
+    }
+    /// 首帧重试只请求关键帧，不得触发焦点激活。
+    fn request_keyframe(&self) {
+        self.keyframe_calls.fetch_add(1, Ordering::SeqCst);
     }
     /// 最小化不得自动还原。
     fn request_restore_window(&self) {
@@ -105,11 +111,17 @@ fn stale_candidate_callback_cannot_select_new_bridge() {
 
 /// 使用真实的非空窗口绑定，便于独立变更代次模拟槽位复用。
 fn snapshot(status: Status) -> Snapshot {
+    let control_state = if status == Status::Streaming {
+        nndesk_ui::AppWindowControlState::Ready
+    } else {
+        nndesk_ui::AppWindowControlState::Background
+    };
     Snapshot {
         status,
         window_id: 14,
         stream_slot: Some(3),
         generation: 1,
+        control_state,
         ..Snapshot::default()
     }
 }
@@ -350,6 +362,119 @@ fn capture_observer_tracks_accepts_input_transitions() {
     assert_eq!(observed.borrow().last().copied(), Some(false));
 }
 
+/// 软控制态切换保留绘制许可与纹理，只在离开 Ready 时释放一次输入。
+#[test]
+fn soft_control_state_preserves_presentation_and_releases_once() {
+    let (mut view, recorder) = setup();
+    view.apply_snapshot(snapshot(Status::Streaming));
+    let painted = view.presentation().unwrap();
+    painted.mark_painted();
+    assert!(view.accepts_input());
+    let mut blocked = snapshot(Status::Streaming);
+    blocked.control_state =
+        nndesk_ui::AppWindowControlState::Blocked(nndesk_ui::AppWindowInputBlock::FocusLost);
+    assert!(!view.apply_snapshot(blocked.clone()));
+    assert!(!view.accepts_input());
+    assert!(
+        view.presentation()
+            .is_some_and(|current| current.same_generation(&painted))
+    );
+    assert_eq!(recorder.take(), [Input::ReleaseAllModifiers]);
+    // 同一阻塞态的遥测刷新不能重复释放。
+    assert!(!view.apply_snapshot(blocked));
+    assert!(recorder.take().is_empty());
+    let mut occluded = snapshot(Status::Streaming);
+    occluded.control_state =
+        nndesk_ui::AppWindowControlState::Blocked(nndesk_ui::AppWindowInputBlock::Occluded);
+    assert!(!view.apply_snapshot(occluded));
+    assert!(recorder.take().is_empty());
+    view.apply_snapshot(snapshot(Status::Streaming));
+    assert!(view.accepts_input());
+    assert!(
+        view.presentation()
+            .is_some_and(|current| current.same_generation(&painted))
+    );
+}
+
+/// 后台首次点击只发一次激活请求并吞掉手势，就绪后点击立即正常投递。
+#[test]
+fn activating_click_consumes_gesture_and_ready_click_delivers_immediately() {
+    let (mut view, recorder) = setup();
+    view.apply_snapshot(snapshot(Status::Streaming));
+    let mut background = snapshot(Status::Streaming);
+    background.control_state = nndesk_ui::AppWindowControlState::Background;
+    view.apply_snapshot(background);
+    let _ = recorder.take();
+    view.presentation().unwrap().mark_painted();
+    let pos = NormalizedCoord::from_unit_f32(0.5, 0.5);
+    assert_eq!(
+        view.canvas_press(Some(pos), MouseButton::Left, true, true),
+        nndesk_ui::app_window::CanvasPressOutcome::Activate
+    );
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+    assert!(recorder.take().is_empty());
+    assert_eq!(
+        view.canvas_press(Some(pos), MouseButton::Left, true, true),
+        nndesk_ui::app_window::CanvasPressOutcome::Consumed
+    );
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+    view.apply_snapshot(snapshot(Status::Streaming));
+    assert_eq!(
+        view.canvas_press(Some(pos), MouseButton::Left, true, true),
+        nndesk_ui::app_window::CanvasPressOutcome::Sent
+    );
+    assert_eq!(
+        recorder.take(),
+        [Input::Button {
+            pos,
+            button: MouseButton::Left,
+            state: KeyState::Pressed,
+        }]
+    );
+}
+
+/// 后台悬停既不申请激活也不向远端注入任何移动或释放。
+#[test]
+fn hover_never_activates_or_injects_from_background() {
+    let (mut view, recorder) = setup();
+    view.apply_snapshot(snapshot(Status::Streaming));
+    let mut background = snapshot(Status::Streaming);
+    background.control_state = nndesk_ui::AppWindowControlState::Background;
+    view.apply_snapshot(background);
+    let _ = recorder.take();
+    view.presentation().unwrap().mark_painted();
+    view.send_input(Input::Pointer {
+        pos: NormalizedCoord::from_unit_f32(0.5, 0.5),
+    });
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 0);
+    assert!(recorder.take().is_empty());
+}
+
+/// 软阻塞离开 Ready 时观察者立即停止捕获且只释放一次持键。
+#[test]
+fn soft_block_disables_capture_observer_and_releases_once() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (mut view, recorder) = setup();
+    let observed = Rc::new(RefCell::new(Vec::<bool>::new()));
+    let sink = Rc::clone(&observed);
+    view.set_capture_observer(Rc::new(move |allowed| {
+        sink.borrow_mut().push(allowed);
+    }));
+    view.apply_snapshot(snapshot(Status::Streaming));
+    view.presentation().unwrap().mark_painted();
+    view.sync_capture_observer();
+    assert_eq!(observed.borrow().last().copied(), Some(true));
+    let mut blocked = snapshot(Status::Streaming);
+    blocked.control_state =
+        nndesk_ui::AppWindowControlState::Blocked(nndesk_ui::AppWindowInputBlock::Occluded);
+    view.apply_snapshot(blocked.clone());
+    assert_eq!(observed.borrow().last().copied(), Some(false));
+    assert_eq!(recorder.take(), [Input::ReleaseAllModifiers]);
+    view.apply_snapshot(blocked);
+    assert!(recorder.take().is_empty());
+}
+
 /// 自绘标签栏首行必须可点击，黑边和右下开边界不得被夹到图像内。
 #[test]
 fn fit_preserves_titlebar_and_excludes_padding() {
@@ -360,4 +485,78 @@ fn fit_preserves_titlebar_and_excludes_padding() {
     for (left, top) in [(0.0, 74.9), (0.0, 525.0), (800.0, 100.0)] {
         assert!(geometry.map_to_normalized(left, top).is_none());
     }
+}
+
+/// 本地活跃壳刚进入推流但控制态仍为后台时自动申请一次焦点，不靠下一次系统激活边沿。
+#[test]
+fn locally_active_stream_entry_auto_activates_once() {
+    let (mut view, recorder) = setup();
+    assert!(!view.streaming());
+    let mut background = snapshot(Status::Streaming);
+    background.control_state = nndesk_ui::AppWindowControlState::Background;
+    view.apply_snapshot(background.clone());
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        view.control_state(),
+        nndesk_ui::AppWindowControlState::Activating
+    );
+    assert_eq!(view.soft_recovery_block(false, false), None);
+    assert_eq!(view.soft_recovery_block(false, true), Some(None));
+    let mut activating = background;
+    activating.control_state = nndesk_ui::AppWindowControlState::Activating;
+    view.apply_snapshot(activating);
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 1);
+}
+
+/// 本地未激活窗口进入后台实时预览不得自动抢焦点，也不显示任何恢复胶囊。
+#[test]
+fn inactive_local_stream_entry_stays_silent_background_preview() {
+    let (mut view, recorder) = setup();
+    view.set_focused(false);
+    let mut background = snapshot(Status::Streaming);
+    background.control_state = nndesk_ui::AppWindowControlState::Background;
+    view.apply_snapshot(background);
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        view.control_state(),
+        nndesk_ui::AppWindowControlState::Background
+    );
+    assert_eq!(view.soft_recovery_block(false, false), None);
+    assert_eq!(view.soft_recovery_block(false, true), None);
+}
+
+/// 已推流窗口因远端切换失焦时绝不反抢焦点，只释放一次输入并显示紧凑继续控制胶囊。
+#[test]
+fn streaming_remote_focus_loss_preserves_payload_and_offers_pill() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (mut view, recorder) = setup();
+    let observed = Rc::new(RefCell::new(Vec::<bool>::new()));
+    let sink = Rc::clone(&observed);
+    view.set_capture_observer(Rc::new(move |allowed| {
+        sink.borrow_mut().push(allowed);
+    }));
+    view.apply_snapshot(snapshot(Status::Streaming));
+    let painted = view.presentation().unwrap();
+    painted.mark_painted();
+    view.sync_capture_observer();
+    assert_eq!(observed.borrow().last().copied(), Some(true));
+    let _ = recorder.take();
+    let mut background = snapshot(Status::Streaming);
+    background.control_state = nndesk_ui::AppWindowControlState::Background;
+    assert!(!view.apply_snapshot(background.clone()));
+    assert_eq!(recorder.focus_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(recorder.take(), [Input::ReleaseAllModifiers]);
+    assert_eq!(observed.borrow().last().copied(), Some(false));
+    assert_eq!(
+        view.soft_recovery_block(false, false),
+        Some(Some(nndesk_ui::AppWindowInputBlock::FocusLost))
+    );
+    assert!(
+        view.presentation()
+            .is_some_and(|current| current.same_generation(&painted))
+    );
+    assert!(!view.apply_snapshot(background));
+    assert!(recorder.take().is_empty());
 }

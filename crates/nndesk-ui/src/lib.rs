@@ -19,9 +19,10 @@ pub mod terminal;
 pub mod theme;
 
 pub use app_window::{
-    AppWindowCandidate, AppWindowInputEvent, AppWindowPauseReason, AppWindowQualityPreset,
-    StandaloneAppLocalAction, StandaloneAppWindowBridge, StandaloneAppWindowSnapshot,
-    StandaloneAppWindowStatus, StandaloneAppWindowView,
+    AppWindowCandidate, AppWindowControlState, AppWindowInputBlock, AppWindowInputEvent,
+    AppWindowPauseReason, AppWindowQualityPreset, StandaloneAppLocalAction,
+    StandaloneAppWindowBridge, StandaloneAppWindowSnapshot, StandaloneAppWindowStatus,
+    StandaloneAppWindowView,
 };
 pub use bridge::{
     AccountSessionSnapshot, AssistAuthMode, AudioDeviceItem, ConsoleLinkDiagOutcome,

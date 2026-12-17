@@ -25,6 +25,7 @@ pub(crate) enum Intent {
         pre_paste: bool,
     },
     Command(SessionId, Option<Ticket>, RemoteAppWindowCommand),
+    RequestIdr(SessionId, Option<Ticket>),
     Quality(SessionId, AppWindowQualityPreset),
     Clipboard(bool),
     Reconnect(SessionId),
@@ -88,6 +89,12 @@ impl StandaloneAppWindowBridge for Bridge {
             self.ticket,
             RemoteAppWindowCommand::Focus,
         ));
+    }
+    /// 首帧重试只请求当前绑定关键帧，不触发激活或换代。
+    fn request_keyframe(&self) {
+        let _ = self
+            .sender
+            .send(Intent::RequestIdr(self.shell_id, self.ticket));
     }
     /// 最小化恢复与原始尺寸恢复使用不同协议命令。
     fn request_restore_window(&self) {

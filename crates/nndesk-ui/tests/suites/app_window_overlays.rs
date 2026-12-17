@@ -2,7 +2,7 @@
 //! @author kongweiguang
 
 use super::*;
-use crate::app_window::AppWindowCandidate;
+use crate::app_window::{AppWindowCandidate, input::keyboard_activation};
 
 /// 远端撤权后旧连接无法恢复，只允许关闭并引导用户从设备列表重新发起。
 #[test]
@@ -67,4 +67,43 @@ fn first_frame_retry_is_keyboard_accessible() {
         Some(Action::Focus)
     ));
     assert!(keyboard_activation("enter", true, &timed_out, 0).is_none());
+}
+
+/// 软阻塞胶囊文案与动作逐类对齐设计规范，Enter/Space 恢复动作保持可访问。
+#[test]
+fn soft_recovery_copy_and_keyboard_activation_match_contract() {
+    assert_eq!(soft_pill_copy(None), ("正在激活…", None));
+    assert_eq!(
+        soft_pill_copy(Some(AppWindowInputBlock::FocusLost)),
+        ("远端窗口未激活", Some("继续控制"))
+    );
+    assert_eq!(
+        soft_recovery_copy(AppWindowInputBlock::FocusLost),
+        ("远端窗口未激活", "继续控制")
+    );
+    assert_eq!(
+        soft_recovery_copy(AppWindowInputBlock::Occluded),
+        ("远端窗口被遮挡", "继续控制")
+    );
+    assert_eq!(
+        soft_recovery_copy(AppWindowInputBlock::ObstructionPersistent),
+        ("请在远端移开遮挡窗口", "重试")
+    );
+    for block in [
+        AppWindowInputBlock::FocusLost,
+        AppWindowInputBlock::Occluded,
+        AppWindowInputBlock::ObstructionPersistent,
+    ] {
+        let rows = soft_actions(block);
+        assert!(matches!(rows.as_slice(), [(Action::Focus, _)]));
+        assert_eq!(
+            keyboard_activation("enter", false, &rows, 0),
+            Some(Action::Focus)
+        );
+        assert_eq!(
+            keyboard_activation("space", false, &rows, 0),
+            Some(Action::Focus)
+        );
+        assert!(keyboard_activation("enter", true, &rows, 0).is_none());
+    }
 }

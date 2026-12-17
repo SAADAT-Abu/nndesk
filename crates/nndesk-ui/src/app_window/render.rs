@@ -41,7 +41,10 @@ impl Render for StandaloneAppWindowView {
                     .when(
                         !self.interaction.streaming() || self.waiting_for_frame(),
                         |body| body.child(overlays::render(self, theme, cx)),
-                    ),
+                    )
+                    .when(self.soft_recovery_state().is_some(), |body| {
+                        body.child(overlays::render_soft_pill(self, theme, cx))
+                    }),
             )
             .when(self.interaction.menu_open, |root| {
                 root.child(menu::render(self, window, theme, cx))

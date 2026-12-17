@@ -677,6 +677,10 @@ fn run(spec: &WindowMediaSpec, control: &Control) -> Result<WindowMediaStatus, A
         if control.stop.load(Ordering::Acquire) {
             continue;
         }
+        // 编码完成到入队之间可能发生锁屏或安全桌面切换，必须临门复核授权而不投递陈旧帧。
+        if !(spec.allowed)() {
+            return Ok(WindowMediaStatus::Denied);
+        }
         let active_kind = encoder.as_ref().expect("窗口编码器有效").kind();
         let header = window_video_frame_header(
             sequence,

@@ -41,6 +41,8 @@ pub trait StandaloneAppWindowBridge: Send + Sync + 'static {
     fn request_resize(&self, width: u32, height: u32, commit: bool);
     /// 只激活当前代理绑定的远端窗口。
     fn request_focus(&self);
+    /// 仅请求当前绑定流立即输出关键帧，绝不触发焦点或激活流程。
+    fn request_keyframe(&self);
     /// 最小化恢复不同于回滚原始尺寸。
     fn request_restore_window(&self);
     /// 由主机保存初始位置，客户端不猜测远端桌面坐标。

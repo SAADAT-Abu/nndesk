@@ -5,37 +5,59 @@ use super::*;
 /// 模拟失焦与安全桌面切换，失败重试不丢键也不触碰真实桌面。
 #[test]
 fn lost_focus_and_uac_release_all_edges() {
-    for reason in [
-        Pause::FocusLost,
-        Pause::UacOrSecureDesktop,
-        Pause::Occluded,
-        Pause::Locked,
-    ] {
-        let mut engine = WindowInputEngine::default();
-        engine.keys.insert(resolve_win_key(30, None).unwrap());
-        engine.buttons.insert(MouseButton::Left);
-        engine.held = Some((1, 1, 1, Some((0, 0))));
-        let mut attempts = 0;
-        assert_eq!(
-            engine.recover(Err(reason), |_, batch| {
+    let mut engine = WindowInputEngine::default();
+    engine.keys.insert(resolve_win_key(30, None).unwrap());
+    engine.buttons.insert(MouseButton::Left);
+    engine.held = Some((1, 1, 1, Some((0, 0))));
+    let mut attempts = 0;
+    assert!(
+        engine
+            .release_with(|_, batch| {
                 assert_eq!(batch.len(), 10);
                 attempts += 1;
-                Err(AppError::Media("UIPI".into()))
-            }),
-            Err(Pause::UacOrSecureDesktop)
-        );
-        assert_eq!(attempts, 3);
-        assert!(engine.retry && engine.held.is_some());
-        assert_eq!(
-            engine.recover(Err(reason), |_, batch| {
+                Err(AppError::PermissionDenied("UIPI".into()))
+            })
+            .is_err()
+    );
+    assert_eq!(attempts, 3);
+    assert!(engine.retry && engine.held.is_some());
+    assert!(
+        engine
+            .release_with(|_, batch| {
                 assert_eq!(batch.len(), 10);
                 Ok(())
-            }),
-            Err(reason)
-        );
-        assert!(engine.keys.is_empty() && engine.buttons.is_empty() && engine.held.is_none());
-        assert!(!engine.worker.is_spawned());
-    }
+            })
+            .is_ok()
+    );
+    assert!(engine.keys.is_empty() && engine.buttons.is_empty() && engine.held.is_none());
+    assert!(!engine.worker.is_spawned());
+    assert_eq!(
+        release_error_outcome(AppError::PermissionDenied("UIPI".into())),
+        WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied)
+    );
+    assert_eq!(
+        release_error_outcome(AppError::Media("线程关闭".into())),
+        WindowInputOutcome::HardPause(Pause::CaptureError)
+    );
+    assert!(!claims_input_ownership(&Event::Pointer {
+        pos: nndesk_protocol::NormalizedCoord::default(),
+    }));
+    assert!(!claims_input_ownership(&Event::ReleaseAll));
+    let rect = Rect {
+        x: -100,
+        y: -50,
+        width: 800,
+        height: 600,
+    };
+    assert_eq!(classify_geometry(Some(rect), rect), Ok(()));
+    assert_eq!(
+        classify_geometry(None, rect),
+        Err(WindowInputOutcome::GeometryChanged)
+    );
+    assert_eq!(
+        classify_geometry(Some(Rect { x: -99, ..rect }), rect),
+        Err(WindowInputOutcome::GeometryChanged)
+    );
 }
 
 /// 桌面归属切换到单应用窗口前必须完整释放桌面持键；失败保留旧归属并阻塞切换。
@@ -201,19 +223,17 @@ fn delayed_app_release_all_never_steals_desktop_ownership() {
         epoch: 7,
     };
     let mut injected = false;
-    coord
-        .dispatch_app_event_with(
-            &app,
-            &Event::ReleaseAll,
-            true,
-            |_| panic!("迟到释放不得驱动应用释放流程"),
-            |_, _, _| panic!("迟到释放不得释放桌面持键"),
-            |_| {
-                injected = true;
-                Ok(())
-            },
-        )
-        .unwrap();
+    coord.dispatch_app_event_with(
+        &app,
+        &Event::ReleaseAll,
+        true,
+        |_| panic!("迟到释放不得驱动应用释放流程"),
+        |_, _, _| panic!("迟到释放不得释放桌面持键"),
+        |_| {
+            injected = true;
+            WindowInputOutcome::Injected
+        },
+    );
     assert!(!injected, "迟到释放不得向应用注入任何事件");
     assert_eq!(coord.owner, desktop);
     assert!(coord.desktop_held.is_some(), "桌面按住的 Ctrl 必须仍然保留");
@@ -244,33 +264,29 @@ fn ineligible_app_target_never_displaces_current_owner() {
         desktop_held: None,
         epoch: 2,
     };
-    coord
-        .dispatch_app_event_with(
-            &app,
-            &press,
-            false,
-            |_| Ok(()),
-            |_, _, _| Ok(()),
-            |_| panic!("背景窗口不得注入按下事件"),
-        )
-        .unwrap();
+    coord.dispatch_app_event_with(
+        &app,
+        &press,
+        false,
+        |_| Ok(()),
+        |_, _, _| Ok(()),
+        |_| panic!("背景窗口不得注入按下事件"),
+    );
     assert_eq!(coord.owner, desktop);
     assert_eq!(coord.epoch, 2);
 
     let mut injected = false;
-    coord
-        .dispatch_app_event_with(
-            &app,
-            &press,
-            true,
-            |_| Ok(()),
-            |_, _, _| Ok(()),
-            |_| {
-                injected = true;
-                Ok(())
-            },
-        )
-        .unwrap();
+    coord.dispatch_app_event_with(
+        &app,
+        &press,
+        true,
+        |_| Ok(()),
+        |_, _, _| Ok(()),
+        |_| {
+            injected = true;
+            WindowInputOutcome::Injected
+        },
+    );
     assert!(injected);
     assert_eq!(coord.owner, app);
     assert_eq!(coord.epoch, 3);

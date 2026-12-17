@@ -39,6 +39,8 @@ pub struct StandaloneAppWindowView {
     commit: Option<Task<()>>,
     first_frame_timer: Option<Task<()>>,
     first_frame_timed_out: bool,
+    activation_hint_visible: bool,
+    activation_hint_timer: Option<Task<()>>,
     on_close: Option<Box<dyn FnOnce()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -68,7 +70,12 @@ impl StandaloneAppWindowView {
             cx.observe_window_activation(window, |view, window, cx| {
                 if window.is_window_active() {
                     window.focus(&view.focus, cx);
+                    let edge = !view.interaction.focused();
                     view.interaction.set_focused(true);
+                    if edge && view.interaction.begin_activation() {
+                        view.sync_activation_hint(cx);
+                    }
+                    cx.notify();
                 } else {
                     view.blur(cx);
                 }
@@ -111,6 +118,8 @@ impl StandaloneAppWindowView {
             commit: None,
             first_frame_timer: None,
             first_frame_timed_out: false,
+            activation_hint_visible: false,
+            activation_hint_timer: None,
             on_close: None,
             _subscriptions: subscriptions,
         };
@@ -137,6 +146,49 @@ impl StandaloneAppWindowView {
                 });
             }
         }));
+    }
+
+    /// 激活态短延迟后才展示轻提示，快速切换窗口保持画面安静无遮罩。
+    fn sync_activation_hint(&mut self, cx: &mut Context<Self>) {
+        if !self.interaction.activating() {
+            self.activation_hint_timer = None;
+            self.activation_hint_visible = false;
+            return;
+        }
+        if self.activation_hint_visible || self.activation_hint_timer.is_some() {
+            return;
+        }
+        let binding = self.interaction.snapshot.binding();
+        self.activation_hint_timer = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            if let Some(entity) = weak.upgrade() {
+                entity.update(cx, |view, cx| {
+                    view.activation_hint_timer = None;
+                    if view.interaction.snapshot.binding() == binding
+                        && view.interaction.activating()
+                    {
+                        view.activation_hint_visible = true;
+                        cx.notify();
+                    }
+                });
+            }
+        }));
+    }
+
+    /// 当前是否渲染底部紧凑软恢复胶囊：仅在本地激活且画面已绘制时出现。
+    pub(super) fn soft_recovery_state(&self) -> Option<Option<AppWindowInputBlock>> {
+        self.interaction
+            .soft_recovery_block(self.waiting_for_frame(), self.activation_hint_visible)
+    }
+
+    /// 仅在软阻塞态提供键盘恢复动作，不在激活中重复触发。
+    pub(super) fn soft_recovery_blocked(&self) -> Option<AppWindowInputBlock> {
+        match self.soft_recovery_state() {
+            Some(Some(block)) => Some(block),
+            _ => None,
+        }
     }
 
     /// 首帧实际绘制后才结束等待，避免解码完成但画布尚不可见。
@@ -196,6 +248,8 @@ impl StandaloneAppWindowView {
             drop_images(window, self.icon.take());
             self.icon = topbar::icon_image(next.icon_png.as_deref());
         }
+        let leaving_ready = self.interaction.snapshot.control_state == AppWindowControlState::Ready
+            && next.control_state != AppWindowControlState::Ready;
         if self.interaction.apply_snapshot(next) {
             self.reset_input();
             self.selection = 0;
@@ -203,7 +257,10 @@ impl StandaloneAppWindowView {
             self.cancel_resize();
             drop_images(window, self.frames.drain_all());
             self.start_first_frame_timer(cx);
+        } else if leaving_ready {
+            self.reset_input();
         }
+        self.sync_activation_hint(cx);
         if self.waiting_for_frame() && self.first_frame_timer.is_none() {
             self.start_first_frame_timer(cx);
         }
@@ -219,6 +276,8 @@ impl StandaloneAppWindowView {
         if self.interaction.replace_bridge(bridge) {
             self.first_frame_timer = None;
             self.first_frame_timed_out = false;
+            self.activation_hint_timer = None;
+            self.activation_hint_visible = false;
             self.reset_input();
             self.cancel_resize();
             drop_images(window, self.frames.drain_all());

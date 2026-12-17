@@ -4,14 +4,109 @@
 use gpui_kit::{AnyElement, Context, FontWeight, Role, div, prelude::*};
 
 use super::{
-    AppWindowPauseReason as Pause, StandaloneAppWindowStatus as Status, StandaloneAppWindowView,
-    menu::Action,
+    AppWindowInputBlock, AppWindowPauseReason as Pause, StandaloneAppWindowStatus as Status,
+    StandaloneAppWindowView, menu::Action,
 };
 use crate::ThemeTokens;
 
 #[cfg(test)]
 #[path = "../../tests/suites/app_window_overlays.rs"]
 mod tests;
+
+/// 软阻塞紧凑胶囊对应的键盘与鼠标恢复动作，与胶囊按钮共用同一定义。
+pub(super) fn soft_actions(block: AppWindowInputBlock) -> Vec<(Action, String)> {
+    let label = match block {
+        AppWindowInputBlock::ObstructionPersistent => "重试",
+        AppWindowInputBlock::FocusLost | AppWindowInputBlock::Occluded => "继续控制",
+    };
+    vec![(Action::Focus, label.into())]
+}
+
+/// 软恢复胶囊文案与按钮标签，保持与 `design.md` §2.3 一致。
+fn soft_recovery_copy(block: AppWindowInputBlock) -> (&'static str, &'static str) {
+    match block {
+        AppWindowInputBlock::FocusLost => ("远端窗口未激活", "继续控制"),
+        AppWindowInputBlock::Occluded => ("远端窗口被遮挡", "继续控制"),
+        AppWindowInputBlock::ObstructionPersistent => ("请在远端移开遮挡窗口", "重试"),
+    }
+}
+
+/// 胶囊文案与可执行按钮标签；激活中只显示短提示，其余沿用软阻塞文案。
+pub(super) fn soft_pill_copy(
+    state: Option<AppWindowInputBlock>,
+) -> (&'static str, Option<&'static str>) {
+    match state {
+        None => ("正在激活…", None),
+        Some(block) => {
+            let (message, label) = soft_recovery_copy(block);
+            (message, Some(label))
+        }
+    }
+}
+
+/// 底部居中紧凑恢复胶囊：保持实时画面完整可见，仅胶囊本身命中点击。
+pub(super) fn render_soft_pill(
+    view: &StandaloneAppWindowView,
+    theme: ThemeTokens,
+    cx: &mut Context<StandaloneAppWindowView>,
+) -> AnyElement {
+    let Some(state) = view.soft_recovery_state() else {
+        return div().into_any_element();
+    };
+    let metrics = theme.metrics;
+    let (message, action_label) = soft_pill_copy(state);
+    let mut pill = div()
+        .id("app-soft-recovery")
+        .occlude()
+        .flex()
+        .items_center()
+        .gap(metrics.gap_sm)
+        .max_w(metrics.cc_menu_width * 2.0)
+        .px(metrics.panel_padding)
+        .py(metrics.gap_sm)
+        .rounded(theme.radius_ctrl)
+        .border_1()
+        .border_color(theme.border_strong)
+        .bg(theme.popup_surface)
+        .shadow_lg()
+        .text_size(theme.text_sm)
+        .text_color(theme.foreground)
+        .child(div().min_w_0().truncate().child(message));
+    if let Some(label) = action_label {
+        pill = pill.child(
+            div()
+                .id("app-soft-recovery-action")
+                .role(Role::Button)
+                .aria_label(label)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .rounded(theme.radius_ctrl)
+                .px(metrics.gap)
+                .py(metrics.gap_sm)
+                .bg(theme.accent)
+                .text_color(theme.primary_foreground)
+                .hover(move |style| style.bg(theme.accent_hover))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.activate(Action::Focus, window, cx);
+                    cx.stop_propagation();
+                }))
+                .child(label),
+        );
+    }
+    div()
+        .id("app-soft-recovery-anchor")
+        .absolute()
+        .bottom(metrics.gap)
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(pill)
+        .into_any_element()
+}
 
 /// 只提供用户可以主动执行的恢复路径，冲突不抢占，远端关闭不自动启动。
 pub(super) fn actions(status: &Status) -> Vec<(Action, String)> {

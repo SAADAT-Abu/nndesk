@@ -14,14 +14,6 @@ pub(crate) fn close_requires_disconnect(write_failed: bool, has_remaining: bool)
     write_failed || !has_remaining
 }
 
-/// 首帧恢复借助焦点操作请求关键帧；暂停状态没有有效流时不能请求旧槽。
-pub(crate) fn focus_needs_keyframe(
-    command: &nndesk_protocol::RemoteAppWindowCommand,
-    slot: Option<u16>,
-) -> bool {
-    slot.is_some() && matches!(command, nndesk_protocol::RemoteAppWindowCommand::Focus)
-}
-
 /// 只将已投递或已附着的应用转为只附着，断线期间新建的壳保留启动资格。
 pub(crate) fn reconnect_reattach(previous: bool, requested: bool, attached: bool) -> bool {
     previous || requested || attached

@@ -8,11 +8,15 @@ mod connection;
 mod intent;
 mod policy;
 mod routing;
+mod state;
 mod video;
 
 #[cfg(test)]
 #[path = "../../tests/suites/standalone_viewer_candidate_epoch.rs"]
 mod candidate_tests;
+#[cfg(test)]
+#[path = "../../tests/suites/standalone_viewer_state.rs"]
+mod state_tests;
 
 use self::{
     bridge::{Bridge, Intent, Ticket, wire_input},
@@ -167,6 +171,8 @@ struct Actor {
     cancel: CancellationToken,
     done: tokio::sync::watch::Sender<bool>,
     profile: nndesk_domain::StreamProfile,
+    hard_pauses: BTreeMap<SessionId, (u64, AppWindowPauseReason)>,
+    pending_activation: Option<state::PendingActivation>,
 }
 
 impl Session {
@@ -210,6 +216,8 @@ impl Session {
             cancel,
             done,
             profile,
+            hard_pauses: BTreeMap::new(),
+            pending_activation: None,
         };
         actor.add(app);
         runtime.runtime_handle.spawn(actor.run());
@@ -241,6 +249,43 @@ impl Session {
 }
 
 impl Actor {
+    /// 激活意图绑定当前连接内的窗口与代次，超时后仅释放 UI 激活态而不拆流。
+    fn pending_activation_matches(
+        &self,
+        shell: SessionId,
+        window_id: u64,
+        generation: u64,
+    ) -> bool {
+        self.pending_activation.as_ref().is_some_and(|pending| {
+            pending.shell == shell
+                && pending.window_id == window_id
+                && pending.generation == generation
+                && std::time::Instant::now() < pending.deadline
+        })
+    }
+
+    /// 轮询本地激活回退时限，消息丢失或旧宿主未回目录时也能退出 Activating。
+    pub(super) fn expire_activation(&mut self, now: std::time::Instant) -> bool {
+        let Some((shell, window_id, generation)) = self
+            .pending_activation
+            .as_ref()
+            .filter(|pending| now >= pending.deadline)
+            .map(|pending| (pending.shell, pending.window_id, pending.generation))
+        else {
+            return false;
+        };
+        self.pending_activation = None;
+        let changed = self.windows.get_mut(&shell).is_some_and(|state| {
+            state.snapshot.generation == generation
+                && window_id == state.snapshot.window_id
+                && state::expire_activation_control(&mut state.snapshot, generation)
+        });
+        if changed {
+            self.publish(shell);
+        }
+        changed
+    }
+
     /// 先在注册表锁下停止接收，再处理此前已确认入队的启动，确保关闭竞态可见。
     fn stop_accepting(&mut self) {
         {
@@ -442,12 +487,15 @@ impl Actor {
             state.snapshot.stream_slot = None;
             state.snapshot.generation = 0;
             state.snapshot.can_restore_original_bounds = false;
+            state.snapshot.control_state = nndesk_ui::AppWindowControlState::Background;
         }
         self.requests.clear();
         self.cancelled_requests.clear();
         self.detached_windows.clear();
         self.requested_icons.clear();
         self.supports_icons = false;
+        self.hard_pauses.clear();
+        self.pending_activation = None;
         for shell in self.windows.keys().copied().collect::<Vec<_>>() {
             self.publish(shell);
         }
@@ -632,13 +680,26 @@ impl Actor {
             {
                 continue;
             }
+            if !state::generation_not_older(state.snapshot.generation, item.generation) {
+                continue;
+            }
+            let pending = self.pending_activation.as_ref().is_some_and(|pending| {
+                pending.shell == shell
+                    && pending.window_id == item.window_id
+                    && pending.generation == item.generation
+            });
+            let generation_changed = state.snapshot.generation != item.generation;
+            let hard_reason = self.hard_pauses.get(&shell).copied();
             state.snapshot.window_id = item.window_id;
             state.snapshot.generation = item.generation;
             state.snapshot.stream_slot = item.stream_slot;
-            state.snapshot.window_title = item.title;
+            state.snapshot.window_title = item.title.clone();
             state.snapshot.remote_width = item.width;
             state.snapshot.remote_height = item.height;
             state.snapshot.dpi_scale_percent = item.dpi_scale_percent;
+            if generation_changed {
+                state.snapshot.control_state = nndesk_ui::AppWindowControlState::Background;
+            }
             state.snapshot.status = match item.state {
                 RemoteAppWindowState::Streaming if state.ticket.is_some() => Status::Streaming,
                 RemoteAppWindowState::Streaming => Status::Launching {
@@ -654,14 +715,16 @@ impl Actor {
                     can_restore: true,
                 },
                 RemoteAppWindowState::PausedBlocked => Status::Paused {
-                    reason: nndesk_ui::AppWindowPauseReason::CaptureError,
+                    reason: state::hard_pause_reason(hard_reason, item.generation),
                     can_restore: true,
                 },
                 RemoteAppWindowState::Closed => Status::RemoteClosed {
                     app_name: state.app.name.clone(),
                 },
             };
+            state::reconcile_catalog_control(&mut state.snapshot, &item, true, pending);
             if item.state != RemoteAppWindowState::Streaming {
+                state.snapshot.control_state = nndesk_ui::AppWindowControlState::Background;
                 video.unbind(item.window_id);
                 self.router.unbind(item.window_id);
                 state.frames = None;
@@ -671,6 +734,9 @@ impl Actor {
                     generation: item.generation,
                     stream_slot: None,
                 });
+            }
+            if pending && item.focused {
+                self.pending_activation = None;
             }
             self.publish(shell);
         }
@@ -719,6 +785,8 @@ impl Actor {
                     state.snapshot.remote_height = height;
                     state.snapshot.dpi_scale_percent = dpi;
                     state.snapshot.status = Status::Streaming;
+                    // 新授权绑定生效后旧硬暂停原因失效，软阻塞控制态保持到宿主确认焦点。
+                    self.hard_pauses.remove(&shell);
                 }
             }
             Err(error) => {

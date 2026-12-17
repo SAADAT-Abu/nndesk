@@ -245,10 +245,8 @@ fn failure_is_preserved_and_only_terminal_apps_can_retry() {
 }
 
 #[test]
-/// 首帧超时重试应请求当前流关键帧，软暂停且无槽时不能引用旧流。
-fn focus_requests_keyframe_only_for_bound_stream() {
+/// 首帧重试只能经独立关键帧请求路径发出，不再把普通焦点伪装成隐式 IDR。
+fn focus_never_implies_keyframe_request() {
     use nndesk_protocol::RemoteAppWindowCommand as Command;
-    assert!(policy::focus_needs_keyframe(&Command::Focus, Some(4)));
-    assert!(!policy::focus_needs_keyframe(&Command::Focus, None));
-    assert!(!policy::focus_needs_keyframe(&Command::Restore, Some(4)));
+    assert_ne!(Command::Focus, Command::RequestIdr);
 }

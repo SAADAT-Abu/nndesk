@@ -139,8 +139,22 @@ impl Actor {
                 if failure {
                     break;
                 }
+                let activation_deadline = self
+                    .pending_activation
+                    .as_ref()
+                    .map(|pending| pending.deadline);
                 tokio::select! {
                     _ = self.cancel.cancelled() => break,
+                    _ = async move {
+                        match activation_deadline {
+                            Some(deadline) => {
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        self.expire_activation(std::time::Instant::now());
+                    },
                     _ = token.cancelled() => {
                         self.disconnected(attempt.saturating_add(1));
                         let reason = tokio::select! {
@@ -182,12 +196,44 @@ impl Actor {
                                 ControlMessage::AppWindowCatalogUpdate { windows } => { self.catalog(windows, &mut video); if self.windows.is_empty() { break; } },
                                 ControlMessage::AppWindowStreamBound { window_id, stream_slot, generation, width, height, dpi_scale_percent } => { let binding = Binding { connection_generation: self.generation, window_id, stream_slot, generation }; self.bound(binding, (width, height, dpi_scale_percent), &mut video).await; },
                                 ControlMessage::AppWindowPauseNotice { window_id, generation, reason } => {
-                                    if let Some(shell) = self.router.shell_for_window(window_id) && let Some(state) = self.windows.get_mut(&shell) && state.snapshot.generation == generation {
-                                        state.paused_slot = state.ticket.and_then(|ticket| ticket.stream_slot).or(state.paused_slot).or(state.snapshot.stream_slot);
-                                        video.unbind(window_id); self.router.unbind(window_id); state.frames = None;
-                                        state.ticket = Some(Ticket { connection_generation: self.generation, window_id, generation, stream_slot: None });
-                                        let reason = match reason { AppWindowPauseReason::Minimized => nndesk_ui::AppWindowPauseReason::Minimized, AppWindowPauseReason::Occluded => nndesk_ui::AppWindowPauseReason::Occluded, AppWindowPauseReason::FocusLost => nndesk_ui::AppWindowPauseReason::FocusLost, AppWindowPauseReason::UacOrSecureDesktop => nndesk_ui::AppWindowPauseReason::UacOrSecureDesktop, AppWindowPauseReason::Locked => nndesk_ui::AppWindowPauseReason::Locked, AppWindowPauseReason::BudgetSuspended => nndesk_ui::AppWindowPauseReason::BudgetSuspended, AppWindowPauseReason::CaptureError => nndesk_ui::AppWindowPauseReason::CaptureError };
-                                        state.snapshot.status = Status::Paused { reason, can_restore: true }; self.publish(shell);
+                                    if let Some(shell) = self.router.shell_for_window(window_id)
+                                        && self.windows.get(&shell).is_some_and(|state| state.snapshot.generation == generation)
+                                    {
+                                        let pending = self.pending_activation.as_ref().is_some_and(|pending| {
+                                            pending.shell == shell
+                                                && pending.window_id == window_id
+                                                && pending.generation == generation
+                                        });
+                                        if state::is_soft_pause(reason) {
+                                            if let Some(state) = self.windows.get_mut(&shell) {
+                                                state::apply_soft_pause(
+                                                    &mut state.snapshot,
+                                                    generation,
+                                                    reason,
+                                                    pending,
+                                                );
+                                            }
+                                            if pending {
+                                                self.pending_activation = None;
+                                            }
+                                            self.publish(shell);
+                                        } else if let Some(state) = self.windows.get_mut(&shell) {
+                                            state.paused_slot = state.ticket.and_then(|ticket| ticket.stream_slot).or(state.paused_slot).or(state.snapshot.stream_slot);
+                                            video.unbind(window_id);
+                                            self.router.unbind(window_id);
+                                            state.frames = None;
+                                            state.ticket = Some(Ticket { connection_generation: self.generation, window_id, generation, stream_slot: None });
+                                            state.snapshot.status = Status::Paused {
+                                                reason: state::ui_pause_reason(reason),
+                                                can_restore: true,
+                                            };
+                                            state.snapshot.control_state = nndesk_ui::AppWindowControlState::Background;
+                                            self.hard_pauses.insert(shell, (generation, reason));
+                                            if pending {
+                                                self.pending_activation = None;
+                                            }
+                                            self.publish(shell);
+                                        }
                                     }
                                 }
                                 ControlMessage::PeerCapabilitiesExt { feature_bits, .. } => { self.supports_icons = feature_bits & nndesk_protocol::FEAT_APP_ICONS != 0; if self.request_icons(&transport).await.is_err() { retry = true; break; } },

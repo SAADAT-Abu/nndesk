@@ -12,7 +12,7 @@ use nndesk_infrastructure::platform::{
 };
 use nndesk_media::{
     input::win_window_input::{
-        InputOwner, InputTarget, activate, held_window_input, inject_window_input,
+        InputOwner, InputTarget, WindowInputOutcome, held_window_input, inject_window_input,
         inspect_window_input, release_window_input,
     },
     pipeline::win_window_host::{
@@ -34,6 +34,9 @@ use std::{
 const SESSION_CLOSE_CONFIRM_GRACE: Duration = Duration::from_millis(750);
 /// 待发送控制消息硬上限；目录与同窗暂停通告可合并，只有持续不可写才会触及上限。
 const PENDING_CONTROL_LIMIT: usize = 512;
+
+#[path = "standalone_activation.rs"]
+mod activation;
 #[cfg(test)]
 #[path = "../tests/suites/standalone_control_queue.rs"]
 mod control_queue_tests;
@@ -98,6 +101,21 @@ pub(super) fn desktop() -> Result<(), Pause> {
     }
 }
 
+/// 硬暂停原因不可被同代次软提示覆盖，且跨代次通告保持原生命周期顺序。
+fn pause_is_hard(reason: Pause) -> bool {
+    !matches!(reason, Pause::Occluded | Pause::FocusLost)
+}
+
+/// 预算暂停或旧版恢复在激活前需要立即校准目录，让新流槽与新代次先落地。
+fn activation_needs_scan(session: &WindowSession, window: &Window, legacy_rebind: bool) -> bool {
+    legacy_rebind
+        || (!window.minimized
+            && session
+                .catalog()
+                .find(|item| item.window_id == window.window_id)
+                .is_some_and(|item| item.stream_slot.is_none()))
+}
+
 enum Event {
     Ready(
         u64,
@@ -134,7 +152,12 @@ struct Session {
     empty_since: Option<Instant>,
     pending_control: VecDeque<Message>,
     clean: Arc<AtomicBool>,
-    flush: bool,
+    invalidate_input: Option<(u64, u16, u64)>,
+    rescan: bool,
+    activation: activation::ActivationController,
+    peer_supports_live_preview: bool,
+    legacy_recovery: HashSet<(u64, u64)>,
+    desktop_blocked: bool,
 }
 
 /// 待发控制队列合并：只替换可覆盖状态，且必须原位保留它们的先后位置。
@@ -153,16 +176,30 @@ fn coalesce_pending_control(queue: &mut VecDeque<Message>, message: Message) {
                 return;
             }
         }
-        Message::AppWindowPauseNotice { window_id, .. } => {
+        Message::AppWindowPauseNotice {
+            window_id,
+            generation,
+            reason,
+        } => {
             if let Some(slot) = queue.iter_mut().find(|pending| {
                 matches!(
                     pending,
                     Message::AppWindowPauseNotice {
                         window_id: existing,
+                        generation: existing_generation,
                         ..
-                    } if existing == window_id
+                    } if existing == window_id && existing_generation == generation
                 )
             }) {
+                if let Message::AppWindowPauseNotice {
+                    reason: existing_reason,
+                    ..
+                } = slot
+                    && pause_is_hard(*existing_reason)
+                    && !pause_is_hard(*reason)
+                {
+                    return;
+                }
                 *slot = message;
                 return;
             }
@@ -192,6 +229,11 @@ pub(super) fn run(
         start.record.session_generation,
     );
     let abr = AbrController::new(start.abr.clone());
+    let peer_capabilities = start
+        .orchestrator
+        .peer_capabilities_ext(start.record.session_id);
+    let peer_supports_live_preview =
+        crate::host_net_diag::peer_supports_live_preview(peer_capabilities.as_ref());
     start
         .peer
         .set_video_target_bitrate_kbps(start.config.bitrate_kbps);
@@ -217,7 +259,12 @@ pub(super) fn run(
         empty_since: None,
         pending_control: VecDeque::new(),
         clean,
-        flush: false,
+        invalidate_input: None,
+        rescan: false,
+        activation: activation::ActivationController::default(),
+        peer_supports_live_preview,
+        legacy_recovery: HashSet::new(),
+        desktop_blocked: desktop().is_err(),
     };
     state.ensure_viewport();
     let mut hook = WinWindowDiscoveryAdapter::default()
@@ -242,15 +289,22 @@ pub(super) fn run(
                 .session
                 .bound(id, slot, generation)
                 .and_then(|_| state.discovery.input(id, &state.start.cancel));
-            if let Err(reason) =
-                inspect_window_input(state.start.record.session_id, target.as_ref())
-            {
-                state.notice(id, generation, reason);
-            }
+            let outcome = inspect_window_input(state.start.record.session_id, target.as_ref());
+            state.apply_input_outcome(id, slot, generation, outcome);
         }
         state.flush_control();
         for event in incoming.try_iter().take(32) {
             refresh |= state.event(event);
+        }
+        state.poll_activation();
+        if state.rescan {
+            state.rescan = false;
+            refresh = true;
+            if let Some(source) = &hook
+                && let Err(error) = source.request_rescan()
+            {
+                tracing::warn!(%error, "请求窗口校准失败");
+            }
         }
         if refresh {
             state.scan();
@@ -261,15 +315,18 @@ pub(super) fn run(
             next_abr = Instant::now() + Duration::from_millis(250);
         }
         state.flush_control();
-        if state.flush {
-            state.flush = false;
+        if let Some(binding) = state.invalidate_input.take() {
+            input.remove_pointers_binding(binding.0, binding.1, binding.2);
             for message in receiver.try_iter().take(256) {
                 if state.start.cancel.is_cancelled() {
                     break;
                 }
-                if !matches!(message, Message::AppWindowInput { .. }) {
-                    state.command(message);
+                if nndesk_application::host::standalone_app::input_matches_binding(
+                    &message, binding.0, binding.1, binding.2,
+                ) {
+                    continue;
                 }
+                state.command(message);
             }
         }
         match receiver.recv_timeout(Duration::from_millis(12)) {
@@ -362,14 +419,167 @@ impl Session {
         }
     }
 
-    /// 失焦后清除积压输入而不吞掉窗口管理命令。
-    fn notice(&mut self, window_id: u64, generation: u64, reason: Pause) {
-        self.flush = true;
+    /// 软暂停只失效当前绑定的排队输入并保留流；旧版观看端标记为需显式重建绑定。
+    fn notice_soft_binding(
+        &mut self,
+        window_id: u64,
+        stream_slot: u16,
+        generation: u64,
+        reason: Pause,
+    ) {
+        self.invalidate_input = Some((window_id, stream_slot, generation));
+        if !self.peer_supports_live_preview {
+            self.legacy_recovery.insert((window_id, generation));
+        }
         self.emit(Message::AppWindowPauseNotice {
             window_id,
             generation,
             reason,
         });
+    }
+
+    /// 目录侧软提示按当前槽位失效排队输入。
+    fn notice_soft(&mut self, window_id: u64, generation: u64, reason: Pause) {
+        let slot = self
+            .session
+            .catalog()
+            .find(|item| item.window_id == window_id)
+            .and_then(|item| item.stream_slot);
+        if let Some(slot) = slot {
+            self.notice_soft_binding(window_id, slot, generation, reason);
+        } else {
+            if !self.peer_supports_live_preview {
+                self.legacy_recovery.insert((window_id, generation));
+            }
+            self.emit(Message::AppWindowPauseNotice {
+                window_id,
+                generation,
+                reason,
+            });
+        }
+    }
+
+    /// 硬屏障统一停流并先通告确切原因，保证观看端拆流后仍能显示锁屏或捕获错误。
+    fn record_hard_pause(&mut self, window_id: u64, generation: u64, reason: Pause) {
+        self.activation.cancel_window(window_id);
+        self.session.pause(window_id, reason);
+        self.emit(Message::AppWindowPauseNotice {
+            window_id,
+            generation,
+            reason,
+        });
+    }
+
+    /// 统一路由输入结果：几何变动只触发校准，软阻塞保活，硬屏障立即停流并发布。
+    fn apply_input_outcome(
+        &mut self,
+        window_id: u64,
+        stream_slot: u16,
+        generation: u64,
+        outcome: WindowInputOutcome,
+    ) {
+        match outcome {
+            WindowInputOutcome::Injected | WindowInputOutcome::Ignored => {}
+            WindowInputOutcome::GeometryChanged => self.rescan = true,
+            WindowInputOutcome::InputBlocked(_) => {
+                if let Some(reason) = outcome.wire_pause() {
+                    self.notice_soft_binding(window_id, stream_slot, generation, reason);
+                }
+            }
+            WindowInputOutcome::HardPause(reason) => {
+                self.record_hard_pause(window_id, generation, reason);
+                self.publish();
+            }
+        }
+    }
+
+    /// 激活结果仅要求窗口仍为当前目录实例与有效令牌，不把合法换代误判为失效。
+    fn current_activation_generation(&self, window_id: u64) -> Option<u64> {
+        let current = self.session.current_target(window_id)?;
+        self.discovery
+            .windows
+            .get(&window_id)
+            .filter(|(discovered, adapter)| {
+                discovered.token.handle.0 == current.token.handle.0
+                    && adapter.validate(&current.token)
+            })?;
+        activation::current_generation(&self.session, window_id)
+    }
+
+    /// 确认一次显式激活：按当前目录代次更新剪贴板归属与续接记忆，校准后权威推送目录。
+    fn activation_confirmed(&mut self, window_id: u64, generation: u64) {
+        let Some(current_generation) = self.current_activation_generation(window_id) else {
+            return;
+        };
+        self.start
+            .orchestrator
+            .set_clipboard_owner(self.start.record.session_id);
+        if let Some((window, _)) = self.discovery.windows.get(&window_id) {
+            let app = window.app_id.clone();
+            let token = window.token.clone();
+            remember_resume_window(&self.start.record, &app, token);
+        }
+        self.session.prioritize(window_id);
+        self.legacy_recovery.remove(&(window_id, generation));
+        self.legacy_recovery
+            .remove(&(window_id, current_generation));
+        self.scan();
+        if !self.start.cancel.is_cancelled() {
+            self.emit(Message::AppWindowCatalogUpdate {
+                windows: self.session.catalog().cloned().collect(),
+            });
+        }
+    }
+
+    /// 激活失败只发软提示并保持流存活，绝不改变当前剪贴板归属。
+    fn activation_failed(&mut self, window_id: u64, _generation: u64, reason: Pause) {
+        let Some(current_generation) = self.current_activation_generation(window_id) else {
+            return;
+        };
+        self.notice_soft(window_id, current_generation, reason);
+    }
+
+    /// 应用控制器返回的立即确认/拒绝效果。
+    fn apply_activation_effects(&mut self, effects: Vec<activation::ActivationEffect>) {
+        for effect in effects {
+            match effect {
+                activation::ActivationEffect::Confirmed {
+                    window_id,
+                    generation,
+                } => self.activation_confirmed(window_id, generation),
+                activation::ActivationEffect::Failed {
+                    window_id,
+                    generation,
+                    reason,
+                } => self.activation_failed(window_id, generation, reason),
+            }
+        }
+    }
+
+    /// 周期观察唯一待确认激活，复核当前实例令牌与桌面；合法换代不取消仍在进行的激活。
+    fn poll_activation(&mut self) {
+        let Some((window_id, _generation, handle)) = self.activation.pending() else {
+            return;
+        };
+        let valid = desktop().is_ok()
+            && self
+                .session
+                .current_target(window_id)
+                .is_some_and(|window| {
+                    window.token.handle.0 == handle
+                        && self
+                            .discovery
+                            .windows
+                            .get(&window_id)
+                            .is_some_and(|(_, adapter)| adapter.validate(&window.token))
+                });
+        if !valid {
+            self.activation.cancel();
+            return;
+        }
+        let hooks = activation::system_hooks();
+        let effects = self.activation.poll(Instant::now(), &hooks);
+        self.apply_activation_effects(effects);
     }
 
     /// 系统目录和启动在独立任务执行；取消只撤销等待，不操作远程进程。
@@ -435,28 +645,35 @@ impl Session {
                         window_id,
                         generation,
                     };
-                    match inject_window_input(
+                    let outcome = inject_window_input(
                         owner,
                         &self.session,
                         target,
                         stream_slot,
                         generation,
                         event.clone(),
-                    ) {
-                        Ok(()) if event != nndesk_protocol::AppWindowInputEvent::ReleaseAll => {
-                            // 只有真实交互注入成功后，才转移剪贴板归属并刷新当前活动窗口的连续性令牌。
-                            self.start
-                                .orchestrator
-                                .set_clipboard_owner(self.start.record.session_id);
-                            if let Some((window, _)) = self.discovery.windows.get(&window_id) {
-                                let app = window.app_id.clone();
-                                let token = window.token.clone();
-                                remember_resume_window(&self.start.record, &app, token);
-                            }
+                    );
+                    if outcome.injected()
+                        && event != nndesk_protocol::AppWindowInputEvent::ReleaseAll
+                    {
+                        // 只有真实交互注入成功后，才转移剪贴板归属并刷新当前活动窗口的连续性令牌。
+                        self.start
+                            .orchestrator
+                            .set_clipboard_owner(self.start.record.session_id);
+                        if let Some((window, _)) = self.discovery.windows.get(&window_id) {
+                            let app = window.app_id.clone();
+                            let token = window.token.clone();
+                            remember_resume_window(&self.start.record, &app, token);
                         }
-                        Ok(()) => {}
-                        Err(reason) => self.notice(window_id, generation, reason),
                     }
+                    self.apply_input_outcome(window_id, stream_slot, generation, outcome);
+                }
+            }
+            Message::PeerCapabilitiesExt { feature_bits, .. } => {
+                self.peer_supports_live_preview =
+                    feature_bits & nndesk_protocol::FEAT_STANDALONE_LIVE_PREVIEW != 0;
+                if self.peer_supports_live_preview {
+                    self.legacy_recovery.clear();
                 }
             }
             Message::AppWindowCommand {
@@ -607,14 +824,15 @@ impl Session {
                         let attempts = self.retry_attempts.entry(id).or_insert(0);
                         let can_retry = window_media_retry_allowed(&Status::Failed, *attempts);
                         *attempts = attempts.saturating_add(1);
-                        self.session.pause(id, Pause::CaptureError);
+                        let attempts = *attempts;
+                        self.record_hard_pause(id, generation, Pause::CaptureError);
                         if can_retry {
                             self.retry
                                 .insert(id, Instant::now() + Duration::from_secs(1));
                         } else {
                             tracing::warn!(
                                 window_id = id,
-                                attempts = *attempts,
+                                attempts,
                                 max_retries = MAX_WINDOW_MEDIA_RETRIES,
                                 "窗口媒体失败重试已达上限，停止无限硬件重建循环"
                             );
@@ -623,7 +841,7 @@ impl Session {
                     }
                     Status::Closed => Pause::CaptureError,
                 };
-                self.session.pause(id, reason);
+                self.record_hard_pause(id, generation, reason);
                 self.retry
                     .insert(id, Instant::now() + Duration::from_secs(1));
             }
@@ -634,6 +852,7 @@ impl Session {
     /// 摘除先撤销本窗的用户命令，再独立安排清理；没有视口控制器时不积压无法执行的请求。
     fn window(&mut self, id: u64, generation: u64, command: Command) {
         if command == Command::Detach {
+            self.activation.cancel_window(id);
             let Some(token) = self
                 .session
                 .current_target(id)
@@ -662,13 +881,15 @@ impl Session {
             }
             return;
         }
-        let Some(window) = self.session.target(id, generation) else {
+        let Some(window) = self.session.target(id, generation).cloned() else {
             return;
         };
-        let Some((_, adapter)) = self.discovery.windows.get(&id) else {
-            return;
-        };
-        if !adapter.validate(&window.token) {
+        let valid = self
+            .discovery
+            .windows
+            .get(&id)
+            .is_some_and(|(_, adapter)| adapter.validate(&window.token));
+        if !valid {
             return;
         }
         if command == Command::RequestIdr {
@@ -687,21 +908,46 @@ impl Session {
             return;
         }
         if matches!(command, Command::Focus | Command::Restore) {
-            self.start
-                .orchestrator
-                .set_clipboard_owner(self.start.record.session_id);
-            activate(&window.token, command == Command::Restore);
-            self.session.focus(id);
-            self.scan();
-            if self
-                .session
-                .catalog()
-                .any(|item| item.window_id == id && item.focused && item.stream_slot.is_some())
-            {
-                self.emit(Message::AppWindowCatalogUpdate {
-                    windows: self.session.catalog().cloned().collect(),
-                });
+            self.session.prioritize(id);
+            let legacy_rebind = command == Command::Focus
+                && !self.peer_supports_live_preview
+                && self.legacy_recovery.remove(&(id, generation));
+            if legacy_rebind {
+                self.session.rebind_for_legacy_recovery(id);
             }
+            if activation_needs_scan(&self.session, &window, legacy_rebind) {
+                self.scan();
+                if self.start.cancel.is_cancelled() {
+                    return;
+                }
+            }
+            let Some(current) = self.session.current_target(id) else {
+                return;
+            };
+            let valid = current.token.handle.0 == window.token.handle.0
+                && self
+                    .discovery
+                    .windows
+                    .get(&id)
+                    .is_some_and(|(_, adapter)| adapter.validate(&current.token));
+            if !valid {
+                return;
+            }
+            let generation =
+                activation::current_generation(&self.session, id).unwrap_or(generation);
+            let request = activation::ActivationRequest {
+                window_id: id,
+                generation,
+                handle: window.token.handle.0,
+                command: if command == Command::Restore {
+                    activation::ActivationCommand::Restore
+                } else {
+                    activation::ActivationCommand::Focus
+                },
+            };
+            let hooks = activation::system_hooks();
+            let effects = self.activation.begin(request, &hooks, Instant::now());
+            self.apply_activation_effects(effects);
             return;
         }
         if self.start.viewport.is_none() {
@@ -850,7 +1096,18 @@ impl Session {
                 self.emit(reply);
             }
         }
-        if desktop().is_ok() {
+        // 桌面从锁定/安全桌面恢复到可交互时清除对应硬阻塞，且不误清永久捕获访问失败。
+        let desktop_blocked = desktop().is_err();
+        if self.desktop_blocked && !desktop_blocked {
+            let ids: Vec<u64> = self.session.catalog().map(|item| item.window_id).collect();
+            for id in ids {
+                self.session.clear_block_if(id, |reason| {
+                    matches!(reason, Pause::Locked | Pause::UacOrSecureDesktop)
+                });
+            }
+        }
+        self.desktop_blocked = desktop_blocked;
+        if !desktop_blocked {
             self.retry.retain(|id, when| {
                 if *when <= Instant::now() {
                     self.session.retry(*id);

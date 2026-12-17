@@ -47,11 +47,17 @@ impl Actor {
                 event,
                 pre_paste,
             } => {
+                let release_all =
+                    matches!(event, nndesk_ui::AppWindowInputEvent::ReleaseAllModifiers);
                 if let Some(ticket) = ticket
-                    && self
-                        .windows
-                        .get(&shell)
-                        .is_some_and(|state| state.ticket == Some(ticket))
+                    && self.windows.get(&shell).is_some_and(|state| {
+                        state.ticket == Some(ticket)
+                            && state::input_allowed(
+                                &state.snapshot,
+                                ticket.stream_slot.is_some(),
+                                release_all,
+                            )
+                    })
                     && let Some(slot) = ticket.stream_slot
                 {
                     // 粘贴触发键：必须先在同一串行写者内完成剪贴板抢同步，再发送 `V Pressed`。
@@ -84,9 +90,21 @@ impl Actor {
                         .get(&shell)
                         .is_some_and(|state| state.ticket == Some(ticket))
                 {
+                    let activates = matches!(
+                        command,
+                        nndesk_protocol::RemoteAppWindowCommand::Focus
+                            | nndesk_protocol::RemoteAppWindowCommand::Restore
+                    );
+                    if activates
+                        && self.pending_activation_matches(
+                            shell,
+                            ticket.window_id,
+                            ticket.generation,
+                        )
+                    {
+                        return true;
+                    }
                     let restore = policy::restore_bounds_after_command(&command);
-                    let request_keyframe =
-                        policy::focus_needs_keyframe(&command, ticket.stream_slot);
                     if send_control(
                         transport,
                         &ControlMessage::AppWindowCommand {
@@ -100,19 +118,21 @@ impl Actor {
                     {
                         return false;
                     }
-                    if request_keyframe
-                        && send_control(
-                            transport,
-                            &ControlMessage::AppWindowCommand {
-                                window_id: ticket.window_id,
-                                generation: ticket.generation,
-                                command: nndesk_protocol::RemoteAppWindowCommand::RequestIdr,
-                            },
-                        )
-                        .await
-                        .is_err()
-                    {
-                        return false;
+                    if activates {
+                        self.pending_activation = Some(state::PendingActivation {
+                            shell,
+                            window_id: ticket.window_id,
+                            generation: ticket.generation,
+                            deadline: std::time::Instant::now()
+                                + state::ACTIVATION_FALLBACK_TIMEOUT,
+                        });
+                        if let Some(state) = self.windows.get_mut(&shell)
+                            && state.snapshot.status == Status::Streaming
+                        {
+                            state.snapshot.control_state =
+                                nndesk_ui::AppWindowControlState::Activating;
+                        }
+                        self.publish(shell);
                     }
                     if let Some(value) = restore
                         && let Some(state) = self.windows.get_mut(&shell)
@@ -120,6 +140,26 @@ impl Actor {
                         state.snapshot.can_restore_original_bounds = value;
                         self.publish(shell);
                     }
+                }
+            }
+            Intent::RequestIdr(shell, ticket) => {
+                if let Some(ticket) = ticket
+                    && self
+                        .windows
+                        .get(&shell)
+                        .is_some_and(|state| state.ticket == Some(ticket))
+                    && send_control(
+                        transport,
+                        &ControlMessage::AppWindowCommand {
+                            window_id: ticket.window_id,
+                            generation: ticket.generation,
+                            command: nndesk_protocol::RemoteAppWindowCommand::RequestIdr,
+                        },
+                    )
+                    .await
+                    .is_err()
+                {
+                    return false;
                 }
             }
             Intent::Select(shell, candidate_request, target) => {

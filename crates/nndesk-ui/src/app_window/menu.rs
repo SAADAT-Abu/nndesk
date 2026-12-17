@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Quality(Quality),
     Clipboard,
@@ -59,6 +59,9 @@ impl StandaloneAppWindowView {
             return first_frame_actions(self.first_frame_timed_out);
         }
         if !self.interaction.menu_open {
+            if let Some(block) = self.soft_recovery_blocked() {
+                return overlays::soft_actions(block);
+            }
             return overlays::actions(&self.interaction.snapshot.status);
         }
         let mut rows = vec![
@@ -98,10 +101,15 @@ impl StandaloneAppWindowView {
             Action::Select(id) => bridge.select_candidate(id),
             Action::Restore => bridge.request_restore_window(),
             Action::Focus => {
-                bridge.request_focus();
                 if self.waiting_for_frame() {
+                    bridge.request_keyframe();
                     self.start_first_frame_timer(cx);
                     cx.notify();
+                } else if self.interaction.begin_activation() {
+                    self.sync_activation_hint(cx);
+                    cx.notify();
+                } else if !self.interaction.activating() {
+                    bridge.request_focus();
                 }
             }
             Action::Relaunch => bridge.relaunch(),

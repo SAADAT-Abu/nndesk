@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 use nndesk_application::{KeyState, NormalizedCoord, ReliableInputEvent};
 
-use super::{AppWindowInputEvent, StandaloneAppWindowView};
+use super::{AppWindowInputEvent, CanvasPressOutcome, StandaloneAppWindowView};
 use crate::{
     ScaleMode, ThemeTokens, ViewportGeometry, map_mouse_button, map_scroll_delta_to_wheel,
 };
@@ -158,12 +158,25 @@ pub(super) fn render(
                 button,
                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                     window.focus(&view.focus, cx);
-                    if let Some(pos) = view.map(event.position)
-                        && view
-                            .interaction
-                            .press_button(pos, map_mouse_button(event.button))
-                    {
-                        view.pressed.push(event.button);
+                    let painted = view
+                        .interaction
+                        .presentation()
+                        .is_some_and(|presentation| presentation.is_painted());
+                    let pos = view.map(event.position);
+                    match view.interaction.canvas_press(
+                        pos,
+                        map_mouse_button(event.button),
+                        painted,
+                        window.is_window_active(),
+                    ) {
+                        CanvasPressOutcome::Sent => {
+                            view.pressed.push(event.button);
+                        }
+                        CanvasPressOutcome::Activate => {
+                            view.sync_activation_hint(cx);
+                            cx.notify();
+                        }
+                        CanvasPressOutcome::Consumed => {}
                     }
                 }),
             )

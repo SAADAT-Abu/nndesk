@@ -35,6 +35,14 @@ impl PointerCoalescer {
         std::mem::take(&mut self.pending).into_values().collect()
     }
 
+    /// 仅移除指定绑定的待发移动，兄弟窗口的排队指针保持不动。
+    pub fn remove_binding(&mut self, window_id: u64, stream_slot: u16, generation: u64) -> usize {
+        let before = self.pending.len();
+        self.pending
+            .retain(|key, _| *key != (window_id, stream_slot, generation));
+        before - self.pending.len()
+    }
+
     /// 待合并移动数量，供诊断与回归断言确认没有无界堆积。
     pub fn len(&self) -> usize {
         self.pending.len()
@@ -44,6 +52,24 @@ impl PointerCoalescer {
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
+}
+
+/// 判断输入消息是否精确属于指定视频绑定，供绑定级队列失效保留兄弟窗口事件。
+pub fn input_matches_binding(
+    message: &Message,
+    window_id: u64,
+    stream_slot: u16,
+    generation: u64,
+) -> bool {
+    matches!(
+        message,
+        Message::AppWindowInput {
+            window_id: id,
+            stream_slot: slot,
+            generation: generation_id,
+            ..
+        } if *id == window_id && *slot == stream_slot && *generation_id == generation
+    )
 }
 
 /// 判断单条消息是否属于可被后续移动取代的输入，供调用方跳过普通队列背压。

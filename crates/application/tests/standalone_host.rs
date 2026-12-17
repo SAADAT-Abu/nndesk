@@ -202,12 +202,27 @@ fn late_candidates_receive_full_selection_timeout() {
     assert!(!book.has_waiters());
 }
 
-/// 恢复已存在的视频流必须换槽，避免客户端丢弃旧票据后永远等待首帧。
+/// 显式聚焦健康流必须保留槽位与代次，观看端不会被无谓换代清空画面。
 #[test]
-fn focus_rebinds_existing_stream() {
+fn focus_preserves_existing_stream() {
     let mut session = WindowSession::default();
     session.reconcile([window(1)]);
     session.focus(1);
+    let messages = session.reconcile([window(1)]);
+    assert!(messages.is_empty());
+    assert!(session.bound(1, 1, 1).is_some());
+    let item = session.catalog().find(|item| item.window_id == 1).unwrap();
+    assert_eq!((item.stream_slot, item.generation), (Some(1), 1));
+}
+
+/// 旧观看端只在宿主记录软提示后显式请求恢复时才分配新槽。
+#[test]
+fn legacy_recovery_allocates_new_slot_only_when_explicitly_requested() {
+    let mut session = WindowSession::default();
+    session.reconcile([window(1)]);
+    session.focus(1);
+    assert!(session.reconcile([window(1)]).is_empty());
+    session.rebind_for_legacy_recovery(1);
     let messages = session.reconcile([window(1)]);
     assert!(messages.iter().any(|message| matches!(
         message,
@@ -219,6 +234,133 @@ fn focus_rebinds_existing_stream() {
         }
     )));
     assert!(session.bound(1, 1, 1).is_none());
+    assert!(session.bound(1, 2, 2).is_some());
+}
+
+/// 10,000 次 A/B 前台切换只更新优先级与目录焦点，不消耗任何额外流槽。
+#[test]
+fn ten_thousand_foreground_switches_consume_zero_extra_slots() {
+    let mut windows = [window(1), window(2)];
+    windows[0].app_id = "a".into();
+    windows[1].app_id = "b".into();
+    let mut session = WindowSession::default();
+    let initial = session.reconcile(windows.clone());
+    let bound_count = initial
+        .iter()
+        .filter(|message| matches!(message, Message::AppWindowStreamBound { .. }))
+        .count();
+    assert_eq!(bound_count, 2);
+    for step in 0..10_000u32 {
+        let active = (step % 2) as usize;
+        windows[0].focused = active == 0;
+        windows[1].focused = active == 1;
+        let messages = session.reconcile(windows.clone());
+        assert!(messages.iter().all(|message| !matches!(
+            message,
+            Message::AppWindowStreamBound { .. } | Message::AppWindowPauseNotice { .. }
+        )));
+    }
+    let catalog: Vec<_> = session.catalog().collect();
+    assert_eq!(catalog.len(), 2);
+    for item in catalog {
+        let expected = session_binding(&item.window_id);
+        assert_eq!((item.stream_slot, item.generation), expected);
+        assert_eq!(item.state, State::Streaming);
+    }
+    fn session_binding(id: &u64) -> (Option<u16>, u64) {
+        match id {
+            1 => (Some(1), 1),
+            2 => (Some(2), 2),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// 被动前台发现或显式聚焦都不得清除硬屏障，只有对应原因的显式重试才恢复。
+#[test]
+fn passive_foreground_discovery_cannot_clear_hard_blocks() {
+    for reason in [
+        Pause::CaptureError,
+        Pause::Locked,
+        Pause::UacOrSecureDesktop,
+    ] {
+        let mut windows = [window(1)];
+        let mut session = WindowSession::default();
+        session.reconcile(windows.clone());
+        session.pause(1, reason);
+        session.reconcile(windows.clone());
+        assert!(session.bound(1, 1, 1).is_none());
+        windows[0].focused = true;
+        let messages = session.reconcile(windows.clone());
+        assert!(
+            messages
+                .iter()
+                .all(|message| !matches!(message, Message::AppWindowStreamBound { .. }))
+        );
+        assert!(
+            session
+                .catalog()
+                .any(|item| item.state == State::PausedBlocked && item.stream_slot.is_none())
+        );
+        session.focus(1);
+        session.reconcile(windows.clone());
+        assert!(session.bound(1, 1, 1).is_none());
+        session.retry(1);
+        session.reconcile(windows);
+        match reason {
+            Pause::CaptureError => assert!(
+                session
+                    .catalog()
+                    .any(|item| item.state == State::Streaming && item.stream_slot.is_some())
+            ),
+            _ => assert!(
+                session
+                    .catalog()
+                    .any(|item| item.state == State::PausedBlocked)
+            ),
+        }
+    }
+}
+
+/// 五个应用仍受四路实时流预算约束，未入选者以预算暂停且不占视频槽。
+#[test]
+fn five_apps_still_obey_four_stream_budget() {
+    let mut windows = (1..=5).map(window).collect::<Vec<_>>();
+    for (index, item) in windows.iter_mut().enumerate() {
+        item.app_id = format!("app-{index}");
+    }
+    let mut session = WindowSession::default();
+    session.reconcile(windows.clone());
+    let active = session
+        .catalog()
+        .filter(|item| item.stream_slot.is_some())
+        .count();
+    assert_eq!(active, MAX_LIVE_APP_STREAMS);
+    assert_eq!(session.catalog().count(), 5);
+}
+
+/// 指针合并队列按绑定失效，绝不清空兄弟窗口的待发移动。
+#[test]
+fn pointer_invalidation_is_binding_scoped() {
+    use nndesk_application::host::standalone_app::PointerCoalescer;
+    let mut coalescer = PointerCoalescer::default();
+    let pointer = |window_id: u64, generation: u64| Message::AppWindowInput {
+        window_id,
+        stream_slot: 1,
+        generation,
+        event: nndesk_protocol::AppWindowInputEvent::Pointer {
+            pos: nndesk_protocol::NormalizedCoord::default(),
+        },
+    };
+    assert!(coalescer.push(pointer(1, 1)).is_none());
+    assert!(coalescer.push(pointer(2, 2)).is_none());
+    assert_eq!(coalescer.remove_binding(1, 1, 1), 1);
+    let remaining = coalescer.take();
+    assert_eq!(remaining.len(), 1);
+    assert!(matches!(
+        &remaining[0],
+        Message::AppWindowInput { window_id: 2, .. }
+    ));
 }
 
 /// 明确启动失败后重新允许发起新请求，避免永久卡死同一应用。
