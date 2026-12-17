@@ -324,8 +324,9 @@ impl Render for RemoteSessionView {
                     })
                     .when_some(phase_overlay, |vp, overlay| vp.child(overlay)),
             )
-            // 顶栏 4 类互斥弹层（安全/网络/切屏/页签右键）共享透明外点收起层：
-            // `.occlude()` 阻止命中穿透到底层顶栏拖动区，鼠标按下后停止冒泡并收起浮层，避免误启动窗口拖动。
+            // 顶栏 4 类互斥弹层（安全/网络/切屏/页签右键）共享顶栏下方透明外点收起层：
+            // `.occlude()` 只覆盖顶栏以下内容区，既阻止命中穿透到底层画布，又不遮挡顶栏按钮与
+            // Windows 右上角原生窗口控制键；鼠标按下后停止冒泡并收起浮层，避免误启动窗口拖动。
             .when(
                 self.active_topbar_popover.is_some() && !self.control_center.open,
                 |win| {
@@ -334,7 +335,14 @@ impl Render for RemoteSessionView {
                             .id("topbar-popover-backdrop")
                             .occlude()
                             .absolute()
-                            .inset_0()
+                            .top(if fullscreen {
+                                px(0.0)
+                            } else {
+                                theme.metrics.session_topbar_height
+                            })
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
                             .on_mouse_down(
                                 gpui_kit::MouseButton::Left,
                                 cx.listener(|view, _ev, window, cx| {

@@ -102,7 +102,8 @@ impl HostControlledBannerView {
 }
 
 impl Render for HostControlledBannerView {
-    /// 渲染被控胶囊摘要与操作按钮：摘要区接入 `WindowDragRegion` 并禁用双击缩放，操作按钮保持在拖动区之外不互相遮挡。
+    /// 渲染被控胶囊摘要与操作按钮：摘要区接入 `WindowDragRegion` 并禁用双击缩放，
+    /// 右侧操作按钮保持在拖动区之外，摘要区通过右内边距吸收间隔避免中部死区。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ThemeTokens::current(window, cx);
         let count = self.controllers.len();
@@ -130,12 +131,12 @@ impl Render for HostControlledBannerView {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
             .child(
                 WindowDragRegion::new("host-controlled-banner-drag")
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .pr(px(10.0))
                     .flex()
                     .items_center()
                     .gap(px(8.0))

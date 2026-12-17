@@ -1,300 +1,141 @@
-//! 自绘标题栏拖动区组件与平台无关拖动状态机：
-//! - macOS：`gpui-pre-macos` 在 `app_owns_titlebar_drag: true` 时忽略 `WindowControlArea::Drag`
-//!   且不命中窗口控制区拖动，必须由应用侧在左键按下并移动后调用 `window.start_window_move()`；
-//! - Windows：完整保留 `WindowControlArea::Drag` 原生 `HTCAPTION` 拖动，不叠加显式拖动或双击回调；
-//! - Linux：保持既有行为不变，不引入额外显式拖动路径。
-//!
-//! 平台策略显式传入纯 Rust 状态机，确保在 Windows 宿主上也能完整回归 macOS 分支；
-//! 每窗口、每区域通过 `window.use_keyed_state` 隔离状态，互不串扰。
+//! 自绘标题栏拖动区与平台门控的显式拖动状态机：
+//! - macOS：`app_owns_titlebar_drag: true` 下由应用侧在左键按下并越过 `2px` 阈值后调用 `start_window_move()`；
+//!   监听挂在窗口级 `Capture`，快速移出窄拖动区仍只触发一次移动且不泄漏到远端画布；
+//! - Windows/Linux：保留 `WindowControlArea::Drag` 原生路径，不建状态、不挂载 canvas 或显式监听；
+//! - 双击仅在区内完整按下/抬起后消费，拖动、阻断或区外释放都会取消双击资格；每窗口/区域独立 `use_keyed_state`。
 //!
 //! @author kongweiguang
 
+use crate::session::input_bridge::current_local_os;
 use gpui_kit::base::{GlobalState, InteractiveElementExt as _, StyledExt as _, TextSelection};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement,
-    MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    RenderOnce, StyleRefinement, Styled, ViewElement, Window, WindowControlArea, div, prelude::*,
+    AnyElement, App, ClickEvent, DispatchPhase, ElementId, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    RenderOnce, StyleRefinement, Styled, ViewElement, Window, WindowControlArea, canvas, div,
+    prelude::*,
 };
 use nndesk_domain::DeviceOs;
 
-use crate::session::input_bridge::current_local_os;
+/// 触发窗口移动的最小指针位移（逻辑像素），对齐 GPUI 自身 `DRAG_THRESHOLD`。
+const DRAG_THRESHOLD_PX: f32 = 2.0;
 
-/// 显式传入的拖动策略平台，避免 macOS 分支被 `#[cfg(target_os = "macos")]` 屏蔽而无法跨平台测试。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WindowDragPlatform {
-    MacOs,
-    Windows,
-    Linux,
+/// 仅 macOS 需要应用侧显式窗口拖动；Windows/Linux 继续走平台原生标题栏拖动路径。
+pub(crate) const fn uses_explicit_drag(os: DeviceOs) -> bool {
+    matches!(os, DeviceOs::MacOs)
 }
 
-impl WindowDragPlatform {
-    /// 将领域平台枚举映射为拖动策略平台；未知平台按 Linux 保持既有原生路径。
-    pub const fn from_device_os(os: DeviceOs) -> Self {
-        match os {
-            DeviceOs::MacOs => Self::MacOs,
-            DeviceOs::Windows => Self::Windows,
-            DeviceOs::Linux | DeviceOs::Unknown => Self::Linux,
-        }
-    }
-
-    /// 是否启用应用侧显式拖动/双击事件：仅 macOS 需要，Windows/Linux 保持原生命中路径。
-    pub const fn uses_explicit_drag(self) -> bool {
-        matches!(self, Self::MacOs)
-    }
+/// 单次按下周期内的拖动阶段；所有事件均围绕该唯一状态迁移。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum DragPhase {
+    #[default]
+    Idle,
+    Pressed {
+        origin: Point<Pixels>,
+    },
+    Moving,
+    ReleasedForClick,
 }
 
-/// 返回当前编译目标对应的拖动策略平台，供组件渲染与测试统一读取。
-pub fn current_window_drag_platform() -> WindowDragPlatform {
-    WindowDragPlatform::from_device_os(current_local_os())
-}
-
-/// 平台无关鼠标按键分类：仅需区分左键与非左键，避免污染纯状态机的 GPUI 依赖。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WindowDragButton {
-    Left,
-    Right,
-    Middle,
-    Other,
-}
-
-impl WindowDragButton {
-    /// 判断是否为主键（左键）；只有左键可建立或消费待拖动资格。
-    pub const fn is_left(self) -> bool {
-        matches!(self, Self::Left)
-    }
-
-    /// 将 GPUI 鼠标按键映射为纯状态机按键；导航键等统一归入 `Other`。
-    pub fn from_gpui(button: GpuiMouseButton) -> Self {
-        match button {
-            GpuiMouseButton::Left => Self::Left,
-            GpuiMouseButton::Right => Self::Right,
-            GpuiMouseButton::Middle => Self::Middle,
-            _ => Self::Other,
-        }
-    }
-}
-
-/// 拖动区需要响应的鼠标事件；所有字段显式携带按下状态与默认阻止标记。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WindowDragEvent {
-    MouseDown {
-        button: WindowDragButton,
-        default_prevented: bool,
-    },
-    MouseDownOutside {
-        button: WindowDragButton,
-    },
-    MouseMove {
-        pressed_button: Option<WindowDragButton>,
-    },
-    MouseUp {
-        button: WindowDragButton,
-    },
-    MouseUpOutside {
-        button: WindowDragButton,
-    },
-    DoubleClick {
-        button: WindowDragButton,
-    },
-}
-
-/// 状态机输出的窗口系统动作；单事件最多产生一个动作，杜绝拖动与双击同时触发。
+/// 状态机输出的窗口系统动作；单次事件最多产生一个动作，杜绝拖动与双击叠加。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum WindowDragAction {
+pub(crate) enum DragAction {
     #[default]
     None,
     StartMove,
     TitlebarDoubleClick,
 }
 
-/// 拖动策略：平台与是否允许双击系统标题栏缩放。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WindowDragPolicy {
-    pub platform: WindowDragPlatform,
-    pub allow_double_click: bool,
-}
-
-impl WindowDragPolicy {
-    /// 构造默认允许双击缩放的策略，普通自绘标题栏窗口可直接复用。
-    pub const fn new(platform: WindowDragPlatform) -> Self {
-        Self {
-            platform,
-            allow_double_click: true,
-        }
-    }
-
-    /// 控制是否允许系统标题栏双击操作；被控提示胶囊等浮窗需要显式禁用。
-    pub const fn allow_double_click(mut self, allow: bool) -> Self {
-        self.allow_double_click = allow;
-        self
-    }
-}
-
-/// 交互阻断状态：窗口逻辑禁用或存在遮罩/弹层时都不得启动拖动。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct WindowDragInteraction {
-    pub disabled: bool,
-    pub overlay_blocked: bool,
-}
-
-impl WindowDragInteraction {
-    /// 交互可用且无阻断浮层的默认状态。
-    pub const fn enabled() -> Self {
-        Self {
-            disabled: false,
-            overlay_blocked: false,
-        }
-    }
-
-    /// 窗口交互被禁用（例如模态状态）时使用。
-    pub const fn disabled() -> Self {
-        Self {
-            disabled: true,
-            overlay_blocked: false,
-        }
-    }
-
-    /// 阻断浮层（如顶栏弹层遮罩）打开时使用，避免点击遮罩穿透触发拖动。
-    pub const fn overlay_blocked() -> Self {
-        Self {
-            disabled: false,
-            overlay_blocked: true,
-        }
-    }
-
-    /// 判断当前是否禁止显式拖动与双击；只要任一阻断条件成立即视为阻断。
-    pub const fn blocks_drag(self) -> bool {
-        self.disabled || self.overlay_blocked
-    }
-}
-
-/// 单个窗口拖动区的白盒状态机：状态仅在单次按下周期内有效。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct WindowDragState {
-    pending_drag: bool,
-    move_started_for_press: bool,
-    double_click_consumed: bool,
+/// 单个拖动区的纯状态机，无平台类型冗余，由调用方面板统一通过 `use_keyed_state` 按窗口隔离。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct WindowDragState {
+    phase: DragPhase,
 }
 
 impl WindowDragState {
-    /// 构造无挂起拖动的初始状态；每个窗口/区域独立持有，避免跨窗口串状态。
-    pub const fn new() -> Self {
-        Self {
-            pending_drag: false,
-            move_started_for_press: false,
-            double_click_consumed: false,
-        }
-    }
-
-    /// 返回当前是否持有待拖动资格，供回归测试做白盒断言。
-    pub const fn is_drag_armed(&self) -> bool {
-        self.pending_drag
-    }
-
-    /// 返回本次按下是否已消费并启动过一次窗口移动，用于阻止同一按下周期重复触发。
-    pub const fn has_started_move_for_press(&self) -> bool {
-        self.move_started_for_press
-    }
-
-    /// 重置单次按下周期内的全部状态，避免平台切换或阻断后残留旧资格。
-    fn reset_press_cycle(&mut self) {
-        self.pending_drag = false;
-        self.move_started_for_press = false;
-        self.double_click_consumed = false;
-    }
-
-    /// 推进一次鼠标事件并返回至多一个窗口动作：
-    /// - 仅 macOS 产生显式 `StartMove` / `TitlebarDoubleClick`；Windows/Linux 始终无动作；
-    /// - 左键按下且未被 `default_prevented` 阻止时记录资格，移动时一次性 `take` 并最多启动一次拖动；
-    /// - 区外按下、任意抬起、非左键或移动时左键已松开都会清除资格；
-    /// - 双击仅在允许、未阻断且本次按下未触发移动时消费一次，同一周期不重复触发。
-    pub fn handle_event(
+    /// 处理区域内左键 Bubble 按下：未 `default_prevented` 且未阻断时进入 `Pressed`，返回是否抑制文本选区。
+    pub(crate) fn press(
         &mut self,
-        policy: WindowDragPolicy,
-        interaction: WindowDragInteraction,
-        event: WindowDragEvent,
-    ) -> WindowDragAction {
-        if policy.platform != WindowDragPlatform::MacOs {
-            self.reset_press_cycle();
-            return WindowDragAction::None;
+        origin: Point<Pixels>,
+        default_prevented: bool,
+        blocked: bool,
+    ) -> bool {
+        if default_prevented || blocked {
+            self.phase = DragPhase::Idle;
+            false
+        } else {
+            self.phase = DragPhase::Pressed { origin };
+            true
         }
-
-        if interaction.blocks_drag() {
-            match event {
-                WindowDragEvent::MouseDown { .. } | WindowDragEvent::MouseDownOutside { .. } => {
-                    self.reset_press_cycle()
-                }
-                _ => self.pending_drag = false,
-            }
-            return WindowDragAction::None;
+    }
+    /// 窗口级 Capture 按下：非左键或落在当前拖动区外时立刻清空状态，覆盖区外点击与遮罩场景。
+    pub(crate) fn capture_press(&mut self, button: MouseButton, inside: bool) {
+        if button != MouseButton::Left || !inside {
+            self.phase = DragPhase::Idle;
         }
-
-        match event {
-            WindowDragEvent::MouseDown {
-                button,
-                default_prevented,
-            } => {
-                self.move_started_for_press = false;
-                self.double_click_consumed = false;
-                self.pending_drag = button.is_left() && !default_prevented;
-                WindowDragAction::None
+    }
+    /// 窗口级 Capture 移动：仅 `Pressed` 响应并返回 `(动作, 是否拦截)`；超阈值一次性转入 `Moving` 发起移动，
+    /// 阈值内移出边界仍保持 `Pressed` 以保留双击但拦截微抖动泄漏，非左键/阻断/丢失抬起则自恢复 `Idle`。
+    pub(crate) fn capture_move(
+        &mut self,
+        position: Point<Pixels>,
+        pressed_button: Option<MouseButton>,
+        inside: bool,
+        blocked: bool,
+    ) -> (DragAction, bool) {
+        let DragPhase::Pressed { origin } = self.phase else {
+            if self.phase == DragPhase::Moving
+                && (blocked || pressed_button != Some(MouseButton::Left))
+            {
+                self.phase = DragPhase::Idle;
             }
-            WindowDragEvent::MouseDownOutside { .. } => {
-                self.reset_press_cycle();
-                WindowDragAction::None
+            return (DragAction::None, false);
+        };
+        if blocked || pressed_button != Some(MouseButton::Left) {
+            self.phase = DragPhase::Idle;
+            return (DragAction::None, false);
+        }
+        if (position - origin).magnitude() > f64::from(DRAG_THRESHOLD_PX) {
+            self.phase = DragPhase::Moving;
+            return (DragAction::StartMove, true);
+        }
+        (DragAction::None, !inside)
+    }
+    /// 窗口级 Capture 抬起：仅 `Pressed` 左键在区内且未阻断时转入 `ReleasedForClick`，其余一律回到 `Idle`。
+    pub(crate) fn capture_release(&mut self, button: MouseButton, inside: bool, blocked: bool) {
+        self.phase = match self.phase {
+            DragPhase::Pressed { .. } if button == MouseButton::Left && inside && !blocked => {
+                DragPhase::ReleasedForClick
             }
-            WindowDragEvent::MouseMove { pressed_button } => {
-                if pressed_button != Some(WindowDragButton::Left) {
-                    self.pending_drag = false;
-                    return WindowDragAction::None;
-                }
-                if self.pending_drag {
-                    self.pending_drag = false;
-                    self.move_started_for_press = true;
-                    return WindowDragAction::StartMove;
-                }
-                WindowDragAction::None
-            }
-            WindowDragEvent::MouseUp { .. } | WindowDragEvent::MouseUpOutside { .. } => {
-                self.pending_drag = false;
-                WindowDragAction::None
-            }
-            WindowDragEvent::DoubleClick { button } => {
-                if !button.is_left() || !policy.allow_double_click {
-                    self.pending_drag = false;
-                    return WindowDragAction::None;
-                }
-                if self.move_started_for_press || self.double_click_consumed {
-                    self.pending_drag = false;
-                    return WindowDragAction::None;
-                }
-                self.pending_drag = false;
-                self.double_click_consumed = true;
-                WindowDragAction::TitlebarDoubleClick
-            }
+            _ => DragPhase::Idle,
+        };
+    }
+    /// 仅 `ReleasedForClick` 且未阻断时消费双击并立刻回到 `Idle`；阻断时也要清空状态防止过期双击补触发。
+    pub(crate) fn double_click(&mut self, blocked: bool) -> DragAction {
+        if blocked {
+            self.phase = DragPhase::Idle;
+            return DragAction::None;
+        }
+        if self.phase == DragPhase::ReleasedForClick {
+            self.phase = DragPhase::Idle;
+            DragAction::TitlebarDoubleClick
+        } else {
+            DragAction::None
         }
     }
 }
 
-/// 纯函数入口：将单次事件转发给状态机，便于外置测试直接驱动白盒状态迁移。
-pub fn reduce_window_drag_event(
-    state: &mut WindowDragState,
-    policy: WindowDragPolicy,
-    interaction: WindowDragInteraction,
-    event: WindowDragEvent,
-) -> WindowDragAction {
-    state.handle_event(policy, interaction, event)
-}
+/// 拖动区按下回调的具名类型，避免字段签名直接堆叠闭包类型触发类型复杂度告警。
+type DragPressHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 
 /// 自绘窗口拖动区容器：始终保留 `WindowControlArea::Drag` 以覆盖 Windows 原生 `HTCAPTION` 命中，
-/// 仅在 macOS 绑定显式拖动与双击回调；支持样式透传与任意非交互子元素。
+/// 仅 macOS 绑定窗口级 Capture 状态机与可选双击回调。
 pub struct WindowDragRegion {
     id: ElementId,
     style: StyleRefinement,
     children: Vec<AnyElement>,
     allow_double_click: bool,
-    disabled: bool,
     overlay_blocked: bool,
+    on_press: Option<DragPressHandler>,
 }
 
 impl WindowDragRegion {
@@ -305,32 +146,33 @@ impl WindowDragRegion {
             style: StyleRefinement::default(),
             children: Vec::new(),
             allow_double_click: true,
-            disabled: false,
             overlay_blocked: false,
+            on_press: None,
         }
     }
 
-    /// 设置是否允许 macOS 双击标题栏触发系统缩放；被控胶囊需显式传入 `false`。
+    /// 设置是否允许 macOS 双击标题栏触发系统缩放；被控提示胶囊需显式传入 `false`。
     pub fn allow_double_click(mut self, allow: bool) -> Self {
         self.allow_double_click = allow;
         self
     }
-
-    /// 设置整个拖动区是否禁用；禁用时清除挂起拖动资格且不响应双击。
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// 标记顶部阻断浮层（如弹层遮罩）是否打开，防止遮罩点击穿透触发拖动。
+    /// 标记顶部阻断浮层（如控制中心或模态弹框）是否打开，阻断时不得启动拖动或双击。
     pub fn overlay_blocked(mut self, blocked: bool) -> Self {
         self.overlay_blocked = blocked;
+        self
+    }
+    /// 绑定轻量按下回调（如收起非模态顶栏弹层或 Shell 菜单），在进入拖动按压前优先执行。
+    pub fn on_press(
+        mut self,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_press = Some(Box::new(handler));
         self
     }
 }
 
 impl Styled for WindowDragRegion {
-    /// 将布局与视觉样式透传给内部状态化容器，便于调用方复用既有顶栏布局写法。
+    /// 将布局与视觉样式透传给内部容器，便于调用方沿用既有顶栏布局写法。
     fn style(&mut self) -> &mut StyleRefinement {
         &mut self.style
     }
@@ -353,132 +195,119 @@ impl IntoElement for WindowDragRegion {
 }
 
 impl RenderOnce for WindowDragRegion {
-    /// 渲染带原生拖动区标记的容器：Windows/Linux 仅保留 `WindowControlArea::Drag`；
-    /// macOS 额外挂载事件监听，按官方 `TitleBar` 顺序抑制文本选区、结束选区与活动拖拽后启动窗口移动，
-    /// 并在允许时通过 `on_double_click` 调用 `titlebar_double_click()`。
+    /// 渲染带原生拖动区标记的容器：Windows/Linux 仅保留 `WindowControlArea::Drag`；macOS 额外挂载
+    /// 零布局占位 `canvas` 注册窗口级 Capture 监听，保证快速移出窄区仍一次性启动移动且不泄漏事件。
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             id,
             style,
             children,
             allow_double_click,
-            disabled,
             overlay_blocked,
+            on_press,
         } = self;
-        let platform = current_window_drag_platform();
-        let policy = WindowDragPolicy::new(platform).allow_double_click(allow_double_click);
-        // macOS 原生全屏时窗口不应再响应应用侧窗口移动或双击缩放，统一并入 disabled 阻断条件。
-        let interaction = WindowDragInteraction {
-            disabled: disabled || window.is_fullscreen(),
-            overlay_blocked,
-        };
-        let state = window.use_keyed_state(id.clone(), cx, |_window, _cx| WindowDragState::new());
-        let is_macos = platform.uses_explicit_drag();
+        if !uses_explicit_drag(current_local_os()) {
+            return div()
+                .id(id)
+                .window_control_area(WindowControlArea::Drag)
+                .children(children)
+                .refine_style(&style)
+                .when_some(on_press, |region, on_press| {
+                    region.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                        on_press(event, window, cx)
+                    })
+                });
+        }
+
+        let state =
+            window.use_keyed_state(id.clone(), cx, |_window, _cx| WindowDragState::default());
+        let blocked = overlay_blocked || window.is_fullscreen();
+        let down_state = state.clone();
+        let move_state = state.clone();
+        let up_state = state.clone();
 
         div()
             .id(id)
             .window_control_area(WindowControlArea::Drag)
             .children(children)
+            .relative()
             .refine_style(&style)
-            .when(is_macos, |region| {
-                region
-                    .on_mouse_down_out(window.listener_for(
-                        &state,
-                        move |state, event: &MouseDownEvent, _window, _cx| {
-                            let _ = state.handle_event(
-                                policy,
-                                interaction,
-                                WindowDragEvent::MouseDownOutside {
-                                    button: WindowDragButton::from_gpui(event.button),
-                                },
-                            );
-                        },
-                    ))
-                    .on_any_mouse_down(window.listener_for(
-                        &state,
-                        move |state, event: &MouseDownEvent, window, cx| {
-                            let button = WindowDragButton::from_gpui(event.button);
-                            let _ = state.handle_event(
-                                policy,
-                                interaction,
-                                WindowDragEvent::MouseDown {
-                                    button,
-                                    default_prevented: window.default_prevented(),
-                                },
-                            );
-                            // 仅当本次按下确实建立了待拖动资格时才抑制文本选区，
-                            // 避免 `default_prevented` 等被阻止的按下误伤子控件选区行为。
-                            if state.is_drag_armed() {
-                                GlobalState::suppress_text_selection(cx);
+            .on_mouse_down(
+                MouseButton::Left,
+                window.listener_for(&state, move |state, event, window, cx| {
+                    if let Some(on_press) = on_press.as_ref() {
+                        on_press(event, window, cx);
+                    }
+                    if state.press(event.position, window.default_prevented(), blocked) {
+                        GlobalState::suppress_text_selection(cx);
+                    }
+                }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _cx| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                down_state.update(cx, |state, _| {
+                                    state.capture_press(
+                                        event.button,
+                                        bounds.contains(&event.position),
+                                    );
+                                });
                             }
-                        },
-                    ))
-                    .on_mouse_up(
-                        GpuiMouseButton::Left,
-                        window.listener_for(
-                            &state,
-                            move |state, _event: &MouseUpEvent, _window, _cx| {
-                                let _ = state.handle_event(
-                                    policy,
-                                    interaction,
-                                    WindowDragEvent::MouseUp {
-                                        button: WindowDragButton::Left,
-                                    },
-                                );
-                            },
-                        ),
-                    )
-                    .on_mouse_up_out(
-                        GpuiMouseButton::Left,
-                        window.listener_for(
-                            &state,
-                            move |state, _event: &MouseUpEvent, _window, _cx| {
-                                let _ = state.handle_event(
-                                    policy,
-                                    interaction,
-                                    WindowDragEvent::MouseUpOutside {
-                                        button: WindowDragButton::Left,
-                                    },
-                                );
-                            },
-                        ),
-                    )
-                    .on_mouse_move(window.listener_for(
-                        &state,
-                        move |state, event: &MouseMoveEvent, window, cx| {
-                            let action = state.handle_event(
-                                policy,
-                                interaction,
-                                WindowDragEvent::MouseMove {
-                                    pressed_button: event
-                                        .pressed_button
-                                        .map(WindowDragButton::from_gpui),
-                                },
-                            );
-                            if action == WindowDragAction::StartMove {
+                        });
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            let (action, consume) = move_state.update(cx, |state, _| {
+                                state.capture_move(
+                                    event.position,
+                                    event.pressed_button,
+                                    bounds.contains(&event.position),
+                                    blocked,
+                                )
+                            });
+                            if consume {
+                                cx.stop_propagation();
+                            }
+                            if action == DragAction::StartMove {
                                 TextSelection::end(window, cx);
                                 cx.stop_active_drag(window);
                                 window.start_window_move();
                             }
-                        },
-                    ))
-                    .when(allow_double_click, |region| {
-                        region.on_double_click(window.listener_for(
-                            &state,
-                            move |state, _event: &ClickEvent, window, _cx| {
-                                let action = state.handle_event(
-                                    policy,
-                                    interaction,
-                                    WindowDragEvent::DoubleClick {
-                                        button: WindowDragButton::Left,
-                                    },
-                                );
-                                if action == WindowDragAction::TitlebarDoubleClick {
-                                    window.titlebar_double_click();
-                                }
-                            },
-                        ))
-                    })
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                up_state.update(cx, |state, _| {
+                                    state.capture_release(
+                                        event.button,
+                                        bounds.contains(&event.position),
+                                        blocked,
+                                    );
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .when(allow_double_click, |region| {
+                region.on_double_click(window.listener_for(
+                    &state,
+                    move |state, _event: &ClickEvent, window, _cx| {
+                        if state.double_click(blocked) == DragAction::TitlebarDoubleClick {
+                            window.titlebar_double_click();
+                        }
+                    },
+                ))
             })
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/suites/window_drag.rs"]
+mod tests;

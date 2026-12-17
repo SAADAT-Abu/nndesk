@@ -77,7 +77,12 @@ pub(super) fn sync_incoming_host_banner(
 
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions {
+        // macOS 胶囊由应用侧自绘拖动区接管（`app_owns_titlebar_drag: true`）：
+        // 当 `titlebar` 为 `None` 时 `gpui-pre-macos` 仅使用 `Titled | FullSizeContentView`，
+        // 不添加 `NSWindowStyleMask::Closable`（避免原生红叉与左侧 12px 胶囊文本重叠），
+        // 同时 `_opaqueRectForWindowMoveWhenInTitlebar` 仍按 `app_owns_titlebar_drag` 返回全视图，
+        // `performWindowDragWithEvent:` 与 `is_movable` 保持生效；Windows/Linux 保持原 `Some(...)` 不变。
+        titlebar: (!cfg!(target_os = "macos")).then(|| TitlebarOptions {
             title: Some("nnDesk · 正在被远控".into()),
             appears_transparent: true,
             ..Default::default()

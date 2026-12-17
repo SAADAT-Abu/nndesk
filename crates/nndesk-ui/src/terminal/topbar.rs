@@ -5,7 +5,8 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, Window, anchored,
+    Anchor, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, SharedString, Window,
+    anchored,
     assets::IconName,
     component::{Icon, input::Input, tooltip::Tooltip},
     deferred, div,
@@ -26,7 +27,7 @@ use crate::{
 };
 
 /// 渲染远程终端窗口顶部 `38px` 页签栏与窗口控制簇：
-/// 中间标题与空白弹性区接入 `WindowDragRegion`，Shell 菜单展开时阻断拖动，保护页签、重命名、关闭与粘贴按钮。
+/// 中间标题与空白弹性区接入 `WindowDragRegion`，Shell 菜单展开时按下拖动区先收起菜单并允许继续拖动，保护页签、重命名、关闭与粘贴按钮。
 pub(super) fn render_topbar(
     view: &TerminalView,
     theme: ThemeTokens,
@@ -277,7 +278,14 @@ pub(super) fn render_topbar(
                 .items_center()
                 .justify_end()
                 .px(px(10.0))
-                .overlay_blocked(menu_open)
+                .when(menu_open, |drag| {
+                    drag.on_press(cx.listener(
+                        |view: &mut TerminalView, _: &MouseDownEvent, _window, cx| {
+                            view.shell_menu_open = false;
+                            cx.notify();
+                        },
+                    ))
+                })
                 .child(
                     div()
                         .text_size(px(11.5))

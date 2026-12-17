@@ -44,8 +44,8 @@ pub fn render(
     let settings_active = view.active_nav == ConsoleNav::Settings;
     let show_update = view.update_status.has_titlebar_indicator();
     let update_active = show_update && view.update_panel.is_open();
-    // 与其余文档顶栏一致：弹窗或更新面板打开时阻断顶栏拖动，避免点击遮罩穿透拖动窗口。
-    let overlay_blocked = view.active_modal.is_some() || view.update_panel.is_open();
+    // 仅模态弹窗阻断顶栏拖动；右下角更新浮层自带 `.occlude()` 非阻塞，不得禁用标题栏拖动。
+    let overlay_blocked = view.active_modal.is_some();
     let update_is_error = view.update_status.is_error();
     let update_tip = view
         .update_status

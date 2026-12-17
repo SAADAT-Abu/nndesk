@@ -7,7 +7,8 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, Window, anchored,
+    Anchor, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, SharedString, Window,
+    anchored,
     assets::IconName,
     component::{Icon, tooltip::Tooltip},
     deferred, div,
@@ -142,6 +143,17 @@ pub fn estimate_topbar_left_tabs_budget_px(
     (viewport_width_px - left_fixed - right_items_w - win_ctrl_total).max(0.0)
 }
 
+/// 在顶栏拖动区按下时收起互斥弹层并归还画布捕获与焦点，保证品牌区与空白拖动区均可优雅收起弹层。
+fn dismiss_topbar_popover_on_drag(
+    view: &mut RemoteSessionView,
+    _event: &MouseDownEvent,
+    window: &mut Window,
+    cx: &mut Context<RemoteSessionView>,
+) {
+    view.active_topbar_popover = None;
+    view.restore_canvas_capture_state(window, cx);
+}
+
 /// 渲染 `36px` 超薄远程会话顶栏，让 95% 以上窗口面积留给远端画面。
 pub fn render(
     view: &RemoteSessionView,
@@ -176,8 +188,9 @@ pub fn render(
     );
     let popovers_allowed = can_open_session_topbar_popovers(view.snapshot.phase);
     let cc_open = popovers_allowed && view.control_center.open;
-    let overlay_blocked =
-        view.active_topbar_popover.is_some() || view.control_center.open || view.has_modal_dialog();
+    // 仅真正的全窗阻断层（控制中心或模态弹框）禁用拖动；顶栏互斥弹层由按下回调收起。
+    let overlay_blocked = view.control_center.open || view.has_modal_dialog();
+    let popover_open = view.active_topbar_popover.is_some();
     let security_open =
         popovers_allowed && view.active_topbar_popover == Some(TopbarPopover::Security);
     let network_open =
@@ -214,7 +227,6 @@ pub fn render(
                 .overflow_hidden()
                 .items_center()
                 .h_full()
-                .gap(px(if view.mini_window_mode { 4.0 } else { 6.0 }))
                 .child(
                     WindowDragRegion::new("session-topbar-brand-drag")
                         .flex()
@@ -222,7 +234,12 @@ pub fn render(
                         .h_full()
                         .flex_shrink_0()
                         .gap(px(if view.mini_window_mode { 4.0 } else { 6.0 }))
+                        // 将原外层间隙合并进品牌拖动区右内边距，扩大 520px 迷你窗品牌命中区。
+                        .pr(px(if view.mini_window_mode { 4.0 } else { 6.0 }))
                         .overlay_blocked(overlay_blocked)
+                        .when(popover_open, |region| {
+                            region.on_press(cx.listener(dismiss_topbar_popover_on_drag))
+                        })
                         .child(brand_mark(20.0))
                         .when(layout_policy.show_device_name, |brand_drag| {
                             brand_drag.child(
@@ -258,7 +275,10 @@ pub fn render(
                                 .flex_1()
                                 .min_w(px(if compact_bar { 4.0 } else { 14.0 }))
                                 .h_full()
-                                .overlay_blocked(overlay_blocked),
+                                .overlay_blocked(overlay_blocked)
+                                .when(popover_open, |region| {
+                                    region.on_press(cx.listener(dismiss_topbar_popover_on_drag))
+                                }),
                         ),
                 ),
         )
