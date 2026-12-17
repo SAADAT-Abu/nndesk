@@ -57,6 +57,8 @@ impl InputPumpState {
     }
 
     /// 工作线程与提交方共用同一门锁，保证取出的最新指针不会越过已入队的点击/按键。
+    /// 只有 Windows 窗口工作者会在自建消息循环里摘取合并指针，其他平台没有调用方。
+    #[cfg(windows)]
     pub(crate) fn take_pointers(&self) -> Vec<Message> {
         let _gate = self
             .gate
@@ -103,6 +105,8 @@ impl AppPump {
                 drop((
                     start.peer,
                     start.record,
+                    // 非 Windows 只有 Windows 工作者会读该字段；显式取出以完成释放，避免死代码告警。
+                    start.orchestrator,
                     start.system,
                     start.viewport,
                     start.hardware,

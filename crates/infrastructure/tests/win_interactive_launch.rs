@@ -6,13 +6,17 @@ use std::{
     error::Error,
     fs,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
+// 探测时限与交互上下文只在 Windows 用例里使用，其他平台不引入以免 unused import。
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use nndesk_infrastructure::platform::win_user_process::InteractiveUserContext;
 use nndesk_infrastructure::platform::{
     win_apps::{AppScanDirInputs, decide_app_scan_dirs, decide_user_local_appdata, lnk},
     win_session::{SessionLockState, parse_session_lock_state},
-    win_user_process::{self, InteractiveTokenChoice, InteractiveUserContext},
+    win_user_process::{self, InteractiveTokenChoice},
 };
 
 type TestResult = Result<(), Box<dyn Error>>;

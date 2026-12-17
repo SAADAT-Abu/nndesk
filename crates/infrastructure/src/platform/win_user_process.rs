@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 use crate::error::InfraError;
 
 #[cfg(feature = "desktop")]
-use crate::platform::win_session::{SessionLockState, query_session_lock_state};
+use crate::platform::win_session::SessionLockState;
+// 锁屏态查询只在真实 Windows 启动链路里调用，非 Windows 构建不引入以免触发 unused import。
+#[cfg(all(feature = "desktop", windows))]
+use crate::platform::win_session::query_session_lock_state;
 
 /// 交互式用户进程启动失败的结构化分类，便于组合根区分锁屏、身份漂移与创建失败。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
