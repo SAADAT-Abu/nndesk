@@ -124,6 +124,29 @@ fn strategy_to_mode(strategy: TraversalStrategy) -> PunchMode {
     }
 }
 
+/// 计算本轮额外绑定的打洞套接字数量（不含首个主套接字）。
+///
+/// 设计约束：
+/// - 困难端按计划预算扩容；
+/// - 双侧可预测额外需要一条备用 IPv4 套接字隔离直连候选/挑战，保护预测映射序号；
+/// - 旧协议（无 V2 计划）只排单套接字猜测，不得预绑 `BirthdaySpray` 整套池（审计 P1-05）。
+pub(crate) fn desired_extra_sockets(plan: Option<&TraversalPlan>, role: PunchRole) -> usize {
+    let Some(plan) = plan else {
+        return 0;
+    };
+    let difficult_extra = if role == PunchRole::Difficult
+        && matches!(
+            plan.strategy,
+            TraversalStrategy::AsymmetricBirthday | TraversalStrategy::PredictableStride
+        ) {
+        usize::from(plan.difficult_socket_count).saturating_sub(1)
+    } else {
+        0
+    };
+    let prediction_aux = usize::from(matches!(plan.strategy, TraversalStrategy::DualPredictable));
+    difficult_extra + prediction_aux
+}
+
 impl RoundContext {
     /// 端点缓存和中继端口来自同一代配置，网卡枚举与异步探测都在解锁后执行。
     fn environment(&self) -> RoundEnvironment {
@@ -251,22 +274,9 @@ impl RoundContext {
         legacy_mode: Option<PunchMode>,
     ) -> Result<Vec<UdpSocket>, AppError> {
         let mut sockets = vec![primary];
-        let desired_extra = if let Some(plan) = plan {
-            if role == PunchRole::Difficult
-                && matches!(
-                    plan.strategy,
-                    TraversalStrategy::AsymmetricBirthday | TraversalStrategy::PredictableStride
-                )
-            {
-                usize::from(plan.difficult_socket_count).saturating_sub(1)
-            } else {
-                0
-            }
-        } else if legacy_mode == Some(PunchMode::BirthdaySpray) {
-            if ipv6.is_some() { 126 } else { 127 }
-        } else {
-            0
-        };
+        // 旧协议不管 `PunchMode` 如何都只使用第一个 IPv4 套接字。
+        let _ = legacy_mode;
+        let desired_extra = desired_extra_sockets(plan, role);
         if desired_extra > 0 {
             let count = desired_extra.min(127);
             match bind_punch_sockets(PunchMode::BirthdaySpray, count, false).await {
@@ -579,7 +589,17 @@ impl RoundContext {
         initiator: bool,
         handshaking: impl FnOnce(),
     ) -> Result<(Arc<DirectQuicSidecar>, noq::SendStream, noq::RecvStream), AppError> {
-        let predicted_ports = predicted_ports_for_peer(&remote_profile, 64, 2);
+        // 双侧可预测必须使用零邻居容差：每步只发送一个中心端口，才能与对端预测序号严格对齐；
+        // 稳定端向困难端预测时保留 ±2 容差以吸收分配器抖动。
+        let neighbor_tolerance = if matches!(
+            plan.as_ref().map(|plan| plan.strategy),
+            Some(TraversalStrategy::DualPredictable)
+        ) {
+            0
+        } else {
+            2
+        };
+        let predicted_ports = predicted_ports_for_peer(&remote_profile, 64, neighbor_tolerance);
         let remote_public_ipv4 = remote_profile.public_ipv4_ips();
         let plan_stride = matches!(
             plan.as_ref().map(|plan| plan.strategy),

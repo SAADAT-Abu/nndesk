@@ -28,8 +28,27 @@ pub struct StoredHostAccountSession {
 }
 
 impl StoredHostAccountSession {
-    /// 将固定证书绑定到匹配的中继地址，旧会话没有自建 STUN 提示时使用国内节点。
-    fn relay_hint(&self, urls: &[String]) -> CustomRelayHint {
+    /// 组装连接提示：STUN 站点与中继无关地生效，QAD 与证书只绑定到匹配的中继地址。
+    ///
+    /// 设计原因（审计 P0-02 / P0-03 / P1-10）：
+    /// - 纯 STUN 服务器根本没有 `relay_url`，旧实现直接返回空提示，使自建 STUN 完全失效；
+    /// - 逐中继 QAD 必须保留原始 `relay_url`，不能折成一条全局端口；
+    /// - 服务器显式无 QAD 时必须记为关闭，否则 Iroh 默认 7842 会重新打开。
+    fn relay_hint(&self, urls: &[String], policy: &RelayPolicy) -> CustomRelayHint {
+        if matches!(policy, RelayPolicy::Disabled) {
+            return CustomRelayHint::default();
+        }
+        let mut hint = CustomRelayHint::default();
+        let discovery = self
+            .nat_discovery
+            .as_ref()
+            .filter(|discovery| discovery.is_v2());
+        if let Some(discovery) = discovery {
+            for site in discovery.stun_sites.iter().take(8) {
+                hint.add_stun_site(&site.host, site.ports);
+            }
+        }
+
         let target = self
             .relay_url
             .as_deref()
@@ -43,67 +62,74 @@ impl StoredHostAccountSession {
                     .eq_ignore_ascii_case(target)
             })
         {
-            return CustomRelayHint::default();
+            return hint;
         }
         let advertised = self.relay_url.as_deref().unwrap_or_default();
-        let mut hint = CustomRelayHint {
-            quic_port: self
-                .nat_discovery
-                .as_ref()
-                .and_then(|discovery| discovery.qad_for_relay(advertised))
-                .map(|entry| entry.port)
-                .or(self.relay_quic_port),
-            extra_root_certs_der: parse_pem_certs_to_der(self.relay_quic_cert_pem.as_deref()),
-            ..Default::default()
-        };
-        if let Some(discovery) = self
-            .nat_discovery
-            .as_ref()
-            .filter(|discovery| discovery.is_v2())
-        {
-            for site in discovery.stun_sites.iter().take(8) {
-                hint.add_stun_site(&site.host, site.ports);
-            }
-        }
         if hint.stun_addrs.is_empty() && hint.stun_hosts.is_empty() {
-            hint = CustomRelayHint {
-                ..CustomRelayHint::from_stun_ports(self.relay_url.as_deref(), self.relay_stun_ports)
-            };
-            hint.quic_port = self
-                .nat_discovery
-                .as_ref()
-                .and_then(|discovery| discovery.qad_for_relay(advertised))
-                .map(|entry| entry.port)
-                .or(self.relay_quic_port);
-            hint.extra_root_certs_der = parse_pem_certs_to_der(self.relay_quic_cert_pem.as_deref());
+            hint =
+                CustomRelayHint::from_stun_ports(self.relay_url.as_deref(), self.relay_stun_ports);
+        }
+        hint.extra_root_certs_der = parse_pem_certs_to_der(self.relay_quic_cert_pem.as_deref());
+        if let Some(entry) = discovery.and_then(|discovery| discovery.qad_for_relay(advertised)) {
+            hint.set_qad_configured(&entry.relay_url, &entry.host, entry.port);
+            return hint;
+        }
+        if self.nat_discovery.is_some() && discovery.is_some() && self.relay_quic_port.is_none() {
+            hint.set_qad_disabled(advertised);
+            return hint;
+        }
+        if let Some(port) = self.relay_quic_port {
+            hint.set_qad_configured(advertised, advertised, port);
         }
         hint
     }
 }
 
-/// 首次绑定前即恢复匹配的证书，避免换绑期间上报旧的 UDP 端口。
+/// 首次绑定前即恢复匹配的证书与 STUN 站点，避免换绑期间上报旧的 UDP 端口。
 pub fn extract_startup_custom_relay_hint(
     raw_session_bytes: Option<&[u8]>,
     policy: &RelayPolicy,
 ) -> CustomRelayHint {
-    let RelayPolicy::Custom(urls) = policy else {
+    if matches!(policy, RelayPolicy::Disabled) {
         return CustomRelayHint::default();
+    }
+    let urls = match policy {
+        RelayPolicy::Custom(urls) => urls.clone(),
+        RelayPolicy::DefaultN0 | RelayPolicy::Disabled => Vec::new(),
     };
     raw_session_bytes
         .and_then(|raw| serde_json::from_slice::<StoredHostAccountSession>(raw).ok())
-        .map(|stored| stored.relay_hint(urls))
+        .map(|stored| stored.relay_hint(&urls, policy))
         .unwrap_or_default()
 }
 
 impl HostCloudSyncManager {
     /// 策略切换使用与冷启动相同的匹配规则，避免信任其他服务的证书。
     pub fn custom_relay_hint_for(&self, urls: &[String]) -> CustomRelayHint {
+        let policy = RelayPolicy::Custom(urls.to_vec());
         self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .session
             .as_ref()
-            .map(|sess| sess.relay_hint(urls))
+            .map(|sess| sess.relay_hint(urls, &policy))
+            .unwrap_or_default()
+    }
+
+    /// 按当前策略返回与中继无关的 NAT 发现提示（纯 STUN 服务器部署，审计 P0-02）。
+    pub fn nat_discovery_hint_for(&self, policy: &RelayPolicy) -> CustomRelayHint {
+        let urls = match policy {
+            RelayPolicy::Custom(urls) => urls.clone(),
+            RelayPolicy::DefaultN0 | RelayPolicy::Disabled => Vec::new(),
+        };
+        let stored = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .clone();
+        stored
+            .map(|sess| sess.relay_hint(&urls, policy))
             .unwrap_or_default()
     }
 

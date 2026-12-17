@@ -87,17 +87,19 @@ pub use discovery::{
     resolve_effective_dial_target,
 };
 pub use endpoint::{
-    CustomRelayHint, EndpointConfig, IrohTransportEndpoint, PeerConnectOptions,
+    CustomRelayHint, EndpointConfig, IrohTransportEndpoint, PeerConnectOptions, QadState,
     RelayConnectionSnapshot, ValidatedRelayMode, build_custom_relay_config,
-    diagnose_connect_failure, inspect_relay_connection, parse_relay_policy_urls,
-    validate_relay_policy,
+    diagnose_connect_failure, inspect_relay_connection, normalize_relay_key,
+    parse_relay_policy_urls, validate_relay_policy,
 };
 pub use endpoint_builder::{
     DEFAULT_QUIC_INITIAL_RTT, default_congestion_controller_factory, should_probe_domestic_stun,
 };
 pub use force_relay::{
-    build_force_relay_connect_options, build_force_relay_endpoint_addr,
-    build_force_relay_quic_transport_config, resolve_force_relay_url,
+    FORCE_RELAY_VIOLATION_CLOSE_CODE, ForceRelayPathSample, ForceRelayPathVerdict, RelayOnlyGuard,
+    RelayOnlyState, build_force_relay_connect_options, build_force_relay_endpoint_addr,
+    build_force_relay_quic_transport_config, classify_force_relay_connection,
+    classify_force_relay_paths, resolve_force_relay_url,
 };
 pub use multiplexer::IrohPeerTransport;
 pub use net_env::{

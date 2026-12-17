@@ -3,7 +3,11 @@
 use crate::control_plane::ControlPlane;
 use nndesk_application::AppError;
 use nndesk_protocol::{ControlMessage, P2pUpgradeMessage as Signal, encode_control_frame};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
+
+/// 控制写单次预算：主流背压或业务锁长期被占用时必须有界返回，
+/// 否则一次卡死的切换会让「10s→30s→90s→300s」维护序列彻底停摆（审计 P1-07）。
+const CONTROL_STREAM_WRITE_BUDGET: Duration = Duration::from_secs(5);
 
 pub(crate) struct DirectWriter {
     nonce: u64,
@@ -19,6 +23,23 @@ fn failed(err: impl std::fmt::Display) -> AppError {
     AppError::Transport(err.to_string())
 }
 
+/// 向主流写入完整帧，超出预算立即报错，绝不无限等待流控释放。
+async fn write_bounded(stream: &mut noq::SendStream, frame: &[u8]) -> Result<(), AppError> {
+    tokio::time::timeout(CONTROL_STREAM_WRITE_BUDGET, stream.write_all(frame))
+        .await
+        .map_err(|_| AppError::Timeout("主控制流写入超出预算".to_owned()))?
+        .map_err(failed)
+}
+
+/// 以统一预算获取异步锁；超时视为写端不可用而非继续排队。
+async fn lock_bounded<'a, T>(
+    lock: &'a tokio::sync::Mutex<T>,
+) -> Result<tokio::sync::MutexGuard<'a, T>, AppError> {
+    tokio::time::timeout(CONTROL_STREAM_WRITE_BUDGET, lock.lock())
+        .await
+        .map_err(|_| AppError::Timeout("控制写队列锁等待超出预算".to_owned()))
+}
+
 impl ControlPlane {
     /// 业务顺序锁将栅栏与路由发布连为一次操作；每次写入与发布前均核验升级代次许可，
     /// 保证排队期间已取消或切为强制中继的轮次绝不发布过时直连写端。
@@ -30,22 +51,18 @@ impl ControlPlane {
         connection: noq::Connection,
         permit: &crate::p2p_upgrade_actor::CutoverPermit,
     ) -> Result<(), AppError> {
-        let mut direct = self.business_write_lock.lock().await;
+        let mut direct = lock_bounded(&self.business_write_lock).await?;
         let marker = ControlMessage::P2pUpgradeSignal(Signal::DirectSwitchReady {
             session_nonce: nonce,
             switch_epoch: epoch,
         });
         {
-            let mut guard = self.send.lock().await;
+            let mut guard = lock_bounded(&self.send).await?;
             permit
                 .if_current(|| ())
                 .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
-            guard
-                .as_mut()
-                .ok_or_else(|| failed("主流不可用"))?
-                .write_all(&encode_control_frame(&marker)?)
-                .await
-                .map_err(failed)?;
+            let primary = guard.as_mut().ok_or_else(|| failed("主流不可用"))?;
+            write_bounded(primary, &encode_control_frame(&marker)?).await?;
         }
         permit
             .if_current(|| {
@@ -78,27 +95,26 @@ impl ControlPlane {
     /// 先声明重放起点，再按原写入顺序恢复所有未确认消息。
     async fn replay(&self, mut writer: DirectWriter) -> Result<(), AppError> {
         self.apply_receipt(&mut writer);
-        let mut guard = self.send.lock().await;
+        let mut guard = lock_bounded(&self.send).await?;
         let primary = guard.as_mut().ok_or_else(|| failed("主流不可用"))?;
         let resume = Signal::ResumePrimary {
             session_nonce: writer.nonce,
             acknowledged: writer.acknowledged,
         };
-        primary
-            .write_all(&encode_control_frame(&ControlMessage::P2pUpgradeSignal(
-                resume,
-            ))?)
-            .await
-            .map_err(failed)?;
+        write_bounded(
+            primary,
+            &encode_control_frame(&ControlMessage::P2pUpgradeSignal(resume))?,
+        )
+        .await?;
         for frame in writer.pending {
-            primary.write_all(&frame).await.map_err(failed)?;
+            write_bounded(primary, &frame).await?;
         }
         Ok(())
     }
 
     /// 旧轮的关闭事件不能撤销下一轮已发布的写端。
     pub(crate) async fn failback(&self, nonce: u64) -> Result<(), AppError> {
-        let mut direct = self.business_write_lock.lock().await;
+        let mut direct = lock_bounded(&self.business_write_lock).await?;
         if direct.as_ref().is_some_and(|writer| writer.nonce == nonce) {
             self.replay(direct.take().expect("已匹配轮次")).await?;
         }
@@ -107,14 +123,8 @@ impl ControlPlane {
 
     /// 主流上的完整帧不能交错，独立写锁允许直连流控期间继续发送信令。
     async fn write_primary(&self, frame: &[u8]) -> Result<(), AppError> {
-        self.send
-            .lock()
-            .await
-            .as_mut()
-            .ok_or_else(|| failed("主流不可用"))?
-            .write_all(frame)
-            .await
-            .map_err(failed)
+        let mut guard = lock_bounded(&self.send).await?;
+        write_bounded(guard.as_mut().ok_or_else(|| failed("主流不可用"))?, frame).await
     }
 
     /// 保存完整帧后才写入可撤销的链路，写半帧时仍可在主流从帧头重放。
@@ -126,17 +136,18 @@ impl ControlPlane {
         if matches!(msg, ControlMessage::P2pUpgradeSignal(_)) {
             return self.write_primary(&encoded).await;
         }
-        let mut direct = self.business_write_lock.lock().await;
+        let mut direct = lock_bounded(&self.business_write_lock).await?;
         if let Some(writer) = direct.as_mut() {
             self.apply_receipt(writer);
             if writer.pending.len() < 256 && writer.bytes + encoded.len() <= 8 * 1024 * 1024 {
                 writer.bytes += encoded.len();
                 writer.pending.push_back(encoded);
-                if writer
-                    .stream
-                    .write_all(writer.pending.back().expect("完整帧已缓存"))
-                    .await
-                    .is_ok()
+                if write_bounded(
+                    &mut writer.stream,
+                    writer.pending.back().expect("完整帧已缓存"),
+                )
+                .await
+                .is_ok()
                 {
                     return Ok(());
                 }

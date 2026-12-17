@@ -663,3 +663,220 @@ fn punch_defaults_disable_unconditional_prewarm_and_bound_rate() {
     assert_eq!(config.timeout, Duration::from_secs(3));
     assert_eq!(PunchSchedule::new(&config, &[]).sequence().len(), 0);
 }
+
+/// 双侧可预测对称 NAT（APDM + 严格端口过滤）必须按「一步一条映射」协同收敛。
+///
+/// 复现审计 P0-04：旧调度在预测步骤之前先向直连候选发包，每多一个目的地址就多消耗一条
+/// NAT 顺手分配，使后续所有预测端口与对端预测整体错位，双方即使步长估计完美也会全部落空。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dual_predictable_apdm_converges_with_equal_and_unequal_strides() {
+    for (case, stride_a, stride_b) in [(0_u64, 8_i32, 8_i32), (1, 8, 16)] {
+        // 基址必须落在 Windows 临时端口（49152–65535）之外，否则模拟出口套接字可能与系统套接字冲突。
+        let base_a = 40_000_u16 + case as u16 * 1_000;
+        let base_b = 44_000_u16 + case as u16 * 1_000;
+        let left = Arc::new(
+            Gateway::new(
+                NatKind::ApdmStride {
+                    base: base_a,
+                    stride: stride_a,
+                    jitter: 0,
+                },
+                610 + case,
+            )
+            .await,
+        );
+        let right = Arc::new(
+            Gateway::new(
+                NatKind::ApdmStride {
+                    base: base_b,
+                    stride: stride_b,
+                    jitter: 0,
+                },
+                620 + case,
+            )
+            .await,
+        );
+        // 用 4 次 STUN 观测作为预测锚点：下一次分配严格等于「最后观测 + 步长」。
+        left.reserve_observations(4);
+        right.reserve_observations(4);
+        let left_profile = stride_profile(&left, stride_a);
+        let right_profile = stride_profile(&right, stride_b);
+        let plan = plan_traversal(&left_profile, &right_profile, 0);
+        assert_eq!(
+            plan.strategy,
+            TraversalStrategy::DualPredictable,
+            "双侧可预测必须选择协同预测策略"
+        );
+
+        let ids = identities();
+        let mut left_cfg = config(
+            700 + case,
+            0,
+            &right,
+            &ids.0,
+            &ids.1,
+            PunchMode::LinearStride,
+        );
+        left_cfg.plan = Some(plan.clone());
+        left_cfg.role = Some(plan.role_for(true));
+        left_cfg.remote_predicted_ports = predicted_ports_for_peer(&right_profile, 64, 0);
+        left_cfg.remote_public_ipv4 = vec![right.public_ip()];
+        left_cfg.timeout = Duration::from_millis(plan.duration_ms.into());
+        left_cfg.max_packets_per_sec = u32::from(plan.max_packets_per_sec);
+
+        let mut right_cfg = config(
+            700 + case,
+            1,
+            &left,
+            &ids.1,
+            &ids.0,
+            PunchMode::LinearStride,
+        );
+        right_cfg.plan = Some(plan.clone());
+        right_cfg.role = Some(plan.role_for(false));
+        right_cfg.remote_predicted_ports = predicted_ports_for_peer(&left_profile, 64, 0);
+        right_cfg.remote_public_ipv4 = vec![left.public_ip()];
+        right_cfg.timeout = Duration::from_millis(plan.duration_ms.into());
+        right_cfg.max_packets_per_sec = u32::from(plan.max_packets_per_sec);
+
+        // 每条侧都按生产布局给两条 IPv4 套接字：第一条走预测序列，第二条留给直连候选。
+        let (l, r) = run_punch(
+            left.clone(),
+            right.clone(),
+            bind_many(2).await,
+            bind_many(2).await,
+            left_cfg,
+            right_cfg,
+        )
+        .await;
+        let (l, r) = (
+            l.unwrap_or_else(|err| {
+                panic!(
+                    "case {case} 发起侧协同预测失败：{err}（left sent={} delivered={} · right sent={} delivered={}）",
+                    left.sent_count(),
+                    left.delivered_count(),
+                    right.sent_count(),
+                    right.delivered_count()
+                )
+            }),
+            r.unwrap_or_else(|err| {
+                panic!(
+                    "case {case} 应答侧协同预测失败：{err}（left sent={} delivered={} · right sent={} delivered={}）",
+                    left.sent_count(),
+                    left.delivered_count(),
+                    right.sent_count(),
+                    right.delivered_count()
+                )
+            }),
+        );
+        timeout(
+            Duration::from_secs(5),
+            sidecar_roundtrip(left, right, [l, r], ids, Duration::from_secs(4)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("case {case} QUIC 握手超时"))
+        .unwrap_or_else(|err| panic!("case {case} QUIC 握手失败：{err}"));
+    }
+}
+
+/// 以 4 次历史观测构造可预测 APDM 档案（与真实网关分配序号完全一致）。
+fn stride_profile(gateway: &Gateway, stride: i32) -> NatProfile {
+    NatProfile {
+        mapping: MappingBehavior::AddressPortDependent,
+        allocation: PortAllocation::Sequential {
+            stride,
+            confidence: 85,
+            deviation: 0,
+        },
+        observed_public_addrs: (0..4)
+            .map(|index| {
+                SocketAddr::new(IpAddr::V4(gateway.public_ip()), gateway.planned_port(index))
+            })
+            .collect(),
+        ipv4_udp_reachable: true,
+        confidence: 85,
+        ..Default::default()
+    }
+}
+
+/// 提名 Pong 丢包时双方必须仍然收敛：失败方不得在发送单个未确认 Pong 后立刻离场
+/// （pre-release 审计 P1-06）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nomination_pong_loss_still_converges_on_both_peers() {
+    let left = Arc::new(Gateway::new(NatKind::Full, 910).await);
+    let right = Arc::new(Gateway::new(NatKind::Full, 911).await);
+    let ids = identities();
+    let nonce = 912_u64;
+    let left_cfg = config(nonce, 0, &right, &ids.0, &ids.1, PunchMode::ConeDirect);
+    let right_cfg = config(nonce, 1, &left, &ids.1, &ids.0, PunchMode::ConeDirect);
+    // 失败方 = local_id 较大的一侧；丢弃它发出的第一个提名 Pong，等价于单次下行丢包。
+    let follower_is_left = left_cfg.local_id > left_cfg.remote_id;
+    let key = nndesk_transport::oob_punch_wire::derive_punch_key(
+        nonce,
+        &left_cfg.local_id,
+        &left_cfg.remote_id,
+        &left_cfg.local_cert_sha256,
+        &left_cfg.remote_cert_sha256,
+    );
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dropped_left = dropped.clone();
+    let dropped_right = dropped.clone();
+    let lg = left.clone();
+    let rg = right.clone();
+    let rg2 = right.clone();
+    let lg2 = left.clone();
+    let (l, r) = tokio::join!(
+        execute_oob_punch_with_sender(
+            vec![client_socket().await],
+            left_cfg,
+            CancellationToken::new(),
+            move |_index, source, bytes, dest| {
+                if follower_is_left
+                    && !dropped_left.swap(true, std::sync::atomic::Ordering::AcqRel)
+                    && is_nominated_pong(bytes, nonce, &key)
+                {
+                    return Ok(bytes.len());
+                }
+                lg.send_sync(&rg, source, bytes, dest)
+            },
+        ),
+        execute_oob_punch_with_sender(
+            vec![client_socket().await],
+            right_cfg,
+            CancellationToken::new(),
+            move |_index, source, bytes, dest| {
+                if !follower_is_left
+                    && !dropped_right.swap(true, std::sync::atomic::Ordering::AcqRel)
+                    && is_nominated_pong(bytes, nonce, &key)
+                {
+                    return Ok(bytes.len());
+                }
+                rg2.send_sync(&lg2, source, bytes, dest)
+            },
+        )
+    );
+    let (l, r) = (
+        l.unwrap_or_else(|err| panic!("发起侧打洞失败：{err}")),
+        r.unwrap_or_else(|err| panic!("应答侧打洞失败：{err}")),
+    );
+    assert!(
+        dropped.load(std::sync::atomic::Ordering::Acquire),
+        "回归前提：必须真实丢弃过一个提名 Pong"
+    );
+    assert_eq!(l.remote_addr.ip(), IpAddr::V4(right.public_ip()));
+    assert_eq!(r.remote_addr.ip(), IpAddr::V4(left.public_ip()));
+    timeout(
+        Duration::from_secs(5),
+        sidecar_roundtrip(left, right, [l, r], ids, Duration::from_secs(4)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+/// 判断报文是否为带提名标记的 Pong。
+fn is_nominated_pong(bytes: &[u8], nonce: u64, key: &[u8; 32]) -> bool {
+    use nndesk_transport::oob_punch_wire::{PunchKind, decode_punch_packet};
+    decode_punch_packet(bytes, nonce, key)
+        .is_some_and(|packet| packet.kind == PunchKind::Pong && packet.seq & 0x8000 != 0)
+}

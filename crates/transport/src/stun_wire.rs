@@ -323,6 +323,7 @@ pub fn classify_stun_topology(
         }
     }
 
+    // 同一服务器在多个端口回送同一映射时会退化成单条观测：这正是必须保持 Unknown 的形态。
     classify_distinct_stun_observations(local_port, deduped)
 }
 
@@ -418,7 +419,6 @@ pub(crate) fn classify_distinct_stun_observations(
         };
     }
 
-    let distinct_server_ips: HashSet<IpAddr> = deduped.iter().map(|obs| obs.server_ip).collect();
     let mut servers_by_addr: HashMap<SocketAddr, HashSet<IpAddr>> = HashMap::new();
     let mut ports_by_ext_ip: HashMap<IpAddr, HashSet<u16>> = HashMap::new();
     for obs in &deduped {
@@ -470,8 +470,35 @@ pub(crate) fn classify_distinct_stun_observations(
     }
 
     let same_external_ip = ports_by_ext_ip.len() == 1;
+    // 关键门槛：对称判定必须有「映射分歧」证据。
+    //
+    // 设计原因：单台自建双端口 STUN 在两个 UDP 端口上回送**完全相同**的外部 IP:端口时，
+    // 既不能升级为 EIM（缺异源共识），也绝不能判成 APDM/Randomized（未观测到任何分歧），
+    // 否则稳定 NAT 会被误标成对称 NAT 并选到 `RelayMaintenance`（审计 P1-01）。
+    if servers_by_addr.len() == 1 && same_external_ip {
+        let single = *servers_by_addr.keys().next().expect("已判定非空");
+        return StunTopologyProbe {
+            local_port,
+            topology: StunNatTopology::Unknown,
+            external_addr: Some(single),
+            port_stride: None,
+            confirmed_cone: false,
+            port_preserved: single.port() == local_port,
+            observations: deduped,
+            mapping: MappingBehavior::Unknown,
+            filtering: FilteringBehavior::Unknown,
+            allocation: PortAllocation::Unknown,
+            public_ipv4_count,
+            confidence: 25,
+        };
+    }
+
     if deduped.len() >= 2 && same_external_ip {
         let ports: Vec<u16> = deduped.iter().map(|obs| obs.mapped_addr.port()).collect();
+        debug_assert!(
+            ports.iter().collect::<HashSet<_>>().len() >= 2,
+            "单映射证据必须在上面直接返回"
+        );
         let stride = detect_adaptive_stride(&ports);
         let allocation = match stride {
             Some((stride, confidence, deviation)) => PortAllocation::Sequential {
@@ -482,7 +509,6 @@ pub(crate) fn classify_distinct_stun_observations(
             None => PortAllocation::Randomized,
         };
         // 不同目的得到不同端口即呈现 APDM；同 IP 双端口同样不能升级为 EIM。
-        let _ = &distinct_server_ips;
         let mapping = MappingBehavior::AddressPortDependent;
         return StunTopologyProbe {
             local_port,
