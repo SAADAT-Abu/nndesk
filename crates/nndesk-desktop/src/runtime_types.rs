@@ -3,6 +3,7 @@
 //! @author kongweiguang
 
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex, OnceLock, Weak, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -48,6 +49,17 @@ static CONFIRMED_SETTINGS: OnceLock<Mutex<Vec<ConfirmedSettingsEntry>>> = OnceLo
 fn confirmed_settings_registry() -> &'static Mutex<Vec<ConfirmedSettingsEntry>> {
     CONFIRMED_SETTINGS.get_or_init(|| Mutex::new(Vec::new()))
 }
+
+/// 集成测试专用的 GUI 乐观事务观察点；生产路径未安装时仅检查空观察点。
+type GuiOptimisticTransactionHook = Arc<dyn Fn() + Send + Sync + 'static>;
+static GUI_OPTIMISTIC_TRANSACTION_HOOK: OnceLock<Mutex<Option<GuiOptimisticTransactionHook>>> =
+    OnceLock::new();
+
+/// 获取 GUI 乐观事务测试观察点登记表，中毒时同样恢复内部锁避免影响后续回归测试。
+fn gui_optimistic_transaction_hook() -> &'static Mutex<Option<GuiOptimisticTransactionHook>> {
+    GUI_OPTIMISTIC_TRANSACTION_HOOK.get_or_init(|| Mutex::new(None))
+}
+
 pub enum WindowCommand {
     Standalone(Box<crate::windowing::StandaloneCommand>),
     OpenSessionWindow {
@@ -241,6 +253,28 @@ impl DesktopRuntime {
             .clone()
     }
 
+    /// 安装或清除 GUI 乐观事务测试观察点；仅供集成测试确定性编排并发回滚，生产调用不安装时为空操作。
+    #[doc(hidden)]
+    pub fn set_gui_optimistic_transaction_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *gui_optimistic_transaction_hook()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    /// 在 GUI 乐观事务的修订检查后执行已安装的测试观察点；先克隆再调用，避免观察点回调时死锁登记表。
+    pub(crate) fn run_gui_optimistic_transaction_hook_for_test(&self) {
+        let hook = gui_optimistic_transaction_hook()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// 首次进入保存流程前以当前缓存补齐 `last_confirmed` 基线；
     /// 设计约束：必须发生在任何乐观覆盖之前，否则首笔保存失败时会把未落盘草稿误当权威快照。
     pub(crate) fn ensure_confirmed_settings_baseline(&self) {
@@ -310,7 +344,12 @@ impl DesktopRuntime {
     }
 
     /// 原子更新内存缓存与已确认快照；仅用于磁盘权威状态已确认的提交或恢复路径。
+    /// 与 GUI 乐观事务统一采用 queue -> cached -> registry 锁序，避免确认写入穿插进乐观事务。
     pub fn update_cached_settings(&self, settings: AppSettings) {
+        let _queue = self
+            .settings_save_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         {
             *self
                 .cached_settings
@@ -323,12 +362,35 @@ impl DesktopRuntime {
     /// 仅在已落盘设置修订不低于当前缓存修订时回写内存缓存，防止旧异步任务覆盖新乐观状态；
     /// 同时无条件推进 `last_confirmed`（调用方保证 `saved` 已成功落盘），使后续失败回滚锚定真实磁盘状态。
     pub(crate) fn update_cached_settings_if_not_stale(&self, saved: &AppSettings) {
+        let _queue = self
+            .settings_save_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         {
             let mut cached = self
                 .cached_settings
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if saved.revision >= cached.revision {
+                *cached = saved.clone();
+            }
+        }
+        self.record_confirmed_settings(saved, false);
+    }
+
+    /// 供账号自动中继等已落盘写入方使用：仅当修订严格新于缓存时回写，避免覆盖更新的乐观草稿；
+    /// 无论缓存是否因修订方向跳过，都按成功落盘回执推进 `last_confirmed`（旧回执不会因修订单调而回退快照）。
+    pub fn update_cached_settings_if_newer(&self, saved: &AppSettings) {
+        let _queue = self
+            .settings_save_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        {
+            let mut cached = self
+                .cached_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if saved.revision > cached.revision {
                 *cached = saved.clone();
             }
         }
@@ -342,6 +404,27 @@ impl DesktopRuntime {
             .settings_save_queue
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        self.restore_confirmed_settings_transaction_locked(confirmed, &mut queue);
+    }
+
+    /// 尝试在不等待队列锁的情况下执行完整回滚；仅供集成测试验证 GUI 事务是否连续持有队列锁。
+    #[doc(hidden)]
+    pub fn try_restore_confirmed_settings_for_test(&self, confirmed: AppSettings) -> bool {
+        let mut queue = match self.settings_save_queue.try_lock() {
+            Ok(queue) => queue,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        self.restore_confirmed_settings_transaction_locked(confirmed, &mut queue);
+        true
+    }
+
+    /// 已持有 `settings_save_queue` 时执行回滚的共享实现，保证普通失败路径与测试编排完全一致。
+    fn restore_confirmed_settings_transaction_locked(
+        &self,
+        confirmed: AppSettings,
+        queue: &mut VecDeque<PendingSettingsSave>,
+    ) {
         queue.clear();
         {
             let mut cached = self
@@ -364,7 +447,6 @@ impl DesktopRuntime {
             warn!("设置保存失败回滚被控端策略与设备名失败：{err}");
         }
         self.notify_theme_changed(confirmed.theme, confirmed.reduce_motion);
-        drop(queue);
     }
 
     /// 获取串行落盘锁并按 FIFO 顺序排空全部待落盘设置；用于 GUI 异步落盘任务及测试显式等待。

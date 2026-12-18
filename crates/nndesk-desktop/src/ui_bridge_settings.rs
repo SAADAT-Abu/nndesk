@@ -21,11 +21,10 @@ use crate::{
 impl DesktopUiBridge {
     /// 保存设置并应用自定义中继、自启动与主题广播（GPUI 主线程乐观零阻塞，测试线程确定性落盘）。
     ///
-    /// 设计约束（O-01 根治）：GUI 线程在检查修订与更新乐观缓存的同时同步将任务按 FIFO 压入
-    /// `settings_save_queue`，后台任务在 `settings_save_lock` 串行锁保护下按序落盘；
-    /// 仅当 `saved.revision >= cached.revision` 时回写缓存并推进已确认快照，写入失败则优先从磁盘重读
-    /// 权威配置自愈，双失败时按 `last_confirmed` 原子回滚完整缓存与运行期投影，彻底消除并发 `spawn`
-    /// 乱序竞争造成的静默丢配置、假 revision 死锁与未提交草稿泄漏。
+    /// 设计约束（O-01 根治）：GUI 线程在**同一个** `settings_save_queue` 临界区内完成修订检查、
+    /// 确认快照基线、乐观策略投影、缓存更新与 FIFO 入队，后台任务在 `settings_save_lock` 串行锁保护下按序落盘；
+    /// 这样失败回滚不可能穿插进乐观事务并用旧快照覆盖新策略。仅当磁盘保存成功时回写缓存并推进已确认快照，
+    /// 写入失败则优先从磁盘重读权威配置自愈，双失败时按 `last_confirmed` 原子回滚完整缓存与运行期投影。
     pub(super) fn save_settings_impl(
         &self,
         mut draft: AppSettings,
@@ -43,63 +42,65 @@ impl DesktopUiBridge {
             .map_err(|err| err.to_string())?;
 
         if is_real_gui_thread() {
-            let prev_cached = {
-                let _queue = self
-                    .runtime
-                    .settings_save_queue
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                let cached = self
-                    .runtime
-                    .cached_settings
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                if cached.revision != expected_revision {
-                    return Err(format!(
-                        "设置修订号冲突：期望 #{expected_revision}，当前 #{}",
-                        cached.revision
-                    ));
-                }
-                cached.clone()
-            };
-            self.runtime.ensure_confirmed_settings_baseline();
-            self.runtime
-                .account_sync
-                .update_base_policy_and_name_with_service_sync(
-                    draft.access_policy.clone(),
-                    draft.device_name.clone(),
-                    false,
-                )?;
             let optimistic = {
+                // 整个乐观事务连续持有队列锁：回滚事务使用相同的 queue -> cached -> policy 锁序，
+                // 因而既不能在检查与入队之间穿插，也不会与策略投影形成环形等待。
                 let mut queue = self
                     .runtime
                     .settings_save_queue
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
+                let prev_cached = {
+                    let cached = self
+                        .runtime
+                        .cached_settings
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if cached.revision != expected_revision {
+                        return Err(format!(
+                            "设置修订号冲突：期望 #{expected_revision}，当前 #{}",
+                            cached.revision
+                        ));
+                    }
+                    cached.clone()
+                };
+                self.runtime.run_gui_optimistic_transaction_hook_for_test();
+                self.runtime.ensure_confirmed_settings_baseline();
+                if let Err(err) = self
+                    .runtime
+                    .account_sync
+                    .update_base_policy_and_name_with_service_sync(
+                        draft.access_policy.clone(),
+                        draft.device_name.clone(),
+                        false,
+                    )
+                {
+                    // 策略应用可能在返回错误前改写 base_policy；缓存与队列尚未变化，
+                    // 必须以最后确认快照而非本事务的旧缓存恢复运行期策略与设备名。
+                    let confirmed = self.runtime.last_confirmed_settings();
+                    if let Err(rollback_err) = self
+                        .runtime
+                        .account_sync
+                        .update_base_policy_and_name_with_service_sync(
+                            confirmed.access_policy.clone(),
+                            confirmed.device_name.clone(),
+                            false,
+                        )
+                    {
+                        warn!("GUI 乐观保存失败后恢复确认策略失败：{rollback_err}");
+                    }
+                    self.runtime
+                        .host_orchestrator
+                        .update_host_name(&confirmed.device_name);
+                    return Err(err);
+                }
+                let mut optimistic = draft.clone();
+                optimistic.revision = expected_revision.saturating_add(1);
                 let mut cached = self
                     .runtime
                     .cached_settings
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                if cached.revision != expected_revision {
-                    let _ = self
-                        .runtime
-                        .account_sync
-                        .update_base_policy_and_name_with_service_sync(
-                            prev_cached.access_policy.clone(),
-                            prev_cached.device_name.clone(),
-                            false,
-                        );
-                    self.runtime
-                        .host_orchestrator
-                        .update_host_name(&prev_cached.device_name);
-                    return Err(format!(
-                        "设置修订号冲突：期望 #{expected_revision}，当前 #{}",
-                        cached.revision
-                    ));
-                }
-                let mut optimistic = draft.clone();
-                optimistic.revision = expected_revision.saturating_add(1);
                 *cached = optimistic.clone();
                 queue.push_back(PendingSettingsSave {
                     draft,

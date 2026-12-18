@@ -53,6 +53,16 @@ impl Drop for GuiThreadTestGuard {
     }
 }
 
+/// GUI 乐观事务观察点作用域守卫：即使断言失败也清除全局回调，避免污染同二进制内的后续测试。
+struct GuiOptimisticHookGuard(Arc<DesktopRuntime>);
+
+impl Drop for GuiOptimisticHookGuard {
+    /// 清除进程全局 GUI 事务观察点。
+    fn drop(&mut self) {
+        self.0.set_gui_optimistic_transaction_hook_for_test(None);
+    }
+}
+
 /// 可控的模拟 `AutoStartPort`：支持在开启自启时按需卡住门控并注入确定性失败。
 struct ControlledFailingAutoStart {
     gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
@@ -1274,6 +1284,149 @@ async fn double_persistence_failure_rolls_back_cache_and_runtime_to_last_confirm
 
     let disk_final = rt.settings_store.load().await.expect("load final settings");
     assert_eq!(disk_final, after_failure);
+
+    drop(bridge);
+    rt.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5)))
+        .await
+        .expect("shutdown desktop runtime");
+}
+
+/// P1 并发回归：回滚穿插 GUI 乐观事务后，冲突重试绝不能用事务前的旧缓存恢复已被拒绝的
+/// `access_policy` 或设备名；观察点同时证明整个乐观事务连续持有 `settings_save_queue`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_rollback_and_gui_retry_never_resurrect_rejected_access_policy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _gui_guard = GuiThreadTestGuard::acquire();
+    let temp = TempDir::new().expect("temp dir");
+    let layout = DataDirLayout::from_root(temp.path().to_path_buf()).expect("layout");
+    let rt = DesktopRuntime::start(tokio::runtime::Handle::current(), layout.clone(), true)
+        .await
+        .expect("start desktop runtime");
+    let bridge = rt.ui_bridge();
+
+    // 基线 rev = 1 允许入站；外部权威写入随后将 rev = 2 拒绝入站，但暂不更新桌面缓存。
+    assert!(!is_real_gui_thread(), "基线建立必须在非 GUI 线程执行");
+    let mut baseline = rt.cached_settings();
+    baseline.device_name = "Stale-Allowed-Host".to_owned();
+    baseline.access_policy.allow_incoming = true;
+    baseline.launch_on_startup = false;
+    let baseline_saved = bridge
+        .save_settings(baseline, 0)
+        .expect("baseline save succeeds");
+    assert_eq!(baseline_saved.revision, 1);
+
+    let external_store = TomlSettingsStore::from_layout(&layout);
+    let mut rejected_draft = rt
+        .settings_store
+        .load()
+        .await
+        .expect("load baseline from disk");
+    rejected_draft.device_name = "Rejected-Host".to_owned();
+    rejected_draft.access_policy.allow_incoming = false;
+    let rejected = external_store
+        .save_if_revision_matches(&rejected_draft, 1)
+        .await
+        .expect("external authoritative rejection");
+    assert_eq!(rejected.revision, 2);
+    assert!(!rejected.access_policy.allow_incoming);
+    assert!(rt.cached_settings().access_policy.allow_incoming);
+
+    // 占住 settings_save_lock，确保 GUI 事务后的后台落盘不会干扰确定性的回滚编排。
+    let (auto_start, entered_rx, release_tx) = ControlledFailingAutoStart::fail_after_gate();
+    rt.prefs.set_auto_start_for_test(Arc::new(auto_start));
+    let bridge_blocker = Arc::clone(&bridge);
+    let mut blocker_draft = rt.cached_settings();
+    blocker_draft.launch_on_startup = true;
+    let blocker_thread = std::thread::spawn(move || {
+        assert!(!is_real_gui_thread());
+        bridge_blocker.save_settings(blocker_draft, 1)
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("off-GUI blocker holds settings_save_lock");
+
+    // 观察点在修订检查后尝试立即回滚。正确实现持有队列锁，try_restore 必然返回 false；
+    // 若事务在检查后提前解锁，回滚会成功穿插，随后旧实现可能用 prev_cached 恢复 allow_incoming = true。
+    let rolled_back_during_gui = Arc::new(AtomicBool::new(false));
+    let hook_rt = Arc::clone(&rt);
+    let hook_rejected = rejected.clone();
+    let hook_flag = Arc::clone(&rolled_back_during_gui);
+    rt.set_gui_optimistic_transaction_hook_for_test(Some(Arc::new(move || {
+        let restored = hook_rt.try_restore_confirmed_settings_for_test(hook_rejected.clone());
+        hook_flag.store(restored, Ordering::SeqCst);
+    })));
+    let _hook_guard = GuiOptimisticHookGuard(Arc::clone(&rt));
+
+    let rt_gui = Arc::clone(&rt);
+    let bridge_gui = Arc::clone(&bridge);
+    let gui_result = std::thread::spawn(move || {
+        record_gui_thread();
+        assert!(is_real_gui_thread(), "并发回滚测试必须走 GUI 路径");
+        let mut draft = rt_gui.cached_settings();
+        assert_eq!(draft.revision, 1);
+        draft.device_name = "Gui-Draft-Host".to_owned();
+        draft.access_policy.allow_incoming = true;
+        bridge_gui.save_settings(draft, 1)
+    })
+    .join()
+    .expect("join GUI optimistic transaction");
+    rt.set_gui_optimistic_transaction_hook_for_test(None);
+
+    let rolled_during_gui = rolled_back_during_gui.load(Ordering::SeqCst);
+    // 新实现下观察点被队列锁挡在事务外，这里在事务结束后代替后台 worker 完成同一次权威回滚。
+    // 旧实现下回滚已在事务中穿插完成，不再重复执行，以保留并暴露其脏策略投影。
+    let restored_after_save = if rolled_during_gui {
+        true
+    } else {
+        rt.try_restore_confirmed_settings_for_test(rejected.clone())
+    };
+
+    // 使用事务前的 revision 发起冲突重试；它不得重新应用已被权威配置拒绝的允许入站策略。
+    let rt_retry = Arc::clone(&rt);
+    let bridge_retry = Arc::clone(&bridge);
+    let retry_result = std::thread::spawn(move || {
+        record_gui_thread();
+        assert!(is_real_gui_thread(), "冲突重试必须走 GUI 路径");
+        let mut draft = rt_retry.cached_settings();
+        draft.device_name = "Stale-Retry-Host".to_owned();
+        draft.access_policy.allow_incoming = true;
+        bridge_retry.save_settings(draft, 1)
+    })
+    .join()
+    .expect("join GUI conflict retry");
+
+    let cached_after_retry = rt.cached_settings();
+    let policy_after_retry = rt.host_orchestrator.access_policy();
+    let host_after_retry = rt.host_orchestrator.host_name();
+
+    // 先完整释放门控并排空后台任务，再统一断言，避免失败时留下阻塞线程污染其他测试。
+    release_tx.send(()).expect("release blocker autostart gate");
+    let blocker_result = blocker_thread.join().expect("join blocker");
+    rt.wait_for_settings_saves_idle().await;
+
+    assert!(
+        !rolled_during_gui,
+        "回滚不得穿插进 GUI 修订检查与乐观入队之间"
+    );
+    assert!(restored_after_save, "测试必须完成一次权威回滚编排");
+    assert!(
+        gui_result.is_ok(),
+        "连续持锁的 GUI 乐观事务应在回滚前完成入队"
+    );
+    assert!(
+        retry_result.is_err(),
+        "基于已回滚修订的过期重试必须被修订检查拒绝"
+    );
+    assert_eq!(cached_after_retry.revision, 2);
+    assert_eq!(cached_after_retry.device_name, "Rejected-Host");
+    assert!(!cached_after_retry.access_policy.allow_incoming);
+    assert!(
+        !policy_after_retry.allow_incoming,
+        "冲突重试绝不能用旧 prev_cached 恢复已被拒绝的 allow_incoming = true"
+    );
+    assert_eq!(host_after_retry, "Rejected-Host");
+    assert!(blocker_result.is_err());
 
     drop(bridge);
     rt.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5)))
