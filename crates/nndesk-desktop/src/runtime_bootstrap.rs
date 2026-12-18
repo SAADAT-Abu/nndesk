@@ -48,7 +48,7 @@ use super::{
     WindowCommand,
 };
 use crate::{
-    account_sync::ACCOUNT_SESSION_VAULT_KEY,
+    account_sync::{ACCOUNT_SESSION_VAULT_KEY, decode_stored_account_session_json},
     desktop_prefs::DesktopPrefsManager,
     host_service::{HostRuntimeDeps, HostRuntimeService},
     port_forward_runtime::PortForwardRuntime,
@@ -71,6 +71,7 @@ pub struct LoadedVaultServiceSecrets {
 /// 设计原因（A-07 根治）：`load_secret(...).ok().flatten()` 会把 Vault 临时读取或解密异常
 /// 折叠成 `None`，再经 `PatchValue::from_clearable` 变成 `Clear` 抹除系统服务密钥；
 /// 必须显式区分 `Ok(None)`（`Clear`）与 `Err`（`Unchanged`）。
+/// 账号会话复用 `decode_stored_account_session_json`，因此空值与注销墓碑均只产生明确 `Clear`，解码失败则保留服务现值。
 pub async fn load_vault_service_secrets(vault: &dyn SecretVault) -> LoadedVaultServiceSecrets {
     let (unattended_secret, unattended_secret_patch) = match vault
         .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
@@ -90,14 +91,14 @@ pub async fn load_vault_service_secrets(vault: &dyn SecretVault) -> LoadedVaultS
     };
     let (account_session_json, account_session_patch) =
         match vault.load_secret(ACCOUNT_SESSION_VAULT_KEY).await {
-            Ok(Some(raw)) => match String::from_utf8(raw) {
-                Ok(text) if !text.trim().is_empty() => (
+            Ok(Some(raw)) => match decode_stored_account_session_json(&raw) {
+                Ok(Some(text)) => (
                     Some(text.clone()),
                     nndesk_infrastructure::PatchValue::Set(text),
                 ),
-                Ok(_) => (None, nndesk_infrastructure::PatchValue::Clear),
+                Ok(None) => (None, nndesk_infrastructure::PatchValue::Clear),
                 Err(err) => {
-                    warn!("解码加密 Vault 云端会话 UTF-8 失败，保留服务现有会话不变：{err}");
+                    warn!("解码加密 Vault 云端会话失败，保留服务现有会话不变：{err}");
                     (None, nndesk_infrastructure::PatchValue::Unchanged)
                 }
             },

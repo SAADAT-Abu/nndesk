@@ -11,11 +11,15 @@ use nndesk_application::{
     DefaultHostAuthVerifier, HostSessionConfig, HostSessionOrchestrator,
     ports::{storage::AppSettings, storage::SecretVault, transport::RelayPolicy},
 };
-use nndesk_desktop::account_sync::{AccountSyncInit, AccountSyncManager};
+use nndesk_desktop::{
+    account_sync::{AccountSyncInit, AccountSyncManager},
+    runtime::load_vault_service_secrets,
+    service_host_client::ServiceHostClient,
+};
 use nndesk_domain::{AccessMode, AccessPolicy, DeviceOs, EndpointIdentity, StreamProfile};
 use nndesk_infrastructure::{
-    DataDirLayout, EncryptedSecretVault, LocalSealedKeyFileProvider, SqliteDeviceRepository,
-    TomlSettingsStore,
+    DataDirLayout, EncryptedSecretVault, LocalSealedKeyFileProvider, PatchValue,
+    SqliteDeviceRepository, TomlSettingsStore,
 };
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint};
 use tempfile::tempdir;
@@ -28,6 +32,14 @@ use tokio::{
 /// 构造测试 `AccountSyncManager` 及可观测其策略的 `HostSessionOrchestrator`。
 async fn build_account_manager_with_orchestrator(
     dir: &std::path::Path,
+) -> (Arc<AccountSyncManager>, Arc<HostSessionOrchestrator>) {
+    build_account_manager_with_service(dir, None).await
+}
+
+/// 构造可注入委派服务客户端的测试管理器，供跨进程注销竞态回归复用。
+async fn build_account_manager_with_service(
+    dir: &std::path::Path,
+    service_host: Option<Arc<ServiceHostClient>>,
 ) -> (Arc<AccountSyncManager>, Arc<HostSessionOrchestrator>) {
     let layout = DataDirLayout::from_root(dir.to_path_buf()).expect("layout");
     let vault = Arc::new(EncryptedSecretVault::new(
@@ -71,7 +83,7 @@ async fn build_account_manager_with_orchestrator(
         initial_policy: AccessPolicy::default(),
         allow_same_account: true,
         device_name: "Desktop-Test".to_owned(),
-        service_host: None,
+        service_host,
     })
     .expect("create AccountSyncManager");
     (manager, orchestrator)
@@ -147,6 +159,186 @@ async fn write_json(stream: &mut TcpStream, status: &str, body: &str) {
         body.len()
     );
     stream.write_all(resp.as_bytes()).await.expect("write resp");
+}
+
+/// 启动可编程的账号 HTTP 服务；可选的 DELETE 门控用于把旧注销请求悬停在新登录窗口内。
+#[cfg(windows)]
+fn spawn_account_http_server(
+    listener: TcpListener,
+    username: String,
+    token: String,
+    devices_json: String,
+    delete_gate: Option<(oneshot::Sender<()>, Arc<Notify>)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut delete_gate = delete_gate;
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("accept account http");
+            let line = read_request_line(&mut stream).await;
+            if line.starts_with("POST /api/v1/auth/login") {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &login_response_json(&token, &username),
+                )
+                .await;
+            } else if line.starts_with("GET /api/v1/health") {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    r#"{"status":"ok","version":"0.1.29","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open"}"#,
+                )
+                .await;
+            } else if line.starts_with("POST /api/v1/devices") {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &device_view_json("register-http", "Desktop-Test"),
+                )
+                .await;
+            } else if line.starts_with("GET /api/v1/devices") {
+                write_json(&mut stream, "200 OK", &devices_json).await;
+            } else if line.starts_with("DELETE /api/v1/devices/") {
+                if let Some((entered_tx, release)) = delete_gate.take() {
+                    let _ = entered_tx.send(());
+                    release.notified().await;
+                }
+                write_json(&mut stream, "200 OK", "{}").await;
+            } else if line.starts_with("POST /api/v1/auth/logout") {
+                write_json(&mut stream, "200 OK", "{}").await;
+            } else {
+                write_json(&mut stream, "404 Not Found", "{}").await;
+            }
+        }
+    })
+}
+
+/// 启动记录全部控制请求的测试命名管道；UpdateConfig 故意快速失败，避免后台收敛请求干扰竞态断言。
+#[cfg(windows)]
+fn spawn_service_request_recorder(
+    pipe_name: String,
+    snapshot: nndesk_infrastructure::HostServiceSnapshot,
+) -> (
+    Arc<Mutex<Vec<nndesk_infrastructure::HostServiceRequest>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use nndesk_infrastructure::{
+        HostServiceRequest, HostServiceResponse, create_host_control_pipe_server,
+        read_host_ipc_frame, verify_host_control_pipe_client, write_host_ipc_frame,
+    };
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let mut server = create_host_control_pipe_server(&pipe_name, true).expect("create test pipe");
+    let join = tokio::spawn(async move {
+        loop {
+            server.connect().await.expect("connect test pipe");
+            verify_host_control_pipe_client(&server, true).expect("verify test client");
+            let request: HostServiceRequest = read_host_ipc_frame(&mut server)
+                .await
+                .expect("read test request")
+                .expect("request present");
+            recorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(request.clone());
+            let response = match request {
+                HostServiceRequest::GetSnapshot => {
+                    HostServiceResponse::Snapshot(Box::new(snapshot.clone()))
+                }
+                HostServiceRequest::UpdateConfig(_) => HostServiceResponse::Error {
+                    message: "test recorder stops convergence".to_owned(),
+                },
+                HostServiceRequest::ClearCloudSession => HostServiceResponse::Ok,
+                other => HostServiceResponse::Error {
+                    message: format!("unexpected test request: {other:?}"),
+                },
+            };
+            write_host_ipc_frame(&mut server, &response)
+                .await
+                .expect("write test response");
+            server = create_host_control_pipe_server(&pipe_name, false).expect("next test pipe");
+        }
+    });
+    (requests, join)
+}
+
+/// 判断控制请求是否携带指定令牌的账号会话 Set 补丁。
+#[cfg(windows)]
+fn service_request_sets_token(
+    request: &nndesk_infrastructure::HostServiceRequest,
+    token: &str,
+) -> bool {
+    match request {
+        nndesk_infrastructure::HostServiceRequest::UpdateConfig(patch) => matches!(
+            &patch.account_session_json,
+            PatchValue::Set(json) if json.contains(token)
+        ),
+        _ => false,
+    }
+}
+
+/// 判断控制请求是否会清除服务侧账号会话（显式 ClearCloudSession 或 UpdateConfig Clear）。
+#[cfg(windows)]
+fn service_request_clears_account_session(
+    request: &nndesk_infrastructure::HostServiceRequest,
+) -> bool {
+    match request {
+        nndesk_infrastructure::HostServiceRequest::ClearCloudSession => true,
+        nndesk_infrastructure::HostServiceRequest::UpdateConfig(patch) => {
+            matches!(patch.account_session_json, PatchValue::Clear)
+        }
+        _ => false,
+    }
+}
+
+/// 等待录制器出现符合条件的控制请求，返回其在请求列表中的位置。
+#[cfg(windows)]
+async fn wait_for_service_request_index(
+    requests: &Arc<Mutex<Vec<nndesk_infrastructure::HostServiceRequest>>>,
+    predicate: impl Fn(&nndesk_infrastructure::HostServiceRequest) -> bool,
+) -> usize {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let index = {
+                let recorded = requests.lock().unwrap_or_else(|p| p.into_inner());
+                recorded.iter().position(&predicate)
+            };
+            if let Some(index) = index {
+                break index;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for service request")
+}
+
+/// 回归：启动服务配置移交必须复用账号会话解码器，把注销墓碑映射为明确 `Clear`，
+/// 而不能把墓碑 JSON 当作合法会话 `Set` 发给 host 控制面。
+#[tokio::test]
+async fn logout_marker_bootstrap_loads_clear_instead_of_set() {
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let vault = EncryptedSecretVault::new(
+        layout.vault_path(),
+        Arc::new(LocalSealedKeyFileProvider::new(
+            layout.local_vault_key_path(),
+        )),
+    );
+    vault
+        .store_secret("nndesk/account/session/v1", br#"{"state":"logged_out"}"#)
+        .await
+        .expect("seed logout marker");
+
+    let loaded = load_vault_service_secrets(&vault).await;
+
+    assert!(loaded.account_session_json.is_none());
+    assert!(
+        matches!(loaded.account_session_patch, PatchValue::Clear),
+        "注销墓碑必须翻译为 PatchValue::Clear，实际为 {:?}",
+        loaded.account_session_patch
+    );
 }
 
 /// 回归：启动恢复旧会话时 `/api/v1/me` 若在用户完成新账号登录之后才返回 `401 unauthorized`，
@@ -581,5 +773,129 @@ async fn logged_out_vault_marker_prevents_stale_session_restore() {
         !mgr.snapshot().signed_in,
         "显式注销墓碑不得被静默恢复为登录会话"
     );
+    mgr.shutdown().await;
+}
+
+/// 回归 P1：旧账号的远程 DELETE 悬停期间完成新登录后，
+/// 旧 logout 绝不能在响应到达时向系统服务补发针对新会话的清除请求。
+#[cfg(windows)]
+#[tokio::test]
+async fn slow_remote_logout_cannot_clear_newer_login() {
+    use nndesk_infrastructure::HostServiceSnapshot;
+
+    let dir = tempdir().expect("tempdir");
+    let pipe_name = format!(
+        r"\\.\pipe\nndesk-test-account-logout-{}",
+        uuid::Uuid::new_v4()
+    );
+    let snapshot = HostServiceSnapshot {
+        endpoint_id: EndpointIdentity::parse("e".repeat(64)).expect("service endpoint"),
+        direct_addrs: Vec::new(),
+        relay_url: None,
+        relay_connected: false,
+        observed_public_addrs: 0,
+        relay_last_error: None,
+        host_name: "Desktop-Test".to_owned(),
+        current_pin: "123456".to_owned(),
+        allow_incoming: true,
+        allow_file_transfer: true,
+        identity_adopted: true,
+        incoming_controllers: Vec::new(),
+        hardware_codec: None,
+        config_revision: None,
+        assist_auth_mode: None,
+        allow_same_account: None,
+        unattended_password_configured: None,
+    };
+    let (requests, service_join) =
+        spawn_service_request_recorder(pipe_name.clone(), snapshot.clone());
+    let (service_tx, _service_rx) = crossbeam_channel::unbounded();
+    let service = ServiceHostClient::from_test_snapshot(
+        pipe_name,
+        tokio::runtime::Handle::current(),
+        snapshot,
+        service_tx,
+    );
+    let (mgr, _orchestrator) =
+        build_account_manager_with_service(dir.path(), Some(Arc::clone(&service))).await;
+
+    // A 登录后，logout 的 DELETE 响应被门控挂起。
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind A");
+    let url_a = format!("http://{}", listener_a.local_addr().expect("addr A"));
+    let (delete_entered_tx, delete_entered_rx) = oneshot::channel::<()>();
+    let release_delete = Arc::new(Notify::new());
+    let http_a = spawn_account_http_server(
+        listener_a,
+        "alice".to_owned(),
+        "alice-token".to_owned(),
+        devices_response_json(&[]),
+        Some((delete_entered_tx, Arc::clone(&release_delete))),
+    );
+    mgr.login(&url_a, "alice", "StrongPass!2026")
+        .await
+        .expect("login alice");
+    wait_for_service_request_index(&requests, |request| {
+        service_request_sets_token(request, "alice-token")
+    })
+    .await;
+
+    let logout_mgr = Arc::clone(&mgr);
+    let logout_task = tokio::spawn(async move { logout_mgr.logout().await });
+    tokio::time::timeout(Duration::from_secs(3), delete_entered_rx)
+        .await
+        .expect("old logout reached slow DELETE")
+        .expect("DELETE gate signal");
+
+    // 在旧 DELETE 返回前完成 B 登录，并确认新会话已经推送到服务欲同步状态。
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
+    let url_b = format!("http://{}", listener_b.local_addr().expect("addr B"));
+    let http_b = spawn_account_http_server(
+        listener_b,
+        "bob".to_owned(),
+        "bob-token".to_owned(),
+        devices_response_json(&[]),
+        None,
+    );
+    let logged_in_b = mgr
+        .login(&url_b, "bob", "StrongPass!2026")
+        .await
+        .expect("login bob during old logout");
+    assert_eq!(logged_in_b.username.as_deref(), Some("bob"));
+    let bob_request_index = wait_for_service_request_index(&requests, |request| {
+        service_request_sets_token(request, "bob-token")
+    })
+    .await;
+
+    // 放行旧远程响应并等待整个旧 logout 结束；此后不应再出现任何针对 B 的清除请求。
+    release_delete.notify_one();
+    let logout_result = tokio::time::timeout(Duration::from_secs(5), logout_task)
+        .await
+        .expect("old logout timeout")
+        .expect("old logout task panicked");
+    assert!(
+        logout_result.is_ok(),
+        "old logout should finish cleanly: {logout_result:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let late_clears = {
+        let recorded = requests.lock().unwrap_or_else(|p| p.into_inner());
+        recorded
+            .iter()
+            .skip(bob_request_index + 1)
+            .filter(|request| service_request_clears_account_session(request))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        late_clears.is_empty(),
+        "旧 logout 不得在新登录后清除服务会话：{late_clears:?}"
+    );
+    assert_eq!(mgr.snapshot().username.as_deref(), Some("bob"));
+
+    http_a.abort();
+    http_b.abort();
+    service_join.abort();
+    service.shutdown();
     mgr.shutdown().await;
 }

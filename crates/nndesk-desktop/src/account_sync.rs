@@ -62,6 +62,21 @@ fn is_logged_out_session_marker(raw: &[u8]) -> bool {
         .is_some_and(|state| state == "logged_out")
 }
 
+/// 统一解码 Vault 中的账号会话文本，供启动恢复与服务配置移交共用。
+/// 空白内容及显式注销墓碑返回 `Ok(None)`；非法 UTF-8 返回错误，调用方不得把它降级成清除或非法 `Set`。
+pub(crate) fn decode_stored_account_session_json(raw: &[u8]) -> Result<Option<String>, String> {
+    if raw.is_empty() || is_logged_out_session_marker(raw) {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|err| format!("加密 Vault 云端会话不是有效 UTF-8：{err}"))?
+        .to_owned();
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
 /// 加密存储在 `EncryptedSecretVault` 中的持久化账号会话凭据（新增字段使用 `serde(default)` 兼容旧版本）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct StoredAccountSession {
@@ -195,11 +210,18 @@ impl AccountSyncManager {
             let Ok(Some(raw)) = self.vault.load_secret(ACCOUNT_SESSION_VAULT_KEY).await else {
                 return;
             };
-            if is_logged_out_session_marker(&raw) {
-                debug!("本地 Vault 存在显式注销墓碑标记，跳过旧账号会话恢复");
-                return;
-            }
-            let Ok(stored) = serde_json::from_slice::<StoredAccountSession>(&raw) else {
+            let decoded = match decode_stored_account_session_json(&raw) {
+                Ok(Some(text)) => text,
+                Ok(None) => {
+                    debug!("本地 Vault 没有可恢复的账号会话（空值或显式注销标记）");
+                    return;
+                }
+                Err(err) => {
+                    warn!("解码加密 Vault 云端会话失败，已忽略并保持离线模式：{err}");
+                    return;
+                }
+            };
+            let Ok(stored) = serde_json::from_str::<StoredAccountSession>(&decoded) else {
                 warn!("加密 Vault 中的账号会话 JSON 已损坏，已忽略并保持离线模式");
                 return;
             };
@@ -515,7 +537,7 @@ impl AccountSyncManager {
     /// 退出登录（服务委派安全时序）：
     /// 0. 先立即清空内存会话、推进代次并撤销动态同账号信任（即使 Vault 删除失败也不会保留权限）；
     /// 1. 串行删除本地加密 Vault 会话凭据并在失败时写入注销墓碑，删除失败必须向上传播而非静默成功；
-    /// 2. 委派模式下趁捕获的旧 Bearer 清理纯主控记录并通知系统服务停止心跳；
+    /// 2. 委派模式下趁捕获的旧 Bearer 清理纯主控记录；服务清除必须重新持锁并核对注销代次，绝不能迟到的旧请求清空新登录；
     /// 3. 最后调用一次 `/api/v1/auth/logout` 尽力吊销令牌（远端失败仅记录日志，不影响本地注销结果）。
     pub async fn logout(&self) -> Result<(), String> {
         let (active, expected_gen) = {
@@ -526,10 +548,11 @@ impl AccountSyncManager {
             )
         };
         // 先完成本地内存与持久凭据撤销，避免远端网络耗时让旧会话继续持有动态信任。
-        let clear_result = self
-            .clear_local_session_if_generation(expected_gen)
-            .await
-            .map(|_| ());
+        let clear_result = self.clear_local_session_if_generation(expected_gen).await;
+        // 清理成功或在持久化失败前已经完成内存撤销时，本次注销恰好把代次推进了一次；
+        // 后续远程等待期间若发生新登录，代次必然继续前进，旧注销必须放弃服务端清除。
+        let logout_gen = expected_gen.wrapping_add(1);
+        let may_clear_service = !matches!(&clear_result, Ok(false));
         if let Some(sess) = active {
             if let Some(ref svc) = self.service_host {
                 let viewer_id = self.endpoint.local_endpoint_id();
@@ -540,15 +563,24 @@ impl AccountSyncManager {
                 {
                     debug!("退出登录清理桌面纯主控节点记录失败（继续注销）：{err}");
                 }
-                if let Err(err) = svc.clear_cloud_session().await {
-                    debug!("通知系统服务清理云端会话失败（继续注销）：{err}");
+                if may_clear_service {
+                    // DELETE 可能跨越新登录。重新取得 `session_op_lock` 后再次核对代次，
+                    // 并在整个 IPC 期间持锁，确保清除只作用于本次已撤销的旧会话。
+                    let _op_guard = self.session_op_lock.lock().await;
+                    if self.session_generation.load(Ordering::SeqCst) == logout_gen {
+                        if let Err(err) = svc.clear_cloud_session().await {
+                            debug!("通知系统服务清理云端会话失败（继续注销）：{err}");
+                        }
+                    } else {
+                        debug!("账号会话已在远程注销等待期间切换，跳过旧会话的服务端清除");
+                    }
                 }
             }
             if let Err(err) = self.api.logout(&sess.server_url, &sess.token).await {
                 debug!("退出登录通知服务端吊销令牌失败（仍继续本地清理）：{err}");
             }
         }
-        clear_result
+        clear_result.map(|_| ())
     }
 
     /// 判断目标 `EndpointIdentity` 是否归属本机自身（桌面 `V` 或委派系统服务 `H`）。
