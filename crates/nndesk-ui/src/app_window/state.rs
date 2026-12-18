@@ -30,6 +30,18 @@ pub enum AppWindowControlState {
     Blocked(AppWindowInputBlock),
 }
 
+/// 独立应用捕获观察者策略：区分正常捕获、同 epoch 重绑仅配对释放与彻底失活。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StandaloneCapturePolicy {
+    /// `accepts_input() == true`：捕获新按键/快捷键与配对释放。
+    Active,
+    /// 同 `input_epoch` 重绑等待首帧期间：暂停新捕获，保留 `owned_down` 供物理松开配对。
+    ReleaseOnly,
+    /// 失焦、菜单打开、软/硬暂停、撤权、断连、epoch 变更或关闭：立即释放全部持键。
+    #[default]
+    Inactive,
+}
+
 /// 画布按下手势的处理结果：正常发送按下、触发一次激活并吞掉整次点击，或静默吞掉。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanvasPressOutcome {
@@ -205,7 +217,9 @@ pub struct WindowInteraction {
     focused: bool,
     presentation: Presentation,
     closed: bool,
-    capture_observer: Option<Rc<dyn Fn(bool)>>,
+    capture_observer: Option<Rc<dyn Fn(StandaloneCapturePolicy)>>,
+    /// 已建立激活捕获的连续输入代次，用于在同 epoch 重绑等待首帧期间保持 `ReleaseOnly`。
+    capture_epoch: Cell<Option<u64>>,
     auto_activate_on_stream: bool,
     /// 标记本地刚发起且尚未被主导端快照确认的乐观激活，仅用于挡住同焦点的在途旧 Background。
     optimistic_activating: bool,
@@ -323,9 +337,15 @@ impl WindowInteraction {
             }
         }
         let was_streaming = self.streaming();
+        let was_accepting = self.accepts_input();
         if !self.closed && was_streaming && transition.input_reset {
             self.bridge
                 .send_input(AppWindowInputEvent::ReleaseAllModifiers);
+        }
+        if transition.input_reset {
+            self.capture_epoch.set(None);
+        } else if was_accepting && self.snapshot.input_epoch != 0 {
+            self.capture_epoch.set(Some(self.snapshot.input_epoch));
         }
         if transition.input_reset || transition.presentation_reset {
             self.optimistic_activating = false;
@@ -336,6 +356,12 @@ impl WindowInteraction {
         }
         self.bridge = bridge;
         self.snapshot = next;
+        if transition.input_reset && self.accepts_input() {
+            // 极少数 `input_reset` 但 `accepts_input` 仍为真的过渡，先显式发出 Inactive 释放旧 owner 持键。
+            if let Some(observer) = &self.capture_observer {
+                observer(StandaloneCapturePolicy::Inactive);
+            }
+        }
         self.notify_capture_observer();
         transition.auto_activation =
             defer_auto_activation && self.auto_activate_on_stream && self.streaming();
@@ -396,16 +422,49 @@ impl WindowInteraction {
             presentation: Presentation::default(),
             closed: false,
             capture_observer: None,
+            capture_epoch: Cell::new(None),
             auto_activate_on_stream: true,
             optimistic_activating: false,
         }
     }
 
-    /// 注册捕获许可观察者并立即同步当前门禁状态；仅由组合根绑定到原生键盘钩子目标。
-    pub fn set_capture_observer(&mut self, observer: Rc<dyn Fn(bool)>) {
-        let allowed = self.accepts_input();
-        observer(allowed);
+    /// 计算当前原生键盘钩子应执行的捕获策略，避免同 epoch 重绑期间误触发 `release_owner`。
+    pub fn capture_policy(&self) -> StandaloneCapturePolicy {
+        if self.accepts_input() {
+            if self.snapshot.input_epoch != 0 {
+                self.capture_epoch.set(Some(self.snapshot.input_epoch));
+            }
+            return StandaloneCapturePolicy::Active;
+        }
+        let same_epoch_rebind = !self.closed
+            && self.focused
+            && !self.menu_open
+            && self.snapshot.input_epoch != 0
+            && self.capture_epoch.get() == Some(self.snapshot.input_epoch)
+            && self.snapshot.control_state == AppWindowControlState::Ready
+            && matches!(
+                self.snapshot.status,
+                StandaloneAppWindowStatus::Streaming | StandaloneAppWindowStatus::Launching { .. }
+            );
+        if same_epoch_rebind {
+            StandaloneCapturePolicy::ReleaseOnly
+        } else {
+            StandaloneCapturePolicy::Inactive
+        }
+    }
+
+    /// 注册三态捕获策略观察者并立即同步当前策略；组合根据此区分重绑空档与真实失活。
+    pub fn set_capture_policy_observer(&mut self, observer: Rc<dyn Fn(StandaloneCapturePolicy)>) {
+        let policy = self.capture_policy();
+        observer(policy);
         self.capture_observer = Some(observer);
+    }
+
+    /// 向后兼容布尔观察者：仅在 `Active` 时报告允许新捕获，重绑期与失活均报告 `false`。
+    pub fn set_capture_observer(&mut self, observer: Rc<dyn Fn(bool)>) {
+        self.set_capture_policy_observer(Rc::new(move |policy| {
+            observer(policy == StandaloneCapturePolicy::Active);
+        }));
     }
 
     /// 在任何可能改变 `accepts_input` 的状态迁移后同步观察者，避免钩子目标过期。
@@ -413,10 +472,11 @@ impl WindowInteraction {
         self.notify_capture_observer();
     }
 
-    /// 将当前捕获许可同步给已注册的原生键盘钩子观察者。
+    /// 将当前三态捕获策略同步给已注册的原生键盘钩子观察者。
     fn notify_capture_observer(&self) {
+        let policy = self.capture_policy();
         if let Some(observer) = &self.capture_observer {
-            observer(self.accepts_input());
+            observer(policy);
         }
     }
 
@@ -469,6 +529,7 @@ impl WindowInteraction {
         }
         self.snapshot.control_state = AppWindowControlState::Activating;
         self.optimistic_activating = true;
+        self.capture_epoch.set(None);
         self.bridge.request_focus();
         self.notify_capture_observer();
         true
@@ -484,7 +545,7 @@ impl WindowInteraction {
         self.snapshot.control_state
     }
 
-    /// 画布按下统一决策：就绪即发，首次激活只发一次请求并吞掉配对抬起，激活中不重复请求。
+    /// 画布按下统一决策：仅远端画面内的点击才可发送按下或触发激活；留白/黑边始终静默消费。
     pub fn canvas_press(
         &mut self,
         pos: Option<nndesk_application::NormalizedCoord>,
@@ -492,10 +553,11 @@ impl WindowInteraction {
         painted: bool,
         local_active: bool,
     ) -> CanvasPressOutcome {
+        let Some(pos) = pos else {
+            return CanvasPressOutcome::Consumed;
+        };
         if self.accepts_input() {
-            if let Some(pos) = pos
-                && self.press_button(pos, button)
-            {
+            if self.press_button(pos, button) {
                 return CanvasPressOutcome::Sent;
             }
             return CanvasPressOutcome::Consumed;
@@ -579,6 +641,7 @@ impl WindowInteraction {
         }
         if !focused {
             self.optimistic_activating = false;
+            self.capture_epoch.set(None);
         }
         self.focused = focused;
         self.notify_capture_observer();
@@ -588,6 +651,9 @@ impl WindowInteraction {
     pub fn set_menu_open(&mut self, open: bool) {
         if open && !self.menu_open {
             self.release();
+        }
+        if open {
+            self.capture_epoch.set(None);
         }
         self.menu_open = open;
         self.notify_capture_observer();
@@ -607,8 +673,20 @@ impl WindowInteraction {
             self.release();
             self.closed = true;
             self.optimistic_activating = false;
+            self.capture_epoch.set(None);
             self.bridge.detach_and_close();
             self.notify_capture_observer();
         }
+    }
+}
+
+impl super::StandaloneAppWindowView {
+    /// 将原生键盘钩子目标与三态捕获策略观察者绑定，区分同 epoch 重绑等待与真实失活释放。
+    pub fn set_capture_policy_observer(
+        &mut self,
+        observer: impl Fn(StandaloneCapturePolicy) + 'static,
+    ) {
+        self.interaction
+            .set_capture_policy_observer(Rc::new(observer));
     }
 }

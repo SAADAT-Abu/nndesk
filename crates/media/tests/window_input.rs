@@ -269,3 +269,302 @@ fn input_target_relationship_matrix_rejects_weak_modal_and_sibling_windows() {
     assert!(!target.allows(hwnd(14)), "无关兄弟窗口不得获得输入授权");
     assert!(!target.allows(hwnd(15)), "未登记窗口不得获得输入授权");
 }
+
+/// 隔离测试用系统事实与发现适配器，始终视指定窗口集在前台且未最小化，绝不触碰真实系统输入。
+struct TestWindowSystem {
+    rect: Rect,
+    foreground: std::sync::atomic::AtomicU64,
+}
+
+impl TestWindowSystem {
+    fn new(foreground: u64) -> Self {
+        Self {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            foreground: std::sync::atomic::AtomicU64::new(foreground),
+        }
+    }
+}
+
+impl nndesk_media::input::win_window_input::WindowInputSystem for TestWindowSystem {
+    fn is_iconic(&self, _: u64) -> bool {
+        false
+    }
+    fn foreground_window(&self) -> u64 {
+        self.foreground.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn bounds(&self, _: &nndesk_application::WindowInstanceToken, _: bool) -> Option<Rect> {
+        Some(self.rect)
+    }
+    fn check_foreground_integrity(&self) -> Result<(), WindowInputOutcome> {
+        Ok(())
+    }
+    fn check_point_integrity(&self, _: (i32, i32)) -> Result<(), WindowInputOutcome> {
+        Ok(())
+    }
+    fn window_root_at(&self, _: (i32, i32)) -> u64 {
+        self.foreground_window()
+    }
+    fn virtual_desktop_bounds(&self) -> VirtualDesktopBounds {
+        VirtualDesktopBounds {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        }
+    }
+}
+
+struct TestDiscovery;
+
+impl nndesk_application::WindowDiscoveryPort for TestDiscovery {
+    fn enumerate(
+        &self,
+        _: &str,
+        _: u32,
+    ) -> Result<Vec<nndesk_application::DiscoveredWindow>, nndesk_application::WindowCaptureError>
+    {
+        Err(nndesk_application::WindowCaptureError::Unsupported)
+    }
+    fn validate(&self, _: &nndesk_application::WindowInstanceToken) -> bool {
+        true
+    }
+    fn owned_popups(
+        &self,
+        _: &nndesk_application::WindowInstanceToken,
+    ) -> Result<Vec<nndesk_application::DiscoveredWindow>, nndesk_application::WindowCaptureError>
+    {
+        Ok(Vec::new())
+    }
+    fn subscribe(
+        &self,
+    ) -> Result<
+        Box<dyn nndesk_application::WindowLifecycleSubscription>,
+        nndesk_application::WindowCaptureError,
+    > {
+        Err(nndesk_application::WindowCaptureError::Unsupported)
+    }
+}
+
+fn test_discovered_window(
+    window_id: u64,
+    handle: u64,
+    width: i32,
+) -> nndesk_application::DiscoveredWindow {
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height: 600,
+    };
+    nndesk_application::DiscoveredWindow {
+        window_id,
+        parent_window_id: None,
+        token: nndesk_application::WindowInstanceToken {
+            handle: nndesk_application::NativeWindowHandle(handle),
+            pid: 42,
+            process_create_time_100ns: 123,
+            class_name: "App".into(),
+        },
+        app_id: "app".into(),
+        title: format!("Win{window_id}"),
+        kind: nndesk_application::DiscoveredWindowKind::Main,
+        rect,
+        client_rect: rect,
+        dpi_scale_percent: 100,
+        minimized: false,
+        maximized: false,
+        focused: true,
+        z_order: 0,
+    }
+}
+
+fn test_input_target(
+    window: nndesk_application::DiscoveredWindow,
+    system: std::sync::Arc<TestWindowSystem>,
+) -> nndesk_media::input::win_window_input::InputTarget {
+    nndesk_media::input::win_window_input::InputTarget {
+        discovery: std::sync::Arc::new(TestDiscovery),
+        window,
+        owned: Vec::new(),
+        desktop: std::sync::Arc::new(|| Ok(())),
+        system,
+    }
+}
+
+/// B-02：旧协议（`input_epoch == 0`）窗口换代重绑必须拒绝迁移并立即释放旧持键，
+/// 仅非零且一致的 `input_epoch` 允许迁移保留持键。
+#[test]
+fn legacy_zero_epoch_rebind_rejects_migration_and_releases_held_keys() {
+    use nndesk_application::host::standalone_app::WindowSession;
+    use nndesk_domain::SessionId;
+    use nndesk_media::input::win_window_input::{
+        InputCoordinator, InputDispatch, InputOwner, WindowInputRebind,
+    };
+    use std::sync::Arc;
+
+    let session_id = SessionId::new();
+    let mut session = WindowSession::default();
+    let win1 = test_discovered_window(7, 1001, 800);
+    session.reconcile([win1.clone()]);
+    let first = session.catalog().next().unwrap().clone();
+    let slot1 = first.stream_slot.unwrap();
+    let gen1 = first.generation;
+
+    let system = Arc::new(TestWindowSystem::new(1001));
+    let mut coord = InputCoordinator::default();
+    let owner = InputOwner::AppWindow {
+        session_id,
+        window_id: 7,
+        generation: gen1,
+    };
+    let mut batches = Vec::new();
+    let outcome = coord.inject_app_with_sink(
+        owner,
+        &session,
+        InputDispatch {
+            target: test_input_target(win1, Arc::clone(&system)),
+            slot: slot1,
+            generation: gen1,
+            input_epoch: 0,
+            event: Event::Key {
+                scancode: 0x1d,
+                hid_usage: Some(0xE0),
+                state: KeyState::Pressed,
+                modifiers: Mods(Mods::CTRL),
+            },
+        },
+        |len| {
+            batches.push(len);
+            Ok(())
+        },
+    );
+    assert_eq!(outcome, WindowInputOutcome::Injected);
+    assert_eq!(coord.held_window_input(session_id), Some((7, slot1, gen1)));
+
+    // 尺寸变更引起目录换代换槽，旧协议下 input_epoch == 0 不得迁移到新绑定。
+    let win2 = test_discovered_window(7, 1001, 1024);
+    session.reconcile([win2]);
+    let second = session.catalog().next().unwrap().clone();
+    let slot2 = second.stream_slot.unwrap();
+    let gen2 = second.generation;
+    assert_ne!((slot1, gen1), (slot2, gen2));
+
+    assert!(
+        !coord.rebind_app_window(
+            session_id,
+            WindowInputRebind {
+                window_id: 7,
+                old_slot: slot1,
+                old_generation: gen1,
+                new_slot: slot2,
+                new_generation: gen2,
+                handle: 1001,
+                input_epoch: 0,
+            },
+        ),
+        "input_epoch == 0 旧协议重绑绝不允许迁移"
+    );
+
+    let mut release_batches = Vec::new();
+    assert!(
+        coord
+            .release_app_window_with_sink(session_id, 7, |len| {
+                release_batches.push(len);
+                Ok(())
+            })
+            .unwrap()
+    );
+    assert!(
+        release_batches.iter().any(|&len| len > 0),
+        "旧协议重绑拒绝迁移后必须立即释放旧持键"
+    );
+    assert_eq!(coord.held_window_input(session_id), None);
+}
+
+/// B-03：同会话双窗口 A/B，A 持键期间 B 软阻塞或非桌面硬暂停绝不误放 A 的持键；
+/// 桌面锁屏会话级屏障立即释放 A。
+#[test]
+fn single_window_pause_never_releases_sibling_held_inputs_in_same_session() {
+    use nndesk_application::host::standalone_app::WindowSession;
+    use nndesk_domain::SessionId;
+    use nndesk_media::input::win_window_input::{InputCoordinator, InputDispatch, InputOwner};
+    use std::sync::Arc;
+
+    let session_id = SessionId::new();
+    let mut session = WindowSession::default();
+    let win_a = test_discovered_window(10, 1001, 800);
+    let win_b = test_discovered_window(20, 1002, 800);
+    session.reconcile([win_a.clone(), win_b]);
+    let item_a = session
+        .catalog()
+        .find(|item| item.window_id == 10)
+        .unwrap()
+        .clone();
+    let slot_a = item_a.stream_slot.unwrap();
+    let gen_a = item_a.generation;
+    assert!(session.adopt_input_epoch(10, slot_a, gen_a, 41, &win_a));
+
+    let system = Arc::new(TestWindowSystem::new(1001));
+    let mut coord = InputCoordinator::default();
+    let owner_a = InputOwner::AppWindow {
+        session_id,
+        window_id: 10,
+        generation: gen_a,
+    };
+    let outcome = coord.inject_app_with_sink(
+        owner_a.clone(),
+        &session,
+        InputDispatch {
+            target: test_input_target(win_a, Arc::clone(&system)),
+            slot: slot_a,
+            generation: gen_a,
+            input_epoch: 41,
+            event: Event::Key {
+                scancode: 0x1d,
+                hid_usage: Some(0xE0),
+                state: KeyState::Pressed,
+                modifiers: Mods(Mods::CTRL),
+            },
+        },
+        |_| Ok(()),
+    );
+    assert_eq!(outcome, WindowInputOutcome::Injected);
+    assert_eq!(
+        coord.held_window_input(session_id),
+        Some((10, slot_a, gen_a))
+    );
+
+    // B 窗口发生软阻塞（FocusLost/Occluded）或单窗硬暂停（Minimized/CaptureError）：定向释放 B 不得影响 A。
+    let mut b_release_batches = Vec::new();
+    let released_b = coord
+        .release_app_window_with_sink(session_id, 20, |len| {
+            b_release_batches.push(len);
+            Ok(())
+        })
+        .unwrap();
+    assert!(!released_b);
+    assert!(b_release_batches.is_empty());
+    assert_eq!(
+        coord.held_window_input(session_id),
+        Some((10, slot_a, gen_a))
+    );
+    assert_eq!(coord.owner(), &owner_a);
+
+    // 桌面锁屏 / UAC 全局屏障触发会话级释放：立即释放 A 的持键并清零归属。
+    let mut global_release_batches = Vec::new();
+    let released_session = coord
+        .release_app_session_with_sink(session_id, |len| {
+            global_release_batches.push(len);
+            Ok(())
+        })
+        .unwrap();
+    assert!(released_session);
+    assert!(global_release_batches.iter().any(|&len| len > 0));
+    assert_eq!(coord.held_window_input(session_id), None);
+    assert_eq!(coord.owner(), &InputOwner::None);
+}

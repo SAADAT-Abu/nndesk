@@ -362,12 +362,12 @@ enum CheckKind {
 type WindowGuard = Box<dyn FnOnce() -> Result<(), WindowInputOutcome> + Send + 'static>;
 
 /// 一次窗口输入的完整路由和事件，避免参数列表随身份字段继续膨胀。
-struct InputDispatch {
-    target: InputTarget,
-    slot: u16,
-    generation: u64,
-    input_epoch: u64,
-    event: Event,
+pub struct InputDispatch {
+    pub target: InputTarget,
+    pub slot: u16,
+    pub generation: u64,
+    pub input_epoch: u64,
+    pub event: Event,
 }
 
 impl InputTarget {
@@ -491,6 +491,18 @@ impl InputOwner {
             } if *owner == session_id
         )
     }
+
+    /// 仅匹配同一会话内的指定窗口，确保单窗口暂停不会误清同会话其他窗口持键。
+    pub fn is_app_window_of_window(&self, session_id: SessionId, window_id: u64) -> bool {
+        matches!(
+            self,
+            Self::AppWindow {
+                session_id: owner,
+                window_id: owner_window,
+                ..
+            } if *owner == session_id && *owner_window == window_id
+        )
+    }
 }
 
 pub struct WindowInputEngine {
@@ -527,11 +539,23 @@ impl WindowInputEngine {
 }
 
 /// 全局串行输入归属与注入协调器；锁只跨越单次同步状态转换/注入，绝不跨 `.await` 或会话寿命持有。
-struct InputCoordinator {
+pub struct InputCoordinator {
     owner: InputOwner,
     app: WindowInputEngine,
     desktop_held: Option<(InputOwner, HashSet<ResolvedWinKey>, HashSet<MouseButton>)>,
     epoch: u64,
+}
+
+impl Default for InputCoordinator {
+    /// 创建独立隔离的输入归属协调器实例，供测试或隔离上下文验证状态转换。
+    fn default() -> Self {
+        Self {
+            owner: InputOwner::None,
+            app: WindowInputEngine::with_worker(Arc::new(WinSendInputWorker::new())),
+            desktop_held: None,
+            epoch: 0,
+        }
+    }
 }
 
 static SHARED_INPUT: OnceLock<Mutex<InputCoordinator>> = OnceLock::new();
@@ -647,8 +671,125 @@ impl InputCoordinator {
         Ok(true)
     }
 
+    /// 仅释放属于指定应用会话且指定窗口的当前归属，同会话兄弟窗口与桌面持键均不受影响。
+    fn release_app_window_with(
+        &mut self,
+        session_id: SessionId,
+        window_id: u64,
+        release_app: impl FnOnce(&mut WindowInputEngine) -> Result<(), AppError>,
+    ) -> Result<bool, AppError> {
+        if !self.owner.is_app_window_of_window(session_id, window_id) {
+            return Ok(false);
+        }
+        release_app(&mut self.app)?;
+        self.owner = InputOwner::None;
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(true)
+    }
+
+    /// 返回当前属于该应用会话的持键绑定三元组，用于多窗口隔离与重绑验证。
+    pub fn held_window_input(&self, session_id: SessionId) -> Option<(u64, u16, u64)> {
+        self.owner
+            .is_app_window_of(session_id)
+            .then(|| self.app.held_target())
+            .flatten()
+    }
+
+    /// 返回当前活跃输入归属引用，供多窗口及跨会话隔离测试核验。
+    pub fn owner(&self) -> &InputOwner {
+        &self.owner
+    }
+
+    /// 隔离上下文注入入口：沿完整生产路由校验与账本更新，仅将最终系统批注入替换为回调。
+    pub fn inject_app_with_sink(
+        &mut self,
+        owner: InputOwner,
+        session: &WindowSession,
+        dispatch: InputDispatch,
+        dispatch_batch: impl FnMut(usize) -> Result<(), WindowInputOutcome>,
+    ) -> WindowInputOutcome {
+        let InputDispatch {
+            target,
+            slot,
+            generation,
+            input_epoch,
+            event,
+        } = dispatch;
+        if self.owner != owner {
+            let window_id = target.window.window_id;
+            if session.bound(window_id, slot, generation) != Some(&target.window) {
+                return WindowInputOutcome::Ignored;
+            }
+            if !claims_input_ownership(&event) {
+                return WindowInputOutcome::Ignored;
+            }
+            if let Err(outcome) = target.check_event(&event) {
+                return outcome;
+            }
+        }
+        let inject_event = event.clone();
+        let dispatch_cell = std::cell::RefCell::new(dispatch_batch);
+        self.dispatch_app_event_with(
+            &owner,
+            &event,
+            true,
+            |app| {
+                app.release_with(|_, batch| {
+                    (dispatch_cell.borrow_mut())(batch.len()).map_err(outcome_to_app_error)
+                })
+            },
+            |app, keys, buttons| {
+                app.release_snapshot_with(keys, buttons, |batch| {
+                    (dispatch_cell.borrow_mut())(batch.len()).map_err(outcome_to_app_error)
+                })
+            },
+            |app| {
+                app.inject_with_hooks(
+                    session,
+                    InputDispatch {
+                        target,
+                        slot,
+                        generation,
+                        input_epoch,
+                        event: inject_event,
+                    },
+                    |batch, verify| {
+                        verify()?;
+                        (dispatch_cell.borrow_mut())(batch.len())
+                    },
+                    |_, batch| {
+                        (dispatch_cell.borrow_mut())(batch.len()).map_err(outcome_to_app_error)
+                    },
+                )
+            },
+        )
+    }
+
+    /// 隔离上下文按 `(session_id, window_id)` 定向释放持键，回调返回实际释放的 `INPUT` 条数。
+    pub fn release_app_window_with_sink(
+        &mut self,
+        session_id: SessionId,
+        window_id: u64,
+        mut on_release: impl FnMut(usize) -> Result<(), AppError>,
+    ) -> Result<bool, AppError> {
+        self.release_app_window_with(session_id, window_id, |app| {
+            app.release_with(|_, batch| on_release(batch.len()))
+        })
+    }
+
+    /// 隔离上下文按 `session_id` 会话级释放持键，用于锁屏/安全桌面与会话关闭校验。
+    pub fn release_app_session_with_sink(
+        &mut self,
+        session_id: SessionId,
+        mut on_release: impl FnMut(usize) -> Result<(), AppError>,
+    ) -> Result<bool, AppError> {
+        self.release_app_session_with(session_id, |app| {
+            app.release_with(|_, batch| on_release(batch.len()))
+        })
+    }
+
     /// 同一原生窗因尺寸/DPI 世代或槽位重绑时在归属内改绑持键账本，不触发任何合成释放。
-    fn rebind_app_window(&mut self, session_id: SessionId, rebind: WindowInputRebind) -> bool {
+    pub fn rebind_app_window(&mut self, session_id: SessionId, rebind: WindowInputRebind) -> bool {
         let InputOwner::AppWindow {
             session_id: owner_session,
             window_id: owner_window,
@@ -850,6 +991,22 @@ pub fn release_window_input(session_id: SessionId) {
     }
 }
 
+/// 单窗口暂停或旧协议换代失败时，原子校验 `(session_id, window_id)` 后仅释放该窗口持键，
+/// 绝不误清同会话其他活跃窗口或并存桌面的持键。
+pub fn release_window_input_for_window(session_id: SessionId, window_id: u64) {
+    let mut inner = coordinator();
+    if let Err(error) =
+        inner.release_app_window_with(session_id, window_id, |app| app.release_all_modifiers())
+    {
+        tracing::error!(
+            %error,
+            %session_id,
+            window_id,
+            "单窗口持键释放失败，保留归属等待下次切换重试"
+        );
+    }
+}
+
 impl WindowInputEngine {
     /// 从独立快照批次释放旧归属持键，部分投递后仍可幂等重试。
     fn release_snapshot(
@@ -857,11 +1014,22 @@ impl WindowInputEngine {
         keys: &mut HashSet<ResolvedWinKey>,
         buttons: &mut HashSet<MouseButton>,
     ) -> Result<(), AppError> {
+        let worker = self.worker.clone();
+        self.release_snapshot_with(keys, buttons, |batch| worker.dispatch_inputs(batch))
+    }
+
+    /// 可注入发送闭包的快照释放内核，供协调器与隔离测试共用同一重试逻辑。
+    fn release_snapshot_with(
+        &mut self,
+        keys: &mut HashSet<ResolvedWinKey>,
+        buttons: &mut HashSet<MouseButton>,
+        mut send: impl FnMut(Vec<INPUT>) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
         if keys.is_empty() && buttons.is_empty() {
             return Ok(());
         }
         for attempt in 1..=3 {
-            match held::release(keys, buttons, |batch| self.worker.dispatch_inputs(batch)) {
+            match held::release(keys, buttons, &mut send) {
                 Ok(()) => return Ok(()),
                 Err(error) if attempt == 3 => return Err(error),
                 Err(error) => tracing::warn!(%error, "重试释放交接前输入"),
@@ -869,12 +1037,15 @@ impl WindowInputEngine {
         }
         unreachable!()
     }
-    /// 同一原生窗口换代/重槽时只改绑内部账本，HWND 身份变化与旧绑定不匹配均拒绝。
-    fn rebind_binding(&mut self, rebind: WindowInputRebind) -> bool {
+    /// 同一原生窗口换代/重槽时只改绑内部账本；旧协议零 epoch（`input_epoch == 0`）、
+    /// HWND 身份变化或旧绑定不匹配均拒绝改绑，防止释放包无法路由导致远端永久卡键。
+    pub fn rebind_binding(&mut self, rebind: WindowInputRebind) -> bool {
         let Some(held) = self.held.as_mut() else {
             return false;
         };
-        if held.window_id != rebind.window_id
+        if rebind.input_epoch == 0
+            || held.input_epoch == 0
+            || held.window_id != rebind.window_id
             || held.stream_slot != rebind.old_slot
             || held.generation != rebind.old_generation
             || held.handle != rebind.handle
@@ -999,6 +1170,41 @@ impl WindowInputEngine {
         input_epoch: u64,
         event: Event,
     ) -> WindowInputOutcome {
+        let worker = self.worker.clone();
+        let release_worker = self.worker.clone();
+        self.inject_with_hooks(
+            session,
+            InputDispatch {
+                target,
+                slot,
+                generation,
+                input_epoch,
+                event,
+            },
+            move |batch, guard| worker.guarded(batch, guard),
+            move |_, batch| {
+                release_worker
+                    .guarded(batch, || Ok(()))
+                    .map_err(outcome_to_app_error)
+            },
+        )
+    }
+
+    /// 共用注入校验与账本内核，允许隔离测试替换最终 `SendInput` 派发与释放补偿。
+    fn inject_with_hooks(
+        &mut self,
+        session: &WindowSession,
+        dispatch: InputDispatch,
+        guard: impl FnMut(Vec<INPUT>, WindowGuard) -> Result<(), WindowInputOutcome>,
+        mut compensate: impl FnMut(&WinSendInputWorker, Vec<INPUT>) -> Result<(), AppError>,
+    ) -> WindowInputOutcome {
+        let InputDispatch {
+            target,
+            slot,
+            generation,
+            input_epoch,
+            event,
+        } = dispatch;
         let id = target.window.window_id;
         let handle = target.window.token.handle.0;
         let is_release = matches!(
@@ -1047,7 +1253,10 @@ impl WindowInputEngine {
             let validation = target
                 .check_environment()
                 .and_then(|()| target.check_foreground());
-            return match (validation, self.release_all_modifiers()) {
+            return match (
+                validation,
+                self.release_with(|worker, batch| compensate(worker, batch)),
+            ) {
                 (Ok(()), Ok(())) => WindowInputOutcome::Injected,
                 (Err(outcome), Ok(())) => outcome,
                 (_, Err(error)) => release_error_outcome(error),
@@ -1062,16 +1271,26 @@ impl WindowInputEngine {
                 .held_target()
                 .is_some_and(|old| old != (id, slot, generation))
         {
-            if let Err(error) = self.release_all_modifiers() {
+            if let Err(error) = self.release_with(|worker, batch| compensate(worker, batch)) {
                 return release_error_outcome(error);
             }
             if is_release && self.keys.is_empty() && self.buttons.is_empty() {
                 return WindowInputOutcome::Injected;
             }
         }
-        let outcome = self.send(target, slot, generation, input_epoch, event);
+        let outcome = self.send_with_hooks(
+            InputDispatch {
+                target,
+                slot,
+                generation,
+                input_epoch,
+                event,
+            },
+            guard,
+            |worker, batch| compensate(worker, batch),
+        );
         if outcome_requires_release(outcome)
-            && let Err(error) = self.release_all_modifiers()
+            && let Err(error) = self.release_with(|worker, batch| compensate(worker, batch))
         {
             tracing::warn!(%error, "窗口输入受阻后释放持键失败");
         }
@@ -1093,37 +1312,6 @@ impl WindowInputEngine {
             return map_point(held.mapped_rect, pos, desktop);
         }
         map_point(target.window.rect, pos, desktop)
-    }
-
-    /// 单批次原子提交移动与点击，绝不构造相对输入；变化中的拖拽使用最新已验证外框映射。
-    ///
-    /// P0-01 根因修复：释放事件（Key/Button Released、ReleaseAll）遇到 GeometryChanged
-    /// 时绝不直接丢弃。键盘抬起与 ReleaseAll 不依赖几何映射可直接放行；鼠标抬起若
-    /// 几何刷新失败则回退使用持键账本记录的最后位置完成释放，防止远端卡键。
-    fn send(
-        &mut self,
-        target: InputTarget,
-        slot: u16,
-        generation: u64,
-        input_epoch: u64,
-        event: Event,
-    ) -> WindowInputOutcome {
-        let worker = self.worker.clone();
-        self.send_with_hooks(
-            InputDispatch {
-                target,
-                slot,
-                generation,
-                input_epoch,
-                event,
-            },
-            move |batch, guard| worker.guarded(batch, guard),
-            |worker, batch| {
-                worker
-                    .guarded(batch, || Ok(()))
-                    .map_err(outcome_to_app_error)
-            },
-        )
     }
 
     /// 同一注入主体允许替换系统 guard 和补偿发送，生产包装不改变任何校验顺序。

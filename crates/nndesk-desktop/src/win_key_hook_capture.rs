@@ -132,6 +132,11 @@ impl HookCaptureState {
         self.owned_down.len()
     }
 
+    /// 指定注册查看器是否仍持有尚未物理松开的按键；用于 `ReleaseOnly -> Inactive` 边界补全释放。
+    pub fn has_owned_for(&self, owner: u64) -> bool {
+        self.owned_down.values().any(|key| key.owner == owner)
+    }
+
     /// 状态机是否仍持有需要物理抬起才能清理的账本（已转发按键、待抬起抑制键或 AltGr 伪 Ctrl 标记）。
     ///
     /// 设计原因：低级钩子的无锁快速通路必须在“无活跃捕获目标但账本未清”时继续处理物理抬起，

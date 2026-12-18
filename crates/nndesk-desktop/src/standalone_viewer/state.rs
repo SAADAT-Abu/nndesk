@@ -1,7 +1,9 @@
 //! 独立应用观看端纯状态归约：软暂停保活、硬屏障拆流、代次与焦点归并。
 //!
 //! 设计原因：将跨消息的状态判据与副作用分离，确保协议排序边界可被独立测试且不依赖
-//! 网络、解码器或 GPUI 事件循环。@author kongweiguang
+//! 网络、解码器或 GPUI 事件循环。
+//!
+//! @author kongweiguang
 
 use nndesk_domain::SessionId;
 use nndesk_protocol::{AppWindowPauseReason as Pause, RemoteAppWindowDescriptor};

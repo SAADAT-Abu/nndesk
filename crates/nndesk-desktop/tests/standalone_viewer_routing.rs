@@ -221,3 +221,356 @@ fn reconnect_never_reuses_an_unselected_old_shell() {
     assert_ne!(router.shell_for_window(2), Some(old_child));
     assert!(router.shell(other).is_some());
 }
+
+/// 独立测试录制桥，收集经窗口交互或底层钩子投递的每条应用输入事件。
+#[derive(Default)]
+struct HookBridgeRecorder {
+    events: std::sync::Mutex<Vec<nndesk_ui::AppWindowInputEvent>>,
+}
+
+impl HookBridgeRecorder {
+    /// 取出当前累计事件，隔离每一步状态迁移断言。
+    fn take(&self) -> Vec<nndesk_ui::AppWindowInputEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+}
+
+impl nndesk_ui::StandaloneAppWindowBridge for HookBridgeRecorder {
+    /// 记录所有发往宿主的窗口输入事件。
+    fn send_input(&self, event: nndesk_ui::AppWindowInputEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+    fn request_resize(&self, _: u32, _: u32, _: bool) {}
+    fn request_focus(&self) {}
+    fn request_keyframe(&self) {}
+    fn request_restore_window(&self) {}
+    fn request_restore_original_bounds(&self) {}
+    fn set_quality_preset(&self, _: nndesk_ui::AppWindowQualityPreset) {}
+    fn set_clipboard_enabled(&self, _: bool) {}
+    fn reconnect(&self) {}
+    fn relaunch(&self) {}
+    fn select_candidate(&self, _: u64) {}
+    fn cancel_launch(&self) {}
+    fn detach_and_close(&self) {}
+}
+
+/// 构造独立应用连续重绑测试快照。
+fn hook_snapshot(
+    status: nndesk_ui::StandaloneAppWindowStatus,
+    generation: u64,
+    slot: u16,
+    input_epoch: u64,
+) -> nndesk_ui::StandaloneAppWindowSnapshot {
+    nndesk_ui::StandaloneAppWindowSnapshot {
+        status,
+        window_id: 77,
+        stream_slot: Some(slot),
+        generation,
+        input_epoch,
+        control_state: nndesk_ui::AppWindowControlState::Ready,
+        ..Default::default()
+    }
+}
+
+/// B-01：贯穿 `WindowInteraction::apply_binding_impl` 与真实 `KeyboardHookHandle` / `HookCaptureState`，
+/// 验证按住 Ctrl 与左键经历同 epoch 重绑进入 `ReleaseOnly` 绝不提前调用 `release_owner` / `ReleaseAll`，
+/// 失焦、硬暂停与 epoch 变更进入 `Inactive` 则立即彻底释放持键。
+#[test]
+fn standalone_keyboard_hook_preserves_held_ctrl_across_same_epoch_rebind_and_releases_on_inactive()
+{
+    use nndesk_desktop::win_key_hook::{
+        HookPhysicalModifiers, KeyboardCaptureMode, hook_processing_required,
+        register_keyboard_capture_hook, route_physical_key,
+    };
+    use nndesk_domain::SessionId;
+    use nndesk_protocol::{KeyState, MouseButton, NormalizedCoord, ReliableInputEvent, hid::usage};
+    use nndesk_ui::{
+        AppWindowInputEvent, AppWindowPauseReason, StandaloneAppWindowBridge,
+        StandaloneAppWindowStatus as Status, app_window::WindowInteraction,
+    };
+    use std::{
+        rc::Rc,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
+
+    static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+    let _serial = HOOK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+
+    const HWND_APP: isize = 0x7001;
+    let initial_bridge = Arc::new(HookBridgeRecorder::default());
+    let shared_bridge: Arc<Mutex<Arc<dyn StandaloneAppWindowBridge>>> =
+        Arc::new(Mutex::new(initial_bridge.clone()));
+    let hook_bridge = Arc::clone(&shared_bridge);
+    let local_actions = Arc::new(Mutex::new(Vec::new()));
+    let action_sink = Arc::clone(&local_actions);
+
+    let hook = Arc::new(register_keyboard_capture_hook(
+        SessionId::new(),
+        KeyboardCaptureMode::RemoteApp,
+        Arc::new(move |ev| {
+            let mapped = match ev {
+                ReliableInputEvent::Key {
+                    scancode,
+                    hid_usage,
+                    state,
+                    modifiers,
+                } => AppWindowInputEvent::Key {
+                    scancode,
+                    hid_usage,
+                    state,
+                    modifiers,
+                },
+                ReliableInputEvent::UnicodeText { text } => AppWindowInputEvent::Text { text },
+                ReliableInputEvent::ReleaseAllModifiers => AppWindowInputEvent::ReleaseAllModifiers,
+                _ => return,
+            };
+            hook_bridge.lock().unwrap().send_input(mapped);
+        }),
+        Arc::new(move |action| action_sink.lock().unwrap().push(action)),
+    ));
+
+    let generation = Arc::new(AtomicU64::new(1));
+    let mut interaction = WindowInteraction::new(
+        hook_snapshot(Status::Streaming, 1, 3, 41),
+        initial_bridge.clone(),
+    );
+    let hook_for_observer = Arc::clone(&hook);
+    let gen_for_observer = Arc::clone(&generation);
+    interaction.set_capture_policy_observer(Rc::new(move |policy| {
+        hook_for_observer.update_capture_policy(
+            HWND_APP,
+            KeyboardCaptureMode::RemoteApp,
+            gen_for_observer.load(Ordering::Acquire),
+            policy,
+            false,
+        );
+    }));
+    interaction.set_focused(true);
+    interaction.presentation().unwrap().mark_painted();
+    interaction.sync_capture_observer();
+    let _ = initial_bridge.take();
+
+    // 1. 激活态按下左 Ctrl 与鼠标左键：钩子接管 Ctrl 并建立 owned_down。
+    assert_eq!(
+        route_physical_key(
+            0xA2,
+            0x1D,
+            false,
+            true,
+            HookPhysicalModifiers::default(),
+            Some(HWND_APP)
+        ),
+        Some(true)
+    );
+    let pos = NormalizedCoord::from_unit_f32(0.4, 0.4);
+    assert!(interaction.press_button(pos, MouseButton::Left));
+    let init_events = initial_bridge.take();
+    assert!(init_events.iter().any(|ev| matches!(
+        ev,
+        AppWindowInputEvent::Key {
+            hid_usage: Some(usage::CONTROL_LEFT),
+            state: KeyState::Pressed,
+            ..
+        }
+    )));
+    assert!(!init_events.contains(&AppWindowInputEvent::ReleaseAllModifiers));
+
+    // 2. 同 epoch 两阶段重绑（Catalog Launching → Bound Streaming 等待首帧）：
+    //    观察者转为 ReleaseOnly，绝不调用 release_owner / ReleaseAllModifiers，并暂停新按键/快捷键捕获。
+    let catalog_bridge = Arc::new(HookBridgeRecorder::default());
+    generation.store(2, Ordering::Release);
+    let transition = interaction.apply_binding(
+        hook_snapshot(
+            Status::Launching {
+                app_name: "应用".into(),
+                can_cancel: false,
+            },
+            2,
+            4,
+            41,
+        ),
+        catalog_bridge.clone(),
+        false,
+        false,
+    );
+    *shared_bridge.lock().unwrap() = catalog_bridge.clone();
+    assert!(!transition.input_reset);
+    assert!(
+        initial_bridge.take().is_empty(),
+        "Catalog 重绑绝不得释放 Ctrl"
+    );
+    assert!(
+        hook_processing_required(),
+        "owned_down 必须保留以等待物理抬起"
+    );
+    // ReleaseOnly 期间新按键/快捷键（如 Ctrl+Alt+M / F1）不得被钩子捕获。
+    assert_eq!(
+        route_physical_key(
+            0x70,
+            0x3B,
+            false,
+            true,
+            HookPhysicalModifiers {
+                ctrl: true,
+                lctrl: true,
+                ..Default::default()
+            },
+            Some(HWND_APP)
+        ),
+        None
+    );
+    assert!(local_actions.lock().unwrap().is_empty());
+
+    let bound_bridge = Arc::new(HookBridgeRecorder::default());
+    let transition = interaction.apply_binding(
+        hook_snapshot(Status::Streaming, 2, 4, 41),
+        bound_bridge.clone(),
+        false,
+        false,
+    );
+    *shared_bridge.lock().unwrap() = bound_bridge.clone();
+    assert!(!transition.input_reset);
+    assert!(
+        catalog_bridge.take().is_empty(),
+        "Bound 等待首帧也不得提前释放"
+    );
+
+    // 3. 首帧绘制后恢复 Active，物理松开 Ctrl 仍配对落到新桥，无任何多余 ReleaseAllModifiers。
+    interaction.presentation().unwrap().mark_painted();
+    interaction.sync_capture_observer();
+    assert_eq!(
+        route_physical_key(
+            0xA2,
+            0x1D,
+            false,
+            false,
+            HookPhysicalModifiers::default(),
+            Some(HWND_APP)
+        ),
+        Some(true)
+    );
+    let released_events = bound_bridge.take();
+    assert_eq!(released_events.len(), 1);
+    assert!(matches!(
+        released_events[0],
+        AppWindowInputEvent::Key {
+            hid_usage: Some(usage::CONTROL_LEFT),
+            state: KeyState::Released,
+            ..
+        }
+    ));
+
+    // 4. 在 ReleaseOnly 空档期间直接物理松开 Ctrl，也能按原 owner 配对落到当前新桥。
+    assert_eq!(
+        route_physical_key(
+            0xA2,
+            0x1D,
+            false,
+            true,
+            HookPhysicalModifiers::default(),
+            Some(HWND_APP)
+        ),
+        Some(true)
+    );
+    let _ = bound_bridge.take();
+    let rebind3_bridge = Arc::new(HookBridgeRecorder::default());
+    generation.store(3, Ordering::Release);
+    let _ = interaction.apply_binding(
+        hook_snapshot(Status::Streaming, 3, 5, 41),
+        rebind3_bridge.clone(),
+        false,
+        false,
+    );
+    *shared_bridge.lock().unwrap() = rebind3_bridge.clone();
+    assert!(bound_bridge.take().is_empty());
+    assert_eq!(
+        route_physical_key(
+            0xA2,
+            0x1D,
+            false,
+            false,
+            HookPhysicalModifiers::default(),
+            Some(HWND_APP)
+        ),
+        Some(true)
+    );
+    let rebind3_events = rebind3_bridge.take();
+    assert!(matches!(
+        rebind3_events.as_slice(),
+        [AppWindowInputEvent::Key {
+            hid_usage: Some(usage::CONTROL_LEFT),
+            state: KeyState::Released,
+            ..
+        }]
+    ));
+
+    // 5. ReleaseOnly 期间若发生硬暂停（Paused）或失焦，必须立即触发 Inactive 并释放持键 + ReleaseAllModifiers。
+    interaction.presentation().unwrap().mark_painted();
+    interaction.sync_capture_observer();
+    assert_eq!(
+        route_physical_key(
+            0xA2,
+            0x1D,
+            false,
+            true,
+            HookPhysicalModifiers::default(),
+            Some(HWND_APP)
+        ),
+        Some(true)
+    );
+    let _ = rebind3_bridge.take();
+    let rebind4_bridge = Arc::new(HookBridgeRecorder::default());
+    generation.store(4, Ordering::Release);
+    let _ = interaction.apply_binding(
+        hook_snapshot(Status::Streaming, 4, 6, 41),
+        rebind4_bridge.clone(),
+        false,
+        false,
+    );
+    *shared_bridge.lock().unwrap() = rebind4_bridge.clone();
+    assert!(rebind3_bridge.take().is_empty());
+
+    let paused_bridge = Arc::new(HookBridgeRecorder::default());
+    let _ = interaction.apply_binding(
+        hook_snapshot(
+            Status::Paused {
+                reason: AppWindowPauseReason::Minimized,
+                can_restore: true,
+            },
+            4,
+            6,
+            41,
+        ),
+        paused_bridge.clone(),
+        false,
+        false,
+    );
+    let pause_release = rebind4_bridge.take();
+    assert!(pause_release.iter().any(|ev| matches!(
+        ev,
+        AppWindowInputEvent::Key {
+            hid_usage: Some(usage::CONTROL_LEFT),
+            state: KeyState::Released,
+            ..
+        }
+    )));
+    assert!(pause_release.contains(&AppWindowInputEvent::ReleaseAllModifiers));
+
+    // 清理残余物理抑制抬起与句柄，确保进程级快路归零。
+    let _ = route_physical_key(
+        0xA2,
+        0x1D,
+        false,
+        false,
+        HookPhysicalModifiers::default(),
+        None,
+    );
+    drop(interaction);
+    drop(hook);
+    assert!(!hook_processing_required());
+}

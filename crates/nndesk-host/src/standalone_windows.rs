@@ -14,7 +14,7 @@ use nndesk_media::{
     input::win_window_input::{
         InputOwner, InputTarget, WindowInputOutcome, WindowInputRebind, claims_input_ownership,
         held_window_input, inject_window_input, inspect_window_input, rebind_window_input,
-        release_window_input,
+        release_window_input, release_window_input_for_window,
     },
     pipeline::win_window_host::{
         MAX_WINDOW_MEDIA_RETRIES, WindowMediaRunner, WindowMediaSpec, WindowMediaStatus as Status,
@@ -273,6 +273,8 @@ struct Session {
     closed_pending: HashSet<u64>,
     activation: activation::ActivationController,
     peer_supports_live_preview: bool,
+    /// 对端是否协商 `FEAT_STANDALONE_INPUT_EPOCH`；旧版（v0.1.29）无此能力时重绑必须立即释放。
+    peer_supports_input_epoch: bool,
     legacy_recovery: HashSet<(u64, u64)>,
 }
 
@@ -350,6 +352,9 @@ pub(super) fn run(
         .peer_capabilities_ext(start.record.session_id);
     let peer_supports_live_preview =
         crate::host_net_diag::peer_supports_live_preview(peer_capabilities.as_ref());
+    let peer_supports_input_epoch = peer_capabilities
+        .as_ref()
+        .is_some_and(|info| info.supports(nndesk_protocol::FEAT_STANDALONE_INPUT_EPOCH));
     start
         .peer
         .set_video_target_bitrate_kbps(start.config.bitrate_kbps);
@@ -382,6 +387,7 @@ pub(super) fn run(
         closed_pending: HashSet::new(),
         activation: activation::ActivationController::default(),
         peer_supports_live_preview,
+        peer_supports_input_epoch,
         legacy_recovery: HashSet::new(),
     };
     state.ensure_viewport();
@@ -492,18 +498,30 @@ fn activation_catalog_fallback(published: bool, cancelled: bool) -> bool {
     !published && !cancelled
 }
 
+/// 先释放输入持键再执行置顶清理：确保停流、摘窗与退出路径立即松开按住的键位与修饰键，
+/// 避免被窗口置顶恢复或系统调用延迟阻塞。
+fn release_input_then_cleanup(release_input: impl FnOnce(), cleanup_topmost: impl FnOnce()) {
+    release_input();
+    cleanup_topmost();
+}
+
 impl Session {
     /// 统一撤销入口记录结构化原因，诊断可区分瞬时缺失、队列耗尽与远端撤权。
     fn cancel_session(&self, reason: &str, window_id: Option<u64>, observation: &str) {
-        for item in self.session.catalog() {
-            if let Some(handle) = self
-                .session
-                .current_target(item.window_id)
-                .map(|window| window.token.handle.0)
-            {
-                activation::cancel_activation_window(handle);
-            }
-        }
+        release_input_then_cleanup(
+            || release_window_input(self.start.record.session_id),
+            || {
+                for item in self.session.catalog() {
+                    if let Some(window) = self.session.current_target(item.window_id) {
+                        activation::cancel_activation_window(window.token.handle.0);
+                        activation::cleanup_activation_window(&window.token);
+                    }
+                }
+                for (window, _) in self.discovery.windows.values() {
+                    activation::cleanup_activation_window(&window.token);
+                }
+            },
+        );
         if reason == "SessionLoopEnded" {
             tracing::info!(
                 logical_session_id = %self.start.record.logical_session_id,
@@ -555,7 +573,7 @@ impl Session {
         }
     }
 
-    /// 软暂停只失效当前绑定的排队输入并保留流；旧版观看端标记为需显式重建绑定。
+    /// 软暂停只失效当前绑定窗口的排队输入并释放该窗口持键，不误伤同会话其他窗口。
     fn notice_soft_binding(
         &mut self,
         window_id: u64,
@@ -564,7 +582,7 @@ impl Session {
         reason: Pause,
     ) {
         self.session.retire_input(window_id);
-        release_window_input(self.start.record.session_id);
+        release_window_input_for_window(self.start.record.session_id, window_id);
         self.invalidate_input = Some((window_id, stream_slot, generation));
         if !self.peer_supports_live_preview {
             self.legacy_recovery.insert((window_id, generation));
@@ -576,7 +594,7 @@ impl Session {
         });
     }
 
-    /// 目录侧软提示按当前槽位失效排队输入。
+    /// 目录侧软提示按当前槽位失效排队输入，仅定向释放指定窗口持键。
     fn notice_soft(&mut self, window_id: u64, generation: u64, reason: Pause) {
         let slot = self
             .session
@@ -587,7 +605,7 @@ impl Session {
             self.notice_soft_binding(window_id, slot, generation, reason);
         } else {
             self.session.retire_input(window_id);
-            release_window_input(self.start.record.session_id);
+            release_window_input_for_window(self.start.record.session_id, window_id);
             if !self.peer_supports_live_preview {
                 self.legacy_recovery.insert((window_id, generation));
             }
@@ -599,9 +617,13 @@ impl Session {
         }
     }
 
-    /// 硬屏障统一停流；锁屏/安全桌面立即建立全局屏障并回收全部 Runner。
+    /// 硬屏障统一停流；锁屏/安全桌面触发会话级释放与全部 Runner 回收，单窗硬暂停仅释放对应窗口。
+    ///
+    /// 设计原因：所有停流路径都必须先于 `cleanup_activation_window` 与 Runner 回收释放按住的键位，
+    /// 防止修饰键/按键卡死直到置顶清理返回。
     fn record_hard_pause(&mut self, window_id: u64, generation: u64, reason: Pause) {
         if matches!(reason, Pause::Locked | Pause::UacOrSecureDesktop) {
+            release_window_input(self.start.record.session_id);
             self.desktop_barrier = Some(reason);
             let paused = self.session.reconcile_desktop(Err(reason));
             for (id, paused_generation, paused_reason) in paused {
@@ -615,17 +637,28 @@ impl Session {
                 }
             }
             self.retire_all_runners();
-        }
-        self.activation.cancel_window(window_id);
-        if let Some(handle) = self
-            .session
-            .current_target(window_id)
-            .map(|window| window.token.handle.0)
-        {
-            activation::cancel_activation_window(handle);
+            self.activation.cancel_window(window_id);
+            if let Some(window) = self.session.current_target(window_id) {
+                activation::cancel_activation_window(window.token.handle.0);
+                activation::cleanup_activation_window(&window.token);
+            }
+        } else {
+            self.activation.cancel_window(window_id);
+            let token = self
+                .session
+                .current_target(window_id)
+                .map(|window| window.token.clone());
+            release_input_then_cleanup(
+                || release_window_input_for_window(self.start.record.session_id, window_id),
+                || {
+                    if let Some(token) = token.as_ref() {
+                        activation::cancel_activation_window(token.handle.0);
+                        activation::cleanup_activation_window(token);
+                    }
+                },
+            );
         }
         self.session.pause(window_id, reason);
-        release_window_input(self.start.record.session_id);
         self.emit(Message::AppWindowPauseNotice {
             window_id,
             generation,
@@ -643,6 +676,7 @@ impl Session {
         match desktop_state {
             Err(reason @ (Pause::Locked | Pause::UacOrSecureDesktop)) => {
                 self.desktop_barrier = Some(reason);
+                release_window_input(self.start.record.session_id);
             }
             Ok(()) => {
                 self.desktop_barrier = None;
@@ -730,7 +764,8 @@ impl Session {
         self.notice_soft(window_id, current_generation, reason);
     }
 
-    /// 对账持键与当前目录：同窗换代/换槽改绑账本，关闭、暂停、丢槽或令牌变化立即释放。
+    /// 对账持键与当前目录：仅当对端协商 `FEAT_STANDALONE_INPUT_EPOCH` 且存在非零连续 epoch 时
+    /// 允许同窗改绑账本；旧协议（`input_epoch == 0`）或失效/暂停/关闭立即定向释放该窗口持键。
     fn reconcile_held_input(&mut self) {
         let session_id = self.start.record.session_id;
         let Some(held) = held_window_input(session_id) else {
@@ -749,6 +784,15 @@ impl Session {
                 generation,
                 handle,
             } => {
+                let Some(input_epoch) = self
+                    .peer_supports_input_epoch
+                    .then(|| self.session.input_epoch(id))
+                    .flatten()
+                    .filter(|epoch| *epoch != 0)
+                else {
+                    release_window_input_for_window(session_id, id);
+                    return;
+                };
                 let rebind = WindowInputRebind {
                     window_id: id,
                     old_slot: held.1,
@@ -756,13 +800,13 @@ impl Session {
                     new_slot: stream_slot,
                     new_generation: generation,
                     handle,
-                    input_epoch: self.session.input_epoch(id).unwrap_or(0),
+                    input_epoch,
                 };
                 if !rebind_window_input(session_id, rebind) {
-                    release_window_input(session_id);
+                    release_window_input_for_window(session_id, id);
                 }
             }
-            HeldBindingAction::Release => release_window_input(session_id),
+            HeldBindingAction::Release => release_window_input_for_window(session_id, id),
         }
     }
 
@@ -1001,6 +1045,8 @@ impl Session {
             Message::PeerCapabilitiesExt { feature_bits, .. } => {
                 self.peer_supports_live_preview =
                     feature_bits & nndesk_protocol::FEAT_STANDALONE_LIVE_PREVIEW != 0;
+                self.peer_supports_input_epoch =
+                    feature_bits & nndesk_protocol::FEAT_STANDALONE_INPUT_EPOCH != 0;
                 if self.peer_supports_live_preview {
                     self.legacy_recovery.clear();
                 }
@@ -1193,20 +1239,21 @@ impl Session {
     fn window(&mut self, id: u64, generation: u64, command: Command) {
         if command == Command::Detach {
             self.activation.cancel_window(id);
-            if let Some(handle) = self
-                .session
-                .current_target(id)
-                .map(|window| window.token.handle.0)
-            {
-                activation::cancel_activation_window(handle);
-            }
             let Some(token) = self
                 .session
                 .current_target(id)
                 .map(|window| window.token.clone())
             else {
+                release_window_input_for_window(self.start.record.session_id, id);
                 return;
             };
+            release_input_then_cleanup(
+                || release_window_input_for_window(self.start.record.session_id, id),
+                || {
+                    activation::cancel_activation_window(token.handle.0);
+                    activation::cleanup_activation_window(&token);
+                },
+            );
             if let Some(viewport) = &mut self.viewport {
                 viewport.revoke(id);
             }
@@ -1418,6 +1465,18 @@ impl Session {
         {
             if !live.contains(&id) {
                 self.capture_success.on_fault(id);
+                let token = self
+                    .session
+                    .current_target(id)
+                    .map(|window| window.token.clone());
+                release_input_then_cleanup(
+                    || release_window_input_for_window(self.start.record.session_id, id),
+                    || {
+                        if let Some(token) = token.as_ref() {
+                            activation::cleanup_activation_window(token);
+                        }
+                    },
+                );
             }
         }
         let now = self.since.elapsed().as_millis() as u64;

@@ -261,12 +261,12 @@ fn open(
         let hook_for_observer = Arc::clone(&hook);
         let generation_for_observer = Arc::clone(&generation_for_window);
         entity.update(cx, |view, _| {
-            view.set_capture_observer(move |allowed| {
-                hook_for_observer.update_capture_target(
+            view.set_capture_policy_observer(move |policy| {
+                hook_for_observer.update_capture_policy(
                     hwnd,
                     KeyboardCaptureMode::RemoteApp,
                     generation_for_observer.load(Ordering::Acquire),
-                    allowed,
+                    policy,
                     false,
                 );
             });

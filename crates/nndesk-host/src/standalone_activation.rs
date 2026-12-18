@@ -1,14 +1,16 @@
 //! 独立应用单路有界激活控制器：每次本地显式操作只发起一次系统前台尝试并等待确认。
 //!
 //! 设计原因：将 Win32 调用与时钟注入隔离，既避免焦点抢占循环，也能确定性地回归成功、
-//! 拒绝、超时、目标覆盖与旧代次失效边界。@author kongweiguang
+//! 拒绝、超时、目标覆盖与旧代次失效边界。
+//!
+//! @author kongweiguang
 
 use nndesk_application::host::standalone_app::WindowSession;
 use nndesk_protocol::AppWindowPauseReason as Pause;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -350,18 +352,325 @@ impl Drop for ThreadInputAttach {
     }
 }
 
-/// 普通 Z 序顶/非置顶往返所需的可替换平台操作，测试用假后端验证提升、降级与回滚。
+/// 普通 Z 序顶/非置顶往返所需的可替换平台操作，测试用假后端验证提升、降级、实例校验与主动恢复。
 trait ZOrderBackend {
     /// 对目标执行同步或异步置顶/降级并返回系统调用结果。
     fn set_topmost(&mut self, handle: u64, topmost: bool, async_window_pos: bool) -> bool;
     /// 查询目标当前是否仍带 `WS_EX_TOPMOST`，用于核对降级是否真正生效。
     fn is_topmost(&self, handle: u64) -> bool;
-    /// 同步+异步降级均失败后，将唯一清理责任持久移交给后端。
-    fn defer_cleanup(&mut self, handle: u64, original_topmost: bool);
-    /// 查询是否存在尚未确认清理的残留，避免将其误认为原始置顶属性。
-    fn cleanup_pending(&self, handle: u64) -> bool;
-    /// 延迟确认清理；只在样式确实恢复时解除登记，不新增补偿调用。
-    fn confirm_cleanup(&mut self, handle: u64) -> bool;
+    /// 核对窗口仍存活且实例身份一致，防止 HWND 复用造成误操作。
+    fn window_alive_and_same_instance(&self, instance: ActivationWindowInstance) -> bool;
+    /// 同步+异步降级均失败后，将绑定完整窗口实例身份的唯一清理责任移交给后端主动恢复器。
+    fn defer_cleanup(&mut self, instance: ActivationWindowInstance, original_topmost: bool);
+    /// 查询指定窗口实例是否存在尚未确认清理的残留，避免将其误认为原始置顶属性。
+    fn cleanup_pending(&self, instance: ActivationWindowInstance) -> bool;
+    /// 延迟确认并主动尝试一次 `HWND_NOTOPMOST` 恢复；窗口已销毁或实例身份变化时直接淘汰记录。
+    fn confirm_cleanup(&mut self, instance: ActivationWindowInstance) -> bool;
+}
+
+/// 残留置顶后台主动恢复的有界退避间隔；覆盖异步消息泵阻塞恢复窗口而不形成无限轮询。
+const TOPMOST_RECOVERY_BACKOFFS: [Duration; 4] = [
+    Duration::from_millis(25),
+    Duration::from_millis(75),
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+];
+
+/// 残留置顶后台恢复所需的可替换平台操作边界。
+trait TopmostRecoveryOps: Send + Sync + 'static {
+    /// 核对目标句柄仍存活且所属进程身份与登记实例一致，防止 HWND 复用误伤新窗口。
+    fn is_same_alive_instance(&self, instance: ActivationWindowInstance) -> bool;
+    /// 查询当前是否仍带有 `WS_EX_TOPMOST`。
+    fn is_topmost(&self, handle: u64) -> bool;
+    /// 主动尝试执行一次 `SetWindowPos(HWND_NOTOPMOST)`。
+    fn try_clear_topmost(&self, handle: u64) -> bool;
+}
+
+/// 残留置顶的单个受追踪窗口条目，绑定完整实例身份与退避进度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TopmostResidueEntry {
+    instance: ActivationWindowInstance,
+    attempts: usize,
+    next_retry_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopmostCleanupStep {
+    Cleared,
+    StillTopmost,
+    WindowGoneOrChanged,
+}
+
+struct TopmostRecoveryShared {
+    entries: Mutex<BTreeMap<u64, TopmostResidueEntry>>,
+    wake: Condvar,
+    worker_running: AtomicBool,
+    backoffs: Vec<Duration>,
+    ops: Arc<dyn TopmostRecoveryOps>,
+}
+
+/// 绑定完整窗口实例身份的残留置顶主动恢复协调器：
+/// 首次降级失败后立即调度有界退避后台任务主动执行 `HWND_NOTOPMOST`，
+/// 并在 `confirm_cleanup` 与会话/窗口清理入口先验身份再主动恢复或淘汰失效记录。
+struct TopmostRecoveryCoordinator {
+    shared: Arc<TopmostRecoveryShared>,
+}
+
+impl TopmostRecoveryCoordinator {
+    /// 使用默认有界退避序列构造协调器。
+    fn new(ops: Arc<dyn TopmostRecoveryOps>) -> Self {
+        Self::with_backoffs(ops, TOPMOST_RECOVERY_BACKOFFS.to_vec())
+    }
+
+    /// 允许测试注入短退避序列，在不引入睡眠的前提下确定性验证有界后台恢复。
+    fn with_backoffs(ops: Arc<dyn TopmostRecoveryOps>, backoffs: Vec<Duration>) -> Self {
+        Self {
+            shared: Arc::new(TopmostRecoveryShared {
+                entries: Mutex::new(BTreeMap::new()),
+                wake: Condvar::new(),
+                worker_running: AtomicBool::new(false),
+                backoffs,
+                ops,
+            }),
+        }
+    }
+
+    /// 登记需要清理的残留置顶实例并唤醒（或按需拉起）有界后台主动恢复任务；原本已置顶的窗口绝不入表。
+    fn defer_cleanup(&self, instance: ActivationWindowInstance, original_topmost: bool) {
+        if original_topmost
+            || instance.handle == 0
+            || instance.pid == 0
+            || instance.process_create_time_100ns == 0
+        {
+            return;
+        }
+        let first_delay = self
+            .shared
+            .backoffs
+            .first()
+            .copied()
+            .unwrap_or(Duration::from_millis(25));
+        let next_retry_at = Instant::now() + first_delay;
+        {
+            let mut entries = self
+                .shared
+                .entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match entries.get_mut(&instance.handle) {
+                Some(existing) if existing.instance == instance => {
+                    existing.attempts = 0;
+                    existing.next_retry_at = next_retry_at;
+                }
+                _ => {
+                    entries.insert(
+                        instance.handle,
+                        TopmostResidueEntry {
+                            instance,
+                            attempts: 0,
+                            next_retry_at,
+                        },
+                    );
+                }
+            }
+        }
+        self.shared.wake.notify_all();
+        if self
+            .shared
+            .worker_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let shared = Arc::clone(&self.shared);
+            if thread::Builder::new()
+                .name("topmost-recovery".into())
+                .spawn(move || Self::worker_loop(shared))
+                .is_err()
+            {
+                self.shared.worker_running.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// 仅当登记表持有完全匹配该实例的残留记录时返回 `true`；HWND 被新实例复用视为无残留。
+    fn cleanup_pending(&self, instance: ActivationWindowInstance) -> bool {
+        self.shared
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&instance.handle)
+            .is_some_and(|entry| entry.instance == instance)
+    }
+
+    /// 先验证窗口仍存活且实例身份一致，再主动执行一次 `HWND_NOTOPMOST` 并核对清除结果；
+    /// 窗口已销毁或实例身份已变化时直接淘汰记录并放行。
+    fn confirm_cleanup(&self, instance: ActivationWindowInstance) -> bool {
+        let tracked = {
+            let mut entries = self
+                .shared
+                .entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let Some(existing) = entries.get(&instance.handle).copied() else {
+                return true;
+            };
+            if existing.instance != instance {
+                // 旧句柄记录与当前请求实例不匹配：若原实例已失效则直接淘汰，绝不误操作新窗口。
+                if !self.shared.ops.is_same_alive_instance(existing.instance) {
+                    entries.remove(&instance.handle);
+                    self.shared.wake.notify_all();
+                }
+                return true;
+            }
+            existing
+        };
+        match Self::attempt_cleanup(self.shared.ops.as_ref(), tracked.instance) {
+            TopmostCleanupStep::Cleared | TopmostCleanupStep::WindowGoneOrChanged => {
+                let mut entries = self
+                    .shared
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if entries
+                    .get(&tracked.instance.handle)
+                    .is_some_and(|entry| entry.instance == tracked.instance)
+                {
+                    entries.remove(&tracked.instance.handle);
+                    self.shared.wake.notify_all();
+                }
+                true
+            }
+            TopmostCleanupStep::StillTopmost => false,
+        }
+    }
+
+    /// 会话/窗口清理入口：通过 `WindowInstanceToken` 验证身份并主动尝试清理或淘汰失效记录。
+    fn cleanup_window_token(&self, token: &nndesk_application::WindowInstanceToken) -> bool {
+        if let Some(instance) = ActivationWindowInstance::from_token(token) {
+            return self.confirm_cleanup(instance);
+        }
+        let handle = token.handle.0;
+        if handle == 0 {
+            return true;
+        }
+        let tracked = self
+            .shared
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&handle)
+            .copied();
+        if let Some(entry) = tracked {
+            return self.confirm_cleanup(entry.instance);
+        }
+        true
+    }
+
+    /// 无锁执行单次身份验证与 `HWND_NOTOPMOST` 降级检查，避免持表锁调用 Win32。
+    fn attempt_cleanup(
+        ops: &dyn TopmostRecoveryOps,
+        instance: ActivationWindowInstance,
+    ) -> TopmostCleanupStep {
+        if !ops.is_same_alive_instance(instance) {
+            return TopmostCleanupStep::WindowGoneOrChanged;
+        }
+        if !ops.is_topmost(instance.handle) {
+            return TopmostCleanupStep::Cleared;
+        }
+        let _ = ops.try_clear_topmost(instance.handle);
+        if !ops.is_same_alive_instance(instance) {
+            return TopmostCleanupStep::WindowGoneOrChanged;
+        }
+        if !ops.is_topmost(instance.handle) {
+            TopmostCleanupStep::Cleared
+        } else {
+            TopmostCleanupStep::StillTopmost
+        }
+    }
+
+    /// 有界退避后台清理线程：仅存在未超上限的条目时存活，全部清除/淘汰或达重试上限即退出。
+    fn worker_loop(shared: Arc<TopmostRecoveryShared>) {
+        loop {
+            let due_instances: Vec<ActivationWindowInstance> = {
+                let mut entries = shared
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                loop {
+                    let now = Instant::now();
+                    let next_due = entries
+                        .values()
+                        .filter(|entry| entry.attempts < shared.backoffs.len())
+                        .map(|entry| entry.next_retry_at)
+                        .min();
+                    let Some(next_due) = next_due else {
+                        shared.worker_running.store(false, Ordering::Release);
+                        return;
+                    };
+                    if next_due <= now {
+                        break entries
+                            .values()
+                            .filter(|entry| {
+                                entry.attempts < shared.backoffs.len() && entry.next_retry_at <= now
+                            })
+                            .map(|entry| entry.instance)
+                            .collect();
+                    }
+                    let (guard, _) = shared
+                        .wake
+                        .wait_timeout(entries, next_due.saturating_duration_since(now))
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    entries = guard;
+                }
+            };
+
+            let mut outcomes = Vec::with_capacity(due_instances.len());
+            for instance in due_instances {
+                outcomes.push((
+                    instance,
+                    Self::attempt_cleanup(shared.ops.as_ref(), instance),
+                ));
+            }
+
+            let mut entries = shared
+                .entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let now = Instant::now();
+            for (instance, step) in outcomes {
+                let Some(existing) = entries.get_mut(&instance.handle) else {
+                    continue;
+                };
+                if existing.instance != instance {
+                    continue;
+                }
+                match step {
+                    TopmostCleanupStep::Cleared | TopmostCleanupStep::WindowGoneOrChanged => {
+                        tracing::debug!(
+                            handle = instance.handle,
+                            pid = instance.pid,
+                            ?step,
+                            "后台主动恢复已清理或淘汰置顶残留"
+                        );
+                        entries.remove(&instance.handle);
+                    }
+                    TopmostCleanupStep::StillTopmost => {
+                        existing.attempts += 1;
+                        if let Some(delay) = shared.backoffs.get(existing.attempts).copied() {
+                            existing.next_retry_at = now + delay;
+                        } else {
+                            tracing::warn!(
+                                handle = instance.handle,
+                                pid = instance.pid,
+                                attempts = existing.attempts,
+                                "置顶残留后台有界重试达到上限，保留登记待确认清理"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// 普通 Z 序往返结果；已置顶目标不参与提升，回滚失败必须显式返回失败。
@@ -375,7 +684,7 @@ enum ZOrderOutcome {
 
 /// 已提升目标的 RAII 回滚守卫，正常恢复后解除武装，异常提前离开仍尝试撤销置顶。
 struct TopmostRollback<'a, B: ZOrderBackend> {
-    handle: u64,
+    instance: ActivationWindowInstance,
     backend: &'a mut B,
     armed: bool,
     original_topmost: bool,
@@ -393,7 +702,7 @@ impl<B: ZOrderBackend> TopmostRollback<'_, B> {
         }
         // 无论结果如何都先解除武装，防止 Drop 重复补偿。
         self.armed = false;
-        restore_non_topmost(self.handle, self.backend, self.original_topmost)
+        restore_non_topmost(self.instance, self.backend, self.original_topmost)
     }
 }
 
@@ -401,58 +710,69 @@ impl<B: ZOrderBackend> Drop for TopmostRollback<'_, B> {
     /// 仅在从未调用过 `restore()` 的异常路径（如提前 panic）执行有界回收；
     /// 显式 `restore()` 已尝试过同步+异步降级后武装已解除，Drop 不再重复。
     fn drop(&mut self) {
-        if self.armed && !restore_non_topmost(self.handle, self.backend, self.original_topmost) {
+        if self.armed && !restore_non_topmost(self.instance, self.backend, self.original_topmost) {
             tracing::error!(
-                handle = self.handle,
+                handle = self.instance.handle,
+                pid = self.instance.pid,
                 "窗口 Z 序回滚失败，目标仍残留置顶状态"
             );
         }
     }
 }
 
-/// 撤销普通置顶：先同步降级再做一次异步降级；失败时持久登记清理责任。
+/// 撤销普通置顶：先同步降级再做一次异步降级；失败时向后端移交绑定实例身份的清理责任。
 fn restore_non_topmost<B: ZOrderBackend>(
-    handle: u64,
+    instance: ActivationWindowInstance,
     backend: &mut B,
     original_topmost: bool,
 ) -> bool {
-    let _ = backend.set_topmost(handle, false, false);
-    if !backend.is_topmost(handle) {
+    let _ = backend.set_topmost(instance.handle, false, false);
+    if !backend.is_topmost(instance.handle) {
         return true;
     }
-    let _ = backend.set_topmost(handle, false, true);
-    if !backend.is_topmost(handle) {
+    let _ = backend.set_topmost(instance.handle, false, true);
+    if !backend.is_topmost(instance.handle) {
         return true;
     }
-    backend.defer_cleanup(handle, original_topmost);
+    backend.defer_cleanup(instance, original_topmost);
     false
 }
 
 /// 仅对非置顶目标执行 `HWND_TOPMOST → HWND_NOTOPMOST` 往返，并核对每一阶段系统结果。
-fn z_order_round_trip<B: ZOrderBackend>(handle: u64, backend: &mut B) -> ZOrderOutcome {
-    if backend.cleanup_pending(handle) && !backend.confirm_cleanup(handle) {
+fn z_order_round_trip<B: ZOrderBackend>(
+    instance: ActivationWindowInstance,
+    backend: &mut B,
+) -> ZOrderOutcome {
+    if backend.cleanup_pending(instance) && !backend.confirm_cleanup(instance) {
         return ZOrderOutcome::CleanupRequired;
     }
-    let original_topmost = backend.is_topmost(handle);
+    if !backend.window_alive_and_same_instance(instance) {
+        return ZOrderOutcome::Failed;
+    }
+    let original_topmost = backend.is_topmost(instance.handle);
     if original_topmost {
         return ZOrderOutcome::SkippedAlreadyTopmost;
     }
-    if !backend.set_topmost(handle, true, false) {
-        if backend.is_topmost(handle) {
+    if !backend.set_topmost(instance.handle, true, false) {
+        if backend.is_topmost(instance.handle) {
             let mut guard = TopmostRollback {
-                handle,
+                instance,
                 backend,
                 armed: true,
                 original_topmost,
             };
             if !guard.restore() {
-                tracing::error!(handle, "窗口提升失败后回滚置顶状态失败");
+                tracing::error!(
+                    handle = instance.handle,
+                    pid = instance.pid,
+                    "窗口提升失败后回滚置顶状态失败"
+                );
             }
         }
         return ZOrderOutcome::Failed;
     }
     let mut guard = TopmostRollback {
-        handle,
+        instance,
         backend,
         armed: true,
         original_topmost,
@@ -887,30 +1207,33 @@ impl ActivationExecutor {
 mod system {
     use super::{
         ActivationExecutor, ActivationHooks, ActivationOutcome, ActivationTask,
-        ActivationValidator, OcclusionHit, SampleRect, ThreadInputAttach, ZOrderBackend,
-        ZOrderOutcome, failure_reason, intersect_sample_rect, is_occluded_from_hits,
-        is_verified_owned_transient, occlusion_sample_points, z_order_round_trip,
+        ActivationValidator, ActivationWindowInstance, OcclusionHit, SampleRect, ThreadInputAttach,
+        TopmostRecoveryCoordinator, TopmostRecoveryOps, ZOrderBackend, ZOrderOutcome,
+        failure_reason, intersect_sample_rect, is_occluded_from_hits, is_verified_owned_transient,
+        occlusion_sample_points, z_order_round_trip,
     };
     use nndesk_application::{ForegroundFacts, is_owned_effective_foreground};
     use std::{
-        collections::BTreeMap,
         ffi::c_void,
         mem::size_of,
-        sync::{Arc, Mutex, OnceLock},
+        sync::{Arc, OnceLock},
         time::Instant,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows_sys::Win32::{
-        Foundation::{HWND, POINT, RECT},
-        System::Threading::{AttachThreadInput, GetCurrentThreadId},
+        Foundation::{CloseHandle, FILETIME, HWND, POINT, RECT},
+        System::Threading::{
+            AttachThreadInput, GetCurrentThreadId, GetProcessTimes, OpenProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        },
         UI::WindowsAndMessaging::{
             BringWindowToTop, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
             GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW,
             GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow,
-            IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WS_EX_TOPMOST,
-            WindowFromPoint,
+            IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+            WS_EX_TOPMOST, WindowFromPoint,
         },
     };
 
@@ -1057,19 +1380,86 @@ mod system {
         )
     }
 
-    /// 待清理置顶残留的持久责任记录；原始属性只写入一次，不为后续残留值覆盖。
-    #[derive(Clone, Copy)]
-    struct TopmostResidue {
-        original_topmost: bool,
+    /// 实时查询目标窗口当前所属的完整进程实例身份，窗口销毁或进程失效时返回 `None`。
+    fn query_window_instance(handle: u64) -> Option<ActivationWindowInstance> {
+        let window = hwnd(handle);
+        if window.is_null() || unsafe { IsWindow(window) } == 0 {
+            return None;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(window, &mut pid);
+        }
+        if pid == 0 {
+            return None;
+        }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return None;
+        }
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok =
+            unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }
+                != 0;
+        unsafe {
+            CloseHandle(process);
+        }
+        if !ok {
+            return None;
+        }
+        let process_create_time_100ns =
+            (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        (process_create_time_100ns != 0).then_some(ActivationWindowInstance {
+            handle,
+            pid,
+            process_create_time_100ns,
+        })
     }
 
-    /// 进程级清理登记表；守卫析构不再是责任终点。
-    fn topmost_residues() -> &'static Mutex<BTreeMap<u64, TopmostResidue>> {
-        static RESIDUES: OnceLock<Mutex<BTreeMap<u64, TopmostResidue>>> = OnceLock::new();
-        RESIDUES.get_or_init(|| Mutex::new(BTreeMap::new()))
+    /// 残留置顶清理 `SetWindowPos` 标志：必须携带 `SWP_ASYNCWINDOWPOS`，防止无响应窗口同步阻塞调用线程。
+    pub(super) const CLEAR_TOPMOST_SWP_FLAGS: u32 =
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+
+    struct Win32TopmostOps;
+
+    impl TopmostRecoveryOps for Win32TopmostOps {
+        /// 仅在目标仍存在且 `(pid, process_create_time_100ns)` 完全匹配时返回 `true`。
+        fn is_same_alive_instance(&self, instance: ActivationWindowInstance) -> bool {
+            query_window_instance(instance.handle) == Some(instance)
+        }
+
+        /// 读取当前 `WS_EX_TOPMOST` 样式位。
+        fn is_topmost(&self, handle: u64) -> bool {
+            let extended = unsafe { GetWindowLongW(hwnd(handle), GWL_EXSTYLE) } as u32;
+            extended & WS_EX_TOPMOST != 0
+        }
+
+        /// 主动尝试执行一次异步 `HWND_NOTOPMOST` 降级，避免无响应窗口同步卡住调用线程。
+        fn try_clear_topmost(&self, handle: u64) -> bool {
+            unsafe {
+                SetWindowPos(
+                    hwnd(handle),
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    CLEAR_TOPMOST_SWP_FLAGS,
+                ) != 0
+            }
+        }
     }
 
-    /// Windows 实际的 Z 序操作后端，统一检查 `SetWindowPos` 返回值与 `WS_EX_TOPMOST` 样式。
+    /// 进程级残留置顶主动恢复协调器；降级失败后自动调度有界退避后台恢复任务。
+    pub(super) fn topmost_recovery() -> &'static TopmostRecoveryCoordinator {
+        static RECOVERY: OnceLock<TopmostRecoveryCoordinator> = OnceLock::new();
+        RECOVERY.get_or_init(|| TopmostRecoveryCoordinator::new(Arc::new(Win32TopmostOps)))
+    }
+
+    /// Windows 实际的 Z 序操作后端，统一检查 `SetWindowPos` 返回值、`WS_EX_TOPMOST` 样式与实例身份。
     struct WindowsZOrder;
 
     impl ZOrderBackend for WindowsZOrder {
@@ -1091,44 +1481,27 @@ mod system {
 
         /// 查询当前扩展样式是否确实置顶，供降级回滚核对而非仅信任系统返回值。
         fn is_topmost(&self, handle: u64) -> bool {
-            let extended = unsafe { GetWindowLongW(hwnd(handle), GWL_EXSTYLE) } as u32;
-            extended & WS_EX_TOPMOST != 0
+            Win32TopmostOps.is_topmost(handle)
         }
 
-        /// 降级失败后持久保留原始属性和 HWND 清理责任。
-        fn defer_cleanup(&mut self, handle: u64, original_topmost: bool) {
-            topmost_residues()
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .entry(handle)
-                .or_insert(TopmostResidue { original_topmost });
+        /// 核对窗口仍存活且实例身份一致，防止 HWND 复用造成误清理。
+        fn window_alive_and_same_instance(&self, instance: ActivationWindowInstance) -> bool {
+            Win32TopmostOps.is_same_alive_instance(instance)
         }
 
-        /// 查询持久清理登记，残留置顶不得被当成原始置顶。
-        fn cleanup_pending(&self, handle: u64) -> bool {
-            topmost_residues()
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .contains_key(&handle)
+        /// 降级失败后登记完整窗口实例身份，并立即调度有界退避后台主动恢复任务。
+        fn defer_cleanup(&mut self, instance: ActivationWindowInstance, original_topmost: bool) {
+            topmost_recovery().defer_cleanup(instance, original_topmost);
         }
 
-        /// 延迟确认样式；只有真正恢复后才解除登记，不增加异步补偿次数。
-        fn confirm_cleanup(&mut self, handle: u64) -> bool {
-            if self.is_topmost(handle) {
-                return false;
-            }
-            let residue = topmost_residues()
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .remove(&handle);
-            if let Some(residue) = residue {
-                tracing::debug!(
-                    handle,
-                    original_topmost = residue.original_topmost,
-                    "置顶残留已确认清理"
-                );
-            }
-            true
+        /// 查询绑定同一实例身份的残留记录，HWND 复用时不冒充旧窗口残留。
+        fn cleanup_pending(&self, instance: ActivationWindowInstance) -> bool {
+            topmost_recovery().cleanup_pending(instance)
+        }
+
+        /// 校验实例身份后主动尝试一次 `HWND_NOTOPMOST` 清理，窗口销毁或身份变更时直接淘汰记录。
+        fn confirm_cleanup(&mut self, instance: ActivationWindowInstance) -> bool {
+            topmost_recovery().confirm_cleanup(instance)
         }
     }
 
@@ -1194,7 +1567,7 @@ mod system {
                 return false;
             }
             let mut backend = WindowsZOrder;
-            match z_order_round_trip(handle, &mut backend) {
+            match z_order_round_trip(task.request().window_instance, &mut backend) {
                 ZOrderOutcome::Failed | ZOrderOutcome::CleanupRequired => return false,
                 ZOrderOutcome::Restored => {
                     if !task.valid(Instant::now()) {
@@ -1336,6 +1709,16 @@ pub(crate) fn cancel_activation_window(handle: u64) {
 /// 非 Windows 无需取消 worker。
 #[cfg(not(windows))]
 pub(crate) fn cancel_activation_window(_handle: u64) {}
+
+/// 会话或窗口清理入口：先核对窗口实例身份再主动尝试清除残留置顶，失效则立即淘汰记录。
+#[cfg(windows)]
+pub(crate) fn cleanup_activation_window(token: &nndesk_application::WindowInstanceToken) {
+    let _ = system::topmost_recovery().cleanup_window_token(token);
+}
+
+/// 非 Windows 无需清理窗口置顶残留。
+#[cfg(not(windows))]
+pub(crate) fn cleanup_activation_window(_token: &nndesk_application::WindowInstanceToken) {}
 
 #[cfg(test)]
 #[path = "../tests/suites/standalone_activation.rs"]

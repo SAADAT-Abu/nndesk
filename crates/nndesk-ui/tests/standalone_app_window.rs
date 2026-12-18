@@ -915,3 +915,177 @@ fn atomic_binding_auto_activation_uses_the_new_bridge() {
     assert_eq!(old.focus_calls.load(Ordering::SeqCst), 0);
     assert_eq!(next.focus_calls.load(Ordering::SeqCst), 1);
 }
+
+/// B-01：同 epoch 两阶段重绑等待首帧期间观察者切换为 `ReleaseOnly`，失焦/菜单/暂停/换 epoch/关闭切换为 `Inactive`。
+#[test]
+fn capture_policy_observer_preserves_release_only_across_same_epoch_rebind() {
+    use nndesk_ui::app_window::StandaloneCapturePolicy;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (mut view, recorder) = setup();
+    let observed = Rc::new(RefCell::new(Vec::<StandaloneCapturePolicy>::new()));
+    let sink = Rc::clone(&observed);
+    view.set_capture_policy_observer(Rc::new(move |policy| {
+        sink.borrow_mut().push(policy);
+    }));
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::Inactive)
+    );
+
+    let mut initial = snapshot(Status::Streaming);
+    initial.input_epoch = 41;
+    view.apply_snapshot(initial.clone());
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::Inactive),
+        "首次呈现前没有既成输入连续链，不得进入 ReleaseOnly"
+    );
+    view.presentation().unwrap().mark_painted();
+    view.sync_capture_observer();
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::Active)
+    );
+    let _ = recorder.take();
+
+    // 阶段 1：Catalog 进入 Launching，同 window_id、同 input_epoch=41、未触发 input_reset → ReleaseOnly。
+    let catalog_bridge = Arc::new(Recorder::default());
+    let mut catalog = initial.clone();
+    catalog.status = Status::Launching {
+        app_name: "应用".into(),
+        can_cancel: false,
+    };
+    catalog.generation = 2;
+    catalog.stream_slot = Some(4);
+    let transition = view.apply_binding(catalog.clone(), catalog_bridge.clone(), false, false);
+    assert!(!transition.input_reset);
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::ReleaseOnly)
+    );
+
+    // 阶段 2：Bound 进入 Streaming 等待首帧绘制 → 仍为 ReleaseOnly。
+    let bound_bridge = Arc::new(Recorder::default());
+    let mut bound = catalog;
+    bound.status = Status::Streaming;
+    let transition = view.apply_binding(bound.clone(), bound_bridge.clone(), false, false);
+    assert!(!transition.input_reset);
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::ReleaseOnly)
+    );
+
+    // 首帧绘制后恢复 Active。
+    view.presentation().unwrap().mark_painted();
+    view.sync_capture_observer();
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::Active)
+    );
+
+    // epoch 变更属于终止边界（input_reset），必须立即退回 Inactive。
+    let mut next_epoch = bound.clone();
+    next_epoch.generation = 3;
+    next_epoch.input_epoch = 42;
+    let transition = view.apply_binding(
+        next_epoch.clone(),
+        Arc::new(Recorder::default()),
+        false,
+        false,
+    );
+    assert!(transition.input_reset);
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::Inactive)
+    );
+
+    // 重新绘制后进入 Active，再经软阻塞 / 失焦 / 菜单 / 关闭均立即回退 Inactive。
+    view.presentation().unwrap().mark_painted();
+    view.sync_capture_observer();
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::Active)
+    );
+    view.set_menu_open(true);
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::Inactive)
+    );
+    view.set_menu_open(false);
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::Active)
+    );
+    view.set_focused(false);
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::Inactive)
+    );
+    view.set_focused(true);
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::Active)
+    );
+    let mut paused = next_epoch;
+    paused.status = Status::Paused {
+        reason: Pause::Minimized,
+        can_restore: true,
+    };
+    view.apply_snapshot(paused);
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::Inactive)
+    );
+    view.close();
+    assert_eq!(
+        observed.borrow().last().copied(),
+        Some(StandaloneCapturePolicy::Inactive)
+    );
+}
+
+/// B-05：后台预览或软阻塞态点击画布留白（`pos == None`）必须静默消费，绝不触发远端激活；点画面内只触发一次激活。
+#[test]
+fn canvas_press_on_whitespace_never_activates_remote_window() {
+    use nndesk_ui::app_window::CanvasPressOutcome;
+
+    let pos = NormalizedCoord::from_unit_f32(0.5, 0.5);
+    for control_state in [
+        nndesk_ui::AppWindowControlState::Background,
+        nndesk_ui::AppWindowControlState::Blocked(nndesk_ui::AppWindowInputBlock::FocusLost),
+        nndesk_ui::AppWindowControlState::Blocked(nndesk_ui::AppWindowInputBlock::Occluded),
+    ] {
+        let (mut view, recorder) = setup();
+        // 先以 Ready 消费首次入流自动激活，再进入目标后台/软阻塞态，贴合真实用户点击前状态。
+        view.apply_snapshot(snapshot(Status::Streaming));
+        let mut snap = snapshot(Status::Streaming);
+        snap.control_state = control_state;
+        view.apply_snapshot(snap);
+        view.presentation().unwrap().mark_painted();
+        let initial_focus_calls = recorder.focus_calls.load(Ordering::SeqCst);
+        let _ = recorder.take();
+
+        assert_eq!(
+            view.canvas_press(None, MouseButton::Left, true, true),
+            CanvasPressOutcome::Consumed,
+            "{control_state:?} 下点击画布留白必须静默吞掉"
+        );
+        assert_eq!(
+            recorder.focus_calls.load(Ordering::SeqCst),
+            initial_focus_calls,
+            "{control_state:?} 下点击画布留白不得触发激活"
+        );
+        assert!(recorder.take().is_empty());
+
+        assert_eq!(
+            view.canvas_press(Some(pos), MouseButton::Left, true, true),
+            CanvasPressOutcome::Activate,
+            "{control_state:?} 下点击远端画面内必须触发一次激活"
+        );
+        assert_eq!(
+            recorder.focus_calls.load(Ordering::SeqCst),
+            initial_focus_calls + 1
+        );
+    }
+}

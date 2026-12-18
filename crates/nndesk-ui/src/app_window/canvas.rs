@@ -171,7 +171,8 @@ pub(super) fn render(
                         .interaction
                         .presentation()
                         .is_some_and(|presentation| presentation.is_painted());
-                    let pos = view.map(event.position);
+                    // 仅用纯几何映射判定是否点在远端窗口画面内，避免软阻塞期间 view.map() 返回 None 导致无法区分留白与画面点击。
+                    let pos = view.map_position(event.position);
                     match view.interaction.canvas_press(
                         pos,
                         map_mouse_button(event.button),

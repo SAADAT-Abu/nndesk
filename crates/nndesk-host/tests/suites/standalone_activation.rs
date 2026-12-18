@@ -446,33 +446,33 @@ fn thread_input_attach_only_detaches_after_successful_attach() {
     assert_eq!(detached.get(), 1, "成功附着后析构应解绑一次");
 }
 
-/// 可编程 Z 序假后端，记录每次调用并可按调用次序模拟失败或异步重试。
+/// 可编程 Z 序假后端，记录每次调用并支持完整窗口实例身份校验与主动恢复。
 struct FakeZOrder {
     topmost: bool,
+    live_instance: Option<ActivationWindowInstance>,
     promote_ok: bool,
     promote_sets_topmost: bool,
     immediate_ok: bool,
     immediate_clears: bool,
     async_ok: bool,
     async_clears: bool,
-    cleanup_pending: bool,
-    cleanup_original: Option<bool>,
+    cleanup_pending: Option<(ActivationWindowInstance, bool)>,
     calls: Vec<(bool, bool)>,
 }
 
 impl FakeZOrder {
     /// 构造正常往返状态机，默认提升成功、立即降级成功并清除置顶。
-    fn normal() -> Self {
+    fn normal(instance: ActivationWindowInstance) -> Self {
         Self {
             topmost: false,
+            live_instance: Some(instance),
             promote_ok: true,
             promote_sets_topmost: true,
             immediate_ok: true,
             immediate_clears: true,
             async_ok: true,
             async_clears: true,
-            cleanup_pending: false,
-            cleanup_original: None,
+            cleanup_pending: None,
             calls: Vec::new(),
         }
     }
@@ -505,23 +505,43 @@ impl ZOrderBackend for FakeZOrder {
         self.topmost
     }
 
+    /// 核对目标实例仍存活且与登记身份一致，防止 HWND 复用造成误清理。
+    fn window_alive_and_same_instance(&self, instance: ActivationWindowInstance) -> bool {
+        self.live_instance == Some(instance)
+    }
+
     /// 模拟持久清理登记，原始属性不会被残留值覆盖。
-    fn defer_cleanup(&mut self, _: u64, original_topmost: bool) {
-        self.cleanup_pending = true;
-        self.cleanup_original.get_or_insert(original_topmost);
+    fn defer_cleanup(&mut self, instance: ActivationWindowInstance, original_topmost: bool) {
+        match self.cleanup_pending {
+            Some((existing, _)) if existing == instance => {}
+            _ => self.cleanup_pending = Some((instance, original_topmost)),
+        }
     }
 
-    /// 查询是否存在待确认残留。
-    fn cleanup_pending(&self, _: u64) -> bool {
+    /// 仅当残留登记绑定同一实例身份时返回 `true`。
+    fn cleanup_pending(&self, instance: ActivationWindowInstance) -> bool {
         self.cleanup_pending
+            .is_some_and(|(existing, _)| existing == instance)
     }
 
-    /// 只有样式真正恢复才解除登记，不增加降级调用。
-    fn confirm_cleanup(&mut self, _: u64) -> bool {
+    /// 先验证实例身份（失效或变化直接淘汰记录），再主动尝试一次 `HWND_NOTOPMOST` 清理残留。
+    fn confirm_cleanup(&mut self, instance: ActivationWindowInstance) -> bool {
+        let Some((existing, _)) = self.cleanup_pending else {
+            return true;
+        };
+        if existing != instance || !self.window_alive_and_same_instance(instance) {
+            self.cleanup_pending = None;
+            return true;
+        }
+        if !self.topmost {
+            self.cleanup_pending = None;
+            return true;
+        }
+        let _ = self.set_topmost(instance.handle, false, false);
         if self.topmost {
             return false;
         }
-        self.cleanup_pending = false;
+        self.cleanup_pending = None;
         true
     }
 }
@@ -529,23 +549,30 @@ impl ZOrderBackend for FakeZOrder {
 /// 仅非置顶目标执行往返，普通成功与异步重试降级都必须核对清除样式位。
 #[test]
 fn z_order_round_trip_checks_promotion_demotion_and_single_async_retry() {
-    let mut already = FakeZOrder::normal();
+    let inst = instance(1);
+    let mut already = FakeZOrder::normal(inst);
     already.topmost = true;
     assert_eq!(
-        z_order_round_trip(1, &mut already),
+        z_order_round_trip(inst, &mut already),
         ZOrderOutcome::SkippedAlreadyTopmost
     );
     assert!(already.calls.is_empty(), "已置顶目标不得再次提升");
 
-    let mut normal = FakeZOrder::normal();
-    assert_eq!(z_order_round_trip(1, &mut normal), ZOrderOutcome::Restored);
+    let mut normal = FakeZOrder::normal(inst);
+    assert_eq!(
+        z_order_round_trip(inst, &mut normal),
+        ZOrderOutcome::Restored
+    );
     assert_eq!(normal.calls, vec![(true, false), (false, false)]);
     assert!(!normal.topmost);
 
-    let mut retry = FakeZOrder::normal();
+    let mut retry = FakeZOrder::normal(inst);
     retry.immediate_ok = false;
     retry.immediate_clears = false;
-    assert_eq!(z_order_round_trip(1, &mut retry), ZOrderOutcome::Restored);
+    assert_eq!(
+        z_order_round_trip(inst, &mut retry),
+        ZOrderOutcome::Restored
+    );
     assert_eq!(
         retry.calls,
         vec![(true, false), (false, false), (false, true)]
@@ -553,57 +580,266 @@ fn z_order_round_trip_checks_promotion_demotion_and_single_async_retry() {
     assert!(!retry.topmost);
 }
 
-/// 提升失败不得伪装成功；若系统意外残留置顶或降级失败，必须显式失败并触发回滚。
-///
-/// P1-04 单一回滚责任：`restore()` 已尝试同步+异步降级后解除武装，
-/// `Drop` 不再重复执行降级，补偿总次数 ≤ 2（同步一次 + 异步一次）。
+/// 提升失败不得伪装成功；残留置顶登记完整实例身份后，后续确认清理会主动调用降级清除置顶，
+/// 无需外力手动改写样式标志即可恢复后续激活。
 #[test]
-fn z_order_round_trip_rejects_failed_promotion_and_stuck_topmost() {
-    let mut promote_failed = FakeZOrder::normal();
+fn z_order_round_trip_rejects_failed_promotion_and_actively_recovers_stuck_topmost() {
+    let inst = instance(1);
+    let mut promote_failed = FakeZOrder::normal(inst);
     promote_failed.promote_ok = false;
     assert_eq!(
-        z_order_round_trip(1, &mut promote_failed),
+        z_order_round_trip(inst, &mut promote_failed),
         ZOrderOutcome::Failed
     );
     assert!(!promote_failed.topmost);
     assert_eq!(promote_failed.calls, vec![(true, false)]);
 
-    let mut stuck = FakeZOrder::normal();
+    let mut stuck = FakeZOrder::normal(inst);
     stuck.immediate_ok = false;
     stuck.immediate_clears = false;
     stuck.async_ok = false;
     stuck.async_clears = false;
-    assert_eq!(z_order_round_trip(1, &mut stuck), ZOrderOutcome::Failed);
-    assert!(stuck.topmost, "假后端持续拒绝降级时保持置顶供断言");
+    assert_eq!(z_order_round_trip(inst, &mut stuck), ZOrderOutcome::Failed);
+    assert!(stuck.topmost, "系统持续拒绝降级时保持置顶供后续恢复验证");
     assert!(stuck.calls.iter().any(|(topmost, _)| !*topmost));
-    // P1-04：restore() 内同步一次 + 异步一次，共 2 次降级尝试；
-    // Drop 不再重复补偿（单一回滚责任），总数严格 ≤ 2 次降级调用。
     let downgrade_calls = stuck.calls.iter().filter(|(topmost, _)| !*topmost).count();
     assert!(
         downgrade_calls <= 2,
         "单一回滚责任：降级补偿最多同步一次+异步一次，实际 {downgrade_calls} 次"
     );
-    assert!(stuck.cleanup_pending);
-    assert_eq!(stuck.cleanup_original, Some(false));
+    assert_eq!(stuck.cleanup_pending, Some((inst, false)));
 
-    // 残留未清除时只延迟确认，不得误认为原始置顶，也不得再次异步补偿。
+    // 系统仍拒绝降级时，confirm_cleanup 会主动尝试一次 HWND_NOTOPMOST，仍置顶则返回 CleanupRequired。
     let calls_before_confirm = stuck.calls.len();
     assert_eq!(
-        z_order_round_trip(1, &mut stuck),
+        z_order_round_trip(inst, &mut stuck),
         ZOrderOutcome::CleanupRequired
     );
-    assert_eq!(stuck.calls.len(), calls_before_confirm);
-    assert_eq!(stuck.cleanup_original, Some(false));
+    assert_eq!(
+        stuck.calls.len(),
+        calls_before_confirm + 1,
+        "confirm_cleanup 必须主动尝试一次降级而非只被动查询"
+    );
+    assert_eq!(stuck.calls.last(), Some(&(false, false)));
+    assert_eq!(stuck.cleanup_pending, Some((inst, false)));
 
-    // 外界或后续系统恢复样式后，登记可解除并恢复正常激活往返。
-    stuck.topmost = false;
+    // 一旦系统允许降级，绝不手动改写 stuck.topmost = false，confirm_cleanup 必须真实调用降级清除残留并恢复激活。
     stuck.immediate_ok = true;
     stuck.immediate_clears = true;
     stuck.async_ok = true;
     stuck.async_clears = true;
-    assert_eq!(z_order_round_trip(1, &mut stuck), ZOrderOutcome::Restored);
-    assert!(!stuck.cleanup_pending);
+    assert_eq!(
+        z_order_round_trip(inst, &mut stuck),
+        ZOrderOutcome::Restored
+    );
+    assert!(stuck.cleanup_pending.is_none());
     assert!(!stuck.topmost);
+}
+
+/// 后台主动恢复协调器：降级失败后立即调度有界退避后台任务，自动执行 `HWND_NOTOPMOST` 清除残留；
+/// 若窗口销毁或 HWND 被其他进程实例复用，立即淘汰记录绝不误操作新窗口。
+#[test]
+fn topmost_recovery_coordinator_clears_residue_in_background_and_evicts_reused_hwnd() {
+    use std::sync::{Condvar, Mutex};
+
+    struct SharedOpsState {
+        live: Option<ActivationWindowInstance>,
+        topmost: bool,
+        clear_succeeds_after: usize,
+        clear_calls: usize,
+    }
+
+    struct FakeRecoveryOps {
+        state: Arc<(Mutex<SharedOpsState>, Condvar)>,
+    }
+
+    impl TopmostRecoveryOps for FakeRecoveryOps {
+        fn is_same_alive_instance(&self, instance: ActivationWindowInstance) -> bool {
+            self.state.0.lock().unwrap().live == Some(instance)
+        }
+
+        fn is_topmost(&self, _: u64) -> bool {
+            self.state.0.lock().unwrap().topmost
+        }
+
+        fn try_clear_topmost(&self, _: u64) -> bool {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            guard.clear_calls += 1;
+            let ok = guard.clear_calls >= guard.clear_succeeds_after;
+            if ok {
+                guard.topmost = false;
+            }
+            cv.notify_all();
+            ok
+        }
+    }
+
+    struct CoordinatorZOrder<'a> {
+        ops: Arc<(Mutex<SharedOpsState>, Condvar)>,
+        recovery: &'a TopmostRecoveryCoordinator,
+    }
+
+    impl ZOrderBackend for CoordinatorZOrder<'_> {
+        fn set_topmost(&mut self, _: u64, topmost: bool, _: bool) -> bool {
+            let (lock, _) = &*self.ops;
+            let mut guard = lock.lock().unwrap();
+            if topmost {
+                guard.topmost = true;
+                return true;
+            }
+            // 首次同步与异步回滚均拒绝降级，迫使走 defer_cleanup 后台主动恢复任务。
+            false
+        }
+
+        fn is_topmost(&self, _: u64) -> bool {
+            self.ops.0.lock().unwrap().topmost
+        }
+
+        fn window_alive_and_same_instance(&self, instance: ActivationWindowInstance) -> bool {
+            self.ops.0.lock().unwrap().live == Some(instance)
+        }
+
+        fn defer_cleanup(&mut self, instance: ActivationWindowInstance, original_topmost: bool) {
+            self.recovery.defer_cleanup(instance, original_topmost);
+        }
+
+        fn cleanup_pending(&self, instance: ActivationWindowInstance) -> bool {
+            self.recovery.cleanup_pending(instance)
+        }
+
+        fn confirm_cleanup(&mut self, instance: ActivationWindowInstance) -> bool {
+            self.recovery.confirm_cleanup(instance)
+        }
+    }
+
+    // 1. 第 2 次后台退避尝试后系统恢复成功，后台任务自动清掉残留并清除登记。
+    let inst = instance(1001);
+    let shared = Arc::new((
+        Mutex::new(SharedOpsState {
+            live: Some(inst),
+            topmost: false,
+            clear_succeeds_after: 2,
+            clear_calls: 0,
+        }),
+        Condvar::new(),
+    ));
+    let recovery = TopmostRecoveryCoordinator::with_backoffs(
+        Arc::new(FakeRecoveryOps {
+            state: Arc::clone(&shared),
+        }),
+        vec![
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        ],
+    );
+    let mut backend = CoordinatorZOrder {
+        ops: Arc::clone(&shared),
+        recovery: &recovery,
+    };
+    assert_eq!(
+        z_order_round_trip(inst, &mut backend),
+        ZOrderOutcome::Failed
+    );
+    assert!(recovery.cleanup_pending(inst));
+    // 原本已置顶的窗口绝不能进入残留清理表，防止误清用户原有置顶属性。
+    let already_topmost = instance(1009);
+    recovery.defer_cleanup(already_topmost, true);
+    assert!(!recovery.cleanup_pending(already_topmost));
+
+    // 等待条件变量通知：后台主动任务会自行完成两次尝试并清掉 topmost 与登记。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    {
+        let (lock, cv) = &*shared;
+        let mut guard = lock.lock().unwrap();
+        while guard.topmost || recovery.cleanup_pending(inst) {
+            let now = Instant::now();
+            assert!(now < deadline, "后台主动恢复任务超时未清除残留置顶");
+            let (next, _) = cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap();
+            guard = next;
+        }
+        assert_eq!(guard.clear_calls, 2);
+    }
+
+    // 2. HWND 被新实例复用（process_create_time_100ns 变化）或销毁时，必须立即淘汰旧记录且绝不操作新窗口。
+    let reused_shared = Arc::new((
+        Mutex::new(SharedOpsState {
+            live: Some(ActivationWindowInstance {
+                handle: 2002,
+                pid: 99,
+                process_create_time_100ns: 777,
+            }),
+            topmost: true,
+            clear_succeeds_after: 99,
+            clear_calls: 0,
+        }),
+        Condvar::new(),
+    ));
+    let reused_recovery = TopmostRecoveryCoordinator::with_backoffs(
+        Arc::new(FakeRecoveryOps {
+            state: Arc::clone(&reused_shared),
+        }),
+        vec![Duration::from_secs(60)],
+    );
+    let stale_inst = instance(2002);
+    reused_recovery.defer_cleanup(stale_inst, false);
+    assert!(reused_recovery.cleanup_pending(stale_inst));
+
+    let new_inst = ActivationWindowInstance {
+        handle: 2002,
+        pid: 99,
+        process_create_time_100ns: 777,
+    };
+    assert!(!reused_recovery.cleanup_pending(new_inst));
+    assert!(reused_recovery.confirm_cleanup(new_inst));
+    assert!(
+        !reused_recovery.cleanup_pending(stale_inst),
+        "旧实例已失效时确认清理必须淘汰陈旧记录"
+    );
+    assert_eq!(
+        reused_shared.0.lock().unwrap().clear_calls,
+        0,
+        "HWND 被新实例复用时绝不能对其执行 HWND_NOTOPMOST"
+    );
+
+    // 3. 持续失败时必须遵守有界重试次数上限，不能无限重试。
+    let bounded_shared = Arc::new((
+        Mutex::new(SharedOpsState {
+            live: Some(inst),
+            topmost: true,
+            clear_succeeds_after: usize::MAX,
+            clear_calls: 0,
+        }),
+        Condvar::new(),
+    ));
+    let bounded_recovery = TopmostRecoveryCoordinator::with_backoffs(
+        Arc::new(FakeRecoveryOps {
+            state: Arc::clone(&bounded_shared),
+        }),
+        vec![Duration::from_millis(1), Duration::from_millis(1)],
+    );
+    bounded_recovery.defer_cleanup(inst, false);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    {
+        let (lock, cv) = &*bounded_shared;
+        let mut guard = lock.lock().unwrap();
+        while guard.clear_calls < 2
+            || bounded_recovery
+                .shared
+                .worker_running
+                .load(Ordering::Acquire)
+        {
+            let now = Instant::now();
+            assert!(now < deadline, "有界后台重试未在期限内收敛退出");
+            let (next, _) = cv.wait_timeout(guard, Duration::from_millis(10)).unwrap();
+            guard = next;
+        }
+        assert_eq!(guard.clear_calls, 2);
+    }
+    assert!(bounded_recovery.cleanup_pending(inst));
 }
 
 /// 多采样点遮挡：DWM 外框先与虚拟桌面求交，任一点可见或查询歧义都回退失焦。
@@ -948,5 +1184,51 @@ fn async_controller_times_out_without_blocking_occlusion_probe() {
             generation: 3,
             reason: Pause::FocusLost,
         }]
+    );
+}
+
+/// P1-07：Windows 置顶残留清理标志必须携带 `SWP_ASYNCWINDOWPOS`，防止无响应窗口同步阻塞调用线程。
+#[cfg(windows)]
+#[test]
+fn clear_topmost_flags_include_async_window_pos() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+    let flags = system::CLEAR_TOPMOST_SWP_FLAGS;
+    assert_ne!(
+        flags & SWP_ASYNCWINDOWPOS,
+        0,
+        "HWND_NOTOPMOST 清理必须携带 SWP_ASYNCWINDOWPOS 避免卡死"
+    );
+    assert_eq!(
+        flags & (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE),
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+    );
+}
+
+/// P1-07：停流/摘窗/退出清理顺序必须先释放窗口输入持键，再执行置顶清理，
+/// 即使置顶清理会等待或较慢也不得拖延按住键位与修饰键的立即释放。
+#[test]
+fn release_input_runs_strictly_before_topmost_cleanup() {
+    let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (released_tx, released_rx) = std::sync::mpsc::channel();
+    let order_release = std::sync::Arc::clone(&order);
+    let order_cleanup = std::sync::Arc::clone(&order);
+    super::super::release_input_then_cleanup(
+        move || {
+            order_release.lock().unwrap().push("release_input");
+            released_tx.send(()).unwrap();
+        },
+        move || {
+            // 若清理先于输入释放执行，此处 recv_timeout 将超时并导致断言失败。
+            released_rx
+                .recv_timeout(Duration::from_millis(200))
+                .expect("置顶清理执行前必须已完成输入释放");
+            order_cleanup.lock().unwrap().push("cleanup_topmost");
+        },
+    );
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["release_input", "cleanup_topmost"]
     );
 }
