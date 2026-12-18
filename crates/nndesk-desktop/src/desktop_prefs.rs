@@ -76,6 +76,33 @@ pub struct PreferencesFence {
     finished: Condvar,
 }
 
+/// 写盘阶段的 unwind 保险：正常提交/失败时显式解除武装，panic 展开时自动标记失败并唤醒取消方。
+struct FenceWriteGuard<'a> {
+    fence: &'a PreferencesFence,
+    armed: bool,
+}
+
+impl<'a> FenceWriteGuard<'a> {
+    /// 在 `begin_write` 成功后立即武装，确保后续 mutator 或磁盘 I/O panic 都有清理路径。
+    fn new(fence: &'a PreferencesFence) -> Self {
+        Self { fence, armed: true }
+    }
+
+    /// 在正常完成提交或失败清理后解除武装，避免 Drop 重复修改已经终态的栅栏。
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FenceWriteGuard<'_> {
+    /// panic 展开时把 `Writing` 切为 `Failed`，防止取消方永久阻塞在 `Condvar::wait`。
+    fn drop(&mut self) {
+        if self.armed {
+            self.fence.complete_failed();
+        }
+    }
+}
+
 impl PreferencesFence {
     /// 构造处于 `Active` 阶段的新栅栏，等待事务所有者提交或取消。
     fn new() -> Self {
@@ -440,21 +467,26 @@ impl DesktopPrefsManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         fence.begin_write()?;
-        match self.update_ui_preferences_with_fence_locked(fence, mutator) {
-            Ok(next) => Ok(next),
+        let mut write_guard = FenceWriteGuard::new(fence);
+        match self.update_ui_preferences_with_fence_locked(mutator) {
+            Ok((next, rollback)) => {
+                fence.complete_committed(rollback);
+                write_guard.disarm();
+                Ok(next)
+            }
             Err(err) => {
                 fence.complete_failed();
+                write_guard.disarm();
                 Err(err)
             }
         }
     }
 
-    /// 持偏好锁执行带栅栏事务的实际计算、落盘与提交；调用方必须已持有 `prefs_mutation`。
+    /// 持偏好锁执行带栅栏事务的实际计算、落盘并返回提交快照；调用方必须已持有 `prefs_mutation`。
     fn update_ui_preferences_with_fence_locked(
         &self,
-        fence: &PreferencesFence,
         mutator: impl FnOnce(&mut UiExtraPreferences),
-    ) -> Result<UiExtraPreferences, String> {
+    ) -> Result<(UiExtraPreferences, FenceRollback), String> {
         let previous_prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let previous_has_explicit_ui_prefs = self.has_explicit_ui_prefs.load(Ordering::Acquire);
         let previous_has_explicit_assist_auth_mode =
@@ -491,14 +523,16 @@ impl DesktopPrefsManager {
         }
         *self.prefs.lock().unwrap_or_else(|p| p.into_inner()) = next.clone();
         let committed_revision = self.prefs_revision.fetch_add(1, Ordering::AcqRel) + 1;
-        fence.complete_committed(FenceRollback {
-            previous_prefs,
-            previous_has_explicit_ui_prefs,
-            previous_has_explicit_assist_auth_mode,
-            previous_file_bytes,
-            committed_revision,
-        });
-        Ok(next)
+        Ok((
+            next,
+            FenceRollback {
+                previous_prefs,
+                previous_has_explicit_ui_prefs,
+                previous_has_explicit_assist_auth_mode,
+                previous_file_bytes,
+                committed_revision,
+            },
+        ))
     }
 
     /// 正向提交成功后固化栅栏，避免后续清理误回退已确认的偏好。

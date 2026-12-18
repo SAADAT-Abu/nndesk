@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 
 use super::{DesktopUiBridge, await_off_gui};
 use crate::{
+    desktop_prefs::PreferencesFence,
     runtime::{DesktopRuntime, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY, WindowCommand},
     session_bridge::is_real_gui_thread,
 };
@@ -129,6 +130,18 @@ fn append_pref_cleanup_error(operation: String, cleanup: Result<(), String>) -> 
     }
 }
 
+/// 在独立阻塞线程上取消偏好事务并等待结果，避免 Tokio Worker 因 `Condvar::wait` 或偏好锁竞争而停顿。
+async fn cancel_preferences_fence_off_thread(
+    runtime: &DesktopRuntime,
+    fence: Arc<PreferencesFence>,
+) -> Result<(), String> {
+    let prefs = Arc::clone(&runtime.prefs);
+    match tokio::task::spawn_blocking(move || prefs.cancel_preferences_fence(&fence)).await {
+        Ok(result) => result,
+        Err(err) => Err(format!("后台取消偏好事务任务异常：{err}")),
+    }
+}
+
 /// 在正向截止时间内用偏好事务栅栏持久化鉴权模式：
 /// - 超时或失败立即取消栅栏，被阻塞的阻塞线程即使稍后再获得锁也不会写盘；
 /// - 若阻塞线程已先完成写盘，取消会在偏好锁内按快照回退旧文件与内存状态；
@@ -155,18 +168,18 @@ async fn persist_auth_mode_fenced(
             Ok(())
         }
         Ok(Ok(Err(err))) => {
-            let cleanup = runtime.prefs.cancel_preferences_fence(&fence);
+            let cleanup = cancel_preferences_fence_off_thread(runtime, Arc::clone(&fence)).await;
             Err(append_pref_cleanup_error(err, cleanup))
         }
         Ok(Err(join_err)) => {
-            let cleanup = runtime.prefs.cancel_preferences_fence(&fence);
+            let cleanup = cancel_preferences_fence_off_thread(runtime, Arc::clone(&fence)).await;
             Err(append_pref_cleanup_error(
                 format!("后台持久化鉴权模式任务异常：{join_err}"),
                 cleanup,
             ))
         }
         Err(_) => {
-            let cleanup = runtime.prefs.cancel_preferences_fence(&fence);
+            let cleanup = cancel_preferences_fence_off_thread(runtime, Arc::clone(&fence)).await;
             Err(append_pref_cleanup_error(
                 "持久化鉴权模式超时".to_owned(),
                 cleanup,
@@ -246,7 +259,8 @@ impl DesktopUiBridge {
     /// 2. 本地凭据先可回滚暂存，服务强确认成功后才提交偏好与运行期状态；
     /// 3. 偏好写入通过事务栅栏与 `prefs_mutation` 锁串行，超时取消后阻塞任务不得再延后落盘；
     ///    首次设置或清除回退的偏好持久化失败都会完整回退凭据与服务并向上透传错误；
-    /// 4. 仅对正向操作施加 `tokio::time::timeout_at` 截止时间，回滚放在截止包裹之外，
+    /// 4. 本地 Vault 修改由独立 Task 拥有，正向超时必须先等待该 Task settle 再恢复检查点；
+    /// 5. 仅对正向操作施加 `tokio::time::timeout_at` 截止时间，回滚放在截止包裹之外，
     ///    确保任何正向超时或失败时旧状态回滚都能完整执行完毕而不会中途被丢弃。
     fn execute_unattended_password_op(
         &self,
@@ -292,41 +306,67 @@ impl DesktopUiBridge {
                     .await
                     .map_err(|_| "读取旧无人值守凭据超时，请稍后重试".to_owned())??;
 
-            let local_outcome = tokio::time::timeout_at(forward_deadline, async {
+            // 本地 Vault 修改交给独立拥有的 Task：超时只停止等待，绝不 drop 正在执行写入的 Future。
+            let local_rt = Arc::clone(&rt);
+            let local_password = trimmed.clone();
+            let mut local_handle = tokio::spawn(async move {
                 if cleared {
-                    rt.password_store
+                    local_rt
+                        .password_store
                         .clear_password()
                         .await
                         .map_err(|err| err.to_string())?;
-                    rt.vault
+                    local_rt
+                        .vault
                         .delete_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
                         .await
                         .map_err(|err| err.to_string())?;
                 } else {
-                    let secret = Zeroizing::new(trimmed.as_bytes().to_vec());
-                    rt.password_store
-                        .set_password(&trimmed)
+                    let secret = Zeroizing::new(local_password.as_bytes().to_vec());
+                    local_rt
+                        .password_store
+                        .set_password(&local_password)
                         .await
                         .map_err(|err| err.to_string())?;
-                    rt.vault
+                    local_rt
+                        .vault
                         .store_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY, secret.as_slice())
                         .await
                         .map_err(|err| err.to_string())?;
                 }
                 Ok::<(), String>(())
-            })
-            .await;
+            });
+            let local_outcome = match tokio::time::timeout_at(forward_deadline, &mut local_handle)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    // 截止外部必须先等本地任务彻底结束，再恢复旧凭据，遏制延迟 Vault 写覆盖回滚。
+                    let settled = local_handle.await;
+                    let restore = restore_local_checkpoint(&rt, &checkpoint).await;
+                    let error = match settled {
+                        Ok(Ok(())) => "本地安全存储未在限时内响应".to_owned(),
+                        Ok(Err(err)) => {
+                            format!("本地安全存储未在限时内响应；延迟任务结束时返回：{err}")
+                        }
+                        Err(err) => format!("本地安全存储未在限时内响应；延迟任务异常结束：{err}"),
+                    };
+                    return Err(with_restore_result("本地凭据写入超时", error, restore));
+                }
+            };
             match local_outcome {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
+                    // Task 已正常返回，其内部 Vault 写入均已 settle，可以安全恢复检查点。
                     let restore = restore_local_checkpoint(&rt, &checkpoint).await;
                     return Err(with_restore_result("本地凭据写入失败", error, restore));
                 }
-                Err(_) => {
+                Err(join_err) => {
+                    // panic/取消同样先取得 Task 最终回执，再执行回滚并显式透传任务失败。
                     let restore = restore_local_checkpoint(&rt, &checkpoint).await;
                     return Err(with_restore_result(
-                        "本地凭据写入超时",
-                        "本地安全存储未在限时内响应".to_owned(),
+                        "本地凭据写入任务异常",
+                        format!("本地安全存储任务 panic 或被取消：{join_err}"),
                         restore,
                     ));
                 }

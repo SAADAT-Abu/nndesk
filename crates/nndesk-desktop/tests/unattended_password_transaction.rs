@@ -50,6 +50,40 @@ fn committed_password_preference_fence_cancel_restores_absent_file_and_flags() {
     );
 }
 
+/// P1 unwind 回归：fence mutator panic 后，RAII 守卫必须把 `Writing` 清理为失败终态，
+/// 随后的取消调用要立即返回，不能永久等待 `Condvar`，也不能留下可提交的半态。
+#[test]
+fn preference_fence_panic_unwind_releases_cancellation_without_hanging() {
+    let temp = tempdir().expect("temp dir");
+    let mgr = Arc::new(DesktopPrefsManager::load_with_isolation(temp.path(), true));
+    let fence = mgr.begin_preferences_fence();
+
+    let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = mgr.update_ui_preferences_with_fence(&fence, |_| {
+            panic!("intentional fence mutator panic");
+        });
+    }));
+    assert!(panic_result.is_err(), "测试必须真实触发 mutator panic");
+
+    // 在独立线程执行取消并设置硬超时：若 Writing 未被 unwind 守卫释放，这里会确定性失败而非整套测试卡死。
+    let cancel_mgr = Arc::clone(&mgr);
+    let cancel_fence = Arc::clone(&fence);
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+    let cancel_thread = std::thread::spawn(move || {
+        let result = cancel_mgr.cancel_preferences_fence(&cancel_fence);
+        cancel_tx.send(result).expect("send cancellation result");
+    });
+    let cancel_result = cancel_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("panic后的偏好事务取消发生死锁");
+    cancel_thread.join().expect("join cancellation thread");
+    cancel_result.expect("panic清理后的取消应无需回滚且成功返回");
+    assert!(
+        !temp.path().join("ui_preferences.json").exists(),
+        "panic 的 mutator 不得落盘任何偏好"
+    );
+}
+
 /// P1 回归：清除密码回退 `PinOnly` 时，若另一个偏好写入长期持有 `prefs_mutation` 锁导致本次
 /// 落盘超时，取消后的阻塞任务即使稍后获得锁也绝不能把陈旧的 `PinOnly` 写回磁盘；
 /// 同时本地旧凭据与编排器状态必须已完整恢复。
