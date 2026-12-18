@@ -6,7 +6,7 @@ use crate::ControlMessage as Message;
 use nndesk_protocol::AppWindowInputEvent;
 use std::collections::BTreeMap;
 
-type BindingKey = (u64, u16, u64);
+type BindingKey = (u64, u16, u64, u64);
 
 /// 仅保留每个当前视频绑定最新一条指针移动，旧位置可被后续绝对坐标安全取代。
 #[derive(Default, Debug)]
@@ -23,7 +23,14 @@ impl PointerCoalescer {
                 stream_slot,
                 generation,
                 event: AppWindowInputEvent::Pointer { .. },
-            } => (*window_id, *stream_slot, *generation),
+            } => (*window_id, *stream_slot, *generation, 0),
+            Message::AppWindowInputEpoch {
+                window_id,
+                stream_slot,
+                generation,
+                input_epoch,
+                event: AppWindowInputEvent::Pointer { .. },
+            } => (*window_id, *stream_slot, *generation, *input_epoch),
             _ => return Some(message),
         };
         self.pending.insert(key, message);
@@ -39,7 +46,7 @@ impl PointerCoalescer {
     pub fn remove_binding(&mut self, window_id: u64, stream_slot: u16, generation: u64) -> usize {
         let before = self.pending.len();
         self.pending
-            .retain(|key, _| *key != (window_id, stream_slot, generation));
+            .retain(|key, _| (key.0, key.1, key.2) != (window_id, stream_slot, generation));
         before - self.pending.len()
     }
 
@@ -61,15 +68,21 @@ pub fn input_matches_binding(
     stream_slot: u16,
     generation: u64,
 ) -> bool {
-    matches!(
-        message,
+    match message {
         Message::AppWindowInput {
             window_id: id,
             stream_slot: slot,
             generation: generation_id,
             ..
-        } if *id == window_id && *slot == stream_slot && *generation_id == generation
-    )
+        }
+        | Message::AppWindowInputEpoch {
+            window_id: id,
+            stream_slot: slot,
+            generation: generation_id,
+            ..
+        } => *id == window_id && *slot == stream_slot && *generation_id == generation,
+        _ => false,
+    }
 }
 
 /// 判断单条消息是否属于可被后续移动取代的输入，供调用方跳过普通队列背压。
@@ -77,6 +90,9 @@ pub fn is_coalescible_pointer(message: &Message) -> bool {
     matches!(
         message,
         Message::AppWindowInput {
+            event: AppWindowInputEvent::Pointer { .. },
+            ..
+        } | Message::AppWindowInputEpoch {
             event: AppWindowInputEvent::Pointer { .. },
             ..
         }

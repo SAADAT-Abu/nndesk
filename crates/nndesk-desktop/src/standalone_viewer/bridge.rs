@@ -7,12 +7,21 @@ use nndesk_ui::{AppWindowInputEvent, AppWindowQualityPreset, StandaloneAppWindow
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
+/// 输入所有权身份独立于视频 Ticket；普通 Catalog→Bound 重绑期间可以没有新 Ticket。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct InputContinuity {
+    pub connection_generation: u64,
+    pub window_id: u64,
+    pub input_epoch: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Ticket {
     pub connection_generation: u64,
     pub window_id: u64,
     pub generation: u64,
     pub stream_slot: Option<u16>,
+    pub input_epoch: u64,
 }
 
 pub(crate) enum Intent {
@@ -20,6 +29,7 @@ pub(crate) enum Intent {
     Input {
         shell: SessionId,
         ticket: Option<Ticket>,
+        continuity: Option<InputContinuity>,
         event: AppWindowInputEvent,
         /// 粘贴触发键：串行写者必须先在同一控制流上完成剪贴板抢同步，再发送本次输入。
         pre_paste: bool,
@@ -39,6 +49,7 @@ pub(crate) struct Bridge {
     pub shell_id: SessionId,
     pub sender: UnboundedSender<Intent>,
     pub ticket: Option<Ticket>,
+    pub continuity: Option<InputContinuity>,
     pub candidate_request: Option<u64>,
 }
 
@@ -47,12 +58,14 @@ impl Bridge {
     pub fn new(
         shell_id: SessionId,
         ticket: Option<Ticket>,
+        continuity: Option<InputContinuity>,
         candidate_request: Option<u64>,
         sender: UnboundedSender<Intent>,
     ) -> Arc<Self> {
         Arc::new(Self {
             shell_id,
             ticket,
+            continuity,
             candidate_request,
             sender,
         })
@@ -66,6 +79,7 @@ impl StandaloneAppWindowBridge for Bridge {
         let _ = self.sender.send(Intent::Input {
             shell: self.shell_id,
             ticket: self.ticket,
+            continuity: self.continuity,
             pre_paste: is_paste_input(&event),
             event,
         });

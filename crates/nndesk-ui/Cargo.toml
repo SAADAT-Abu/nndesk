@@ -18,3 +18,7 @@ gpui_pre_macros.workspace = true
 image.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+# 仅测试启用 GPUI 原生事件与元素查询；生产构建不引入测试支撑代码。
+gpui_kit = { workspace = true, features = ["test-support"] }

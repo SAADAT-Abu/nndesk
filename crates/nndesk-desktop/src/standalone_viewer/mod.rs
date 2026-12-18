@@ -19,7 +19,7 @@ mod candidate_tests;
 mod state_tests;
 
 use self::{
-    bridge::{Bridge, Intent, Ticket, wire_input},
+    bridge::{Bridge, InputContinuity, Intent, Ticket, wire_input},
     routing::{Binding, Router},
 };
 use crate::{
@@ -78,6 +78,7 @@ struct WindowState {
     snapshot: Snapshot,
     frames: Option<FrameSlot>,
     ticket: Option<Ticket>,
+    continuity: Option<InputContinuity>,
     paused_slot: Option<u16>,
     request: Option<u64>,
     request_reattach: bool,
@@ -87,6 +88,27 @@ struct WindowState {
 }
 
 impl WindowState {
+    /// 输入连续链与窗口命令票据是独立生命周期：软/硬暂停只撤销连续链，不撤掉命令票据。
+    fn set_continuity(&mut self, continuity: Option<InputContinuity>) {
+        if let Some(current) = continuity {
+            self.snapshot.input_epoch = current.input_epoch;
+            if let Some(ticket) = &mut self.ticket {
+                ticket.input_epoch = current.input_epoch;
+            }
+        } else {
+            self.snapshot.input_epoch = 0;
+            if let Some(ticket) = &mut self.ticket {
+                ticket.input_epoch = 0;
+            }
+        }
+        self.continuity = continuity;
+    }
+
+    /// 窗口命令只校验当前票据；输入连续链终止不得连带禁用继续控制、恢复窗口和激活画面。
+    fn command_ticket_matches(&self, ticket: Ticket) -> bool {
+        self.ticket == Some(ticket)
+    }
+
     /// 进入候选阶段后只允许用户选择远端已有窗口，不允许再次隐式启动。
     fn set_candidates(&mut self, request_id: u64, list: Vec<RemoteAppWindowDescriptor>) {
         self.candidate_request = Some(request_id);
@@ -173,6 +195,8 @@ struct Actor {
     detached_windows: std::collections::HashSet<u64>,
     requested_icons: std::collections::HashSet<String>,
     supports_icons: bool,
+    supports_input_epoch: bool,
+    next_input_epoch: u64,
     next_request: u64,
     cancel: CancellationToken,
     done: tokio::sync::watch::Sender<bool>,
@@ -218,6 +242,8 @@ impl Session {
             detached_windows: Default::default(),
             requested_icons: Default::default(),
             supports_icons: false,
+            supports_input_epoch: false,
+            next_input_epoch: 0,
             next_request: 0,
             cancel,
             done,
@@ -467,9 +493,15 @@ impl Actor {
             .any(|state| !policy::preserve_launch_failure(&state.snapshot.status))
     }
 
-    /// 连接错误只覆盖连接相关状态，单应用失败保持原来的重试语义。
+    /// 连接错误只覆盖连接相关状态，单应用失败保持原来的重试语义；
+    /// Failed 同时清除命令票据与输入连续链，避免旧桥继续操作已失效连接。
     fn publish_connection_status(&mut self, status: Status) {
+        let failed = matches!(&status, Status::Failed { .. });
         for state in self.windows.values_mut() {
+            if failed {
+                state.set_continuity(None);
+                state.ticket = None;
+            }
             if !policy::preserve_launch_failure(&state.snapshot.status) {
                 state.snapshot.status = status.clone();
             }
@@ -525,12 +557,13 @@ impl Actor {
                 snapshot,
                 frames: None,
                 ticket: None,
+                continuity: None,
                 paused_slot: None,
                 request: None,
                 request_reattach: false,
                 candidate_request: None,
                 candidates: Vec::new(),
-                bridge: Bridge::new(shell, None, None, self.sender.clone()),
+                bridge: Bridge::new(shell, None, None, None, self.sender.clone()),
             },
         );
         self.publish(shell);
@@ -543,11 +576,13 @@ impl Actor {
             return;
         };
         if state.bridge.ticket != state.ticket
+            || state.bridge.continuity != state.continuity
             || state.bridge.candidate_request != state.candidate_request
         {
             state.bridge = Bridge::new(
                 shell,
                 state.ticket,
+                state.continuity,
                 state.candidate_request,
                 self.sender.clone(),
             );
@@ -593,6 +628,7 @@ impl Actor {
             state.expire_candidates();
             state.candidates.clear();
             state.request = None;
+            state.set_continuity(None);
             state.ticket = None;
             state.frames = None;
             state.paused_slot = None;
@@ -607,6 +643,7 @@ impl Actor {
         self.detached_windows.clear();
         self.requested_icons.clear();
         self.supports_icons = false;
+        self.supports_input_epoch = false;
         self.hard_pauses.clear();
         self.pending_activation = None;
         for shell in self.windows.keys().copied().collect::<Vec<_>>() {
@@ -665,6 +702,12 @@ impl Actor {
         match status {
             AppLaunchStatus::Attached | AppLaunchStatus::StartedAndAttached if list.len() == 1 => {
                 if self.router.attach(shell, list[0].window_id) {
+                    self.next_input_epoch = self.next_input_epoch.saturating_add(1);
+                    state.set_continuity(Some(InputContinuity {
+                        connection_generation: self.generation,
+                        window_id: list[0].window_id,
+                        input_epoch: self.next_input_epoch,
+                    }));
                     state.snapshot.window_id = list[0].window_id;
                     state.snapshot.generation = list[0].generation;
                     state.snapshot.status = Status::Launching {
@@ -696,7 +739,17 @@ impl Actor {
     }
 
     /// 目录是全量快照，换代先禁输入并撤销旧帧，再等待新绑定。
-    fn catalog(&mut self, mut list: Vec<RemoteAppWindowDescriptor>, video: &mut video::Video) {
+    fn catalog(&mut self, list: Vec<RemoteAppWindowDescriptor>, video: &mut video::Video) {
+        self.catalog_with(list, |window_id| video.unbind(window_id));
+    }
+
+    /// 同一目录对账主体允许测试替换视频解绑，路由和快照语义保持一致；
+    /// Streaming 与暂停目录分别维护命令票据，Closed 目录清除票据。
+    fn catalog_with(
+        &mut self,
+        mut list: Vec<RemoteAppWindowDescriptor>,
+        mut unbind: impl FnMut(u64),
+    ) {
         self.detached_windows
             .retain(|id| list.iter().any(|item| item.window_id == *id));
         list.retain(|item| !self.detached_windows.contains(&item.window_id));
@@ -704,24 +757,7 @@ impl Actor {
             if let Some(ticket) = state.ticket
                 && !list.iter().any(|item| item.window_id == ticket.window_id)
             {
-                video.unbind(ticket.window_id);
-            }
-        }
-        for item in &list {
-            if let Some(shell) = self.router.shell_for_window(item.window_id)
-                && let Some(state) = self.windows.get_mut(&shell)
-                && !(item.state == RemoteAppWindowState::Streaming
-                    && state.snapshot.generation == item.generation
-                    && policy::paused_slot_is_stale(state.paused_slot, item.stream_slot))
-                && state.ticket.is_some_and(|ticket| {
-                    ticket.window_id != item.window_id
-                        || ticket.generation != item.generation
-                        || ticket.stream_slot != item.stream_slot
-                })
-            {
-                video.unbind(item.window_id);
-                state.frames = None;
-                state.ticket = None;
+                unbind(ticket.window_id);
             }
         }
         let (created, removed) = self.router.reconcile(&list);
@@ -774,12 +810,13 @@ impl Actor {
                     snapshot,
                     frames: None,
                     ticket: None,
+                    continuity: None,
                     paused_slot: None,
                     request: None,
                     request_reattach: false,
                     candidate_request: None,
                     candidates: Vec::new(),
-                    bridge: Bridge::new(shell, None, None, self.sender.clone()),
+                    bridge: Bridge::new(shell, None, None, None, self.sender.clone()),
                 },
             );
         }
@@ -799,6 +836,33 @@ impl Actor {
             if !state::generation_not_older(state.snapshot.generation, item.generation) {
                 continue;
             }
+            let next_binding = (item.window_id, item.stream_slot, item.generation);
+            let binding_changed = state.snapshot.binding() != next_binding;
+            let continuous_rebind = item.state == RemoteAppWindowState::Streaming
+                && state.continuity.is_some_and(|continuity| {
+                    continuity.connection_generation == self.generation
+                        && continuity.window_id == item.window_id
+                })
+                && matches!(
+                    state.snapshot.status,
+                    Status::Streaming | Status::Launching { .. }
+                );
+            if item.state == RemoteAppWindowState::Streaming && !continuous_rebind {
+                self.next_input_epoch = self.next_input_epoch.saturating_add(1);
+                state.set_continuity(Some(InputContinuity {
+                    connection_generation: self.generation,
+                    window_id: item.window_id,
+                    input_epoch: self.next_input_epoch,
+                }));
+            }
+            if binding_changed || item.state != RemoteAppWindowState::Streaming {
+                unbind(item.window_id);
+                self.router.unbind(item.window_id);
+                state.frames = None;
+            }
+            if item.state != RemoteAppWindowState::Streaming {
+                state.set_continuity(None);
+            }
             let pending = self.pending_activation.as_ref().is_some_and(|pending| {
                 pending.shell == shell
                     && pending.window_id == item.window_id
@@ -816,8 +880,29 @@ impl Actor {
             if generation_changed {
                 state.snapshot.control_state = nndesk_ui::AppWindowControlState::Background;
             }
+            state.ticket = match item.state {
+                RemoteAppWindowState::Streaming => Some(Ticket {
+                    connection_generation: self.generation,
+                    window_id: item.window_id,
+                    generation: item.generation,
+                    stream_slot: item.stream_slot,
+                    input_epoch: state.snapshot.input_epoch,
+                }),
+                RemoteAppWindowState::PausedMinimized
+                | RemoteAppWindowState::PausedBudget
+                | RemoteAppWindowState::PausedBlocked => Some(Ticket {
+                    connection_generation: self.generation,
+                    window_id: item.window_id,
+                    generation: item.generation,
+                    stream_slot: None,
+                    input_epoch: 0,
+                }),
+                RemoteAppWindowState::Closed => None,
+            };
             state.snapshot.status = match item.state {
-                RemoteAppWindowState::Streaming if state.ticket.is_some() => Status::Streaming,
+                RemoteAppWindowState::Streaming if !binding_changed && state.frames.is_some() => {
+                    Status::Streaming
+                }
                 RemoteAppWindowState::Streaming => Status::Launching {
                     app_name: state.app.name.clone(),
                     can_cancel: false,
@@ -841,15 +926,6 @@ impl Actor {
             state::reconcile_catalog_control(&mut state.snapshot, &item, pending);
             if item.state != RemoteAppWindowState::Streaming {
                 state.snapshot.control_state = nndesk_ui::AppWindowControlState::Background;
-                video.unbind(item.window_id);
-                self.router.unbind(item.window_id);
-                state.frames = None;
-                state.ticket = Some(Ticket {
-                    connection_generation: self.generation,
-                    window_id: item.window_id,
-                    generation: item.generation,
-                    stream_slot: None,
-                });
             }
             if self.pending_activation.is_some_and(|pending| {
                 pending.shell == shell
@@ -877,6 +953,23 @@ impl Actor {
         dimensions: (u32, u32, u16),
         video: &mut video::Video,
     ) {
+        self.bound_with(
+            binding,
+            dimensions,
+            |window_id, slot, generation, width, height| {
+                video.bind(window_id, slot, generation, width, height)
+            },
+        )
+        .await;
+    }
+
+    /// 同一绑定提交主体允许测试提供 frame slot，不改变路由、票据或发布顺序；
+    /// 绑定失败时同时清除命令票据，防止旧桥继续发送窗口命令。
+    async fn bound_with<F, Fut>(&mut self, binding: Binding, dimensions: (u32, u32, u16), bind: F)
+    where
+        F: FnOnce(u64, u16, u64, u32, u32) -> Fut,
+        Fut: std::future::Future<Output = Result<FrameSlot, nndesk_application::AppError>>,
+    {
         let Binding {
             window_id: id,
             stream_slot: slot,
@@ -888,7 +981,15 @@ impl Actor {
             .router
             .shell_for_window(id)
             .and_then(|shell| self.windows.get(&shell))
-            .is_some_and(|state| policy::paused_slot_is_stale(state.paused_slot, Some(slot)))
+            .is_some_and(|state| {
+                policy::paused_slot_is_stale(state.paused_slot, Some(slot))
+                    || state.snapshot.binding() != (id, Some(slot), generation)
+                    || !state.continuity.is_some_and(|continuity| {
+                        continuity.connection_generation == self.generation
+                            && continuity.window_id == id
+                            && continuity.input_epoch == state.snapshot.input_epoch
+                    })
+            })
         {
             return;
         }
@@ -898,7 +999,7 @@ impl Actor {
         if self.router.frame_binding(self.generation, slot) != Some((shell, binding)) {
             return;
         }
-        match video.bind(id, slot, generation, width, height).await {
+        match bind(id, slot, generation, width, height).await {
             Ok(frames) => {
                 if let Some(state) = self.windows.get_mut(&shell) {
                     state.frames = Some(frames);
@@ -908,6 +1009,7 @@ impl Actor {
                         window_id: id,
                         generation,
                         stream_slot: Some(slot),
+                        input_epoch: state.snapshot.input_epoch,
                     });
                     state.snapshot.remote_width = width;
                     state.snapshot.remote_height = height;
@@ -920,6 +1022,9 @@ impl Actor {
             Err(error) => {
                 self.router.unbind(id);
                 if let Some(state) = self.windows.get_mut(&shell) {
+                    state.frames = None;
+                    state.set_continuity(None);
+                    state.ticket = None;
                     state.snapshot.status = Status::Failed {
                         message: error.to_string(),
                     };

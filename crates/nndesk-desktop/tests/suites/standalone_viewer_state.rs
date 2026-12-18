@@ -178,9 +178,10 @@ fn focus_sends_zero_idr_and_keyframe_request_is_exclusive() {
         window_id: 7,
         generation: 3,
         stream_slot: Some(4),
+        input_epoch: 1,
     };
     let (sender, mut receiver) = mpsc::unbounded_channel();
-    let bridge = Bridge::new(shell, Some(ticket), None, sender);
+    let bridge = Bridge::new(shell, Some(ticket), None, None, sender);
     bridge.request_focus();
     let focus_intent = receiver.try_recv().unwrap();
     assert!(matches!(

@@ -9,6 +9,7 @@ use nndesk_infrastructure::platform::win_apps::{
     running::{normalize_win_path, try_collect_windows_running_snapshot},
     standalone_target_path,
 };
+use nndesk_media::input::win_window_input::Win32InputSystem;
 use std::collections::HashMap;
 
 const NOTEPAD_PACKAGE: &str = "Microsoft.WindowsNotepad_8wekyb3d8bbwe";
@@ -255,7 +256,10 @@ fn eligible_window(window: &Window, app: &str, reattach: bool) -> bool {
         && window.rect.width > 0
         && window.rect.height > 0
         && if reattach {
-            window.kind != Kind::TransientPopup
+            !matches!(
+                window.kind,
+                Kind::TransientPopup | Kind::WeaklyAssociatedOverlay
+            )
         } else {
             window.kind == Kind::Main
         }
@@ -622,7 +626,12 @@ impl Discovery {
     pub fn single_instance(&self, app: &str) -> bool {
         let mut count = 0usize;
         for (window, _) in self.windows.values() {
-            if window.app_id != app || window.kind == Kind::TransientPopup {
+            if window.app_id != app
+                || matches!(
+                    window.kind,
+                    Kind::TransientPopup | Kind::WeaklyAssociatedOverlay
+                )
+            {
                 continue;
             }
             count += 1;
@@ -633,19 +642,21 @@ impl Discovery {
         count == 1
     }
 
-    /// 模态框只在未独立推流时进入父壳白名单；已验证的同进程瞬态菜单浮层始终允许归属点击。
+    /// 只有强归属瞬态进入候选白名单；模态、弱浮层和无关兄弟窗口一律排除。
     pub fn input(&self, id: u64, cancel: &CancellationToken) -> Option<InputTarget> {
         let revoke = cancel.clone();
         let (window, discovery) = self.windows.get(&id)?;
         let owned = self
             .windows
             .iter()
-            .filter(|(child_id, (child, _))| {
+            .filter(|(_, (child, _))| {
                 child.parent_window_id == Some(id)
                     && match child.kind {
-                        Kind::ModalDialog => !self.selected.contains(child_id),
                         Kind::TransientPopup => child.token.pid == window.token.pid,
-                        Kind::Main | Kind::Secondary => false,
+                        Kind::Main
+                        | Kind::Secondary
+                        | Kind::ModalDialog
+                        | Kind::WeaklyAssociatedOverlay => false,
                     }
             })
             .map(|(_, (child, _))| child.token.clone())
@@ -661,6 +672,7 @@ impl Discovery {
                     desktop()
                 }
             }),
+            system: Arc::new(Win32InputSystem),
         })
     }
 }

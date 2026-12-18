@@ -110,6 +110,10 @@ impl Actor {
                 .remote_capabilities
                 .as_ref()
                 .is_some_and(|info| info.feature_bits & nndesk_protocol::FEAT_APP_ICONS != 0);
+            self.supports_input_epoch =
+                connected.remote_capabilities.as_ref().is_some_and(|info| {
+                    info.feature_bits & nndesk_protocol::FEAT_STANDALONE_INPUT_EPOCH != 0
+                });
             if let Some(info) = connected.remote_capabilities {
                 clipboard.handle_control(&ControlMessage::PeerCapabilitiesExt {
                     feature_bits: info.feature_bits,
@@ -206,6 +210,8 @@ impl Actor {
                                         });
                                         if state::is_soft_pause(reason) {
                                             if let Some(state) = self.windows.get_mut(&shell) {
+                                                // 软暂停也是输入终止边界；视频帧与 binding 保持不变。
+                                                state.set_continuity(None);
                                                 state::apply_soft_pause(
                                                     &mut state.snapshot,
                                                     generation,
@@ -222,7 +228,7 @@ impl Actor {
                                             video.unbind(window_id);
                                             self.router.unbind(window_id);
                                             state.frames = None;
-                                            state.ticket = Some(Ticket { connection_generation: self.generation, window_id, generation, stream_slot: None });
+                                            state.set_continuity(None);
                                             state.snapshot.status = Status::Paused {
                                                 reason: state::ui_pause_reason(reason),
                                                 can_restore: true,
@@ -236,7 +242,7 @@ impl Actor {
                                         }
                                     }
                                 }
-                                ControlMessage::PeerCapabilitiesExt { feature_bits, .. } => { self.supports_icons = feature_bits & nndesk_protocol::FEAT_APP_ICONS != 0; if self.request_icons(&transport).await.is_err() { retry = true; break; } },
+                                ControlMessage::PeerCapabilitiesExt { feature_bits, .. } => { self.supports_icons = feature_bits & nndesk_protocol::FEAT_APP_ICONS != 0; self.supports_input_epoch = feature_bits & nndesk_protocol::FEAT_STANDALONE_INPUT_EPOCH != 0; if self.request_icons(&transport).await.is_err() { retry = true; break; } },
                                 ControlMessage::AppIconsResponse { icons } => {
                                     for icon in icons { for state in self.windows.values_mut().filter(|state| state.app.executable_path == icon.path) { state.snapshot.icon_png = Some(icon.png_bytes.clone().into()); } }
                                     for shell in self.windows.keys().copied().collect::<Vec<_>>() { self.publish(shell); }

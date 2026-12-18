@@ -24,11 +24,17 @@ pub use resize::ResizeSync;
 pub use state::*;
 pub use topbar::decode_app_icon_png;
 
+#[derive(Clone, Copy)]
+struct PressedMouse {
+    button: gpui_kit::MouseButton,
+    pos: nndesk_application::NormalizedCoord,
+}
+
 pub struct StandaloneAppWindowView {
     interaction: WindowInteraction,
     focus: FocusHandle,
     keyboard: InputBridge,
-    pressed: Vec<gpui_kit::MouseButton>,
+    pressed: Vec<PressedMouse>,
     frames: VideoFrameStore,
     icon: Option<Arc<RenderImage>>,
     selection: usize,
@@ -46,6 +52,12 @@ pub struct StandaloneAppWindowView {
 }
 
 impl StandaloneAppWindowView {
+    /// P0-01：供组合根在 replace_bridge 前检测同一逻辑窗口实例的普通几何/DPI 重绑，
+    /// 避免跨 crate 访问私有字段。
+    pub fn is_same_window_rebind(&self, next: &StandaloneAppWindowSnapshot) -> bool {
+        self.interaction.snapshot.is_same_window_rebind(next)
+    }
+
     /// 每个实体独占焦点、纹理与关闭回调，组合根只需回推快照和有绑定标识的帧。
     pub fn new(
         snapshot: StandaloneAppWindowSnapshot,
@@ -66,7 +78,12 @@ impl StandaloneAppWindowView {
             cx.on_focus(&focus, window, |view, window, _| {
                 view.interaction.set_focused(window.is_window_active());
             }),
-            cx.on_blur(&focus, window, |view, _, cx| view.blur(cx)),
+            // P1-06 根因修复：使用 on_focus_out 替代 on_blur。
+            // 旧实现 on_blur 在焦点从根视图移到壳内子控件（如"继续控制"胶囊按钮）时也会触发，
+            // 导致 set_focused(false) + reset_input() 使胶囊在鼠标按下瞬间消失、点击失效。
+            // on_focus_out 仅在焦点真正离开整个应用壳（根视图及全部后代控件）时触发，
+            // 壳内焦点切换不视为失焦。
+            cx.on_focus_out(&focus, window, |view, _event, _, cx| view.blur(cx)),
             cx.observe_window_activation(window, |view, window, cx| {
                 if window.is_window_active() {
                     window.focus(&view.focus, cx);
@@ -103,7 +120,6 @@ impl StandaloneAppWindowView {
         let mut interaction = WindowInteraction::new(snapshot, bridge);
         window.focus(&focus, cx);
         interaction.set_focused(window.is_window_active());
-        let auto_activated = interaction.consume_auto_activation();
         let mut view = Self {
             interaction,
             focus,
@@ -125,7 +141,7 @@ impl StandaloneAppWindowView {
             _subscriptions: subscriptions,
         };
         view.start_first_frame_timer(cx);
-        if auto_activated {
+        if view.interaction.consume_auto_activation() {
             view.sync_activation_hint(cx);
         }
         view
@@ -241,51 +257,70 @@ impl StandaloneAppWindowView {
         }
     }
 
-    /// 快照跨流或离开推流时立即清空视频，安全桌面和锁屏不得残留上一张画面。
+    /// 原子提交桥接和快照，再按正交副作用清理输入、纹理与计时器。
+    /// 新首帧计时先安装，自动激活才消费标记并请求新桥，同步回调不会抢先或丢失计时器。
+    fn apply_binding_inner(
+        &mut self,
+        next: StandaloneAppWindowSnapshot,
+        bridge: Arc<dyn StandaloneAppWindowBridge>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        force_input_reset: bool,
+        force_presentation_reset: bool,
+    ) {
+        if self.interaction.snapshot.icon_png != next.icon_png {
+            drop_images(window, self.icon.take());
+            self.icon = topbar::icon_image(next.icon_png.as_deref());
+        }
+        let transition = self.interaction.apply_binding_deferred(
+            next,
+            bridge,
+            force_input_reset,
+            force_presentation_reset,
+        );
+        if transition.input_reset {
+            self.reset_input();
+        }
+        if transition.presentation_reset {
+            self.selection = 0;
+            self.scroll = ScrollHandle::new();
+            self.cancel_resize();
+            drop_images(window, self.frames.drain_all());
+            self.first_frame_timer = None;
+            self.first_frame_timed_out = false;
+            self.activation_hint_timer = None;
+            self.activation_hint_visible = false;
+        }
+        if self.waiting_for_frame() && self.first_frame_timer.is_none() {
+            self.start_first_frame_timer(cx);
+        }
+        if transition.auto_activation {
+            let _ = self.interaction.consume_auto_activation();
+        }
+        self.sync_activation_hint(cx);
+        cx.notify();
+    }
+
+    /// 以当前桥更新快照，保留给状态测试和现有组合根调用。
     pub fn apply_snapshot(
         &mut self,
         next: StandaloneAppWindowSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.interaction.snapshot.icon_png != next.icon_png {
-            drop_images(window, self.icon.take());
-            self.icon = topbar::icon_image(next.icon_png.as_deref());
-        }
-        let leaving_ready = self.interaction.snapshot.control_state == AppWindowControlState::Ready
-            && next.control_state != AppWindowControlState::Ready;
-        if self.interaction.apply_snapshot(next) {
-            self.reset_input();
-            self.selection = 0;
-            self.scroll = ScrollHandle::new();
-            self.cancel_resize();
-            drop_images(window, self.frames.drain_all());
-            self.start_first_frame_timer(cx);
-        } else if leaving_ready {
-            self.reset_input();
-        }
-        self.sync_activation_hint(cx);
-        if self.waiting_for_frame() && self.first_frame_timer.is_none() {
-            self.start_first_frame_timer(cx);
-        }
-        cx.notify();
+        let bridge = self.interaction.bridge.clone();
+        self.apply_binding_inner(next, bridge, window, cx, false, false);
     }
 
-    /// 更换桥接前释放旧绑定的按键，避免重连后释放事件误发给新窗口。
-    pub fn replace_bridge(
+    /// 组合根专用原子入口：桥接、快照与呈现门禁在同一次视图更新中提交。
+    pub fn apply_binding(
         &mut self,
+        next: StandaloneAppWindowSnapshot,
         bridge: Arc<dyn StandaloneAppWindowBridge>,
         window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        if self.interaction.replace_bridge(bridge) {
-            self.first_frame_timer = None;
-            self.first_frame_timed_out = false;
-            self.activation_hint_timer = None;
-            self.activation_hint_visible = false;
-            self.reset_input();
-            self.cancel_resize();
-            drop_images(window, self.frames.drain_all());
-        }
+        self.apply_binding_inner(next, bridge, window, cx, false, false);
     }
 
     /// 消费解码帧所有权；旧槽位、旧代次及非推流帧均在上传 GPU 前丢弃。

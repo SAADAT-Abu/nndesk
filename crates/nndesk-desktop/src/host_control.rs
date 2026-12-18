@@ -269,6 +269,12 @@ fn is_keyboard_injection_message(msg: &ControlMessage) -> bool {
                 ..
             } | nndesk_protocol::AppWindowInputEvent::Text { .. },
             ..
+        } | ControlMessage::AppWindowInputEpoch {
+            event: nndesk_protocol::AppWindowInputEvent::Key {
+                state: nndesk_protocol::KeyState::Pressed,
+                ..
+            } | nndesk_protocol::AppWindowInputEvent::Text { .. },
+            ..
         }
     )
 }

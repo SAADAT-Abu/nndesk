@@ -14,14 +14,21 @@ use nndesk_application::{
 };
 use nndesk_domain::{AccessMode, DeviceId, SessionId};
 use nndesk_protocol::{
-    FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_STANDALONE_APP, FEAT_STANDALONE_LIVE_PREVIEW,
-    PeerCapabilitiesExtInfo, StreamNegotiation,
+    FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_STANDALONE_APP, FEAT_STANDALONE_INPUT_EPOCH,
+    FEAT_STANDALONE_LIVE_PREVIEW, PeerCapabilitiesExtInfo, StreamNegotiation,
 };
 use nndesk_transport::PeerConnectOptions;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// 观看端握手宣告的能力位；输入 epoch 与独立应用能力必须成对协商。
+pub(super) const VIEWER_FEATURE_BITS: u64 = FEAT_STANDALONE_APP
+    | FEAT_STANDALONE_INPUT_EPOCH
+    | FEAT_STANDALONE_LIVE_PREVIEW
+    | FEAT_BIDIR_VIRTUAL_FILE_TREE
+    | nndesk_protocol::FEAT_APP_ICONS;
 
 pub(crate) struct Connected {
     pub transport: Arc<dyn PeerTransport>,
@@ -146,10 +153,7 @@ pub(crate) async fn connect(
         send_control_with_deadline(
             &transport,
             &ControlMessage::PeerCapabilitiesExt {
-                feature_bits: FEAT_STANDALONE_APP
-                    | FEAT_STANDALONE_LIVE_PREVIEW
-                    | FEAT_BIDIR_VIRTUAL_FILE_TREE
-                    | nndesk_protocol::FEAT_APP_ICONS,
+                feature_bits: VIEWER_FEATURE_BITS,
                 hw_encode: false,
                 capture_backend: String::new(),
             },

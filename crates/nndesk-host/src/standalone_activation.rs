@@ -5,10 +5,26 @@
 
 use nndesk_application::host::standalone_app::WindowSession;
 use nndesk_protocol::AppWindowPauseReason as Pause;
-use std::time::{Duration, Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 /// 单次显式激活的确认截止时间，超时后只发软提示且保持视频流存活。
 pub(crate) const ACTIVATION_CONFIRM_TIMEOUT: Duration = Duration::from_millis(500);
+
+static NEXT_ACTIVATION_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 进程级单调激活请求编号；共享结果/取消表按此编号隔离，跨会话不得复用。
+pub(crate) fn next_request_id() -> u64 {
+    NEXT_ACTIVATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// 显式窗口操作类型；Restore 需先恢复最小化窗口再尝试前台。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,12 +33,35 @@ pub(crate) enum ActivationCommand {
     Restore,
 }
 
+/// 激活任务使用的原生窗口实例身份，HWND 重用也不能让旧请求获得执行资格。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActivationWindowInstance {
+    pub handle: u64,
+    pub pid: u32,
+    pub process_create_time_100ns: u64,
+}
+
+impl ActivationWindowInstance {
+    /// 从已验证发现令牌构造任务身份，拒绝空句柄和空进程实例。
+    pub(crate) fn from_token(token: &nndesk_application::WindowInstanceToken) -> Option<Self> {
+        (token.handle.0 != 0 && token.pid != 0 && token.process_create_time_100ns != 0).then_some(
+            Self {
+                handle: token.handle.0,
+                pid: token.pid,
+                process_create_time_100ns: token.process_create_time_100ns,
+            },
+        )
+    }
+}
+
 /// 一次已通过会话、代次、令牌与桌面校验的激活请求。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ActivationRequest {
+    pub request_id: u64,
     pub window_id: u64,
     pub generation: u64,
     pub handle: u64,
+    pub window_instance: ActivationWindowInstance,
     pub command: ActivationCommand,
 }
 
@@ -31,7 +70,7 @@ pub(crate) struct ActivationHooks<'a> {
     pub is_foreground: Box<dyn Fn(u64) -> bool + 'a>,
     pub is_iconic: Box<dyn Fn(u64) -> bool + 'a>,
     pub show_restore: Box<dyn Fn(u64) + 'a>,
-    pub set_foreground: Box<dyn Fn(u64) -> bool + 'a>,
+    pub set_foreground: Box<dyn Fn(ActivationRequest, Instant) -> bool + 'a>,
     pub occluded: Box<dyn Fn(u64) -> bool + 'a>,
 }
 
@@ -57,13 +96,60 @@ pub(crate) enum ActivationEffect {
     },
 }
 
+/// worker 的异步执行结果；失败原因为 worker 所在线程采集，不回传 Session 主循环阻塞查询。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActivationOutcome {
+    pub succeeded: bool,
+    pub reason: Pause,
+}
+
+impl ActivationOutcome {
+    /// 构造成功结果，原因字段仅占位，不用于成功判定。
+    pub(crate) const fn succeeded() -> Self {
+        Self {
+            succeeded: true,
+            reason: Pause::FocusLost,
+        }
+    }
+
+    /// 构造带稳定原因的失败结果。
+    pub(crate) const fn failed(reason: Pause) -> Self {
+        Self {
+            succeeded: false,
+            reason,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingActivation {
+    request_id: u64,
     window_id: u64,
     generation: u64,
     handle: u64,
+    window_instance: ActivationWindowInstance,
+    command: ActivationCommand,
     started_at: Instant,
     foreground_issued: bool,
+}
+
+impl PendingActivation {
+    /// 还原 worker 执行所需的完整请求和绝对截止时间，防止裸 HWND 旧任务迟到执行。
+    fn request(&self) -> ActivationRequest {
+        ActivationRequest {
+            request_id: self.request_id,
+            window_id: self.window_id,
+            generation: self.generation,
+            handle: self.handle,
+            window_instance: self.window_instance,
+            command: self.command,
+        }
+    }
+
+    /// 该请求不可再执行的绝对截止时间。
+    fn deadline(&self) -> Instant {
+        self.started_at + ACTIVATION_CONFIRM_TIMEOUT
+    }
 }
 
 /// 每条连接唯一待确认激活；新显式目标直接取代旧目标且不叠加重试循环。
@@ -73,10 +159,20 @@ pub(crate) struct ActivationController {
 }
 
 impl ActivationController {
-    /// 当前待确认目标三元组，供宿主复核会话代次和窗口令牌仍有效。
-    pub(crate) fn pending(&self) -> Option<(u64, u64, u64)> {
+    /// 返回待确认请求的完整身份，供主循环非阻塞取结果和取消过期 worker。
+    pub(crate) fn pending_request(&self) -> Option<ActivationRequest> {
+        self.pending.map(|pending| pending.request())
+    }
+
+    /// 返回当前请求的绝对截止时间，供主循环到期时立即置取消标记。
+    pub(crate) fn pending_deadline(&self) -> Option<Instant> {
+        self.pending.map(|pending| pending.deadline())
+    }
+
+    /// 是否仍在等待最小化还原完成；此阶段不能提前重扫或发起前台抢占。
+    pub(crate) fn awaiting_restore(&self) -> bool {
         self.pending
-            .map(|pending| (pending.window_id, pending.generation, pending.handle))
+            .is_some_and(|pending| !pending.foreground_issued)
     }
 
     /// 会话撤权或目标失效时静默取消，不发出误导性暂停通告。
@@ -94,8 +190,8 @@ impl ActivationController {
         }
     }
 
-    /// 发起一次有界激活：已在前台立即确认；最小化恢复先 ShowWindow 再观察；否则单次 SetForegroundWindow。
-    pub(crate) fn begin(
+    /// 生产异步入口：只投递有界任务，绝不在 Session 线程等待 Win32 激活结果。
+    pub(crate) fn begin_async(
         &mut self,
         request: ActivationRequest,
         hooks: &ActivationHooks<'_>,
@@ -116,73 +212,37 @@ impl ActivationController {
                 generation: request.generation,
             }];
         }
-        let restore = request.command == ActivationCommand::Restore;
         let pending = PendingActivation {
+            request_id: request.request_id,
             window_id: request.window_id,
             generation: request.generation,
             handle: request.handle,
+            window_instance: request.window_instance,
+            command: request.command,
             started_at: now,
             foreground_issued: false,
         };
-        if restore && (hooks.is_iconic)(request.handle) {
+        if request.command == ActivationCommand::Restore && (hooks.is_iconic)(request.handle) {
             (hooks.show_restore)(request.handle);
             self.pending = Some(pending);
             return Vec::new();
         }
-        self.attempt_foreground(pending, hooks)
+        self.attempt_foreground_async(pending, hooks)
     }
 
-    /// 尝试唯一一次前台申请；系统拒绝直接失败，不附加任何重试循环。
-    fn attempt_foreground(
+    /// 异步提交前台请求；提交失败直接保守失败，不做主线程遮挡采样。
+    fn attempt_foreground_async(
         &mut self,
         mut pending: PendingActivation,
         hooks: &ActivationHooks<'_>,
     ) -> Vec<ActivationEffect> {
-        if (hooks.set_foreground)(pending.handle) {
-            if (hooks.is_foreground)(pending.handle) {
-                self.pending = None;
-                return vec![ActivationEffect::Confirmed {
-                    window_id: pending.window_id,
-                    generation: pending.generation,
-                }];
-            }
-            pending.foreground_issued = true;
-            self.pending = Some(pending);
-            Vec::new()
-        } else {
+        if !(hooks.set_foreground)(pending.request(), pending.deadline()) {
             self.pending = None;
-            vec![ActivationEffect::Failed {
+            return vec![ActivationEffect::Failed {
                 window_id: pending.window_id,
                 generation: pending.generation,
-                reason: failure_reason(pending.handle, hooks),
-            }]
-        }
-    }
-
-    /// 由 WinEvent 或周期校准驱动观察结果：确认前台、等待恢复完成或到达截止时限。
-    pub(crate) fn poll(
-        &mut self,
-        now: Instant,
-        hooks: &ActivationHooks<'_>,
-    ) -> Vec<ActivationEffect> {
-        let Some(pending) = self.pending else {
-            return Vec::new();
-        };
-        let expired =
-            now.saturating_duration_since(pending.started_at) >= ACTIVATION_CONFIRM_TIMEOUT;
-        if !pending.foreground_issued {
-            if (hooks.is_iconic)(pending.handle) {
-                if expired {
-                    self.pending = None;
-                    return vec![ActivationEffect::Failed {
-                        window_id: pending.window_id,
-                        generation: pending.generation,
-                        reason: failure_reason(pending.handle, hooks),
-                    }];
-                }
-                return Vec::new();
-            }
-            return self.attempt_foreground(pending, hooks);
+                reason: Pause::FocusLost,
+            }];
         }
         if (hooks.is_foreground)(pending.handle) {
             self.pending = None;
@@ -191,12 +251,58 @@ impl ActivationController {
                 generation: pending.generation,
             }];
         }
-        if expired {
+        pending.foreground_issued = true;
+        self.pending = Some(pending);
+        Vec::new()
+    }
+
+    /// 非阻塞消费 worker 结果，并在绝对截止时间立即超时结算。
+    pub(crate) fn poll_async(
+        &mut self,
+        now: Instant,
+        hooks: &ActivationHooks<'_>,
+        result: Option<ActivationOutcome>,
+    ) -> Vec<ActivationEffect> {
+        let Some(pending) = self.pending else {
+            return Vec::new();
+        };
+        if !pending.foreground_issued {
+            if (hooks.is_iconic)(pending.handle) {
+                if now >= pending.deadline() {
+                    self.pending = None;
+                    return vec![ActivationEffect::Failed {
+                        window_id: pending.window_id,
+                        generation: pending.generation,
+                        reason: Pause::FocusLost,
+                    }];
+                }
+                return Vec::new();
+            }
+            return self.attempt_foreground_async(pending, hooks);
+        }
+        if (hooks.is_foreground)(pending.handle) {
+            self.pending = None;
+            return vec![ActivationEffect::Confirmed {
+                window_id: pending.window_id,
+                generation: pending.generation,
+            }];
+        }
+        if let Some(outcome) = result
+            && !outcome.succeeded
+        {
             self.pending = None;
             return vec![ActivationEffect::Failed {
                 window_id: pending.window_id,
                 generation: pending.generation,
-                reason: failure_reason(pending.handle, hooks),
+                reason: outcome.reason,
+            }];
+        }
+        if now >= pending.deadline() {
+            self.pending = None;
+            return vec![ActivationEffect::Failed {
+                window_id: pending.window_id,
+                generation: pending.generation,
+                reason: result.map_or(Pause::FocusLost, |outcome| outcome.reason),
             }];
         }
         Vec::new()
@@ -250,6 +356,12 @@ trait ZOrderBackend {
     fn set_topmost(&mut self, handle: u64, topmost: bool, async_window_pos: bool) -> bool;
     /// 查询目标当前是否仍带 `WS_EX_TOPMOST`，用于核对降级是否真正生效。
     fn is_topmost(&self, handle: u64) -> bool;
+    /// 同步+异步降级均失败后，将唯一清理责任持久移交给后端。
+    fn defer_cleanup(&mut self, handle: u64, original_topmost: bool);
+    /// 查询是否存在尚未确认清理的残留，避免将其误认为原始置顶属性。
+    fn cleanup_pending(&self, handle: u64) -> bool;
+    /// 延迟确认清理；只在样式确实恢复时解除登记，不新增补偿调用。
+    fn confirm_cleanup(&mut self, handle: u64) -> bool;
 }
 
 /// 普通 Z 序往返结果；已置顶目标不参与提升，回滚失败必须显式返回失败。
@@ -258,6 +370,7 @@ enum ZOrderOutcome {
     SkippedAlreadyTopmost,
     Restored,
     Failed,
+    CleanupRequired,
 }
 
 /// 已提升目标的 RAII 回滚守卫，正常恢复后解除武装，异常提前离开仍尝试撤销置顶。
@@ -265,26 +378,30 @@ struct TopmostRollback<'a, B: ZOrderBackend> {
     handle: u64,
     backend: &'a mut B,
     armed: bool,
+    original_topmost: bool,
 }
 
 impl<B: ZOrderBackend> TopmostRollback<'_, B> {
     /// 检查立即降级结果并核对 `WS_EX_TOPMOST`，失败时仅重试一次异步降级。
+    ///
+    /// P1-04 单一回滚责任：无论成功与否，调用后立即解除武装（armed=false），
+    /// 确保 `Drop` 绝不再重复执行降级补偿，严格遵守"一次动作、一次确认、
+    /// 一次补偿"的唯一责任边界（design.md:157），最多执行一次异步降级。
     fn restore(&mut self) -> bool {
         if !self.armed {
             return true;
         }
-        if restore_non_topmost(self.handle, self.backend) {
-            self.armed = false;
-            return true;
-        }
-        false
+        // 无论结果如何都先解除武装，防止 Drop 重复补偿。
+        self.armed = false;
+        restore_non_topmost(self.handle, self.backend, self.original_topmost)
     }
 }
 
 impl<B: ZOrderBackend> Drop for TopmostRollback<'_, B> {
-    /// 未解除武装的守卫在退出时再执行一次有界回收，避免把残留置顶状态静默留给用户。
+    /// 仅在从未调用过 `restore()` 的异常路径（如提前 panic）执行有界回收；
+    /// 显式 `restore()` 已尝试过同步+异步降级后武装已解除，Drop 不再重复。
     fn drop(&mut self) {
-        if self.armed && !restore_non_topmost(self.handle, self.backend) {
+        if self.armed && !restore_non_topmost(self.handle, self.backend, self.original_topmost) {
             tracing::error!(
                 handle = self.handle,
                 "窗口 Z 序回滚失败，目标仍残留置顶状态"
@@ -293,19 +410,31 @@ impl<B: ZOrderBackend> Drop for TopmostRollback<'_, B> {
     }
 }
 
-/// 撤销普通置顶：先同步降级并检查结果与样式，失败后只用一次异步降级再核对。
-fn restore_non_topmost<B: ZOrderBackend>(handle: u64, backend: &mut B) -> bool {
-    let immediate = backend.set_topmost(handle, false, false);
-    if immediate && !backend.is_topmost(handle) {
+/// 撤销普通置顶：先同步降级再做一次异步降级；失败时持久登记清理责任。
+fn restore_non_topmost<B: ZOrderBackend>(
+    handle: u64,
+    backend: &mut B,
+    original_topmost: bool,
+) -> bool {
+    let _ = backend.set_topmost(handle, false, false);
+    if !backend.is_topmost(handle) {
         return true;
     }
-    let retry = backend.set_topmost(handle, false, true);
-    retry && !backend.is_topmost(handle)
+    let _ = backend.set_topmost(handle, false, true);
+    if !backend.is_topmost(handle) {
+        return true;
+    }
+    backend.defer_cleanup(handle, original_topmost);
+    false
 }
 
 /// 仅对非置顶目标执行 `HWND_TOPMOST → HWND_NOTOPMOST` 往返，并核对每一阶段系统结果。
 fn z_order_round_trip<B: ZOrderBackend>(handle: u64, backend: &mut B) -> ZOrderOutcome {
-    if backend.is_topmost(handle) {
+    if backend.cleanup_pending(handle) && !backend.confirm_cleanup(handle) {
+        return ZOrderOutcome::CleanupRequired;
+    }
+    let original_topmost = backend.is_topmost(handle);
+    if original_topmost {
         return ZOrderOutcome::SkippedAlreadyTopmost;
     }
     if !backend.set_topmost(handle, true, false) {
@@ -314,6 +443,7 @@ fn z_order_round_trip<B: ZOrderBackend>(handle: u64, backend: &mut B) -> ZOrderO
                 handle,
                 backend,
                 armed: true,
+                original_topmost,
             };
             if !guard.restore() {
                 tracing::error!(handle, "窗口提升失败后回滚置顶状态失败");
@@ -325,6 +455,7 @@ fn z_order_round_trip<B: ZOrderBackend>(handle: u64, backend: &mut B) -> ZOrderO
         handle,
         backend,
         armed: true,
+        original_topmost,
     };
     if guard.restore() {
         ZOrderOutcome::Restored
@@ -391,14 +522,384 @@ fn is_occluded_from_hits(hits: &[OcclusionHit]) -> bool {
     !hits.is_empty() && hits.iter().all(|hit| *hit == OcclusionHit::Foreign)
 }
 
+/// 激活遮挡采样与发现/输入共用同一关系分类器；Owner 被禁用的模态不得误判为瞬态浮层。
+fn is_verified_owned_transient(
+    class_name: &str,
+    owner_disabled: bool,
+    popup_style: bool,
+    tool_or_no_activate: bool,
+) -> bool {
+    nndesk_application::classify_window_relation(nndesk_application::WindowRelationFacts {
+        class_name,
+        has_owner: true,
+        owner_disabled,
+        popup_style,
+        tool_or_no_activate,
+        visual_overlay_hint: false,
+    }) == nndesk_application::WindowRelationRole::VerifiedTransient
+}
+
+/// 激活目标的最大隔离槽数；超出时拒绝新目标，绝不让卡死窗口拖垮整条 Session。
+pub(crate) const MAX_ACTIVATION_TARGETS: usize = 8;
+const MAX_ACTIVATION_RESULTS: usize = 256;
+/// 空闲 worker 的自动回收期限；新目标满槽提交也会提前回收空闲槽位。
+const ACTIVATION_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// worker 执行前复验的取消、桌面和窗口实例条件。
+pub(crate) type ActivationValidator = Arc<dyn Fn() -> bool + Send + Sync>;
+/// 可注入的激活执行闭包，生产接 Win32，测试接确定性假后端。
+pub(crate) type ActivationExecute = Arc<dyn Fn(ActivationTask) -> ActivationOutcome + Send + Sync>;
+
+/// 已提交的激活任务；任何阶段都可检查取消和绝对截止时间。
+#[derive(Clone)]
+pub(crate) struct ActivationTask {
+    request: ActivationRequest,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    validate: ActivationValidator,
+}
+
+impl ActivationTask {
+    /// 返回任务完整身份，执行闭包不得只依赖裸 HWND。
+    pub(crate) fn request(&self) -> ActivationRequest {
+        self.request
+    }
+
+    /// 查询调用方是否已撤销此请求。
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    /// 查询绝对截止时间是否已经到达。
+    pub(crate) fn expired(&self, now: Instant) -> bool {
+        now >= self.deadline
+    }
+
+    /// 执行前统一复验取消、截止时间和当前窗口/桌面事实。
+    fn valid(&self, now: Instant) -> bool {
+        !self.is_cancelled() && !self.expired(now) && (self.validate)()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ActivationResult {
+    deadline: Instant,
+    outcome: ActivationOutcome,
+}
+
+struct TargetWorker {
+    id: u64,
+    sender: mpsc::SyncSender<ActivationTask>,
+    current_cancel: Arc<AtomicBool>,
+    pending: Arc<AtomicUsize>,
+    alive: Arc<AtomicBool>,
+}
+
+struct ExecutorShared {
+    execute: ActivationExecute,
+    workers: Mutex<HashMap<u64, TargetWorker>>,
+    cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    results: Mutex<BTreeMap<u64, ActivationResult>>,
+    idle_timeout: Duration,
+    next_worker_id: AtomicU64,
+}
+
+/// 按目标隔离的有界异步激活执行器；提交和结果消费均不等待 worker。
+pub(crate) struct ActivationExecutor {
+    shared: Arc<ExecutorShared>,
+}
+
+impl ActivationExecutor {
+    /// 使用可注入执行闭包创建执行器，测试无需真实窗口或睡眠。
+    pub(crate) fn new(execute: ActivationExecute) -> Self {
+        Self::with_idle_timeout(execute, ACTIVATION_WORKER_IDLE_TIMEOUT)
+    }
+
+    /// 可配置空闲回收期限；生产使用默认值，回归测试可缩短以验证自动退出。
+    pub(crate) fn with_idle_timeout(execute: ActivationExecute, idle_timeout: Duration) -> Self {
+        Self {
+            shared: Arc::new(ExecutorShared {
+                execute,
+                workers: Mutex::new(HashMap::new()),
+                cancels: Mutex::new(HashMap::new()),
+                results: Mutex::new(BTreeMap::new()),
+                idle_timeout,
+                next_worker_id: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    /// 以有界 try_send 提交任务；满槽前先回收已退出/空闲 worker，避免永久占满目标槽位。
+    pub(crate) fn submit(
+        &self,
+        request: ActivationRequest,
+        deadline: Instant,
+        validate: ActivationValidator,
+    ) -> bool {
+        if request.request_id == 0
+            || request.handle == 0
+            || request.window_instance.handle != request.handle
+            || deadline <= Instant::now()
+        {
+            return false;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let task = ActivationTask {
+            request,
+            deadline,
+            cancel: cancel.clone(),
+            validate,
+        };
+        let handle = request.handle;
+        let mut workers = self
+            .shared
+            .workers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(worker) = workers.get_mut(&handle) {
+            worker.pending.fetch_add(1, Ordering::AcqRel);
+            if worker.sender.try_send(task).is_err() {
+                worker.pending.fetch_sub(1, Ordering::AcqRel);
+                let dead = !worker.alive.load(Ordering::Acquire);
+                if dead {
+                    workers.remove(&handle);
+                }
+                return false;
+            }
+            let previous = std::mem::replace(&mut worker.current_cancel, cancel.clone());
+            previous.store(true, Ordering::Release);
+        } else {
+            if workers.len() >= MAX_ACTIVATION_TARGETS {
+                workers.retain(|_, worker| {
+                    worker.alive.load(Ordering::Acquire)
+                        && worker.pending.load(Ordering::Acquire) != 0
+                });
+            }
+            if workers.len() >= MAX_ACTIVATION_TARGETS {
+                return false;
+            }
+            let worker_id = self.shared.next_worker_id.fetch_add(1, Ordering::Relaxed);
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let pending = Arc::new(AtomicUsize::new(1));
+            let alive = Arc::new(AtomicBool::new(true));
+            let shared = Arc::clone(&self.shared);
+            let worker_pending = Arc::clone(&pending);
+            let worker_alive = Arc::clone(&alive);
+            if thread::Builder::new()
+                .name(format!("activation-{handle}"))
+                .spawn(move || {
+                    Self::run_worker(
+                        receiver,
+                        shared,
+                        handle,
+                        worker_id,
+                        worker_pending,
+                        worker_alive,
+                    )
+                })
+                .is_err()
+            {
+                return false;
+            }
+            if sender.try_send(task).is_err() {
+                return false;
+            }
+            workers.insert(
+                handle,
+                TargetWorker {
+                    id: worker_id,
+                    sender,
+                    current_cancel: cancel.clone(),
+                    pending,
+                    alive,
+                },
+            );
+        }
+        drop(workers);
+        self.shared
+            .cancels
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(request.request_id, cancel);
+        true
+    }
+
+    /// 目标 worker 串行执行本窗口任务；退出时只清理仍属于自己的槽位。
+    fn run_worker(
+        receiver: mpsc::Receiver<ActivationTask>,
+        shared: Arc<ExecutorShared>,
+        handle: u64,
+        worker_id: u64,
+        pending: Arc<AtomicUsize>,
+        alive: Arc<AtomicBool>,
+    ) {
+        Self::worker_loop(&receiver, &shared, handle, worker_id, &pending);
+        alive.store(false, Ordering::Release);
+        let mut workers = shared
+            .workers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if workers
+            .get(&handle)
+            .is_some_and(|worker| worker.id == worker_id)
+        {
+            workers.remove(&handle);
+        }
+    }
+
+    /// 空闲超时后加锁复核槽位归属与通道空状态，避免旧 worker 误删新槽位或丢任务。
+    fn worker_loop(
+        receiver: &mpsc::Receiver<ActivationTask>,
+        shared: &ExecutorShared,
+        handle: u64,
+        worker_id: u64,
+        pending: &AtomicUsize,
+    ) {
+        loop {
+            let task = match receiver.recv_timeout(shared.idle_timeout) {
+                Ok(task) => task,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let mut workers = shared
+                        .workers
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if !workers
+                        .get(&handle)
+                        .is_some_and(|worker| worker.id == worker_id)
+                    {
+                        return;
+                    }
+                    match receiver.try_recv() {
+                        Ok(task) => {
+                            drop(workers);
+                            Self::process_task(shared, task, pending);
+                            continue;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            workers.remove(&handle);
+                            return;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            workers.remove(&handle);
+                            return;
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            Self::process_task(shared, task, pending);
+        }
+    }
+
+    /// 执行单个任务并在结果落盘前标记 worker 空闲，允许满槽提交立即回收旧槽位。
+    fn process_task(shared: &ExecutorShared, task: ActivationTask, pending: &AtomicUsize) {
+        let request_id = task.request.request_id;
+        let deadline = task.deadline;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::execute_task(shared, &task)
+        }))
+        .unwrap_or_else(|_| ActivationOutcome::failed(Pause::CaptureError));
+        pending.fetch_sub(1, Ordering::AcqRel);
+        let mut results = shared
+            .results
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if results.len() >= MAX_ACTIVATION_RESULTS
+            && let Some(oldest) = results.keys().next().copied()
+        {
+            results.remove(&oldest);
+        }
+        results.insert(request_id, ActivationResult { deadline, outcome });
+    }
+
+    /// 执行前后都检查身份与截止时间，过期成功不得冒充当前请求结果。
+    fn execute_task(shared: &ExecutorShared, task: &ActivationTask) -> ActivationOutcome {
+        if !task.valid(Instant::now()) {
+            return ActivationOutcome::failed(Pause::FocusLost);
+        }
+        let outcome = (shared.execute)(task.clone());
+        if task.is_cancelled() || task.expired(Instant::now()) {
+            ActivationOutcome::failed(Pause::FocusLost)
+        } else {
+            outcome
+        }
+    }
+
+    /// 非阻塞领取指定 request_id 的结果，其他会话的结果不会被误删。
+    pub(crate) fn take_result(&self, request_id: u64) -> Option<ActivationOutcome> {
+        let mut results = self.shared.results.try_lock().ok()?;
+        let now = Instant::now();
+        let expired: Vec<u64> = results
+            .iter()
+            .filter(|(_, result)| {
+                now.saturating_duration_since(result.deadline) > Duration::from_secs(1)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            results.remove(&id);
+            self.shared
+                .cancels
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&id);
+        }
+        let result = results.remove(&request_id).map(|result| result.outcome);
+        if result.is_some() {
+            self.shared
+                .cancels
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&request_id);
+        }
+        result
+    }
+
+    /// 撤销指定请求；worker 在下一条 Win32 阶段前就会观察到该标记。
+    pub(crate) fn cancel(&self, request_id: u64) {
+        let flag = self
+            .shared
+            .cancels
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&request_id);
+        if let Some(flag) = flag {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// 撤销指定目标的当前任务，不影响其他目标 worker。
+    pub(crate) fn cancel_window(&self, handle: u64) {
+        let worker = self
+            .shared
+            .workers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&handle)
+            .map(|worker| worker.current_cancel.clone());
+        if let Some(worker) = worker {
+            worker.store(true, Ordering::Release);
+        }
+    }
+}
+
 #[cfg(windows)]
 mod system {
     use super::{
-        ActivationHooks, OcclusionHit, SampleRect, ThreadInputAttach, ZOrderBackend, ZOrderOutcome,
-        intersect_sample_rect, is_occluded_from_hits, occlusion_sample_points, z_order_round_trip,
+        ActivationExecutor, ActivationHooks, ActivationOutcome, ActivationTask,
+        ActivationValidator, OcclusionHit, SampleRect, ThreadInputAttach, ZOrderBackend,
+        ZOrderOutcome, failure_reason, intersect_sample_rect, is_occluded_from_hits,
+        is_verified_owned_transient, occlusion_sample_points, z_order_round_trip,
     };
-    use nndesk_application::{ForegroundFacts, is_owned_effective_foreground, is_transient_popup};
-    use std::{ffi::c_void, mem::size_of};
+    use nndesk_application::{ForegroundFacts, is_owned_effective_foreground};
+    use std::{
+        collections::BTreeMap,
+        ffi::c_void,
+        mem::size_of,
+        sync::{Arc, Mutex, OnceLock},
+        time::Instant,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows_sys::Win32::{
         Foundation::{HWND, POINT, RECT},
         System::Threading::{AttachThreadInput, GetCurrentThreadId},
@@ -433,6 +934,7 @@ mod system {
         pid: u32,
         visible: bool,
         minimized: bool,
+        owner_disabled: bool,
         class_name: String,
         popup_style: bool,
         tool_or_no_activate: bool,
@@ -462,6 +964,7 @@ mod system {
             pid,
             visible: unsafe { IsWindowVisible(fg) } != 0,
             minimized: unsafe { IsIconic(fg) } != 0,
+            owner_disabled: !owner.is_null() && unsafe { IsWindowEnabled(owner) } == 0,
             class_name,
             popup_style: style & 0x8000_0000 != 0,
             tool_or_no_activate: extended & (0x0800_0000 | 0x0000_0080) != 0,
@@ -488,6 +991,7 @@ mod system {
             pid: raw.pid,
             visible: raw.visible,
             minimized: raw.minimized,
+            owner_disabled: raw.owner_disabled,
             class_name: &raw.class_name,
             popup_style: raw.popup_style,
             tool_or_no_activate: raw.tool_or_no_activate,
@@ -544,7 +1048,25 @@ mod system {
             String::new()
         };
         let (popup_style, tool_or_no_activate) = transient_popup_style(style, extended);
-        is_transient_popup(&class_name, popup_style, tool_or_no_activate)
+        let owner_disabled = unsafe { IsWindowEnabled(window) } == 0;
+        is_verified_owned_transient(
+            &class_name,
+            owner_disabled,
+            popup_style,
+            tool_or_no_activate,
+        )
+    }
+
+    /// 待清理置顶残留的持久责任记录；原始属性只写入一次，不为后续残留值覆盖。
+    #[derive(Clone, Copy)]
+    struct TopmostResidue {
+        original_topmost: bool,
+    }
+
+    /// 进程级清理登记表；守卫析构不再是责任终点。
+    fn topmost_residues() -> &'static Mutex<BTreeMap<u64, TopmostResidue>> {
+        static RESIDUES: OnceLock<Mutex<BTreeMap<u64, TopmostResidue>>> = OnceLock::new();
+        RESIDUES.get_or_init(|| Mutex::new(BTreeMap::new()))
     }
 
     /// Windows 实际的 Z 序操作后端，统一检查 `SetWindowPos` 返回值与 `WS_EX_TOPMOST` 样式。
@@ -572,12 +1094,64 @@ mod system {
             let extended = unsafe { GetWindowLongW(hwnd(handle), GWL_EXSTYLE) } as u32;
             extended & WS_EX_TOPMOST != 0
         }
+
+        /// 降级失败后持久保留原始属性和 HWND 清理责任。
+        fn defer_cleanup(&mut self, handle: u64, original_topmost: bool) {
+            topmost_residues()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .entry(handle)
+                .or_insert(TopmostResidue { original_topmost });
+        }
+
+        /// 查询持久清理登记，残留置顶不得被当成原始置顶。
+        fn cleanup_pending(&self, handle: u64) -> bool {
+            topmost_residues()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .contains_key(&handle)
+        }
+
+        /// 延迟确认样式；只有真正恢复后才解除登记，不增加异步补偿次数。
+        fn confirm_cleanup(&mut self, handle: u64) -> bool {
+            if self.is_topmost(handle) {
+                return false;
+            }
+            let residue = topmost_residues()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&handle);
+            if let Some(residue) = residue {
+                tracing::debug!(
+                    handle,
+                    original_topmost = residue.original_topmost,
+                    "置顶残留已确认清理"
+                );
+            }
+            true
+        }
     }
 
-    /// 单次有界前台提升：直接尝试、线程输入附着、最后普通 Z 序顶/非置顶往返；不残留置顶样式。
-    fn set_foreground(handle: u64) -> bool {
+    /// 进程级按目标隔离执行器；Session 只调用其非阻塞 submit/take_result。
+    pub(super) fn global() -> &'static ActivationExecutor {
+        static EXECUTOR: OnceLock<ActivationExecutor> = OnceLock::new();
+        EXECUTOR.get_or_init(|| ActivationExecutor::new(Arc::new(execute_activation)))
+    }
+
+    /// worker 内执行完整激活并在同一线程采集失败原因，主循环不做阻塞式遮挡查询。
+    fn execute_activation(task: ActivationTask) -> ActivationOutcome {
+        if set_foreground_inner(&task) {
+            return ActivationOutcome::succeeded();
+        }
+        let hooks = hooks(Arc::new(|| true));
+        ActivationOutcome::failed(failure_reason(task.request().handle, &hooks))
+    }
+
+    /// 常规无 TOPMOST 激活优先；每个可能阻塞的阶段前都复验实例、取消态和绝对截止时间。
+    fn set_foreground_inner(task: &ActivationTask) -> bool {
+        let handle = task.request().handle;
         let window = hwnd(handle);
-        if window.is_null() {
+        if window.is_null() || !task.valid(Instant::now()) {
             return false;
         }
         let mut result = unsafe {
@@ -585,13 +1159,16 @@ mod system {
             SetForegroundWindow(window)
         };
         if is_foreground(handle) {
-            return true;
+            return task.valid(Instant::now());
+        }
+        if !task.valid(Instant::now()) {
+            return false;
         }
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_null() && unsafe { IsHungAppWindow(fg) } == 0 {
             let current = unsafe { GetCurrentThreadId() };
             let fg_tid = unsafe { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
-            if fg_tid != 0 && fg_tid != current {
+            if fg_tid != 0 && fg_tid != current && task.valid(Instant::now()) {
                 let attachment = ThreadInputAttach::attach_with(
                     current,
                     fg_tid,
@@ -600,27 +1177,35 @@ mod system {
                         let _ = unsafe { AttachThreadInput(current, other, 0) };
                     },
                 );
-                result = unsafe {
-                    let _ = BringWindowToTop(window);
-                    SetForegroundWindow(window)
-                };
+                if task.valid(Instant::now()) {
+                    result = unsafe {
+                        let _ = BringWindowToTop(window);
+                        SetForegroundWindow(window)
+                    };
+                }
                 drop(attachment);
                 if is_foreground(handle) {
-                    return true;
+                    return task.valid(Instant::now());
                 }
             }
         }
         if !is_foreground(handle) {
+            if !task.valid(Instant::now()) {
+                return false;
+            }
             let mut backend = WindowsZOrder;
             match z_order_round_trip(handle, &mut backend) {
-                ZOrderOutcome::Failed => return false,
+                ZOrderOutcome::Failed | ZOrderOutcome::CleanupRequired => return false,
                 ZOrderOutcome::Restored => {
+                    if !task.valid(Instant::now()) {
+                        return false;
+                    }
                     result = unsafe { SetForegroundWindow(window) };
                 }
                 ZOrderOutcome::SkippedAlreadyTopmost => {}
             }
         }
-        is_foreground(handle) || result != 0
+        task.valid(Instant::now()) && (is_foreground(handle) || result != 0)
     }
 
     /// 使用 DWM 外框与虚拟桌面交集采样中心及四个内缩象限，归属瞬态浮层不算遮挡。
@@ -688,23 +1273,69 @@ mod system {
         is_occluded_from_hits(&hits)
     }
 
-    /// 组装生产系统回调用以驱动同一套有界激活控制器。
-    pub(super) fn hooks<'a>() -> ActivationHooks<'a> {
+    /// 组装生产回调；set_foreground 只做有界 try_send，validator 在 worker 执行前复验。
+    pub(super) fn hooks(validate: ActivationValidator) -> ActivationHooks<'static> {
         ActivationHooks {
             is_foreground: Box::new(is_foreground),
             is_iconic: Box::new(is_iconic),
             show_restore: Box::new(show_restore),
-            set_foreground: Box::new(set_foreground),
+            set_foreground: Box::new(move |request, deadline| {
+                global().submit(request, deadline, validate.clone())
+            }),
             occluded: Box::new(occluded),
         }
     }
 }
 
-/// 生产系统钩子；仅 Windows 独立应用会话使用。
+///生产系统钩子；仅 Windows 独立应用会话使用。
 #[cfg(windows)]
-pub(crate) fn system_hooks<'a>() -> ActivationHooks<'a> {
-    system::hooks()
+pub(crate) fn system_hooks(validate: ActivationValidator) -> ActivationHooks<'static> {
+    system::hooks(validate)
 }
+
+/// 非 Windows 平台没有原生独立窗口激活能力，明确拒绝而不伪造成功。
+#[cfg(not(windows))]
+pub(crate) fn system_hooks(_validate: ActivationValidator) -> ActivationHooks<'static> {
+    ActivationHooks {
+        is_foreground: Box::new(|_| false),
+        is_iconic: Box::new(|_| false),
+        show_restore: Box::new(|_| {}),
+        set_foreground: Box::new(|_, _| false),
+        occluded: Box::new(|_| false),
+    }
+}
+
+/// 非阻塞领取指定请求的 worker 结果。
+#[cfg(windows)]
+pub(crate) fn take_activation_result(request_id: u64) -> Option<ActivationOutcome> {
+    system::global().take_result(request_id)
+}
+
+/// 非 Windows 没有 worker 结果。
+#[cfg(not(windows))]
+pub(crate) fn take_activation_result(_request_id: u64) -> Option<ActivationOutcome> {
+    None
+}
+
+/// 撤销指定激活请求，防止过期任务继续执行后续阶段。
+#[cfg(windows)]
+pub(crate) fn cancel_activation(request_id: u64) {
+    system::global().cancel(request_id);
+}
+
+/// 非 Windows 无需取消 worker。
+#[cfg(not(windows))]
+pub(crate) fn cancel_activation(_request_id: u64) {}
+
+/// 撤销指定窗口的当前激活任务。
+#[cfg(windows)]
+pub(crate) fn cancel_activation_window(handle: u64) {
+    system::global().cancel_window(handle);
+}
+
+/// 非 Windows 无需取消 worker。
+#[cfg(not(windows))]
+pub(crate) fn cancel_activation_window(_handle: u64) {}
 
 #[cfg(test)]
 #[path = "../tests/suites/standalone_activation.rs"]

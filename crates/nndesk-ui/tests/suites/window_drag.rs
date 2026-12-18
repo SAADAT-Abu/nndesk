@@ -292,3 +292,171 @@ fn controlled_banner_disables_double_click_but_keeps_drag() {
     );
     assert_eq!(state.phase, DragPhase::Moving);
 }
+
+/// P2-02：`cancel()` 幂等复位——从 Pressed/Moving/ReleasedForClick 任意状态都能立即回到 Idle，
+/// 且重复调用不产生副作用；取消后不得残留双击资格或拖动状态。
+#[test]
+fn cancel_resets_any_phase_to_idle_idempotently() {
+    // 从 Pressed 取消。
+    let mut pressed = pressed_state();
+    pressed.cancel();
+    assert_eq!(pressed.phase, DragPhase::Idle);
+    assert_eq!(pressed.double_click(false), DragAction::None);
+
+    // 从 Moving 取消（模拟窗口失焦/系统接管拖动）。
+    let mut moving = pressed_state();
+    assert_eq!(
+        moving
+            .capture_move(at(30.0, 10.0), Some(MouseButton::Left), false, false)
+            .0,
+        DragAction::StartMove
+    );
+    assert_eq!(moving.phase, DragPhase::Moving);
+    moving.cancel();
+    assert_eq!(moving.phase, DragPhase::Idle);
+    // 取消后即使收到抬起也不应产生 ReleasedForClick。
+    moving.capture_release(MouseButton::Left, true, false);
+    assert_eq!(moving.phase, DragPhase::Idle);
+    assert_eq!(moving.double_click(false), DragAction::None);
+
+    // 从 ReleasedForClick 取消（模拟遮罩开启清除单击残留）。
+    let mut released = pressed_state();
+    released.capture_release(MouseButton::Left, true, false);
+    assert_eq!(released.phase, DragPhase::ReleasedForClick);
+    released.cancel();
+    assert_eq!(released.phase, DragPhase::Idle);
+    assert_eq!(released.double_click(false), DragAction::None);
+
+    // 幂等性：重复 cancel 不产生副作用。
+    let mut idle = WindowDragState::default();
+    idle.cancel();
+    idle.cancel();
+    assert_eq!(idle.phase, DragPhase::Idle);
+
+    // 取消后新的按下周期不受影响。
+    let mut reused = pressed_state();
+    reused.cancel();
+    assert!(reused.press(origin(), false, false));
+    assert_eq!(reused.phase, DragPhase::Pressed { origin: origin() });
+}
+
+/// 失活和遮罩 opening 直接复位所有阶段，重新活跃不会恢复过期按压或双击资格。
+#[test]
+fn deactivation_and_mask_opening_reset_immediately() {
+    let mut deactivated = pressed_state();
+    deactivated.sync_lifecycle(false, false);
+    assert_eq!(deactivated.phase, DragPhase::Idle);
+    deactivated.sync_lifecycle(true, false);
+    assert_eq!(deactivated.phase, DragPhase::Idle);
+    assert_eq!(deactivated.double_click(false), DragAction::None);
+
+    let mut moving = pressed_state();
+    assert_eq!(
+        moving
+            .capture_move(at(30.0, 10.0), Some(MouseButton::Left), false, false)
+            .0,
+        DragAction::StartMove
+    );
+    moving.sync_lifecycle(true, true);
+    assert_eq!(moving.phase, DragPhase::Idle);
+
+    let mut released = pressed_state();
+    released.capture_release(MouseButton::Left, true, false);
+    assert_eq!(released.phase, DragPhase::ReleasedForClick);
+    released.sync_lifecycle(true, true);
+    assert_eq!(released.phase, DragPhase::Idle);
+    assert_eq!(released.double_click(false), DragAction::None);
+}
+
+/// 原生移动接管后立即失效，后续 Capture 移动和抬起不得补触发拖动或双击。
+#[test]
+fn native_move_takeover_resets_before_the_next_mouse_event() {
+    let mut state = pressed_state();
+    assert_eq!(
+        state
+            .capture_move(at(30.0, 10.0), Some(MouseButton::Left), false, false)
+            .0,
+        DragAction::StartMove
+    );
+    assert_eq!(state.phase, DragPhase::Moving);
+    state.native_move_taken_over();
+    assert_eq!(state.phase, DragPhase::Idle);
+    assert_eq!(
+        state.capture_move(at(40.0, 10.0), Some(MouseButton::Left), false, false),
+        (DragAction::None, false)
+    );
+    state.capture_release(MouseButton::Left, true, false);
+    assert_eq!(state.phase, DragPhase::Idle);
+    assert_eq!(state.double_click(false), DragAction::None);
+}
+
+/// 真实 GPUI 窗口失活观察者同步复位，不依赖下一帧绘制或另一次鼠标事件。
+#[gpui_kit::test]
+fn real_window_deactivation_resets_drag_state(cx: &mut gpui_kit::TestAppContext) {
+    struct Harness {
+        state: gpui_kit::Entity<WindowDragState>,
+    }
+    impl gpui_kit::Render for Harness {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div()
+        }
+    }
+
+    cx.update(gpui_kit::init);
+    let (view, cx) = cx.add_window_view(|window, cx| Harness {
+        state: cx.new(|cx| WindowDragState::new(window, cx)),
+    });
+    let state = view.read_with(cx, |harness, _| harness.state.clone());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| window.is_window_active()));
+    cx.update(|_, app| {
+        state.update(app, |state, _| {
+            assert!(state.press(origin(), false, false));
+        });
+    });
+    assert_eq!(
+        state.read_with(cx, |state, _| state.phase),
+        DragPhase::Pressed { origin: origin() }
+    );
+
+    cx.deactivate_window();
+    assert_eq!(
+        state.read_with(cx, |state, _| state.phase),
+        DragPhase::Idle,
+        "失活返回时必须已经为 Idle，不得等待下一帧"
+    );
+}
+
+/// 窗口销毁时 keyed state 及其激活观察者一起释放，不会留下悬挂回调。
+#[gpui_kit::test]
+fn window_destruction_releases_drag_state_and_observers(cx: &mut gpui_kit::TestAppContext) {
+    struct Harness {
+        state: gpui_kit::Entity<WindowDragState>,
+    }
+    impl gpui_kit::Render for Harness {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div()
+        }
+    }
+
+    cx.update(gpui_kit::init);
+    let (view, cx) = cx.add_window_view(|window, cx| Harness {
+        state: cx.new(|cx| WindowDragState::new(window, cx)),
+    });
+    let state = view.read_with(cx, |harness, _| harness.state.clone());
+    let weak = state.downgrade();
+    drop(state);
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(weak.upgrade().is_none());
+}

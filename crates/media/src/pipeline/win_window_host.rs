@@ -109,6 +109,13 @@ impl WindowMediaRunner {
         })
     }
 
+    /// 查询工作线程是否已退出；已退出实例不得通过 reconfigure 伪装成可恢复 Runner。
+    pub fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
     /// 只保留最新预算，避免积压的旧 ABR 决策覆盖热切换后的值。
     pub fn reconfigure(&self, config: EncoderConfig) {
         *self

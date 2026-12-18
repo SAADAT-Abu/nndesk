@@ -663,3 +663,255 @@ fn streaming_remote_focus_loss_preserves_payload_and_offers_pill() {
     assert!(!view.apply_snapshot(background));
     assert!(recorder.take().is_empty());
 }
+
+/// P0-01：`is_same_window_rebind` 精确区分普通几何/DPI 重绑与终止性重置。
+#[test]
+fn same_window_rebind_detection_distinguishes_rebind_from_terminal() {
+    let mut base = snapshot(Status::Streaming);
+    base.input_epoch = 41;
+
+    // 同 window_id + 代次变化 + 均为 Streaming → 普通重绑。
+    let mut rebound = base.clone();
+    rebound.generation += 1;
+    assert!(base.is_same_window_rebind(&rebound));
+
+    // 同 window_id + 槽位变化 + Streaming → Launching（重绑空档）→ 普通重绑。
+    let mut launching = base.clone();
+    launching.status = Status::Launching {
+        app_name: "app".into(),
+        can_cancel: false,
+    };
+    launching.stream_slot = Some(99);
+    assert!(base.is_same_window_rebind(&launching));
+
+    // window_id 变化（切窗）→ 终止性重置。
+    let mut switched = base.clone();
+    switched.window_id += 1;
+    switched.generation += 1;
+    assert!(!base.is_same_window_rebind(&switched));
+
+    // 目标进入暂停态 → 终止性重置。
+    let mut paused = base.clone();
+    paused.status = Status::Paused {
+        reason: Pause::Minimized,
+        can_restore: true,
+    };
+    paused.generation += 1;
+    assert!(!base.is_same_window_rebind(&paused));
+
+    // 输入 epoch 变化是终止边界，即使窗口编号和状态相同也不继承持键。
+    let mut retired = base.clone();
+    retired.input_epoch += 1;
+    retired.generation += 1;
+    assert!(!base.is_same_window_rebind(&retired));
+
+    // binding 完全一致 → 不是重绑。
+    assert!(!base.is_same_window_rebind(&base.clone()));
+
+    // window_id 为 0（未绑定）→ 不是重绑。
+    let unbound = Snapshot::default();
+    assert!(!unbound.is_same_window_rebind(&base));
+}
+
+/// P0-01：同窗普通重绑保留输入所有权，但必须重新获得首帧绘制许可。
+#[test]
+fn same_window_rebind_preserves_input_ownership() {
+    let (mut view, recorder) = setup();
+    let mut initial = snapshot(Status::Streaming);
+    initial.input_epoch = 41;
+    view.apply_snapshot(initial);
+    let painted = view.presentation().unwrap();
+    painted.mark_painted();
+    let _ = recorder.take();
+
+    // 模拟按住左键拖拽期间发生 resize 触发的代次重绑：
+    // 同 window_id、同一输入 epoch、视频代次 +1、状态仍为 Streaming。
+    let mut base = snapshot(Status::Streaming);
+    base.input_epoch = 41;
+    let mut rebound = base.clone();
+    rebound.generation += 1;
+    rebound.remote_width += 200;
+    assert!(base.is_same_window_rebind(&rebound));
+
+    // 持键连续性不代表绘制连续性：新绑定必须重新呈现首帧。
+    assert!(view.apply_snapshot(rebound.clone()));
+    assert!(recorder.take().is_empty(), "连续重绑不得清空持键账本");
+    assert!(
+        view.presentation()
+            .is_some_and(|current| !current.same_generation(&painted))
+    );
+    view.send_input(input());
+    assert!(recorder.take().is_empty(), "旧首帧不得授权新绑定输入");
+
+    // 切窗（window_id 变化）才是终止边界，必须释放。
+    let mut switched = rebound;
+    switched.window_id += 1;
+    assert!(!base.is_same_window_rebind(&switched));
+    assert!(view.apply_snapshot(switched));
+    assert_eq!(recorder.take(), [Input::ReleaseAllModifiers]);
+}
+
+/// 将真实 InputBridge 事件转换为独立窗口输入，保留扫描码和按下/抬起状态。
+fn key_input(event: nndesk_application::ReliableInputEvent) -> Input {
+    match event {
+        nndesk_application::ReliableInputEvent::Key {
+            scancode,
+            hid_usage,
+            state,
+            modifiers,
+        } => Input::Key {
+            scancode,
+            hid_usage,
+            state,
+            modifiers,
+        },
+        other => panic!("期望键盘事件，实际为 {other:?}"),
+    }
+}
+
+/// 展开真实按键分发结果，测试不直接伪造持键账本。
+fn key_events(outcome: nndesk_ui::KeyDispatchOutcome) -> Vec<Input> {
+    match outcome {
+        nndesk_ui::KeyDispatchOutcome::RemoteEvents(events) => {
+            events.into_iter().map(key_input).collect()
+        }
+        _ => panic!("Ctrl 不应触发本地快捷键"),
+    }
+}
+
+/// Ctrl 与左键跨 Catalog→Bound 两次原子换桥时，持键连续但首帧许可必须重新建立。
+#[test]
+fn held_ctrl_and_mouse_survive_two_phase_rebind_without_inheriting_presentation() {
+    use gpui_kit::Keystroke;
+    use nndesk_domain::AccessMode;
+    use nndesk_ui::InputBridge;
+
+    let (mut view, initial_recorder) = setup();
+    let mut initial = snapshot(Status::Streaming);
+    initial.input_epoch = 41;
+    view.apply_snapshot(initial.clone());
+    let old_presentation = view.presentation().unwrap();
+    old_presentation.mark_painted();
+
+    let mut keyboard = InputBridge::new();
+    let ctrl = Keystroke::parse("ctrl").expect("Ctrl  keystroke");
+    let pressed =
+        key_events(keyboard.on_key_down_remote_app(&ctrl, AccessMode::FullControl, true, false));
+    assert_eq!(pressed.len(), 1);
+    for event in pressed {
+        view.send_input(event);
+    }
+    let pos = NormalizedCoord::from_unit_f32(0.25, 0.75);
+    assert!(view.press_button(pos, MouseButton::Left));
+    let initial_events = initial_recorder.take();
+    assert!(initial_events.iter().any(|event| matches!(
+        event,
+        Input::Key {
+            state: KeyState::Pressed,
+            ..
+        }
+    )));
+    assert!(initial_events.iter().any(|event| matches!(
+        event,
+        Input::Button {
+            state: KeyState::Pressed,
+            button: MouseButton::Left,
+            ..
+        }
+    )));
+
+    let catalog_recorder = Arc::new(Recorder::default());
+    let mut catalog = initial.clone();
+    catalog.status = Status::Launching {
+        app_name: "应用".into(),
+        can_cancel: false,
+    };
+    catalog.generation = 2;
+    catalog.stream_slot = Some(4);
+    let transition = view.apply_binding(catalog.clone(), catalog_recorder.clone(), false, false);
+    assert!(transition.presentation_reset);
+    assert!(!transition.input_reset);
+    assert!(
+        initial_recorder.take().is_empty(),
+        "Catalog 不得 ReleaseAll"
+    );
+    view.send_input(input());
+    assert!(!view.press_button(pos, MouseButton::Right));
+    assert!(
+        catalog_recorder.take().is_empty(),
+        "Catalog 阶段禁止新普通输入"
+    );
+    old_presentation.mark_painted();
+    view.send_input(input());
+    assert!(
+        catalog_recorder.take().is_empty(),
+        "旧帧不得冒充 Catalog 新首帧"
+    );
+
+    let bound_recorder = Arc::new(Recorder::default());
+    let mut bound = catalog;
+    bound.status = Status::Streaming;
+    bound.control_state = nndesk_ui::AppWindowControlState::Ready;
+    let transition = view.apply_binding(bound, bound_recorder.clone(), false, false);
+    assert!(transition.presentation_reset);
+    assert!(!transition.input_reset);
+    assert!(
+        catalog_recorder.take().is_empty(),
+        "Bound 不得向旧桥 ReleaseAll"
+    );
+    let new_presentation = view.presentation().unwrap();
+    assert!(!new_presentation.same_generation(&old_presentation));
+    old_presentation.mark_painted();
+    view.send_input(input());
+    assert!(
+        bound_recorder.take().is_empty(),
+        "旧帧不得冒充 Bound 新首帧"
+    );
+
+    let ctrl_up = keyboard
+        .on_key_up(&ctrl, AccessMode::FullControl)
+        .map(key_input)
+        .expect("Ctrl 必须仍在持键账本中");
+    view.send_paired_release(ctrl_up);
+    view.send_paired_release(Input::Button {
+        pos,
+        button: MouseButton::Left,
+        state: KeyState::Released,
+    });
+    let releases = bound_recorder.take();
+    assert_eq!(releases.len(), 2);
+    assert!(releases.iter().any(|event| matches!(
+        event,
+        Input::Key {
+            state: KeyState::Released,
+            ..
+        }
+    )));
+    assert!(releases.iter().any(|event| matches!(
+        event,
+        Input::Button {
+            state: KeyState::Released,
+            button: MouseButton::Left,
+            ..
+        }
+    )));
+    assert!(!releases.contains(&Input::ReleaseAllModifiers));
+
+    new_presentation.mark_painted();
+    view.sync_capture_observer();
+    view.send_input(input());
+    assert_eq!(bound_recorder.take(), [input()]);
+}
+
+/// 原子换桥后自动激活只能使用新桥，不能落到已退休的旧 Ticket。
+#[test]
+fn atomic_binding_auto_activation_uses_the_new_bridge() {
+    let (mut view, old) = setup();
+    let next = Arc::new(Recorder::default());
+    let mut streaming = snapshot(Status::Streaming);
+    streaming.input_epoch = 7;
+    streaming.control_state = nndesk_ui::AppWindowControlState::Background;
+    view.apply_binding(streaming, next.clone(), false, false);
+    assert_eq!(old.focus_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(next.focus_calls.load(Ordering::SeqCst), 1);
+}

@@ -33,7 +33,7 @@ fn proposals(candidates: Vec<String>) -> [P2pUpgradeMessage; 2] {
 /// 验证外层与内层的实际线缆字节，并确认恰好达到限制的帧仍能双向传递。
 #[test]
 fn round_trips_with_frozen_tags_and_feature_bit() {
-    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 72);
+    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 73);
     assert_eq!(FEAT_OOB_P2P_UPGRADE, 1 << 6);
     assert_ne!(KNOWN_FEATURE_BITS & FEAT_OOB_P2P_UPGRADE, 0);
     let messages = proposals(vec!["a".repeat(96); MAX_P2P_UPGRADE_CANDIDATES])
@@ -169,7 +169,8 @@ fn traversal_v2_roundtrips_and_requires_both_feature_bits() {
 #[test]
 fn unknown_tag_preserves_next_frame() {
     let next = ControlMessage::P2pUpgradeSignal(P2pUpgradeMessage::Ready { session_nonce: 1 });
-    let mut stream = vec![0, 0, 0, 2, 73, 0xff];
+    let unknown_tag = MAX_CONTROL_MESSAGE_DISCRIMINANT as u8 + 1;
+    let mut stream = vec![0, 0, 0, 2, unknown_tag, 0xff];
     stream.extend(encode_control_frame(&next).unwrap());
     let (unknown, consumed) = try_decode_control_frame_tolerant(&stream).unwrap().unwrap();
     assert_eq!((unknown, consumed), (None, 6));

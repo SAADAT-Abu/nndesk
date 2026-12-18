@@ -93,31 +93,32 @@ pub(super) fn handle(
                         entry.handle,
                         entry.view.clone(),
                         Arc::clone(&entry.target_generation),
+                        Rc::clone(&entry.stream),
+                        Arc::clone(&entry.bridge),
                     )
                 });
-            if let Some((handle, view, target_generation)) = existing {
+            if let Some((handle, view, target_generation, stream, shared_bridge)) = existing {
                 let binding = snapshot.binding();
                 let snapshot_generation = snapshot.generation;
                 let icon_png = snapshot.icon_png.clone();
-                let shared_bridge = Arc::clone(&bridge);
                 target_generation.store(snapshot_generation, Ordering::Release);
                 let applied = handle.update(cx, |_, window, app| {
                     view.update(app, |view, cx| {
-                        view.replace_bridge(bridge, window);
-                        view.apply_snapshot(snapshot, window, cx);
+                        // 桥接、快照、帧槽在同一 GUI 线程临界区提交；自动激活和首帧计时只在此后触发。
+                        view.apply_binding(snapshot, bridge.clone(), window, cx);
+                        *stream.borrow_mut() = PresentedStream { binding, frames };
+                        *shared_bridge
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner()) = bridge;
                     })
                 });
                 if matches!(applied, Ok(Ok(()))) {
                     if let Some(entry) = registry.borrow_mut().standalone_windows.get_mut(&shell_id)
+                        && entry.icon_png != icon_png
                     {
-                        *entry.stream.borrow_mut() = PresentedStream { binding, frames };
-                        *entry
-                            .bridge
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner()) = shared_bridge;
-                        if entry.icon_png != icon_png {
-                            entry.icon.take();
-                            entry.icon = icon_png.as_deref().and_then(|png| {
+                        entry.icon.take();
+                        entry.icon =
+                            icon_png.as_deref().and_then(|png| {
                                 match WindowIconGuard::apply(&entry.target, png) {
                                     Ok(icon) => Some(icon),
                                     Err(error) => {
@@ -126,8 +127,7 @@ pub(super) fn handle(
                                     }
                                 }
                             });
-                            entry.icon_png = icon_png;
-                        }
+                        entry.icon_png = icon_png;
                     }
                     return;
                 }

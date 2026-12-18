@@ -13,6 +13,7 @@ fn lost_focus_and_uac_release_all_edges() {
         stream_slot: 1,
         generation: 1,
         handle: 1001,
+        input_epoch: 1,
         point: Some((0, 0)),
         mapped_rect: Rect {
             x: 0,
@@ -433,6 +434,7 @@ fn held_drag_rebinds_only_for_same_window_identity_and_binding() {
         stream_slot: 2,
         generation: 3,
         handle: 1001,
+        input_epoch: 9,
         point: Some((120, 240)),
         mapped_rect: Rect {
             x: 0,
@@ -441,10 +443,23 @@ fn held_drag_rebinds_only_for_same_window_identity_and_binding() {
             height: 600,
         },
     });
-    assert!(!engine.rebind_binding(7, 2, 3, 4, 5, 2002));
+    let rebind = |handle, input_epoch| WindowInputRebind {
+        window_id: 7,
+        old_slot: 2,
+        old_generation: 3,
+        new_slot: 4,
+        new_generation: 5,
+        handle,
+        input_epoch,
+    };
+    assert!(!engine.rebind_binding(rebind(2002, 9)));
     assert_eq!(engine.held_target(), Some((7, 2, 3)));
-    assert!(!engine.rebind_binding(7, 1, 3, 4, 5, 1001));
-    assert!(engine.rebind_binding(7, 2, 3, 4, 5, 1001));
+    assert!(!engine.rebind_binding(WindowInputRebind {
+        old_slot: 1,
+        ..rebind(1001, 9)
+    }));
+    assert!(!engine.rebind_binding(rebind(1001, 8)));
+    assert!(engine.rebind_binding(rebind(1001, 9)));
     assert_eq!(engine.held_target(), Some((7, 4, 5)));
     assert_eq!(engine.held.unwrap().handle, 1001);
     assert!(engine.keys.contains(&key) && engine.buttons.contains(&MouseButton::Left));
@@ -471,6 +486,7 @@ fn coordinator_rebind_preserves_held_input_without_transition_release() {
         stream_slot: 2,
         generation: 3,
         handle: 1001,
+        input_epoch: 9,
         point: Some((10, 20)),
         mapped_rect: Rect {
             x: 0,
@@ -486,6 +502,7 @@ fn coordinator_rebind_preserves_held_input_without_transition_release() {
         new_slot: 4,
         new_generation: 5,
         handle,
+        input_epoch: 9,
     };
     assert!(!coord.rebind_app_window(SessionId::new(), rebind(1001)));
     assert!(!coord.rebind_app_window(session, rebind(2002)));
@@ -527,4 +544,355 @@ fn failed_release_preserves_ledger_until_retry_succeeds() {
         .unwrap();
     assert!(engine.keys.is_empty() && engine.buttons.is_empty());
     assert!(!engine.retry);
+}
+
+/// 构造含 Ctrl 和左键的持键账本，释放测试不启动真实输入线程。
+fn release_ledger() -> WindowInputEngine {
+    let mut engine = WindowInputEngine::with_worker(std::sync::Arc::new(WinSendInputWorker::new()));
+    engine.keys.insert(resolve_win_key(0x1d, None).unwrap());
+    engine.buttons.insert(MouseButton::Left);
+    engine.held = Some(HeldInput {
+        window_id: 7,
+        stream_slot: 2,
+        generation: 3,
+        handle: 1001,
+        input_epoch: 41,
+        point: Some((120, 240)),
+        mapped_rect: Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+    });
+    engine
+}
+
+/// 首次、二次和 worker 最终校验的几何变化都不得丢释放；瞬时失败必须补偿到账本归零。
+#[test]
+fn geometry_changed_at_every_release_check_still_releases_and_zeroes_ledger() {
+    let checkpoints = [
+        ("initial refresh_geometry", 0),
+        ("secondary check_keyboard/check_positional", 1),
+        ("worker verify_kind", 2),
+    ];
+    for (name, _) in checkpoints {
+        let mut engine = release_ledger();
+        assert_eq!(
+            release_validation(Err(WindowInputOutcome::GeometryChanged), true),
+            Ok(()),
+            "{name} 不得把 GeometryChanged 变成丢释放"
+        );
+        let mut attempts = 0;
+        let outcome = engine.compensate_release_with(
+            WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied),
+            |_, batch| {
+                attempts += 1;
+                assert_eq!(
+                    batch.len(),
+                    9,
+                    "{name} 补偿必须包含去重后的 8 个修饰键与左键释放"
+                );
+                if attempts == 1 {
+                    Err(AppError::Media("transient boundary".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(outcome, WindowInputOutcome::Injected, "{name}");
+        assert_eq!(attempts, 2, "{name} 应确定性重试一次后成功");
+        assert!(engine.keys.is_empty(), "{name} 键盘账本必须归零");
+        assert!(engine.buttons.is_empty(), "{name} 鼠标账本必须归零");
+        assert!(engine.held.is_none(), "{name} held 记录必须归零");
+        assert!(!engine.retry, "{name} 成功后不得残留重试态");
+    }
+}
+
+/// 三次外框查询的脚本化系统事实，只在第 `failure_at` 次返回几何不可用。
+struct ScriptedSystem {
+    desktop: VirtualDesktopBounds,
+    state: Mutex<(std::collections::VecDeque<Option<Rect>>, usize)>,
+}
+
+impl ScriptedSystem {
+    /// 构造恰好三次查询的脚本，并记录真实调用次数供断言检查点未被跳过。
+    fn new(rect: Rect, failure_at: usize) -> Self {
+        let results = (1..=3)
+            .map(|index| {
+                if index == failure_at {
+                    None
+                } else {
+                    Some(rect)
+                }
+            })
+            .collect();
+        Self {
+            desktop: VirtualDesktopBounds {
+                left: -1920,
+                top: -100,
+                width: 3840,
+                height: 1080,
+            },
+            state: Mutex::new((results, 0)),
+        }
+    }
+
+    /// 返回已经执行的外框查询次数。
+    fn calls(&self) -> usize {
+        self.state.lock().unwrap().1
+    }
+}
+
+impl WindowInputSystem for ScriptedSystem {
+    /// 测试窗口始终未最小化。
+    fn is_iconic(&self, _: u64) -> bool {
+        false
+    }
+
+    /// 前台始终是目标父窗口，隔离几何校验场景。
+    fn foreground_window(&self) -> u64 {
+        1001
+    }
+
+    /// 按脚本返回第几次真实外框查询结果。
+    fn bounds(&self, _: &WindowInstanceToken, _: bool) -> Option<Rect> {
+        let mut state = self.state.lock().unwrap();
+        state.1 += 1;
+        state
+            .0
+            .pop_front()
+            .unwrap_or_else(|| panic!("外框查询超过脚本的三次检查点"))
+    }
+
+    /// 前台 UIPI 始终有效。
+    fn check_foreground_integrity(&self) -> Result<(), WindowInputOutcome> {
+        Ok(())
+    }
+
+    /// 命中点 UIPI 始终有效。
+    fn check_point_integrity(&self, _: (i32, i32)) -> Result<(), WindowInputOutcome> {
+        Ok(())
+    }
+
+    /// 命中根窗口始终是目标父窗口。
+    fn window_root_at(&self, _: (i32, i32)) -> u64 {
+        1001
+    }
+
+    /// 使用固定负坐标虚拟桌面，避免真实显示拓扑影响坐标断言。
+    fn virtual_desktop_bounds(&self) -> VirtualDesktopBounds {
+        self.desktop
+    }
+}
+
+/// 只接受当前目标实例的发现器，父窗口前台与命中授权始终有效。
+struct AcceptDiscovery;
+
+impl WindowDiscoveryPort for AcceptDiscovery {
+    /// 本测试不枚举目录。
+    fn enumerate(
+        &self,
+        _: &str,
+        _: u32,
+    ) -> Result<Vec<Window>, nndesk_application::WindowCaptureError> {
+        Err(nndesk_application::WindowCaptureError::Unsupported)
+    }
+
+    /// 目标实例始终有效。
+    fn validate(&self, _: &WindowInstanceToken) -> bool {
+        true
+    }
+
+    /// 本测试没有子浮层。
+    fn owned_popups(
+        &self,
+        _: &WindowInstanceToken,
+    ) -> Result<Vec<Window>, nndesk_application::WindowCaptureError> {
+        Ok(Vec::new())
+    }
+
+    /// 本测试不订阅生命周期。
+    fn subscribe(
+        &self,
+    ) -> Result<
+        Box<dyn nndesk_application::WindowLifecycleSubscription>,
+        nndesk_application::WindowCaptureError,
+    > {
+        Err(nndesk_application::WindowCaptureError::Unsupported)
+    }
+}
+
+/// 构造与 `release_ledger` 同身份、同外框的真实 InputTarget。
+fn scripted_target(system: Arc<ScriptedSystem>, rect: Rect) -> InputTarget {
+    InputTarget {
+        discovery: Arc::new(AcceptDiscovery),
+        window: Window {
+            window_id: 7,
+            parent_window_id: None,
+            token: WindowInstanceToken {
+                handle: nndesk_application::NativeWindowHandle(1001),
+                pid: 42,
+                process_create_time_100ns: 123,
+                class_name: "App".into(),
+            },
+            app_id: "app".into(),
+            title: "App".into(),
+            kind: nndesk_application::DiscoveredWindowKind::Main,
+            rect,
+            client_rect: rect,
+            dpi_scale_percent: 100,
+            minimized: false,
+            maximized: false,
+            focused: true,
+            z_order: 0,
+        },
+        owned: Vec::new(),
+        desktop: Arc::new(|| Ok(())),
+        system,
+    }
+}
+
+/// 键盘和鼠标释放必须实际经过初始、二次及 worker 三个检查点，失败后确定性补偿到账本归零。
+#[test]
+fn send_checkpoints_preserve_releases_coordinates_and_compensation() {
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+    };
+    let pos = NormalizedCoord::from_unit_f32(0.75, 0.25);
+    for failure_at in 1..=3 {
+        for mouse in [false, true] {
+            let checkpoint = match failure_at {
+                1 => "initial refresh_geometry",
+                2 => "secondary check_keyboard/check_positional",
+                _ => "worker verify_kind",
+            };
+            let system = Arc::new(ScriptedSystem::new(rect, failure_at));
+            let desktop = system.desktop;
+            let expected_mouse = if mouse && failure_at < 3 {
+                absolute_from_pixel((120, 240), desktop).unwrap()
+            } else {
+                map_point(rect, pos, desktop).unwrap().1
+            };
+            let event = if mouse {
+                Event::Button {
+                    pos,
+                    button: MouseButton::Left,
+                    state: KeyState::Released,
+                }
+            } else {
+                Event::Key {
+                    scancode: 0x1d,
+                    hid_usage: None,
+                    state: KeyState::Released,
+                    modifiers: Mods(0),
+                }
+            };
+            let mut engine = release_ledger();
+            let mut guard_calls = 0;
+            let mut compensate_calls = 0;
+            let outcome = engine.send_with_hooks(
+                InputDispatch {
+                    target: scripted_target(system.clone(), rect),
+                    slot: 2,
+                    generation: 3,
+                    input_epoch: 41,
+                    event,
+                },
+                |batch, verify| {
+                    guard_calls += 1;
+                    assert_eq!(batch.len(), if mouse { 2 } else { 1 }, "{checkpoint}");
+                    if mouse {
+                        assert_eq!(batch[0].r#type, INPUT_MOUSE);
+                        // SAFETY: 已断言第一个 INPUT 是鼠标分支。
+                        let input = unsafe { batch[0].Anonymous.mi };
+                        assert_eq!(
+                            (input.dx, input.dy),
+                            expected_mouse,
+                            "{checkpoint} 鼠标释放坐标来源错误"
+                        );
+                    }
+                    assert_eq!(verify(), Ok(()), "{checkpoint} 必须豁免几何变化");
+                    Err(WindowInputOutcome::InputBlocked(
+                        InputBlockReason::IntegrityDenied,
+                    ))
+                },
+                |_, batch| {
+                    compensate_calls += 1;
+                    assert_eq!(batch.len(), 9, "{checkpoint} 补偿批次必须去重且完整");
+                    if compensate_calls == 1 {
+                        Err(AppError::Media("transient boundary".into()))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(outcome, WindowInputOutcome::Injected, "{checkpoint}");
+            assert_eq!(system.calls(), 3, "{checkpoint} 不得跳过任何后续校验");
+            assert_eq!(guard_calls, 1, "{checkpoint}");
+            assert_eq!(compensate_calls, 2, "{checkpoint} 应瞬时失败后重试一次");
+            assert!(engine.keys.is_empty(), "{checkpoint} 键盘账本必须归零");
+            assert!(engine.buttons.is_empty(), "{checkpoint} 鼠标账本必须归零");
+            assert!(engine.held.is_none(), "{checkpoint} held 记录必须归零");
+            assert!(!engine.retry, "{checkpoint} 成功后不得残留重试态");
+            assert!(!engine.worker.is_spawned(), "测试不得启动真实输入线程");
+        }
+    }
+}
+
+/// 几何豁免不覆盖安全失败；持久失败保留账本，后续补偿成功才清零。
+#[test]
+fn release_geometry_waiver_preserves_security_and_retry_ledger() {
+    assert_eq!(
+        release_validation(Err(WindowInputOutcome::HardPause(Pause::Locked)), true),
+        Err(WindowInputOutcome::HardPause(Pause::Locked))
+    );
+    let mut engine = release_ledger();
+    let outcome = engine.compensate_release_with(WindowInputOutcome::GeometryChanged, |_, _| {
+        Err(AppError::PermissionDenied("UIPI".into()))
+    });
+    assert_eq!(
+        outcome,
+        WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied)
+    );
+    assert!(engine.retry && engine.held.is_some());
+    assert_eq!(engine.keys.len(), 1);
+    assert_eq!(engine.buttons.len(), 1);
+    let outcome =
+        engine.compensate_release_with(WindowInputOutcome::GeometryChanged, |_, batch| {
+            assert_eq!(batch.len(), 9);
+            Ok(())
+        });
+    assert_eq!(outcome, WindowInputOutcome::Injected);
+    assert!(engine.keys.is_empty() && engine.buttons.is_empty());
+    assert!(engine.held.is_none() && !engine.retry);
+}
+
+/// 持键降级点与普通映射使用同一虚拟桌面换算，负坐标副屏不会被夹到其他窗口。
+#[test]
+fn degraded_mouse_point_uses_the_same_absolute_mapping() {
+    let desktop = VirtualDesktopBounds {
+        left: -1920,
+        top: -100,
+        width: 3840,
+        height: 1080,
+    };
+    let point = (-1200, 300);
+    assert_eq!(
+        absolute_from_pixel(point, desktop),
+        map_point(
+            Rect {
+                x: point.0,
+                y: point.1,
+                width: 800,
+                height: 600,
+            },
+            nndesk_protocol::NormalizedCoord::default(),
+            desktop,
+        )
+        .map(|(_, absolute)| absolute)
+    );
 }

@@ -3,7 +3,8 @@
 
 use nndesk_application::{
     DiscoveredWindow as Window, DiscoveredWindowKind as Kind, DiscoveredWindowRect as Rect,
-    NativeWindowHandle, WindowInstanceToken, is_transient_popup as shared_transient_popup,
+    NativeWindowHandle, WindowInstanceToken, WindowRelationFacts, WindowRelationRole,
+    classify_window_relation,
 };
 use std::collections::HashMap;
 
@@ -40,23 +41,38 @@ pub fn eligible(class: &str, visible: bool, cloaked: bool, rect: Rect) -> bool {
         .any(|noise| class.eq_ignore_ascii_case(noise))
 }
 
-/// 原生菜单比 owner 更具体；文件对话框及禁用父窗的模态窗不能当作下拉框合成。
+/// 强关系判定不接收视觉提示，供输入与测试直接复用。
+pub fn relation_role(class_name: &str, hints: WindowHints) -> WindowRelationRole {
+    relation_role_with_visual_hint(class_name, hints, false)
+}
+
+/// 发现层可附带空白小窗视觉提示，但它永远不能升级为前台或输入强归属。
+pub fn relation_role_with_visual_hint(
+    class_name: &str,
+    hints: WindowHints,
+    visual_overlay_hint: bool,
+) -> WindowRelationRole {
+    classify_window_relation(WindowRelationFacts {
+        class_name,
+        has_owner: hints.owner.is_some(),
+        owner_disabled: hints.owner_disabled,
+        popup_style: hints.popup_style,
+        tool_or_no_activate: hints.tool_or_no_activate,
+        visual_overlay_hint,
+    })
+}
+
+/// 将共享关系映射为发现层事实；弱浮层只保留视觉关联语义。
 pub fn classify(window: &Window, hints: WindowHints) -> Kind {
-    let class = window.token.class_name.as_str();
-    if shared_transient_popup(class, hints.popup_style, hints.tool_or_no_activate) {
-        Kind::TransientPopup
-    } else if class == "#32770" || hints.owner_disabled {
-        Kind::ModalDialog
-    } else if window.title.trim().is_empty()
+    let visual_overlay_hint = window.title.trim().is_empty()
         && window.rect.width <= 640
         && window.rect.height <= 480
-        && (hints.popup_style || hints.owner.is_some() || hints.tool_or_no_activate)
-    {
-        Kind::TransientPopup
-    } else if hints.owner.is_some() {
-        Kind::ModalDialog
-    } else {
-        Kind::Secondary
+        && (hints.popup_style || hints.owner.is_some() || hints.tool_or_no_activate);
+    match relation_role_with_visual_hint(&window.token.class_name, hints, visual_overlay_hint) {
+        WindowRelationRole::IndependentModal => Kind::ModalDialog,
+        WindowRelationRole::VerifiedTransient => Kind::TransientPopup,
+        WindowRelationRole::WeaklyAssociatedOverlay => Kind::WeaklyAssociatedOverlay,
+        WindowRelationRole::UnrelatedSibling => Kind::Secondary,
     }
 }
 
@@ -74,12 +90,16 @@ fn overlap(left: Rect, right: Rect) -> i64 {
 fn anchor(child: &Window, hints: WindowHints, windows: &[(Window, WindowHints)]) -> Option<u64> {
     let candidates = windows.iter().map(|(window, _)| window).filter(|parent| {
         parent.window_id != child.window_id
-            && parent.kind != Kind::TransientPopup
+            && !matches!(
+                parent.kind,
+                Kind::TransientPopup | Kind::WeaklyAssociatedOverlay
+            )
             && parent.app_id == child.app_id
-            && (child.kind != Kind::TransientPopup
-                || (parent.token.pid == child.token.pid
-                    && parent.token.process_create_time_100ns
-                        == child.token.process_create_time_100ns))
+            && (!matches!(
+                child.kind,
+                Kind::TransientPopup | Kind::WeaklyAssociatedOverlay
+            ) || (parent.token.pid == child.token.pid
+                && parent.token.process_create_time_100ns == child.token.process_create_time_100ns))
     });
     if let Some(owner) = hints.owner {
         return candidates
@@ -87,7 +107,7 @@ fn anchor(child: &Window, hints: WindowHints, windows: &[(Window, WindowHints)])
             .find(|parent| parent.token.handle == owner)
             .map(|parent| parent.window_id);
     }
-    if child.kind != Kind::TransientPopup {
+    if child.kind != Kind::WeaklyAssociatedOverlay {
         return None;
     }
     candidates

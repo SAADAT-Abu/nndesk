@@ -233,9 +233,9 @@ fn launch_requires_successful_discovery_and_a_missing_main_window() {
     );
 }
 
-/// 独立推流的模态对话框不得进入父壳 owned 白名单，避免父窗口点击穿透到子模态。
+/// 模态对话框无论是否独立推流都不得进入父壳 owned 白名单，避免父窗口点击穿透到子模态。
 #[test]
-fn independently_streamed_modal_is_excluded_from_parent_input_scope() {
+fn independent_modal_never_shares_parent_input_scope() {
     use nndesk_application::{DiscoveredWindowRect, NativeWindowHandle, WindowInstanceToken};
     let rect = DiscoveredWindowRect {
         x: 0,
@@ -287,8 +287,11 @@ fn independently_streamed_modal_is_excluded_from_parent_input_scope() {
     discovery.windows.insert(2, (modal, adapter));
     let cancel = tokio_util::sync::CancellationToken::new();
     discovery.selected = HashSet::from([1]);
-    let parent_only = discovery.input(1, &cancel).expect("parent target");
-    assert_eq!(parent_only.owned.len(), 1, "未独立推流的模态属于父壳");
+    let unselected_modal = discovery.input(1, &cancel).expect("parent target");
+    assert!(
+        unselected_modal.owned.is_empty(),
+        "未独立推流的模态同样不得继承父壳输入"
+    );
     discovery.selected.insert(2);
     let separately_streamed = discovery.input(1, &cancel).expect("parent target");
     assert!(
@@ -332,9 +335,10 @@ fn selected_transient_popup_stays_in_parent_scope_but_siblings_and_modal_do_not(
     let popup = window(2, Some(1), 1002, Kind::TransientPopup);
     let modal = window(3, Some(1), 1003, Kind::ModalDialog);
     let sibling = window(4, None, 1004, Kind::TransientPopup);
+    let weak = window(5, Some(1), 1005, Kind::WeaklyAssociatedOverlay);
     let adapter: Arc<dyn WindowDiscoveryPort> = Arc::new(WinWindowDiscoveryAdapter::default());
     let mut discovery = Discovery::default();
-    for window in [parent, popup, modal, sibling] {
+    for window in [parent, popup, modal, sibling, weak] {
         let id = window.window_id;
         discovery.windows.insert(id, (window, adapter.clone()));
     }
@@ -347,5 +351,9 @@ fn selected_transient_popup_stays_in_parent_scope_but_siblings_and_modal_do_not(
     assert!(
         !handles.contains(&1004),
         "同进程无归属兄弟不得进入父壳输入范围"
+    );
+    assert!(
+        !handles.contains(&1005),
+        "弱关联浮层只能视觉合成，不得进入父壳输入范围"
     );
 }

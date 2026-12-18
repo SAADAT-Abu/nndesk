@@ -336,6 +336,37 @@ fn desktop_lock_pauses_all_live_once_and_recovery_clears_without_edge() {
     );
 }
 
+/// UAC 暂停后即使中间没有 scan，恢复交互桌面的下一轮 reconcile 也必须换槽换代并下发更新。
+#[test]
+fn desktop_pause_marks_rebind_without_intermediate_scan() {
+    let mut session = WindowSession::default();
+    let target = window(1);
+    session.reconcile([target.clone()]);
+    let before = session.catalog().next().unwrap().clone();
+    let paused = session.reconcile_desktop(Err(Pause::UacOrSecureDesktop));
+    assert_eq!(paused.len(), 1);
+    assert!(session.reconcile_desktop(Ok(())).is_empty());
+
+    let messages = session.reconcile([target]);
+    let after = session.catalog().next().unwrap().clone();
+    assert_ne!(after.generation, before.generation);
+    assert_ne!(after.stream_slot, before.stream_slot);
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::AppWindowCatalogUpdate { .. }))
+    );
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        Message::AppWindowStreamBound {
+            window_id: 1,
+            stream_slot,
+            generation,
+            ..
+        } if *stream_slot == after.stream_slot.unwrap() && *generation == after.generation
+    )));
+}
+
 /// 被动前台发现或显式聚焦都不得清除硬屏障，只有对应原因的显式重试才恢复。
 #[test]
 fn passive_foreground_discovery_cannot_clear_hard_blocks() {
@@ -462,6 +493,21 @@ fn reattach_is_restricted_to_app_connection() {
     };
     assert!(ConnectionPurpose::StandaloneApp.allows_host_control(&request));
     assert!(!ConnectionPurpose::Desktop.allows_host_control(&request));
+}
+
+/// 桌面连接不得借输入 epoch 位绕过独立应用用途隔离。
+#[test]
+fn desktop_connection_rejects_standalone_input_epoch() {
+    use nndesk_application::ports::transport::ConnectionPurpose;
+    let input = Message::AppWindowInputEpoch {
+        window_id: 7,
+        stream_slot: 1,
+        generation: 2,
+        input_epoch: 3,
+        event: nndesk_protocol::AppWindowInputEvent::ReleaseAll,
+    };
+    assert!(ConnectionPurpose::StandaloneApp.allows_host_control(&input));
+    assert!(!ConnectionPurpose::Desktop.allows_host_control(&input));
 }
 
 /// 无连续性证明的新连接不能隐式选择实例；即使只发现一窗也必须由用户重新选择。
@@ -836,4 +882,230 @@ fn lifecycle_and_isolated_failure() {
     assert!(session.bound(2, 2, 2).is_none());
     session.reconcile([windows[0].clone()]);
     assert_eq!(session.budget(1, 12000, 60).0, 12000);
+}
+
+/// 捕获线程先退出报 Minimized，同尺寸快速恢复也必须退休旧绑定并分配新 Runner 槽位。
+#[test]
+fn minimized_terminal_event_forces_fresh_runner_binding_on_same_size_restore() {
+    let mut session = WindowSession::default();
+    let restored = window(1);
+    session.reconcile([restored.clone()]);
+    let old = session.catalog().next().unwrap().clone();
+    assert_eq!((old.stream_slot, old.generation), (Some(1), 1));
+
+    // 媒体事件先于发现扫描到达；下一轮快照已经是恢复后的 minimized=false。
+    session.pause(1, Pause::Minimized);
+    let messages = session.reconcile([restored.clone()]);
+    let current = session.catalog().next().unwrap().clone();
+    assert_eq!(current.state, State::Streaming);
+    assert_ne!(current.stream_slot, old.stream_slot);
+    assert_ne!(current.generation, old.generation);
+    assert!(
+        session
+            .bound(1, old.stream_slot.unwrap(), old.generation)
+            .is_none()
+    );
+    let slot = current.stream_slot.unwrap();
+    assert!(session.bound(1, slot, current.generation).is_some());
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        Message::AppWindowStreamBound {
+            window_id: 1,
+            stream_slot,
+            generation,
+            ..
+        } if *stream_slot == slot && *generation == current.generation
+    )));
+}
+
+/// 同连续链的旧视频别名可路由释放；软暂停、硬暂停和跨连接旧 epoch 一律失效。
+#[test]
+fn input_epoch_aliases_never_cross_termination_or_connection_boundaries() {
+    let mut session = WindowSession::default();
+    let original = window(1);
+    session.reconcile([original.clone()]);
+    let first = session.catalog().next().unwrap().clone();
+    assert!(session.adopt_input_epoch(
+        1,
+        first.stream_slot.unwrap(),
+        first.generation,
+        41,
+        &original,
+    ));
+
+    let mut resized = original.clone();
+    resized.rect.width += 200;
+    session.reconcile([resized.clone()]);
+    let second = session.catalog().next().unwrap().clone();
+    let route = session
+        .resolve_input_route(
+            1,
+            first.stream_slot.unwrap(),
+            first.generation,
+            41,
+            &resized,
+        )
+        .expect("普通 resize 必须保留同一输入连续链");
+    assert_eq!(route.stream_slot, second.stream_slot.unwrap());
+    assert_eq!(route.generation, second.generation);
+    assert_eq!(route.input_epoch, 41);
+
+    // 软暂停保留视频绑定，但旧 epoch 立即退休；新普通按下才能建立新 epoch。
+    session.retire_input(1);
+    assert!(
+        session
+            .resolve_input_route(
+                1,
+                first.stream_slot.unwrap(),
+                first.generation,
+                41,
+                &resized,
+            )
+            .is_none()
+    );
+    session.reconcile([resized.clone()]);
+    let current = session.catalog().next().unwrap().clone();
+    assert!(session.adopt_input_epoch(
+        1,
+        current.stream_slot.unwrap(),
+        current.generation,
+        42,
+        &resized,
+    ));
+    assert!(
+        session
+            .resolve_input_route(
+                1,
+                current.stream_slot.unwrap(),
+                current.generation,
+                41,
+                &resized,
+            )
+            .is_none()
+    );
+    assert!(
+        session
+            .resolve_input_route(
+                1,
+                current.stream_slot.unwrap(),
+                current.generation,
+                42,
+                &resized,
+            )
+            .is_some()
+    );
+
+    // 重连即使复用 window_id/slot/generation，旧连接 epoch 也不能释放新持键。
+    let mut reconnected = WindowSession::default();
+    reconnected.reconcile([resized.clone()]);
+    let reused = reconnected.catalog().next().unwrap().clone();
+    assert!(reconnected.adopt_input_epoch(
+        1,
+        reused.stream_slot.unwrap(),
+        reused.generation,
+        42,
+        &resized,
+    ));
+    assert!(
+        reconnected
+            .resolve_input_route(
+                1,
+                reused.stream_slot.unwrap(),
+                reused.generation,
+                41,
+                &resized,
+            )
+            .is_none()
+    );
+}
+
+/// 软暂停退休的 epoch 下界必须拒绝在途旧按下复活；窗口消失后才允许编号复用。
+#[test]
+fn retired_input_epoch_blocks_stale_readoption_until_window_disappears() {
+    let mut session = WindowSession::default();
+    let target = window(1);
+    session.reconcile([target.clone()]);
+    let first = session.catalog().next().unwrap().clone();
+    let slot = first.stream_slot.unwrap();
+    assert!(session.adopt_input_epoch(1, slot, first.generation, 1, &target));
+    session.retire_input(1);
+    assert!(
+        !session.adopt_input_epoch(1, slot, first.generation, 1, &target),
+        "已退休 epoch 不得被在途旧按下重新采纳"
+    );
+    assert!(
+        session.adopt_input_epoch(1, slot, first.generation, 2, &target),
+        "更高 epoch 必须能够建立新连续链"
+    );
+
+    session.reconcile([]);
+    session.reconcile([target.clone()]);
+    let reborn = session.catalog().next().unwrap().clone();
+    assert!(
+        session.adopt_input_epoch(
+            1,
+            reborn.stream_slot.unwrap(),
+            reborn.generation,
+            1,
+            &target,
+        ),
+        "窗口消失后退休下界必须清理，避免新实例被旧编号锁死"
+    );
+}
+
+/// 锁屏早于扫描、锁屏期间新增子窗都零建流；恢复后恰好重建四路预算。
+#[test]
+fn early_lock_and_new_child_create_zero_runners_then_restore_exact_budget() {
+    let mut windows: Vec<_> = (1..=8).map(window).collect();
+    let mut session = WindowSession::default();
+
+    // Denied/锁屏事实早于首次目录扫描到达。
+    session.reconcile_desktop(Err(Pause::Locked));
+    let messages = session.reconcile(windows.clone());
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, Message::AppWindowStreamBound { .. }))
+    );
+    assert!(session.catalog().all(|item| item.stream_slot.is_none()));
+    assert!(
+        session
+            .catalog()
+            .all(|item| item.state == State::PausedBlocked)
+    );
+
+    let mut child = window(9);
+    child.parent_window_id = Some(1);
+    child.kind = Kind::ModalDialog;
+    windows.push(child);
+    let messages = session.reconcile(windows.clone());
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, Message::AppWindowStreamBound { .. })),
+        "锁屏期间新增子窗也不得创建 Runner"
+    );
+    assert_eq!(session.catalog().count(), 9);
+    assert!(session.catalog().all(|item| item.stream_slot.is_none()));
+
+    session.reconcile_desktop(Ok(()));
+    let messages = session.reconcile(windows);
+    let bound: Vec<_> = messages
+        .iter()
+        .filter(|message| matches!(message, Message::AppWindowStreamBound { .. }))
+        .collect();
+    assert_eq!(bound.len(), MAX_LIVE_APP_STREAMS);
+    let streaming: Vec<_> = session
+        .catalog()
+        .filter(|item| item.state == State::Streaming)
+        .collect();
+    assert_eq!(streaming.len(), MAX_LIVE_APP_STREAMS);
+    assert!(streaming.iter().all(|item| item.stream_slot.is_some()));
+    assert_eq!(
+        session
+            .catalog()
+            .filter(|item| item.state == State::PausedBudget)
+            .count(),
+        9 - MAX_LIVE_APP_STREAMS
+    );
 }

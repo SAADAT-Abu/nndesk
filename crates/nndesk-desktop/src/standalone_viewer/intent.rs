@@ -20,6 +20,85 @@ pub(crate) async fn send_input_with_paste_sync(
 }
 
 impl Actor {
+    /// 将桥接意图重新对账为当前连接的线缆消息；过期身份和普通未就绪输入返回 None。
+    pub(super) fn input_message(
+        &self,
+        shell: SessionId,
+        ticket: Option<Ticket>,
+        continuity: Option<InputContinuity>,
+        event: nndesk_ui::AppWindowInputEvent,
+    ) -> Option<ControlMessage> {
+        let release_all = matches!(event, nndesk_ui::AppWindowInputEvent::ReleaseAllModifiers);
+        let is_release = release_all
+            || matches!(
+                event,
+                nndesk_ui::AppWindowInputEvent::Button {
+                    state: nndesk_protocol::KeyState::Released,
+                    ..
+                } | nndesk_ui::AppWindowInputEvent::Key {
+                    state: nndesk_protocol::KeyState::Released,
+                    ..
+                }
+            );
+        // 任何事件都必须属于当前连接、窗口实例和连续 epoch；旧桥迟到事件直接退休。
+        let continuity = continuity.filter(|incoming| {
+            self.windows.get(&shell).is_some_and(|state| {
+                state.continuity == Some(*incoming)
+                    && state.snapshot.input_epoch == incoming.input_epoch
+            })
+        })?;
+        let exact_match = ticket.is_some_and(|ticket| {
+            ticket.input_epoch == continuity.input_epoch
+                && self.windows.get(&shell).is_some_and(|state| {
+                    state.ticket == Some(ticket)
+                        && state::input_allowed(
+                            &state.snapshot,
+                            ticket.stream_slot.is_some(),
+                            release_all,
+                        )
+                })
+        });
+        // 旧协议没有 epoch，只允许精确绑定；新协议才允许同连续链的释放路由。
+        if !exact_match && (!is_release || !self.supports_input_epoch) {
+            return None;
+        }
+        let effective_ticket = self.windows.get(&shell).and_then(|state| {
+            state
+                .ticket
+                .filter(|ticket| {
+                    ticket.input_epoch == continuity.input_epoch
+                        && ticket.connection_generation == continuity.connection_generation
+                        && ticket.window_id == continuity.window_id
+                })
+                .or(Some(Ticket {
+                    connection_generation: continuity.connection_generation,
+                    window_id: continuity.window_id,
+                    generation: state.snapshot.generation,
+                    stream_slot: state.snapshot.stream_slot,
+                    input_epoch: continuity.input_epoch,
+                }))
+        })?;
+        let slot = effective_ticket.stream_slot?;
+        let event = wire_input(event);
+        // 新桥就绪后才会触发自动激活；释放可跨 Catalog→Bound 空档路由到当前连续所有者。
+        Some(if self.supports_input_epoch {
+            ControlMessage::AppWindowInputEpoch {
+                window_id: effective_ticket.window_id,
+                stream_slot: slot,
+                generation: effective_ticket.generation,
+                input_epoch: continuity.input_epoch,
+                event,
+            }
+        } else {
+            ControlMessage::AppWindowInput {
+                window_id: effective_ticket.window_id,
+                stream_slot: slot,
+                generation: effective_ticket.generation,
+                event,
+            }
+        })
+    }
+
     /// 写入窗口命令并在激活命令写入前原子登记待确认目标；写入失败回滚控制态与旧目标。
     pub(super) async fn write_activation_command(
         &mut self,
@@ -79,43 +158,26 @@ impl Actor {
             Intent::Input {
                 shell,
                 ticket,
+                continuity,
                 event,
                 pre_paste,
             } => {
-                let release_all =
-                    matches!(event, nndesk_ui::AppWindowInputEvent::ReleaseAllModifiers);
-                if let Some(ticket) = ticket
-                    && self.windows.get(&shell).is_some_and(|state| {
-                        state.ticket == Some(ticket)
-                            && state::input_allowed(
-                                &state.snapshot,
-                                ticket.stream_slot.is_some(),
-                                release_all,
-                            )
-                    })
-                    && let Some(slot) = ticket.stream_slot
+                let Some(message) = self.input_message(shell, ticket, continuity, event) else {
+                    return true;
+                };
+                if send_input_with_paste_sync(
+                    transport,
+                    pre_paste,
+                    clipboard.paste_sync(&self.cancel),
+                    &message,
+                )
+                .await
+                .is_err()
                 {
-                    // 粘贴触发键：必须先在同一串行写者内完成剪贴板抢同步，再发送 `V Pressed`。
-                    let message = ControlMessage::AppWindowInput {
-                        window_id: ticket.window_id,
-                        stream_slot: slot,
-                        generation: ticket.generation,
-                        event: wire_input(event),
-                    };
-                    if send_input_with_paste_sync(
-                        transport,
-                        pre_paste,
-                        clipboard.paste_sync(&self.cancel),
-                        &message,
-                    )
-                    .await
-                    .is_err()
-                    {
-                        return false;
-                    }
-                    if self.cancel.is_cancelled() {
-                        return false;
-                    }
+                    return false;
+                }
+                if self.cancel.is_cancelled() {
+                    return false;
                 }
             }
             Intent::Command(shell, ticket, command) => {
@@ -123,7 +185,7 @@ impl Actor {
                     && self
                         .windows
                         .get(&shell)
-                        .is_some_and(|state| state.ticket == Some(ticket))
+                        .is_some_and(|state| state.command_ticket_matches(ticket))
                 {
                     let message = ControlMessage::AppWindowCommand {
                         window_id: ticket.window_id,
@@ -144,7 +206,7 @@ impl Actor {
                     && self
                         .windows
                         .get(&shell)
-                        .is_some_and(|state| state.ticket == Some(ticket))
+                        .is_some_and(|state| state.command_ticket_matches(ticket))
                     && send_control(
                         transport,
                         &ControlMessage::AppWindowCommand {

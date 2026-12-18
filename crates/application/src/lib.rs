@@ -85,4 +85,7 @@ pub use viewer::{
     OLD_TRANSPORT_MICRO_TIMEOUT, ViewerConnectRequest, ViewerSessionOrchestrator,
     ViewerSessionSnapshot,
 };
-pub use window_foreground::{ForegroundFacts, is_owned_effective_foreground, is_transient_popup};
+pub use window_foreground::{
+    ForegroundFacts, WindowRelationFacts, WindowRelationRole, classify_window_relation,
+    is_owned_effective_foreground, is_transient_popup, relation_allows_parent_input,
+};

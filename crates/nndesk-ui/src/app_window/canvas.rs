@@ -27,11 +27,8 @@ fn geometry(bounds: Bounds<Pixels>, resolution: (u32, u32), scale: f32) -> Viewp
 }
 
 impl StandaloneAppWindowView {
-    /// 标题栏和信箱黑边都不属于远端窗口，不把越界坐标夹到最近边缘。
-    fn map(&self, position: Point<Pixels>) -> Option<NormalizedCoord> {
-        if !self.interaction.accepts_input() {
-            return None;
-        }
+    /// 只做几何映射，不掺入普通输入门禁；配对抬键在重绑等待期也必须使用同一坐标系。
+    fn map_position(&self, position: Point<Pixels>) -> Option<NormalizedCoord> {
         let (bounds, scale, _) = self.viewport?;
         geometry(bounds, self.frames.resolution(), scale).map_to_normalized(
             (position.x - bounds.origin.x).into(),
@@ -39,22 +36,31 @@ impl StandaloneAppWindowView {
         )
     }
 
-    /// 只有在图像中按下的按钮才配对释放，拖出图像时仅清理，不伪造点击位置。
+    /// 标题栏和信箱黑边都不属于远端窗口，普通按下/移动越界时不夹到最近边缘。
+    fn map(&self, position: Point<Pixels>) -> Option<NormalizedCoord> {
+        self.interaction
+            .accepts_input()
+            .then(|| self.map_position(position))
+            .flatten()
+    }
+
+    /// 已登记按钮必须成对释放；映射失败时使用按下/最后拖拽坐标，不触发额外全释放。
     fn mouse_up(&mut self, event: &MouseUpEvent) {
-        if !self.pressed.contains(&event.button) {
+        let Some(index) = self
+            .pressed
+            .iter()
+            .position(|pressed| pressed.button == event.button)
+        else {
             return;
-        }
-        self.pressed.retain(|button| *button != event.button);
-        if let Some(pos) = self.map(event.position) {
-            self.interaction.send_input(AppWindowInputEvent::Button {
+        };
+        let pressed = self.pressed.remove(index);
+        let pos = self.map_position(event.position).unwrap_or(pressed.pos);
+        self.interaction
+            .send_paired_release(AppWindowInputEvent::Button {
                 pos,
                 button: map_mouse_button(event.button),
                 state: KeyState::Released,
             });
-        } else {
-            self.reset_input();
-            self.interaction.release();
-        }
     }
 }
 
@@ -131,6 +137,9 @@ pub(super) fn render(
         .child(drawing)
         .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, _| {
             if let Some(pos) = view.map(event.position) {
+                for pressed in &mut view.pressed {
+                    pressed.pos = pos;
+                }
                 view.interaction
                     .send_input(AppWindowInputEvent::Pointer { pos });
             }
@@ -170,7 +179,12 @@ pub(super) fn render(
                         window.is_window_active(),
                     ) {
                         CanvasPressOutcome::Sent => {
-                            view.pressed.push(event.button);
+                            if let Some(pos) = pos {
+                                view.pressed.push(super::PressedMouse {
+                                    button: event.button,
+                                    pos,
+                                });
+                            }
                         }
                         CanvasPressOutcome::Activate => {
                             view.sync_activation_hint(cx);

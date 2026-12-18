@@ -126,6 +126,8 @@ pub struct StandaloneAppWindowSnapshot {
     pub window_id: u64,
     pub stream_slot: Option<u16>,
     pub generation: u64,
+    /// 输入所有权连续代次；与视频 `(stream_slot, generation)` 正交，终止边界必须改变。
+    pub input_epoch: u64,
     pub app_name: String,
     pub window_title: String,
     pub device_name: String,
@@ -147,6 +149,24 @@ impl StandaloneAppWindowSnapshot {
     pub fn binding(&self) -> (u64, Option<u16>, u64) {
         (self.window_id, self.stream_slot, self.generation)
     }
+
+    /// 只依据查看端显式分配的 `input_epoch` 判断连续重绑，不再从两次状态差异猜测所有权。
+    /// 视频绑定变化仍然独立强制重新呈现首帧。
+    pub fn is_same_window_rebind(&self, next: &Self) -> bool {
+        let rebindable = |status: &StandaloneAppWindowStatus| {
+            matches!(
+                status,
+                StandaloneAppWindowStatus::Streaming | StandaloneAppWindowStatus::Launching { .. }
+            )
+        };
+        self.input_epoch != 0
+            && self.input_epoch == next.input_epoch
+            && self.window_id != 0
+            && self.window_id == next.window_id
+            && self.binding() != next.binding()
+            && rebindable(&self.status)
+            && rebindable(&next.status)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -167,6 +187,15 @@ impl Presentation {
     pub fn same_generation(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
+}
+
+/// 一次原子快照提交的正交副作用；调用方不得把输入连续性当成首帧许可。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotTransition {
+    pub presentation_reset: bool,
+    pub input_reset: bool,
+    /// 视图层已安装新首帧计时器后才可执行的自动激活，避免同步桥回调抢先请求。
+    pub auto_activation: bool,
 }
 
 pub struct WindowInteraction {
@@ -203,18 +232,155 @@ impl WindowInteraction {
         false
     }
 
-    /// 桥接绑定随窗口代次变化，必须先向旧绑定释放按键。
-    pub fn replace_bridge(&mut self, bridge: Arc<dyn StandaloneAppWindowBridge>) -> bool {
-        if !Arc::ptr_eq(&self.bridge, &bridge) {
-            self.release();
-            self.bridge = bridge;
+    /// 计算快照副作用：输入 epoch 负责持键连续性，视频 binding/status 负责首帧许可。
+    fn plan_snapshot(
+        &self,
+        next: &StandaloneAppWindowSnapshot,
+        force_input_reset: bool,
+        force_presentation_reset: bool,
+    ) -> SnapshotTransition {
+        let binding_changed = self.snapshot.binding() != next.binding();
+        let status_changed = self.snapshot.status != next.status;
+        let rebindable = |status: &StandaloneAppWindowStatus| {
+            matches!(
+                status,
+                StandaloneAppWindowStatus::Streaming | StandaloneAppWindowStatus::Launching { .. }
+            )
+        };
+        let preserve_input = self.snapshot.input_epoch != 0
+            && self.snapshot.input_epoch == next.input_epoch
+            && self.snapshot.window_id == next.window_id
+            && rebindable(&self.snapshot.status)
+            && rebindable(&next.status);
+        let continuity_changed = binding_changed
+            || status_changed
+            || self.snapshot.input_epoch != next.input_epoch
+            || self.snapshot.window_id != next.window_id;
+        let leaving_ready = self.snapshot.control_state == AppWindowControlState::Ready
+            && next.control_state != AppWindowControlState::Ready;
+        SnapshotTransition {
+            presentation_reset: force_presentation_reset || binding_changed || status_changed,
+            input_reset: force_input_reset
+                || leaving_ready
+                || (continuity_changed && !preserve_input),
+            auto_activation: false,
+        }
+    }
+
+    /// 原子提交桥接与快照：先在旧桥完成必要的释放，再安装新桥并触发自动激活。
+    /// 同一连续 epoch 可以保留持键，但任何新视频绑定都获得全新 presentation。
+    pub fn apply_binding(
+        &mut self,
+        next: StandaloneAppWindowSnapshot,
+        bridge: Arc<dyn StandaloneAppWindowBridge>,
+        force_input_reset: bool,
+        force_presentation_reset: bool,
+    ) -> SnapshotTransition {
+        self.apply_binding_impl(
+            next,
+            bridge,
+            force_input_reset,
+            force_presentation_reset,
+            false,
+        )
+    }
+
+    /// 视图专用入口：保留自动激活标记，由调用方安装首帧计时后再消费。
+    pub(super) fn apply_binding_deferred(
+        &mut self,
+        next: StandaloneAppWindowSnapshot,
+        bridge: Arc<dyn StandaloneAppWindowBridge>,
+        force_input_reset: bool,
+        force_presentation_reset: bool,
+    ) -> SnapshotTransition {
+        self.apply_binding_impl(
+            next,
+            bridge,
+            force_input_reset,
+            force_presentation_reset,
+            true,
+        )
+    }
+
+    /// 原子安装桥和快照；是否立即消费自动激活由调用方按计时器顺序显式选择。
+    fn apply_binding_impl(
+        &mut self,
+        mut next: StandaloneAppWindowSnapshot,
+        bridge: Arc<dyn StandaloneAppWindowBridge>,
+        force_input_reset: bool,
+        force_presentation_reset: bool,
+        defer_auto_activation: bool,
+    ) -> SnapshotTransition {
+        let mut transition = self.plan_snapshot(&next, force_input_reset, force_presentation_reset);
+        if self.optimistic_activating && !transition.presentation_reset && !transition.input_reset {
+            if self.focused
+                && next.status == StandaloneAppWindowStatus::Streaming
+                && next.control_state == AppWindowControlState::Background
+            {
+                next.control_state = AppWindowControlState::Activating;
+            } else {
+                self.optimistic_activating = false;
+            }
+        }
+        let was_streaming = self.streaming();
+        if !self.closed && was_streaming && transition.input_reset {
+            self.bridge
+                .send_input(AppWindowInputEvent::ReleaseAllModifiers);
+        }
+        if transition.input_reset || transition.presentation_reset {
+            self.optimistic_activating = false;
+        }
+        if transition.presentation_reset {
             self.presentation = Presentation::default();
             self.menu_open = false;
-            self.optimistic_activating = false;
-            self.notify_capture_observer();
-            return true;
         }
-        false
+        self.bridge = bridge;
+        self.snapshot = next;
+        self.notify_capture_observer();
+        transition.auto_activation =
+            defer_auto_activation && self.auto_activate_on_stream && self.streaming();
+        if !defer_auto_activation {
+            let _ = self.consume_auto_activation();
+        }
+        transition
+    }
+
+    /// 兼容现有调用方，返回是否重置呈现；需要完整副作用时使用 `apply_snapshot_transition`。
+    pub fn apply_snapshot(&mut self, next: StandaloneAppWindowSnapshot) -> bool {
+        self.apply_snapshot_transition(next).presentation_reset
+    }
+
+    /// 以当前桥原子更新快照，并把输入与呈现副作用显式返回给视图层。
+    pub fn apply_snapshot_transition(
+        &mut self,
+        next: StandaloneAppWindowSnapshot,
+    ) -> SnapshotTransition {
+        let bridge = self.bridge.clone();
+        self.apply_binding(next, bridge, false, false)
+    }
+
+    /// 显式换桥表示旧绑定终止；连续重绑应改用携带同一 epoch 的 `apply_binding`。
+    pub fn replace_bridge(&mut self, bridge: Arc<dyn StandaloneAppWindowBridge>) -> bool {
+        if Arc::ptr_eq(&self.bridge, &bridge) {
+            return false;
+        }
+        let snapshot = self.snapshot.clone();
+        self.apply_binding(snapshot, bridge, true, true);
+        true
+    }
+
+    /// 保留旧入口供兼容调用；`preserve_input` 只影响持键，绝不继承旧首帧许可。
+    pub fn replace_bridge_with_flag(
+        &mut self,
+        bridge: Arc<dyn StandaloneAppWindowBridge>,
+        preserve_input: bool,
+    ) -> bool {
+        if Arc::ptr_eq(&self.bridge, &bridge) {
+            return false;
+        }
+        let snapshot = self.snapshot.clone();
+        self.apply_binding(snapshot, bridge, !preserve_input, true);
+        true
     }
 
     /// 即使初始快照已经推流，仍需等待当前窗口的首次实际呈现。
@@ -252,50 +418,6 @@ impl WindowInteraction {
         if let Some(observer) = &self.capture_observer {
             observer(self.accepts_input());
         }
-    }
-
-    /// 保留同一推流代次的绘制许可，避免每次遥测刷新都阻断按键；仅离开 Ready 控制态时释放一次。
-    pub fn apply_snapshot(&mut self, mut next: StandaloneAppWindowSnapshot) -> bool {
-        let old_control = self.snapshot.control_state;
-        let old_accepts = self.accepts_input();
-        let reset =
-            self.snapshot.binding() != next.binding() || self.snapshot.status != next.status;
-        if reset {
-            self.optimistic_activating = false;
-        } else if self.optimistic_activating {
-            // 只抑制同一本地焦点下尚未被主导端确认的在途 Background；
-            // 一旦主导端回传任意其他状态或本地失焦，就交还权威控制态，避免卡死在 Activating。
-            if self.focused
-                && next.status == StandaloneAppWindowStatus::Streaming
-                && next.control_state == AppWindowControlState::Background
-            {
-                next.control_state = AppWindowControlState::Activating;
-            } else {
-                self.optimistic_activating = false;
-            }
-        }
-        if reset {
-            if self.streaming() {
-                self.release();
-            }
-            self.presentation = Presentation::default();
-            self.menu_open = false;
-        } else if !self.closed && self.snapshot.status == StandaloneAppWindowStatus::Streaming {
-            let leaving_ready = old_control == AppWindowControlState::Ready
-                && next.control_state != AppWindowControlState::Ready;
-            let will_accept = next.status == StandaloneAppWindowStatus::Streaming
-                && self.focused
-                && !self.menu_open
-                && next.control_state == AppWindowControlState::Ready
-                && self.presentation.is_painted();
-            if leaving_ready || (old_accepts && !will_accept) {
-                self.release();
-            }
-        }
-        self.snapshot = next;
-        self.notify_capture_observer();
-        let _ = self.consume_auto_activation();
-        reset
     }
 
     /// 仅新壳或显式恢复动作重新武装一次首流自动激活，常规换代/DPI 重绑不得抢回焦点。
@@ -428,6 +550,23 @@ impl WindowInteraction {
     /// 所有普通键鼠输入走同一出口，拒绝黑屏期和遮罩后的迟到事件。
     pub fn send_input(&self, event: AppWindowInputEvent) {
         if self.accepts_input() {
+            self.bridge.send_input(event);
+        }
+    }
+
+    /// 已登记持键的配对抬起不受首帧/Launching 普通输入门禁拦截，但仍必须属于当前连续 epoch。
+    pub fn send_paired_release(&self, event: AppWindowInputEvent) {
+        let paired = matches!(
+            event,
+            AppWindowInputEvent::Key {
+                state: nndesk_application::KeyState::Released,
+                ..
+            } | AppWindowInputEvent::Button {
+                state: nndesk_application::KeyState::Released,
+                ..
+            }
+        );
+        if paired && !self.closed && self.snapshot.input_epoch != 0 {
             self.bridge.send_input(event);
         }
     }

@@ -8,6 +8,24 @@ use nndesk_domain::AccessMode;
 use super::{AppWindowInputEvent, StandaloneAppLocalAction, StandaloneAppWindowView, menu::Action};
 use crate::{InputBridge, KeyDispatchOutcome, LocalShortcutAction};
 
+/// 方向键与 Tab 共用同一环形选择模型，空动作集和未知按键不改变选择。
+pub(super) fn keyboard_selection(
+    key: &str,
+    shift: bool,
+    selection: usize,
+    count: usize,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    match key {
+        "up" | "left" => Some((selection + count - 1) % count),
+        "tab" if shift => Some((selection + count - 1) % count),
+        "down" | "right" | "tab" => Some((selection + 1) % count),
+        _ => None,
+    }
+}
+
 /// 键盘只激活当前可见动作，按住回车或空格不得重复提交。
 pub(super) fn keyboard_activation(
     key: &str,
@@ -22,9 +40,9 @@ pub(super) fn keyboard_activation(
 }
 
 impl StandaloneAppWindowView {
-    /// 只提取键盘事件，拒绝所有带桌面显示器标识的输入类型。
+    /// 普通按键走输入门禁；账本产生的抬键和清理释放走独立出口，拒绝桌面显示器输入类型。
     fn send_key(&self, event: ReliableInputEvent) {
-        self.interaction.send_input(match event {
+        let event = match event {
             ReliableInputEvent::Key {
                 scancode,
                 hid_usage,
@@ -37,9 +55,23 @@ impl StandaloneAppWindowView {
                 modifiers,
             },
             ReliableInputEvent::UnicodeText { text } => AppWindowInputEvent::Text { text },
-            ReliableInputEvent::ReleaseAllModifiers => AppWindowInputEvent::ReleaseAllModifiers,
+            ReliableInputEvent::ReleaseAllModifiers => {
+                self.interaction.release();
+                return;
+            }
             _ => return,
-        });
+        };
+        if matches!(
+            event,
+            AppWindowInputEvent::Key {
+                state: nndesk_application::KeyState::Released,
+                ..
+            }
+        ) {
+            self.interaction.send_paired_release(event);
+        } else {
+            self.interaction.send_input(event);
+        }
     }
 
     /// 本地快捷键优先，菜单和候选列表复用方向键、Tab 与回车导航。
@@ -93,14 +125,11 @@ impl StandaloneAppWindowView {
                     self.activate(action, window, cx);
                     return;
                 }
-                match key {
-                    "up" | "left" => self.selection = (self.selection + count - 1) % count,
-                    "tab" if mods.shift => self.selection = (self.selection + count - 1) % count,
-                    "down" | "right" | "tab" => self.selection = (self.selection + 1) % count,
-                    _ => return,
+                if let Some(next) = keyboard_selection(key, mods.shift, self.selection, count) {
+                    self.selection = next;
+                    self.scroll.scroll_to_item(self.selection);
+                    cx.notify();
                 }
-                self.scroll.scroll_to_item(self.selection);
-                cx.notify();
             }
         } else if self.interaction.accepts_input() {
             match self
@@ -118,32 +147,33 @@ impl StandaloneAppWindowView {
         }
     }
 
-    /// 仅转发配对成功的按键释放，避免把菜单快捷键的尾事件发给远端。
+    ///只有账本中真实按下的键才产生抬键；Launching/首帧等待期间也必须完成配对释放。
     pub(super) fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.interaction.accepts_input()
-            && let Some(event) = self
-                .keyboard
-                .on_key_up(&event.keystroke, AccessMode::FullControl)
+        if let Some(event) = self
+            .keyboard
+            .on_key_up(&event.keystroke, AccessMode::FullControl)
         {
             self.send_key(event);
         }
         cx.stop_propagation();
     }
 
-    /// 遮罩期间不更新远端按键追踪，重获控制时从干净的修饰键集合开始。
+    /// 就绪时正常处理修饰键；阻塞期只消费已有持键的释放，不登记新的远端按下。
     pub(super) fn modifiers(
         &mut self,
         event: &ModifiersChangedEvent,
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        if self.interaction.accepts_input() {
-            for event in self
-                .keyboard
+        let events = if self.interaction.accepts_input() {
+            self.keyboard
                 .on_modifiers_changed(event.modifiers, AccessMode::FullControl)
-            {
-                self.send_key(event);
-            }
+        } else {
+            self.keyboard
+                .on_modifiers_changed_release_only(event.modifiers, AccessMode::FullControl)
+        };
+        for event in events {
+            self.send_key(event);
         }
     }
 }

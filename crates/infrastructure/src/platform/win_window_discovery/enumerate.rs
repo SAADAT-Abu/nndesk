@@ -2,13 +2,13 @@
 //! @author kongweiguang
 
 use super::{
-    classify::{WindowHints, eligible},
+    classify::{WindowHints, eligible, relation_role},
     platform_error,
 };
 use nndesk_application::{
     DiscoveredWindow as Window, DiscoveredWindowKind, DiscoveredWindowRect as Rect,
     ForegroundFacts, NativeWindowHandle, WindowCaptureError as Error, WindowInstanceToken,
-    is_owned_effective_foreground,
+    WindowRelationRole, is_owned_effective_foreground,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -181,6 +181,46 @@ pub(super) fn identity(handle: NativeWindowHandle) -> Option<WindowInstanceToken
     })
 }
 
+/// 在身份校验通过后读取实时最小化状态，禁止用上一轮发现快照决定恢复。
+pub(super) fn is_minimized(handle: NativeWindowHandle) -> Option<bool> {
+    let hwnd = HWND(usize::try_from(handle.0).ok()? as *mut c_void);
+    identity(handle)?;
+    Some(unsafe { IsIconic(hwnd) }.as_bool())
+}
+
+/// 实时复核 Owner、进程实例和瞬态样式；任何一项变化都立即撤销父窗输入授权。
+pub(super) fn validate_owned(parent: &WindowInstanceToken, child: &WindowInstanceToken) -> bool {
+    let Some(live_parent) = identity(parent.handle) else {
+        return false;
+    };
+    let Some(live_child) = identity(child.handle) else {
+        return false;
+    };
+    if !parent.matches(&live_parent)
+        || !child.matches(&live_child)
+        || live_parent.pid != live_child.pid
+        || live_parent.process_create_time_100ns != live_child.process_create_time_100ns
+    {
+        return false;
+    }
+    let hwnd = HWND(child.handle.0 as usize as *mut c_void);
+    let owner_hwnd = unsafe { GetWindow(hwnd, GW_OWNER) }.ok();
+    let owner_disabled =
+        owner_hwnd.is_some_and(|value| !unsafe { IsWindowEnabled(value) }.as_bool());
+    let owner = owner_hwnd.map(|value| NativeWindowHandle(value.0 as u64));
+    if owner != Some(parent.handle) {
+        return false;
+    }
+    let extended = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    let hints = WindowHints {
+        owner,
+        owner_disabled,
+        popup_style: unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_POPUP.0 != 0,
+        tool_or_no_activate: extended & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0,
+    };
+    relation_role(&live_child.class_name, hints) == WindowRelationRole::VerifiedTransient
+}
+
 /// DWM 边框不含隐形缩放区，客户区原点则单独转换为屏幕坐标。
 fn geometry(hwnd: HWND) -> Option<(Rect, Rect)> {
     unsafe {
@@ -319,6 +359,7 @@ struct SnapshottedForeground {
     pid: u32,
     visible: bool,
     minimized: bool,
+    owner_disabled: bool,
     class_name: String,
     popup_style: bool,
     tool_or_no_activate: bool,
@@ -333,6 +374,7 @@ impl SnapshottedForeground {
             pid: self.pid,
             visible: self.visible,
             minimized: self.minimized,
+            owner_disabled: self.owner_disabled,
             class_name: &self.class_name,
             popup_style: self.popup_style,
             tool_or_no_activate: self.tool_or_no_activate,
@@ -350,6 +392,7 @@ fn foreground_facts() -> Option<SnapshottedForeground> {
         let mut pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut pid));
         let owner = GetWindow(fg, GW_OWNER).ok();
+        let owner_disabled = owner.is_some_and(|value| !IsWindowEnabled(value).as_bool());
         let style = GetWindowLongW(fg, GWL_STYLE) as u32;
         let extended = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
         let mut class = [0u16; 256];
@@ -365,6 +408,7 @@ fn foreground_facts() -> Option<SnapshottedForeground> {
             pid,
             visible: IsWindowVisible(fg).as_bool(),
             minimized: IsIconic(fg).as_bool(),
+            owner_disabled,
             class_name,
             popup_style: style & WS_POPUP.0 != 0,
             tool_or_no_activate: extended & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0,

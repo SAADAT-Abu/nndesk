@@ -32,6 +32,8 @@ pub enum DiscoveredWindowKind {
     Secondary,
     ModalDialog,
     TransientPopup,
+    /// 仅允许视觉关联的无 Owner 浮层，不获得独立流或父窗输入授权。
+    WeaklyAssociatedOverlay,
 }
 
 /// 外框与客户区统一使用屏幕物理像素，允许副屏负坐标。
@@ -114,7 +116,15 @@ pub trait WindowDiscoveryPort: Send + Sync {
     ) -> Result<Vec<DiscoveredWindow>, WindowCaptureError>;
     /// 每次重新读取系统身份，不以旧的发现快照证明存活。
     fn validate(&self, token: &WindowInstanceToken) -> bool;
-    /// 仅交付当前归属已验证父窗口的同进程瞬态窗口，按前至后排列。
+    /// 实时读取最小化状态；不支持的平台返回 `None`，调用方不得用陈旧快照代替。
+    fn is_minimized(&self, _token: &WindowInstanceToken) -> Option<bool> {
+        None
+    }
+    /// 实时校验子窗口是否仍是父窗口的强归属瞬态；默认拒绝，平台必须显式实现。
+    fn validate_owned(&self, _parent: &WindowInstanceToken, _child: &WindowInstanceToken) -> bool {
+        false
+    }
+    /// 交付可视觉合成的浮层；是否允许输入由 `validate_owned` 独立实时校验。
     fn owned_popups(
         &self,
         parent: &WindowInstanceToken,

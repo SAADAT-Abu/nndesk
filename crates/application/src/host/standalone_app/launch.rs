@@ -181,7 +181,10 @@ impl LaunchBook {
                     .iter()
                     .filter(|window| {
                         window.app_id == app
-                            && window.kind != Kind::TransientPopup
+                            && !matches!(
+                                window.kind,
+                                Kind::TransientPopup | Kind::WeaklyAssociatedOverlay
+                            )
                             && window.rect.width > 0
                             && window.rect.height > 0
                             && target.map_or(

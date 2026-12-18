@@ -42,17 +42,19 @@ pub fn map_point(
         rect.x.checked_add(left as i32)?,
         rect.y.checked_add(top as i32)?,
     );
+    Some((pixel, absolute_from_pixel(pixel, desktop)?))
+}
+
+/// 将已可信的物理像素转换为虚拟桌面绝对坐标，供几何降级时的配对鼠标释放复用。
+fn absolute_from_pixel(pixel: (i32, i32), desktop: VirtualDesktopBounds) -> Option<(i32, i32)> {
     let axis = |screen: i32, origin: i32, size: u32| {
         let offset = i64::from(screen) - i64::from(origin);
         (size > 0 && size <= 65536 && (0..i64::from(size)).contains(&offset))
             .then(|| (((offset * 2 + 1) * 32768) / i64::from(size)) as i32)
     };
     Some((
-        pixel,
-        (
-            axis(pixel.0, desktop.left, desktop.width)?,
-            axis(pixel.1, desktop.top, desktop.height)?,
-        ),
+        axis(pixel.0, desktop.left, desktop.width)?,
+        axis(pixel.1, desktop.top, desktop.height)?,
     ))
 }
 
@@ -121,6 +123,17 @@ fn outcome_from_pause(reason: Pause) -> WindowInputOutcome {
     }
 }
 
+/// 释放校验只豁免几何变化，窗口实例、桌面、权限和归属错误仍原样返回。
+fn release_validation(
+    result: Result<(), WindowInputOutcome>,
+    is_release: bool,
+) -> Result<(), WindowInputOutcome> {
+    match result {
+        Err(WindowInputOutcome::GeometryChanged) if is_release => Ok(()),
+        other => other,
+    }
+}
+
 /// 判断事件是否可能申请输入归属：被动悬停、抬起、空滚轮与强制释放永不抢归属。
 pub fn claims_input_ownership(event: &Event) -> bool {
     match event {
@@ -133,24 +146,101 @@ pub fn claims_input_ownership(event: &Event) -> bool {
     }
 }
 
+/// 将原生句柄数值转换为 Windows HWND，仅在系统适配层使用。
+fn raw_hwnd(handle: u64) -> HWND {
+    HWND(handle as usize as *mut std::ffi::c_void)
+}
+
+/// 窗口输入的系统查询边界；生产使用 Win32，回归可在同一调用链注入确定性事实。
+pub trait WindowInputSystem: Send + Sync {
+    fn is_iconic(&self, handle: u64) -> bool;
+    fn foreground_window(&self) -> u64;
+    fn bounds(&self, token: &WindowInstanceToken, extended_frame: bool) -> Option<Rect>;
+    fn check_foreground_integrity(&self) -> Result<(), WindowInputOutcome>;
+    fn check_point_integrity(&self, point: (i32, i32)) -> Result<(), WindowInputOutcome>;
+    fn window_root_at(&self, point: (i32, i32)) -> u64;
+    fn virtual_desktop_bounds(&self) -> VirtualDesktopBounds;
+}
+
+/// 默认 Win32 系统实现，保留原有 DWM、前台、UIPI 和命中测试语义。
+pub struct Win32InputSystem;
+
+impl WindowInputSystem for Win32InputSystem {
+    /// 读取真实最小化状态。
+    fn is_iconic(&self, handle: u64) -> bool {
+        unsafe { IsIconic(raw_hwnd(handle)) }.as_bool()
+    }
+
+    /// 读取当前真实前台窗口。
+    fn foreground_window(&self) -> u64 {
+        unsafe { GetForegroundWindow() }.0 as u64
+    }
+
+    /// 读取已验证实例的最新外框。
+    fn bounds(&self, token: &WindowInstanceToken, extended_frame: bool) -> Option<Rect> {
+        bounds(token, extended_frame)
+    }
+
+    /// 在前台执行 UIPI 完整性检查。
+    fn check_foreground_integrity(&self) -> Result<(), WindowInputOutcome> {
+        let mut probe = UipiTargetProbe::new();
+        probe
+            .check_foreground()
+            .map_err(|_| WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied))
+    }
+
+    /// 在指定像素执行 UIPI 完整性检查。
+    fn check_point_integrity(&self, point: (i32, i32)) -> Result<(), WindowInputOutcome> {
+        let mut probe = UipiTargetProbe::new();
+        probe
+            .check_point(point.0, point.1)
+            .map_err(|_| WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied))
+    }
+
+    /// 返回指定像素的根窗口；空命中返回 0，祖先查询失败时保留原始窗口。
+    fn window_root_at(&self, point: (i32, i32)) -> u64 {
+        let raw = unsafe {
+            WindowFromPoint(POINT {
+                x: point.0,
+                y: point.1,
+            })
+        };
+        if raw.0.is_null() {
+            return 0;
+        }
+        let root = unsafe { GetAncestor(raw, GA_ROOT) };
+        if root.0.is_null() {
+            raw.0 as u64
+        } else {
+            root.0 as u64
+        }
+    }
+
+    /// 读取真实虚拟桌面原点和尺寸，供所有坐标映射共用。
+    fn virtual_desktop_bounds(&self) -> VirtualDesktopBounds {
+        query_virtual_desktop_bounds()
+    }
+}
+
 #[derive(Clone)]
 pub struct InputTarget {
     pub discovery: Arc<dyn WindowDiscoveryPort>,
     pub window: Window,
     pub owned: Vec<WindowInstanceToken>,
     pub desktop: Arc<dyn Fn() -> Result<(), Pause> + Send + Sync>,
+    pub system: Arc<dyn WindowInputSystem>,
 }
 
 impl InputTarget {
-    /// 授权只延伸至已校准且当前仍属于目标的菜单和模态框，不接受同进程任意兄弟窗口。
-    pub(super) fn allows(&self, handle: HWND) -> bool {
+    /// 仅目标自身和实时强归属瞬态可继承输入；模态、弱浮层和无关兄弟窗口一律拒绝。
+    pub fn allows(&self, handle: HWND) -> bool {
         let parent = hwnd(&self.window.token);
-        handle == parent
-            || self.owned.iter().any(|token| {
-                hwnd(token) == handle
-                    && self.discovery.validate(token)
-                    && unsafe { GetWindow(handle, GW_OWNER) }.is_ok_and(|owner| owner == parent)
-            })
+        if handle == parent {
+            return self.discovery.validate(&self.window.token);
+        }
+        self.owned.iter().any(|token| {
+            hwnd(token) == handle && self.discovery.validate_owned(&self.window.token, token)
+        })
     }
 
     /// 先核验安全桌面、实例令牌与最小化等硬屏障，确保安全失败优先于几何重扫。
@@ -160,7 +250,7 @@ impl InputTarget {
         if !self.discovery.validate(token) {
             return Err(WindowInputOutcome::HardPause(Pause::CaptureError));
         }
-        if unsafe { IsIconic(hwnd(token)) }.as_bool() {
+        if self.system.is_iconic(token.handle.0) {
             return Err(WindowInputOutcome::HardPause(Pause::Minimized));
         }
         Ok(())
@@ -168,26 +258,24 @@ impl InputTarget {
 
     /// 核验目标或其验证归属弹层仍在前台且未被 UIPI 拦截，独立于几何缓存。
     fn check_foreground(&self) -> Result<(), WindowInputOutcome> {
-        if !self.allows(unsafe { GetForegroundWindow() }) {
+        if !self.allows(raw_hwnd(self.system.foreground_window())) {
             return Err(WindowInputOutcome::InputBlocked(
                 InputBlockReason::FocusLost,
             ));
         }
-        let mut probe = UipiTargetProbe::new();
-        probe
-            .check_foreground()
-            .map_err(|_| WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied))
+        self.system.check_foreground_integrity()?;
+        Ok(())
     }
 
     /// 读取最新 DWM 外框判断缓存几何是否已过期，供拖拽巡检只触发重扫而不释放持键。
     fn geometry_changed(&self) -> bool {
-        bounds(&self.window.token, true) != Some(self.window.rect)
+        self.system.bounds(&self.window.token, true) != Some(self.window.rect)
     }
 
     /// 注入前用最新已验证外框刷新映射矩形；刷新失败返回 GeometryChanged 以保留持键状态。
     fn refresh_geometry(&mut self) -> Result<bool, WindowInputOutcome> {
         self.check_environment()?;
-        let Some(actual) = bounds(&self.window.token, true) else {
+        let Some(actual) = self.system.bounds(&self.window.token, true) else {
             return Err(WindowInputOutcome::GeometryChanged);
         };
         if actual == self.window.rect {
@@ -202,7 +290,10 @@ impl InputTarget {
     pub(super) fn check_keyboard(&self) -> Result<(), WindowInputOutcome> {
         self.check_environment()?;
         self.check_foreground()?;
-        classify_geometry(bounds(&self.window.token, true), self.window.rect)
+        classify_geometry(
+            self.system.bounds(&self.window.token, true),
+            self.window.rect,
+        )
     }
 
     /// 位置类事件按真实目标像素命中测试，仅接受目标根窗及其已验证子控件/受控弹层。
@@ -219,18 +310,16 @@ impl InputTarget {
                 client.y.saturating_add(client.height / 2),
             )
         });
-        classify_geometry(bounds(&self.window.token, true), self.window.rect)?;
-        let mut probe = UipiTargetProbe::new();
-        probe
-            .check_point(left, top)
-            .map_err(|_| WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied))?;
-        let raw = unsafe { WindowFromPoint(POINT { x: left, y: top }) };
-        if raw.0.is_null() {
+        classify_geometry(
+            self.system.bounds(&self.window.token, true),
+            self.window.rect,
+        )?;
+        self.system.check_point_integrity((left, top))?;
+        let root = self.system.window_root_at((left, top));
+        if root == 0 {
             return Err(WindowInputOutcome::InputBlocked(InputBlockReason::Occluded));
         }
-        let root = unsafe { GetAncestor(raw, GA_ROOT) };
-        let root = if root.0.is_null() { raw } else { root };
-        if !self.allows(root) {
+        if !self.allows(raw_hwnd(root)) {
             return Err(WindowInputOutcome::InputBlocked(InputBlockReason::Occluded));
         }
         Ok(())
@@ -269,6 +358,18 @@ enum CheckKind {
     Positional(Option<(i32, i32)>),
 }
 
+/// 最终输入线程上的校验闭包，测试 guard 与生产 worker 共用同一类型。
+type WindowGuard = Box<dyn FnOnce() -> Result<(), WindowInputOutcome> + Send + 'static>;
+
+/// 一次窗口输入的完整路由和事件，避免参数列表随身份字段继续膨胀。
+struct InputDispatch {
+    target: InputTarget,
+    slot: u16,
+    generation: u64,
+    input_epoch: u64,
+    event: Event,
+}
+
 impl InputTarget {
     /// 按事件类型运行对应校验并返回实际目标像素。
     fn check_event(
@@ -281,7 +382,7 @@ impl InputTarget {
                 Ok((CheckKind::Keyboard, None))
             }
             Event::Pointer { pos } | Event::Button { pos, .. } | Event::Wheel { pos, .. } => {
-                let point = map_point(self.window.rect, *pos, query_virtual_desktop_bounds())
+                let point = map_point(self.window.rect, *pos, self.system.virtual_desktop_bounds())
                     .map(|(pixel, _)| pixel);
                 if point.is_none() {
                     return Err(WindowInputOutcome::InputBlocked(InputBlockReason::Occluded));
@@ -317,6 +418,8 @@ pub struct WindowInputRebind {
     pub new_generation: u64,
     /// 必须一致的最新原生 HWND 句柄，身份变化一律拒绝改绑。
     pub handle: u64,
+    /// 连续重绑前后必须相同；终止边界不允许通过改绑保留持键。
+    pub input_epoch: u64,
 }
 
 /// 当前持键/拖拽的完整账本，额外携带原生 HWND 身份防止跨实例重绑偷带旧按下状态。
@@ -326,6 +429,7 @@ struct HeldInput {
     stream_slot: u16,
     generation: u64,
     handle: u64,
+    input_epoch: u64,
     point: Option<(i32, i32)>,
     mapped_rect: Rect,
 }
@@ -559,14 +663,7 @@ impl InputCoordinator {
         {
             return false;
         }
-        if !self.app.rebind_binding(
-            rebind.window_id,
-            rebind.old_slot,
-            rebind.old_generation,
-            rebind.new_slot,
-            rebind.new_generation,
-            rebind.handle,
-        ) {
+        if !self.app.rebind_binding(rebind) {
             return false;
         }
         *owner_generation = rebind.new_generation;
@@ -667,6 +764,7 @@ pub fn inject_window_input(
     target: InputTarget,
     slot: u16,
     generation: u64,
+    input_epoch: u64,
     event: Event,
 ) -> WindowInputOutcome {
     let mut inner = coordinator();
@@ -690,7 +788,7 @@ pub fn inject_window_input(
         true,
         |app| app.release_all_modifiers(),
         |app, keys, buttons| app.release_snapshot(keys, buttons),
-        |app| app.inject(session, target, slot, generation, inject_event),
+        |app| app.inject(session, target, slot, generation, input_epoch, inject_event),
     )
 }
 
@@ -772,27 +870,20 @@ impl WindowInputEngine {
         unreachable!()
     }
     /// 同一原生窗口换代/重槽时只改绑内部账本，HWND 身份变化与旧绑定不匹配均拒绝。
-    fn rebind_binding(
-        &mut self,
-        window_id: u64,
-        old_slot: u16,
-        old_generation: u64,
-        new_slot: u16,
-        new_generation: u64,
-        new_handle: u64,
-    ) -> bool {
+    fn rebind_binding(&mut self, rebind: WindowInputRebind) -> bool {
         let Some(held) = self.held.as_mut() else {
             return false;
         };
-        if held.window_id != window_id
-            || held.stream_slot != old_slot
-            || held.generation != old_generation
-            || held.handle != new_handle
+        if held.window_id != rebind.window_id
+            || held.stream_slot != rebind.old_slot
+            || held.generation != rebind.old_generation
+            || held.handle != rebind.handle
+            || held.input_epoch != rebind.input_epoch
         {
             return false;
         }
-        held.stream_slot = new_slot;
-        held.generation = new_generation;
+        held.stream_slot = rebind.new_slot;
+        held.generation = rebind.new_generation;
         true
     }
 
@@ -856,6 +947,8 @@ impl WindowInputEngine {
         mut send: impl FnMut(&WinSendInputWorker, Vec<INPUT>) -> Result<(), AppError>,
     ) -> Result<(), AppError> {
         if self.keys.is_empty() && self.buttons.is_empty() {
+            self.held = None;
+            self.retry = false;
             return Ok(());
         }
         self.retry = true;
@@ -875,33 +968,108 @@ impl WindowInputEngine {
         unreachable!()
     }
 
+    /// worker 最终失败后确定性补偿；失败保留待释放账本，成功才清零并报告释放完成。
+    fn compensate_release_with(
+        &mut self,
+        outcome: WindowInputOutcome,
+        send: impl FnMut(&WinSendInputWorker, Vec<INPUT>) -> Result<(), AppError>,
+    ) -> WindowInputOutcome {
+        match self.release_with(send) {
+            Ok(()) => WindowInputOutcome::Injected,
+            Err(error) => {
+                tracing::warn!(%error, "窗口释放补偿失败，保留账本等待确定性重试");
+                if outcome_requires_release(outcome) {
+                    outcome
+                } else {
+                    release_error_outcome(error)
+                }
+            }
+        }
+    }
+
     /// 绑定不符直接丢弃，不能借旧事件释放新窗口的持键。
+    ///
+    /// 只有精确绑定或同一 input_epoch 的连续别名才能释放；跨连接、暂停和撤权旧事件一律拒绝。
     pub fn inject(
         &mut self,
         session: &WindowSession,
         target: InputTarget,
         slot: u16,
         generation: u64,
+        input_epoch: u64,
         event: Event,
     ) -> WindowInputOutcome {
         let id = target.window.window_id;
-        if session.bound(id, slot, generation) != Some(&target.window) {
+        let handle = target.window.token.handle.0;
+        let is_release = matches!(
+            event,
+            Event::ReleaseAll
+                | Event::Key {
+                    state: KeyState::Released,
+                    ..
+                }
+                | Event::Button {
+                    state: KeyState::Released,
+                    ..
+                }
+        );
+        let exact_bound = session.bound(id, slot, generation) == Some(&target.window);
+        let release_route = (is_release && input_epoch != 0)
+            .then(|| session.resolve_input_route(id, slot, generation, input_epoch, &target.window))
+            .flatten();
+        let epoch_valid = input_epoch == 0 || session.input_epoch(id) == Some(input_epoch);
+        if !epoch_valid || (!exact_bound && release_route.is_none()) {
             return WindowInputOutcome::Ignored;
         }
+        if is_release
+            && self.held.is_some_and(|held| {
+                held.window_id != id || held.handle != handle || held.input_epoch != input_epoch
+            })
+        {
+            return WindowInputOutcome::Ignored;
+        }
+        let (slot, generation, input_epoch) = release_route
+            .map_or((slot, generation, input_epoch), |route| {
+                (route.stream_slot, route.generation, route.input_epoch)
+            });
+        // 合法连续重绑只改写账本绑定，配对抬键仍走专用释放路径而非全释放。
+        if is_release
+            && let Some(held) = &mut self.held
+            && held.window_id == id
+            && held.handle == handle
+            && held.input_epoch == input_epoch
+        {
+            held.stream_slot = slot;
+            held.generation = generation;
+        }
+        if event == Event::ReleaseAll {
+            // ReleaseAll 不读取几何，但仍执行实例、桌面、权限与归属校验，并保证账本归零。
+            let validation = target
+                .check_environment()
+                .and_then(|()| target.check_foreground());
+            return match (validation, self.release_all_modifiers()) {
+                (Ok(()), Ok(())) => WindowInputOutcome::Injected,
+                (Err(outcome), Ok(())) => outcome,
+                (_, Err(error)) => release_error_outcome(error),
+            };
+        }
+        let held_epoch_changed = self
+            .held
+            .is_some_and(|held| held.input_epoch != input_epoch);
         if self.retry
+            || held_epoch_changed
             || self
                 .held_target()
                 .is_some_and(|old| old != (id, slot, generation))
-            || event == Event::ReleaseAll
         {
             if let Err(error) = self.release_all_modifiers() {
                 return release_error_outcome(error);
             }
-            if event == Event::ReleaseAll {
+            if is_release && self.keys.is_empty() && self.buttons.is_empty() {
                 return WindowInputOutcome::Injected;
             }
         }
-        let outcome = self.send(target, slot, generation, event);
+        let outcome = self.send(target, slot, generation, input_epoch, event);
         if outcome_requires_release(outcome)
             && let Err(error) = self.release_all_modifiers()
         {
@@ -910,18 +1078,99 @@ impl WindowInputEngine {
         outcome
     }
 
+    /// 鼠标释放优先使用最新外框；几何不可信时回退到持键账本点，绝不因刚变化就拒绝。
+    fn mapped_release_point(
+        &self,
+        target: &InputTarget,
+        pos: NormalizedCoord,
+        geometry_degraded: bool,
+    ) -> Option<((i32, i32), (i32, i32))> {
+        let desktop = target.system.virtual_desktop_bounds();
+        if geometry_degraded && let Some(held) = self.held {
+            if let Some(point) = held.point {
+                return absolute_from_pixel(point, desktop).map(|absolute| (point, absolute));
+            }
+            return map_point(held.mapped_rect, pos, desktop);
+        }
+        map_point(target.window.rect, pos, desktop)
+    }
+
     /// 单批次原子提交移动与点击，绝不构造相对输入；变化中的拖拽使用最新已验证外框映射。
+    ///
+    /// P0-01 根因修复：释放事件（Key/Button Released、ReleaseAll）遇到 GeometryChanged
+    /// 时绝不直接丢弃。键盘抬起与 ReleaseAll 不依赖几何映射可直接放行；鼠标抬起若
+    /// 几何刷新失败则回退使用持键账本记录的最后位置完成释放，防止远端卡键。
     fn send(
         &mut self,
-        mut target: InputTarget,
+        target: InputTarget,
         slot: u16,
         generation: u64,
+        input_epoch: u64,
         event: Event,
     ) -> WindowInputOutcome {
+        let worker = self.worker.clone();
+        self.send_with_hooks(
+            InputDispatch {
+                target,
+                slot,
+                generation,
+                input_epoch,
+                event,
+            },
+            move |batch, guard| worker.guarded(batch, guard),
+            |worker, batch| {
+                worker
+                    .guarded(batch, || Ok(()))
+                    .map_err(outcome_to_app_error)
+            },
+        )
+    }
+
+    /// 同一注入主体允许替换系统 guard 和补偿发送，生产包装不改变任何校验顺序。
+    fn send_with_hooks(
+        &mut self,
+        dispatch: InputDispatch,
+        mut guard: impl FnMut(Vec<INPUT>, WindowGuard) -> Result<(), WindowInputOutcome>,
+        compensate: impl FnMut(&WinSendInputWorker, Vec<INPUT>) -> Result<(), AppError>,
+    ) -> WindowInputOutcome {
+        let InputDispatch {
+            mut target,
+            slot,
+            generation,
+            input_epoch,
+            event,
+        } = dispatch;
         let id = target.window.window_id;
         let handle = target.window.token.handle.0;
-        if let Err(outcome) = target.refresh_geometry() {
-            return outcome;
+        // P0-01：释放事件在几何变化时不因 refresh_geometry 失败而丢弃。
+        let is_release = matches!(
+            event,
+            Event::ReleaseAll
+                | Event::Key {
+                    state: KeyState::Released,
+                    ..
+                }
+                | Event::Button {
+                    state: KeyState::Released,
+                    ..
+                }
+        );
+        let mut geometry_degraded = false;
+        match target.refresh_geometry() {
+            Ok(_) => {}
+            Err(WindowInputOutcome::GeometryChanged) if is_release => {
+                geometry_degraded = true;
+                // 几何刷新失败但事件是释放类：键盘直接放行，鼠标使用持键账本降级位置。
+                if matches!(event, Event::Button { .. }) {
+                    if let Some(held) = self.held {
+                        target.window.rect = held.mapped_rect;
+                    } else {
+                        // 无持键记录的鼠标抬起本就无需处理。
+                        return WindowInputOutcome::Ignored;
+                    }
+                }
+            }
+            Err(outcome) => return outcome,
         }
         let mut batch = Vec::new();
         let mut point = None;
@@ -960,7 +1209,7 @@ impl WindowInputEngine {
                 if pressed && blocked_key(key, modifiers) {
                     return WindowInputOutcome::Ignored;
                 }
-                if let Err(outcome) = target.check_keyboard() {
+                if let Err(outcome) = release_validation(target.check_keyboard(), is_release) {
                     return outcome;
                 }
                 batch.push(win_key_action_to_input(WinKeyAction { key, pressed }));
@@ -982,9 +1231,11 @@ impl WindowInputEngine {
             }
             Event::Pointer { pos } => {
                 let passive_pointer = self.buttons.is_empty();
-                let Some((pixel, (left, top))) =
-                    map_point(target.window.rect, *pos, query_virtual_desktop_bounds())
-                else {
+                let Some((pixel, (left, top))) = map_point(
+                    target.window.rect,
+                    *pos,
+                    target.system.virtual_desktop_bounds(),
+                ) else {
                     return if passive_pointer {
                         WindowInputOutcome::Ignored
                     } else {
@@ -1015,13 +1266,34 @@ impl WindowInputEngine {
                 if !pressed && !self.buttons.contains(button) {
                     return WindowInputOutcome::Ignored;
                 }
-                let Some((pixel, (left, top))) =
-                    map_point(target.window.rect, *pos, query_virtual_desktop_bounds())
-                else {
+                let mapped = if is_release {
+                    self.mapped_release_point(&target, *pos, geometry_degraded)
+                } else {
+                    map_point(
+                        target.window.rect,
+                        *pos,
+                        target.system.virtual_desktop_bounds(),
+                    )
+                };
+                let Some((mut pixel, (mut left, mut top))) = mapped else {
                     return WindowInputOutcome::InputBlocked(InputBlockReason::Occluded);
                 };
-                if let Err(outcome) = target.check_positional(Some(pixel)) {
-                    return outcome;
+                match target.check_positional(Some(pixel)) {
+                    Err(WindowInputOutcome::GeometryChanged) if is_release => {
+                        let Some((fallback_pixel, (fallback_left, fallback_top))) =
+                            self.mapped_release_point(&target, *pos, true)
+                        else {
+                            return WindowInputOutcome::InputBlocked(InputBlockReason::Occluded);
+                        };
+                        pixel = fallback_pixel;
+                        left = fallback_left;
+                        top = fallback_top;
+                    }
+                    other => {
+                        if let Err(outcome) = release_validation(other, is_release) {
+                            return outcome;
+                        }
+                    }
                 }
                 batch.push(build_mouse_input(
                     left,
@@ -1044,9 +1316,11 @@ impl WindowInputEngine {
                 if *delta_x == 0 && *delta_y == 0 {
                     return WindowInputOutcome::Ignored;
                 }
-                let Some((pixel, (left, top))) =
-                    map_point(target.window.rect, *pos, query_virtual_desktop_bounds())
-                else {
+                let Some((pixel, (left, top))) = map_point(
+                    target.window.rect,
+                    *pos,
+                    target.system.virtual_desktop_bounds(),
+                ) else {
                     return WindowInputOutcome::InputBlocked(InputBlockReason::Occluded);
                 };
                 if let Err(outcome) = target.check_positional(Some(pixel)) {
@@ -1079,15 +1353,19 @@ impl WindowInputEngine {
 
         let mapped_rect = target.window.rect;
         let guard_target = target;
-        let outcome = match self
-            .worker
-            .guarded(batch, move || guard_target.verify_kind(kind))
-        {
+        let outcome = match guard(
+            batch,
+            Box::new(move || release_validation(guard_target.verify_kind(kind), is_release)),
+        ) {
             Ok(()) => WindowInputOutcome::Injected,
             Err(outcome) => outcome,
         };
         if outcome != WindowInputOutcome::Injected {
-            return outcome;
+            return if is_release {
+                self.compensate_release_with(outcome, compensate)
+            } else {
+                outcome
+            };
         }
         if let Some((key, pressed)) = key_change
             && let Err(error) = held::commit(&mut self.keys, key, pressed, Ok(()))
@@ -1111,6 +1389,7 @@ impl WindowInputEngine {
             stream_slot: slot,
             generation,
             handle,
+            input_epoch,
             point: drag,
             mapped_rect,
         });

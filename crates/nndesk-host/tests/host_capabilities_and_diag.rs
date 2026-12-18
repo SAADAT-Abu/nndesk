@@ -15,8 +15,8 @@ use nndesk_host::{
 use nndesk_infrastructure::FileAccessOperation;
 use nndesk_protocol::{
     FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER,
-    FEAT_STANDALONE_APP, FEAT_STANDALONE_APP_CATALOG, FEAT_STANDALONE_LIVE_PREVIEW,
-    FEAT_WEBRTC_SIGNAL, FileBrowserFrame, PeerCapabilitiesExtInfo,
+    FEAT_STANDALONE_APP, FEAT_STANDALONE_APP_CATALOG, FEAT_STANDALONE_INPUT_EPOCH,
+    FEAT_STANDALONE_LIVE_PREVIEW, FEAT_WEBRTC_SIGNAL, FileBrowserFrame, PeerCapabilitiesExtInfo,
 };
 
 /// 仅 Windows 交互桌面可宣告独立应用与目录能力，其余位必须完整，切换编码器也不能改变协议能力。
@@ -31,11 +31,13 @@ fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
     assert_eq!(hw_info.supports(FEAT_STANDALONE_APP), interactive);
     assert_eq!(hw_info.supports(FEAT_STANDALONE_APP_CATALOG), interactive);
     assert_eq!(hw_info.supports(FEAT_STANDALONE_LIVE_PREVIEW), interactive);
+    assert_eq!(hw_info.supports(FEAT_STANDALONE_INPUT_EPOCH), interactive);
     assert_eq!(
         hw_info.feature_bits
             | FEAT_STANDALONE_APP
             | FEAT_STANDALONE_APP_CATALOG
-            | FEAT_STANDALONE_LIVE_PREVIEW,
+            | FEAT_STANDALONE_LIVE_PREVIEW
+            | FEAT_STANDALONE_INPUT_EPOCH,
         HOST_EXT_FEATURE_BITS
     );
     assert!(hw_info.supports(nndesk_protocol::FEAT_APP_ICONS));

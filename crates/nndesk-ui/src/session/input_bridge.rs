@@ -419,6 +419,25 @@ impl InputBridge {
         next: Modifiers,
         access_mode: AccessMode,
     ) -> Vec<ReliableInputEvent> {
+        self.on_modifiers_changed_inner(next, access_mode, true)
+    }
+
+    /// 阻塞期只释放已经登记的修饰键和补偿键，绝不把新物理按下登记成远端持键。
+    pub fn on_modifiers_changed_release_only(
+        &mut self,
+        next: Modifiers,
+        access_mode: AccessMode,
+    ) -> Vec<ReliableInputEvent> {
+        self.on_modifiers_changed_inner(next, access_mode, false)
+    }
+
+    /// 修饰键差分的共同内核；`allow_press` 由调用方的实时输入资格显式决定。
+    fn on_modifiers_changed_inner(
+        &mut self,
+        next: Modifiers,
+        access_mode: AccessMode,
+        allow_press: bool,
+    ) -> Vec<ReliableInputEvent> {
         let old = self.modifiers;
         self.modifiers = next;
 
@@ -516,9 +535,11 @@ impl InputBridge {
                 hid::usage::META_LEFT,
             ),
         ];
-        for (slot, was, is, raw_hid) in press_slots {
-            if !was && is {
-                self.push_modifier_press(slot, raw_hid, policy, mapped_flags, &mut events);
+        if allow_press {
+            for (slot, was, is, raw_hid) in press_slots {
+                if !was && is {
+                    self.push_modifier_press(slot, raw_hid, policy, mapped_flags, &mut events);
+                }
             }
         }
 

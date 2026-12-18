@@ -88,9 +88,11 @@ fn standalone_messages_round_trip() {
             executable_path: "app.exe".into(),
         },
     ];
-    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 72);
+    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 73);
     assert_eq!((FEAT_STANDALONE_APP, FEAT_APP_ICONS), (128, 256));
     assert_eq!(FEAT_STANDALONE_LIVE_PREVIEW, 1 << 11);
+    assert_eq!(FEAT_STANDALONE_INPUT_EPOCH, 1 << 13);
+    assert_ne!(KNOWN_FEATURE_BITS & FEAT_STANDALONE_INPUT_EPOCH, 0);
     let bits = KNOWN_FEATURE_BITS;
     assert_eq!(
         bits & FEAT_STANDALONE_LIVE_PREVIEW,
@@ -111,9 +113,25 @@ fn standalone_messages_round_trip() {
     }
     assert!(try_decode_control_frame_tolerant(&[0, 0, 0, 1, 56]).is_err());
     assert_eq!(
-        try_decode_control_frame_tolerant(&[0, 0, 0, 1, 73]).unwrap(),
+        try_decode_control_frame_tolerant(&[0, 0, 0, 1, 74]).unwrap(),
         Some((None, 5))
     );
+}
+
+/// 新增 epoch 输入只追加线缆标签，既有消息编号与字段保持不变。
+#[test]
+fn standalone_input_epoch_round_trips_as_append_only_extension() {
+    let message = ControlMessage::AppWindowInputEpoch {
+        window_id: 7,
+        stream_slot: 9,
+        generation: 2,
+        input_epoch: 41,
+        event: AppWindowInputEvent::ReleaseAll,
+    };
+    let wire = encode_control_frame(&message).unwrap();
+    assert_eq!(wire[4], 73);
+    assert_eq!(message.required_feature_bit(), FEAT_STANDALONE_INPUT_EPOCH);
+    assert_eq!(decode_control_frame(&wire).unwrap(), message);
 }
 
 /// 独立目录追加协议标签，确保请求和空结果不会改变既有线缆布局。

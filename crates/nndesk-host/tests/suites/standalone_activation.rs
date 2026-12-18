@@ -30,7 +30,8 @@ impl FakeSystem {
                     self.iconic.set(0);
                 }
             }),
-            set_foreground: Box::new(|handle| {
+            set_foreground: Box::new(|request, _| {
+                let handle = request.handle;
                 self.set_foreground_calls
                     .set(self.set_foreground_calls.get() + 1);
                 if self.deny_foreground.get() {
@@ -46,13 +47,144 @@ impl FakeSystem {
     }
 }
 
+/// 构造固定进程实例身份，HWND 重用测试也使用同一入口。
+fn instance(handle: u64) -> ActivationWindowInstance {
+    ActivationWindowInstance {
+        handle,
+        pid: 30,
+        process_create_time_100ns: 20,
+    }
+}
+
 /// 构造固定窗口与代次的激活请求，减少各用例重复样板。
 fn request(handle: u64, command: ActivationCommand) -> ActivationRequest {
     ActivationRequest {
+        request_id: 1,
         window_id: 7,
         generation: 3,
         handle,
+        window_instance: instance(handle),
         command,
+    }
+}
+
+/// 同步参考实现只存在于外部测试中，生产会话只使用异步入口。
+impl ActivationController {
+    /// 当前待确认目标三元组，供测试复核会话代次和窗口令牌仍有效。
+    pub(crate) fn pending(&self) -> Option<(u64, u64, u64)> {
+        self.pending
+            .map(|pending| (pending.window_id, pending.generation, pending.handle))
+    }
+
+    /// 发起一次有界激活，作为异步生产入口的确定性同步参照。
+    pub(crate) fn begin(
+        &mut self,
+        request: ActivationRequest,
+        hooks: &ActivationHooks<'_>,
+        now: Instant,
+    ) -> Vec<ActivationEffect> {
+        if let Some(pending) = self.pending {
+            if pending.window_id == request.window_id
+                && pending.generation == request.generation
+                && pending.handle == request.handle
+            {
+                return Vec::new();
+            }
+            self.pending = None;
+        }
+        if (hooks.is_foreground)(request.handle) {
+            return vec![ActivationEffect::Confirmed {
+                window_id: request.window_id,
+                generation: request.generation,
+            }];
+        }
+        let restore = request.command == ActivationCommand::Restore;
+        let pending = PendingActivation {
+            request_id: request.request_id,
+            window_id: request.window_id,
+            generation: request.generation,
+            handle: request.handle,
+            window_instance: request.window_instance,
+            command: request.command,
+            started_at: now,
+            foreground_issued: false,
+        };
+        if restore && (hooks.is_iconic)(request.handle) {
+            (hooks.show_restore)(request.handle);
+            self.pending = Some(pending);
+            return Vec::new();
+        }
+        self.attempt_foreground(pending, hooks)
+    }
+
+    /// 尝试唯一一次前台申请；系统拒绝直接失败，不附加任何重试循环。
+    fn attempt_foreground(
+        &mut self,
+        mut pending: PendingActivation,
+        hooks: &ActivationHooks<'_>,
+    ) -> Vec<ActivationEffect> {
+        if (hooks.set_foreground)(pending.request(), pending.deadline()) {
+            if (hooks.is_foreground)(pending.handle) {
+                self.pending = None;
+                return vec![ActivationEffect::Confirmed {
+                    window_id: pending.window_id,
+                    generation: pending.generation,
+                }];
+            }
+            pending.foreground_issued = true;
+            self.pending = Some(pending);
+            Vec::new()
+        } else {
+            self.pending = None;
+            vec![ActivationEffect::Failed {
+                window_id: pending.window_id,
+                generation: pending.generation,
+                reason: failure_reason(pending.handle, hooks),
+            }]
+        }
+    }
+
+    /// 由 WinEvent 或周期校准驱动观察结果：确认前台、等待恢复完成或到达截止时限。
+    pub(crate) fn poll(
+        &mut self,
+        now: Instant,
+        hooks: &ActivationHooks<'_>,
+    ) -> Vec<ActivationEffect> {
+        let Some(pending) = self.pending else {
+            return Vec::new();
+        };
+        let expired =
+            now.saturating_duration_since(pending.started_at) >= ACTIVATION_CONFIRM_TIMEOUT;
+        if !pending.foreground_issued {
+            if (hooks.is_iconic)(pending.handle) {
+                if expired {
+                    self.pending = None;
+                    return vec![ActivationEffect::Failed {
+                        window_id: pending.window_id,
+                        generation: pending.generation,
+                        reason: failure_reason(pending.handle, hooks),
+                    }];
+                }
+                return Vec::new();
+            }
+            return self.attempt_foreground(pending, hooks);
+        }
+        if (hooks.is_foreground)(pending.handle) {
+            self.pending = None;
+            return vec![ActivationEffect::Confirmed {
+                window_id: pending.window_id,
+                generation: pending.generation,
+            }];
+        }
+        if expired {
+            self.pending = None;
+            return vec![ActivationEffect::Failed {
+                window_id: pending.window_id,
+                generation: pending.generation,
+                reason: failure_reason(pending.handle, hooks),
+            }];
+        }
+        Vec::new()
     }
 }
 
@@ -158,7 +290,7 @@ fn pending_activation_times_out_at_deadline() {
         is_foreground: Box::new(|_| false),
         is_iconic: Box::new(|_| false),
         show_restore: Box::new(|_| {}),
-        set_foreground: Box::new(|_| true),
+        set_foreground: Box::new(|_, _| true),
         occluded: Box::new(|_| false),
     };
     let mut controller = ActivationController::default();
@@ -226,9 +358,11 @@ fn restore_generation_bump_keeps_pending_and_resolves_current_generation() {
     let mut controller = ActivationController::default();
     let now = Instant::now();
     let request = ActivationRequest {
+        request_id: 1,
         window_id: 7,
         generation: initial,
         handle: 1001,
+        window_instance: instance(1001),
         command: ActivationCommand::Restore,
     };
     assert!(controller.begin(request, &hooks, now).is_empty());
@@ -275,6 +409,16 @@ fn transient_owned_popup_classification_excludes_modals() {
     assert!(!transient("App", 0x10CF_0000, 0));
 }
 
+/// 激活遮挡采样必须复用共享关系分类，禁用 Owner 的模态不得被误判为瞬态浮层。
+#[test]
+fn activation_popup_classification_uses_shared_relation_rules() {
+    assert!(is_verified_owned_transient("#32768", false, false, false));
+    assert!(is_verified_owned_transient("Dropdown", false, true, true));
+    assert!(!is_verified_owned_transient("#32770", false, true, true));
+    assert!(!is_verified_owned_transient("Dropdown", true, true, true));
+    assert!(!is_verified_owned_transient("App", false, true, false));
+}
+
 /// 附着失败时惰性守卫不得执行未配对解绑，成功后析构恰好解绑一次。
 #[test]
 fn thread_input_attach_only_detaches_after_successful_attach() {
@@ -311,6 +455,8 @@ struct FakeZOrder {
     immediate_clears: bool,
     async_ok: bool,
     async_clears: bool,
+    cleanup_pending: bool,
+    cleanup_original: Option<bool>,
     calls: Vec<(bool, bool)>,
 }
 
@@ -325,6 +471,8 @@ impl FakeZOrder {
             immediate_clears: true,
             async_ok: true,
             async_clears: true,
+            cleanup_pending: false,
+            cleanup_original: None,
             calls: Vec::new(),
         }
     }
@@ -356,6 +504,26 @@ impl ZOrderBackend for FakeZOrder {
     fn is_topmost(&self, _: u64) -> bool {
         self.topmost
     }
+
+    /// 模拟持久清理登记，原始属性不会被残留值覆盖。
+    fn defer_cleanup(&mut self, _: u64, original_topmost: bool) {
+        self.cleanup_pending = true;
+        self.cleanup_original.get_or_insert(original_topmost);
+    }
+
+    /// 查询是否存在待确认残留。
+    fn cleanup_pending(&self, _: u64) -> bool {
+        self.cleanup_pending
+    }
+
+    /// 只有样式真正恢复才解除登记，不增加降级调用。
+    fn confirm_cleanup(&mut self, _: u64) -> bool {
+        if self.topmost {
+            return false;
+        }
+        self.cleanup_pending = false;
+        true
+    }
 }
 
 /// 仅非置顶目标执行往返，普通成功与异步重试降级都必须核对清除样式位。
@@ -386,6 +554,9 @@ fn z_order_round_trip_checks_promotion_demotion_and_single_async_retry() {
 }
 
 /// 提升失败不得伪装成功；若系统意外残留置顶或降级失败，必须显式失败并触发回滚。
+///
+/// P1-04 单一回滚责任：`restore()` 已尝试同步+异步降级后解除武装，
+/// `Drop` 不再重复执行降级，补偿总次数 ≤ 2（同步一次 + 异步一次）。
 #[test]
 fn z_order_round_trip_rejects_failed_promotion_and_stuck_topmost() {
     let mut promote_failed = FakeZOrder::normal();
@@ -405,10 +576,34 @@ fn z_order_round_trip_rejects_failed_promotion_and_stuck_topmost() {
     assert_eq!(z_order_round_trip(1, &mut stuck), ZOrderOutcome::Failed);
     assert!(stuck.topmost, "假后端持续拒绝降级时保持置顶供断言");
     assert!(stuck.calls.iter().any(|(topmost, _)| !*topmost));
+    // P1-04：restore() 内同步一次 + 异步一次，共 2 次降级尝试；
+    // Drop 不再重复补偿（单一回滚责任），总数严格 ≤ 2 次降级调用。
+    let downgrade_calls = stuck.calls.iter().filter(|(topmost, _)| !*topmost).count();
     assert!(
-        stuck.calls.len() >= 4,
-        "立即降级、一次异步重试与守卫回滚都应尝试"
+        downgrade_calls <= 2,
+        "单一回滚责任：降级补偿最多同步一次+异步一次，实际 {downgrade_calls} 次"
     );
+    assert!(stuck.cleanup_pending);
+    assert_eq!(stuck.cleanup_original, Some(false));
+
+    // 残留未清除时只延迟确认，不得误认为原始置顶，也不得再次异步补偿。
+    let calls_before_confirm = stuck.calls.len();
+    assert_eq!(
+        z_order_round_trip(1, &mut stuck),
+        ZOrderOutcome::CleanupRequired
+    );
+    assert_eq!(stuck.calls.len(), calls_before_confirm);
+    assert_eq!(stuck.cleanup_original, Some(false));
+
+    // 外界或后续系统恢复样式后，登记可解除并恢复正常激活往返。
+    stuck.topmost = false;
+    stuck.immediate_ok = true;
+    stuck.immediate_clears = true;
+    stuck.async_ok = true;
+    stuck.async_clears = true;
+    assert_eq!(z_order_round_trip(1, &mut stuck), ZOrderOutcome::Restored);
+    assert!(!stuck.cleanup_pending);
+    assert!(!stuck.topmost);
 }
 
 /// 多采样点遮挡：DWM 外框先与虚拟桌面求交，任一点可见或查询歧义都回退失焦。
@@ -523,9 +718,11 @@ fn newer_target_supersedes_older_pending() {
             .is_empty()
     );
     let second = ActivationRequest {
+        request_id: 2,
         window_id: 8,
         generation: 4,
         handle: 1002,
+        window_instance: instance(1002),
         command: ActivationCommand::Focus,
     };
     assert!(controller.begin(second, &hooks, now).is_empty());
@@ -538,6 +735,218 @@ fn newer_target_supersedes_older_pending() {
         vec![ActivationEffect::Confirmed {
             window_id: 8,
             generation: 4
+        }]
+    );
+}
+
+/// 构造独立请求身份，窗口 A/B 和请求序号均不混用。
+fn activation_request(request_id: u64, handle: u64) -> ActivationRequest {
+    ActivationRequest {
+        request_id,
+        window_id: handle,
+        generation: 1,
+        handle,
+        window_instance: instance(handle),
+        command: ActivationCommand::Focus,
+    }
+}
+
+/// 以 yield 轮询代替固定 sleep，等待有界异步结果。
+fn wait_activation_result(executor: &ActivationExecutor, request_id: u64) -> ActivationOutcome {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(outcome) = executor.take_result(request_id) {
+            return outcome;
+        }
+        assert!(Instant::now() < deadline, "worker 结果等待超时");
+        std::thread::yield_now();
+    }
+}
+
+/// A 永久阻塞时 B 仍可提交并消费结果，Session 主循环不被 500ms 同步等待卡死。
+#[test]
+fn activation_executor_isolates_blocked_target_and_preserves_sibling_results() {
+    let (a_started_tx, a_started_rx) = std::sync::mpsc::channel();
+    let (a_release_tx, a_release_rx) = std::sync::mpsc::channel();
+    let a_release = std::sync::Arc::new(std::sync::Mutex::new(a_release_rx));
+    let a_late_executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let late_sink = std::sync::Arc::clone(&a_late_executed);
+    let (b_executed_tx, b_executed_rx) = std::sync::mpsc::channel();
+    let executor = ActivationExecutor::new(std::sync::Arc::new(move |task| {
+        match task.request().handle {
+            1001 => {
+                a_started_tx.send(()).unwrap();
+                let _ = a_release.lock().unwrap().recv();
+                late_sink.store(!task.is_cancelled(), Ordering::Release);
+                ActivationOutcome::failed(Pause::FocusLost)
+            }
+            1002 => {
+                b_executed_tx.send(()).unwrap();
+                ActivationOutcome::succeeded()
+            }
+            _ => ActivationOutcome::failed(Pause::CaptureError),
+        }
+    }));
+    let a = activation_request(1, 1001);
+    assert!(executor.submit(
+        a,
+        Instant::now() + Duration::from_secs(5),
+        std::sync::Arc::new(|| true),
+    ));
+    a_started_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("A worker 必须启动");
+    assert!(executor.take_result(a.request_id).is_none());
+
+    let b = activation_request(2, 1002);
+    assert!(executor.submit(
+        b,
+        Instant::now() + Duration::from_secs(5),
+        std::sync::Arc::new(|| true),
+    ));
+    b_executed_rx
+        .recv_timeout(Duration::from_millis(250))
+        .expect("A 阻塞不得阻止 B 执行");
+    assert!(wait_activation_result(&executor, b.request_id).succeeded);
+
+    // 另一条 B 结果保留到 A 取消后，验证结果按 request_id 隔离。
+    let b_later = activation_request(3, 1002);
+    assert!(executor.submit(
+        b_later,
+        Instant::now() + Duration::from_secs(5),
+        std::sync::Arc::new(|| true),
+    ));
+    b_executed_rx
+        .recv_timeout(Duration::from_millis(250))
+        .expect("B 的后续请求也不得被 A 阻塞");
+    executor.cancel(a.request_id);
+    a_release_tx.send(()).unwrap();
+    assert!(!wait_activation_result(&executor, a.request_id).succeeded);
+    assert!(!a_late_executed.load(Ordering::Acquire));
+    assert!(wait_activation_result(&executor, b_later.request_id).succeeded);
+}
+
+/// 过期、取消和实例校验失败的任务在执行闭包前即可被淘汰。
+#[test]
+fn activation_executor_rejects_expired_cancelled_and_invalid_tasks_before_execution() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_sink = std::sync::Arc::clone(&calls);
+    let executor = ActivationExecutor::new(std::sync::Arc::new(move |_| {
+        calls_sink.fetch_add(1, Ordering::SeqCst);
+        ActivationOutcome::succeeded()
+    }));
+    assert!(!executor.submit(
+        activation_request(1, 1001),
+        Instant::now(),
+        std::sync::Arc::new(|| true),
+    ));
+
+    let expired = ActivationTask {
+        request: activation_request(2, 1001),
+        deadline: Instant::now() - Duration::from_millis(1),
+        cancel: std::sync::Arc::new(AtomicBool::new(false)),
+        validate: std::sync::Arc::new(|| true),
+    };
+    let cancelled = ActivationTask {
+        request: activation_request(3, 1001),
+        deadline: Instant::now() + Duration::from_secs(1),
+        cancel: std::sync::Arc::new(AtomicBool::new(true)),
+        validate: std::sync::Arc::new(|| true),
+    };
+    let invalid = ActivationTask {
+        request: activation_request(4, 1001),
+        deadline: Instant::now() + Duration::from_secs(1),
+        cancel: std::sync::Arc::new(AtomicBool::new(false)),
+        validate: std::sync::Arc::new(|| false),
+    };
+    for task in [expired, cancelled, invalid] {
+        assert!(!ActivationExecutor::execute_task(&executor.shared, &task).succeeded);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// 连续激活超过目标槽数时，空闲 worker 必须可回收，不能让第 9 个目标永久失败。
+#[test]
+fn activation_executor_recycles_idle_workers_beyond_target_limit() {
+    let executor = ActivationExecutor::new(std::sync::Arc::new(|_| ActivationOutcome::succeeded()));
+    for index in 0..(MAX_ACTIVATION_TARGETS + 4) {
+        let handle = 2000 + index as u64;
+        let request = activation_request(index as u64 + 1, handle);
+        assert!(
+            executor.submit(
+                request,
+                Instant::now() + Duration::from_secs(5),
+                std::sync::Arc::new(|| true),
+            ),
+            "第 {} 个不同句柄必须能够提交",
+            index + 1
+        );
+        assert!(wait_activation_result(&executor, request.request_id).succeeded);
+    }
+    assert!(executor.shared.workers.lock().unwrap().len() <= MAX_ACTIVATION_TARGETS);
+    executor.shared.workers.lock().unwrap().clear();
+}
+
+/// 空闲 worker 超过回收期限必须自动退出并释放目标槽位。
+#[test]
+fn activation_executor_retires_idle_worker_after_timeout() {
+    let executor = ActivationExecutor::with_idle_timeout(
+        std::sync::Arc::new(|_| ActivationOutcome::succeeded()),
+        Duration::from_millis(20),
+    );
+    let request = activation_request(1, 1001);
+    assert!(executor.submit(
+        request,
+        Instant::now() + Duration::from_secs(5),
+        std::sync::Arc::new(|| true),
+    ));
+    assert!(wait_activation_result(&executor, request.request_id).succeeded);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !executor.shared.workers.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "空闲 worker 必须自动退出");
+        std::thread::yield_now();
+    }
+}
+
+/// 激活请求序号必须进程级单调，跨会话共享结果表时不会碰撞。
+#[test]
+fn activation_request_ids_are_process_wide_and_monotonic() {
+    let first = next_request_id();
+    let second = next_request_id();
+    assert!(first != 0);
+    assert!(second > first);
+    let ids: std::collections::HashSet<u64> = (0..32).map(|_| next_request_id()).collect();
+    assert_eq!(ids.len(), 32);
+}
+
+/// 异步控制器在绝对截止时间立即失败，且不在主线程执行遮挡采样。
+#[test]
+fn async_controller_times_out_without_blocking_occlusion_probe() {
+    let hooks = ActivationHooks {
+        is_foreground: Box::new(|_| false),
+        is_iconic: Box::new(|_| false),
+        show_restore: Box::new(|_| {}),
+        set_foreground: Box::new(|_, _| true),
+        occluded: Box::new(|_| panic!("主循环不得执行阻塞式遮挡采样")),
+    };
+    let mut controller = ActivationController::default();
+    let now = Instant::now();
+    assert!(
+        controller
+            .begin_async(request(1001, ActivationCommand::Focus), &hooks, now)
+            .is_empty()
+    );
+    assert!(
+        controller
+            .poll_async(now + Duration::from_millis(499), &hooks, None)
+            .is_empty()
+    );
+    assert_eq!(
+        controller.poll_async(now + Duration::from_millis(500), &hooks, None),
+        vec![ActivationEffect::Failed {
+            window_id: 7,
+            generation: 3,
+            reason: Pause::FocusLost,
         }]
     );
 }

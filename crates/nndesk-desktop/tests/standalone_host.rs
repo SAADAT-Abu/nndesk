@@ -2,7 +2,8 @@
 
 use nndesk_desktop::host_net_diag::{build_host_peer_capabilities_ext, interactive_app_desktop};
 use nndesk_protocol::{
-    FEAT_APP_ICONS, FEAT_STANDALONE_APP, FEAT_STANDALONE_LIVE_PREVIEW, PeerCapabilitiesExtInfo,
+    FEAT_APP_ICONS, FEAT_STANDALONE_APP, FEAT_STANDALONE_INPUT_EPOCH, FEAT_STANDALONE_LIVE_PREVIEW,
+    PeerCapabilitiesExtInfo,
 };
 
 /// 模拟锁屏仍可宣告协议，但实时权限检查必须拒绝握手。
@@ -28,6 +29,10 @@ fn desktop_capabilities_follow_desktop_availability() {
     );
     assert_eq!(
         info.supports(FEAT_STANDALONE_LIVE_PREVIEW),
+        interactive_app_desktop()
+    );
+    assert_eq!(
+        info.supports(FEAT_STANDALONE_INPUT_EPOCH),
         interactive_app_desktop()
     );
 }

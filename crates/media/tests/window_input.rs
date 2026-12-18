@@ -177,3 +177,95 @@ fn outcome_wire_mapping_separates_integrity_from_secure_desktop() {
     assert_eq!(WindowInputOutcome::Ignored.wire_pause(), None);
     assert!(WindowInputOutcome::Injected.injected());
 }
+
+/// 输入授权矩阵直接验证 InputTarget 会实时消费强归属校验，而不是只信任实例有效。
+#[test]
+fn input_target_relationship_matrix_rejects_weak_modal_and_sibling_windows() {
+    use nndesk_application::{
+        DiscoveredWindow, DiscoveredWindowKind, NativeWindowHandle, WindowCaptureError,
+        WindowDiscoveryPort, WindowInstanceToken, WindowLifecycleSubscription, WindowRelationRole,
+        relation_allows_parent_input,
+    };
+    use nndesk_media::input::win_window_input::{InputTarget, Win32InputSystem};
+    use std::sync::Arc;
+    use windows::Win32::Foundation::HWND;
+
+    struct Relationships;
+    impl WindowDiscoveryPort for Relationships {
+        fn enumerate(&self, _: &str, _: u32) -> Result<Vec<DiscoveredWindow>, WindowCaptureError> {
+            Err(WindowCaptureError::Unsupported)
+        }
+
+        fn validate(&self, _: &WindowInstanceToken) -> bool {
+            true
+        }
+
+        fn validate_owned(&self, _: &WindowInstanceToken, child: &WindowInstanceToken) -> bool {
+            let role = match child.handle.0 {
+                11 => WindowRelationRole::IndependentModal,
+                12 => WindowRelationRole::VerifiedTransient,
+                13 => WindowRelationRole::WeaklyAssociatedOverlay,
+                _ => WindowRelationRole::UnrelatedSibling,
+            };
+            relation_allows_parent_input(role)
+        }
+
+        fn owned_popups(
+            &self,
+            _: &WindowInstanceToken,
+        ) -> Result<Vec<DiscoveredWindow>, WindowCaptureError> {
+            Err(WindowCaptureError::Unsupported)
+        }
+
+        fn subscribe(&self) -> Result<Box<dyn WindowLifecycleSubscription>, WindowCaptureError> {
+            Err(WindowCaptureError::Unsupported)
+        }
+    }
+
+    fn token(handle: u64) -> WindowInstanceToken {
+        WindowInstanceToken {
+            handle: NativeWindowHandle(handle),
+            pid: 42,
+            process_create_time_100ns: 123,
+            class_name: "App".into(),
+        }
+    }
+
+    fn hwnd(handle: u64) -> HWND {
+        HWND(handle as usize as *mut std::ffi::c_void)
+    }
+
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+    };
+    let target = InputTarget {
+        discovery: Arc::new(Relationships),
+        window: DiscoveredWindow {
+            window_id: 1,
+            parent_window_id: None,
+            token: token(1),
+            app_id: "app".into(),
+            title: "App".into(),
+            kind: DiscoveredWindowKind::Main,
+            rect,
+            client_rect: rect,
+            dpi_scale_percent: 100,
+            minimized: false,
+            maximized: false,
+            focused: true,
+            z_order: 0,
+        },
+        owned: vec![token(11), token(12), token(13), token(14)],
+        desktop: Arc::new(|| Ok(())),
+        system: Arc::new(Win32InputSystem),
+    };
+    assert!(target.allows(hwnd(1)), "目标自身必须允许输入");
+    assert!(!target.allows(hwnd(11)), "独立模态不得继承父窗输入");
+    assert!(target.allows(hwnd(12)), "强归属瞬态必须允许父窗输入");
+    assert!(!target.allows(hwnd(13)), "弱关联浮层不得获得输入授权");
+    assert!(!target.allows(hwnd(14)), "无关兄弟窗口不得获得输入授权");
+    assert!(!target.allows(hwnd(15)), "未登记窗口不得获得输入授权");
+}

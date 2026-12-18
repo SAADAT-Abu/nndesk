@@ -55,6 +55,16 @@ impl WindowDiscoveryPort for WinWindowDiscoveryAdapter {
         enumerate::identity(token.handle).is_some_and(|live| token.matches(&live))
     }
 
+    /// 恢复判定使用实时 `IsIconic`，不复用可能已经反转的发现快照。
+    fn is_minimized(&self, token: &WindowInstanceToken) -> Option<bool> {
+        enumerate::is_minimized(token.handle).filter(|_| self.validate(token))
+    }
+
+    /// 输入授权必须实时重新验证强归属，不能只信任发现时的 owned 集合。
+    fn validate_owned(&self, parent: &WindowInstanceToken, child: &WindowInstanceToken) -> bool {
+        enumerate::validate_owned(parent, child)
+    }
+
     /// 订阅方每次收到变更后刷新快照，避免每帧都遍历全系统进程。
     fn owned_popups(&self, parent: &WindowInstanceToken) -> Result<Vec<DiscoveredWindow>, Error> {
         let state = self.state.lock().map_err(platform_error)?;
@@ -69,8 +79,11 @@ impl WindowDiscoveryPort for WinWindowDiscoveryAdapter {
             .windows
             .iter()
             .filter(|window| {
-                window.kind == nndesk_application::DiscoveredWindowKind::TransientPopup
-                    && window.parent_window_id == Some(target.window_id)
+                matches!(
+                    window.kind,
+                    nndesk_application::DiscoveredWindowKind::TransientPopup
+                        | nndesk_application::DiscoveredWindowKind::WeaklyAssociatedOverlay
+                ) && window.parent_window_id == Some(target.window_id)
                     && window.app_id == target.app_id
                     && window.token.pid == parent.pid
                     && !window.minimized

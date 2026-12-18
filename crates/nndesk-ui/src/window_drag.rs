@@ -9,10 +9,10 @@
 use crate::session::input_bridge::current_local_os;
 use gpui_kit::base::{GlobalState, InteractiveElementExt as _, StyledExt as _, TextSelection};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, DispatchPhase, ElementId, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    RenderOnce, StyleRefinement, Styled, ViewElement, Window, WindowControlArea, canvas, div,
-    prelude::*,
+    AnyElement, App, ClickEvent, Context, DispatchPhase, ElementId, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, RenderOnce, StyleRefinement, Styled, Subscription, ViewElement, Window,
+    WindowControlArea, canvas, div, prelude::*,
 };
 use nndesk_domain::DeviceOs;
 
@@ -46,12 +46,57 @@ pub(crate) enum DragAction {
 }
 
 /// 单个拖动区的纯状态机，无平台类型冗余，由调用方面板统一通过 `use_keyed_state` 按窗口隔离。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct WindowDragState {
     phase: DragPhase,
+    _lifecycle: Vec<Subscription>,
+}
+
+impl Default for WindowDragState {
+    /// 纯状态机测试不注册窗口观察者；生产 keyed state 统一使用 `new`。
+    fn default() -> Self {
+        Self {
+            phase: DragPhase::Idle,
+            _lifecycle: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for WindowDragState {
+    /// 订阅句柄不参与状态调试和断言，只暴露实际拖动阶段。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WindowDragState")
+            .field("phase", &self.phase)
+            .finish()
+    }
 }
 
 impl WindowDragState {
+    /// 在 keyed state 创建时同步注册失活与析构观察者，不再等绘制或下一次鼠标事件清理。
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let activation = cx.observe_window_activation(window, |state, window, _| {
+            let active = window.is_window_active();
+            state.sync_lifecycle(active, false);
+        });
+        let release = cx.on_release(|state, _| state.cancel());
+        Self {
+            phase: DragPhase::Idle,
+            _lifecycle: vec![activation, release],
+        }
+    }
+
+    /// 失活或遮罩打开时立即回到 Idle；活跃且无遮罩不会恢复旧按压周期。
+    pub(crate) fn sync_lifecycle(&mut self, active: bool, blocked: bool) {
+        if !active || blocked {
+            self.cancel();
+        }
+    }
+
+    /// 原生移动接管后旧 Capture 周期立即失效，后续移动和抬起不得补触发动作。
+    pub(crate) fn native_move_taken_over(&mut self) {
+        self.cancel();
+    }
+
     /// 处理区域内左键 Bubble 按下：未 `default_prevented` 且未阻断时进入 `Pressed`，返回是否抑制文本选区。
     pub(crate) fn press(
         &mut self,
@@ -121,6 +166,15 @@ impl WindowDragState {
         } else {
             DragAction::None
         }
+    }
+
+    /// 统一幂等复位：窗口失焦、系统接管拖动结束或遮罩开启时主动清回 `Idle`，
+    /// 杜绝 `Pressed`/`Moving`/`ReleasedForClick` 残留到下一次鼠标事件才清理。
+    ///
+    /// 设计原因：macOS 自绘顶栏在 MouseUp 前可能因窗口失焦或系统拖动接管而中断，
+    /// 若不显式取消，残留状态会在下一次无关鼠标事件时误触发拖动或双击。
+    pub(crate) fn cancel(&mut self) {
+        self.phase = DragPhase::Idle;
     }
 }
 
@@ -219,9 +273,10 @@ impl RenderOnce for WindowDragRegion {
                 });
         }
 
-        let state =
-            window.use_keyed_state(id.clone(), cx, |_window, _cx| WindowDragState::default());
+        let state = window.use_keyed_state(id.clone(), cx, WindowDragState::new);
         let blocked = overlay_blocked || window.is_fullscreen();
+        let active = window.is_window_active();
+        state.update(cx, |state, _| state.sync_lifecycle(active, blocked));
         let down_state = state.clone();
         let move_state = state.clone();
         let up_state = state.clone();
@@ -276,6 +331,7 @@ impl RenderOnce for WindowDragRegion {
                                 TextSelection::end(window, cx);
                                 cx.stop_active_drag(window);
                                 window.start_window_move();
+                                move_state.update(cx, |state, _| state.native_move_taken_over());
                             }
                         });
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {

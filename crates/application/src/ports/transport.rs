@@ -301,13 +301,19 @@ impl ConnectionPurpose {
             return false;
         }
         match self {
-            Self::Desktop => message.required_feature_bit() != nndesk_protocol::FEAT_STANDALONE_APP,
+            Self::Desktop => {
+                message.required_feature_bit()
+                    & (nndesk_protocol::FEAT_STANDALONE_APP
+                        | nndesk_protocol::FEAT_STANDALONE_INPUT_EPOCH)
+                    == 0
+            }
             Self::StandaloneApp => matches!(
                 message,
                 ControlMessage::AppLaunchOrAttach { .. }
                     | ControlMessage::AppReattach { .. }
                     | ControlMessage::AppCancelLaunch { .. }
                     | ControlMessage::AppWindowInput { .. }
+                    | ControlMessage::AppWindowInputEpoch { .. }
                     | ControlMessage::AppWindowCommand { .. }
                     | ControlMessage::GetAppIcons { .. }
                     | ControlMessage::UpdateProfile(_)

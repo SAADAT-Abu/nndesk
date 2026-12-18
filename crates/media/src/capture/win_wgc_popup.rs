@@ -11,10 +11,12 @@ pub fn aligned_size(width: i32, height: i32) -> Option<(u32, u32)> {
     Some((even(width)?, even(height)?))
 }
 
-/// 只有发现端已确认归属且同进程实例的瞬态窗才允许进入打印路径。
+/// 强归属瞬态和弱视觉浮层都可合成展示；输入授权不复用此视觉判据。
 pub fn same_process_popup(parent: &WindowInstanceToken, popup: &DiscoveredWindow) -> bool {
-    popup.kind == DiscoveredWindowKind::TransientPopup
-        && popup.parent_window_id.is_some()
+    matches!(
+        popup.kind,
+        DiscoveredWindowKind::TransientPopup | DiscoveredWindowKind::WeaklyAssociatedOverlay
+    ) && popup.parent_window_id.is_some()
         && popup.token.handle != parent.handle
         && popup.token.pid == parent.pid
         && popup.token.process_create_time_100ns == parent.process_create_time_100ns

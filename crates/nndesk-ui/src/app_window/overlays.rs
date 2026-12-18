@@ -1,7 +1,7 @@
 //! 非推流阶段使用固定画布遮罩，安全暂停不展示旧画面或提供越权恢复。
 //! @author kongweiguang
 
-use gpui_kit::{AnyElement, Context, FontWeight, Role, div, prelude::*};
+use gpui_kit::{AnyElement, Context, FontWeight, Role, TestSupportExt, div, prelude::*, px};
 
 use super::{
     AppWindowInputBlock, AppWindowPauseReason as Pause, StandaloneAppWindowStatus as Status,
@@ -42,20 +42,38 @@ pub(super) struct SoftRecoveryStyle {
 
 /// 从当前语义令牌解析软恢复胶囊样式：按钮前景自动选择对比度更高的深浅文字。
 pub(super) fn soft_recovery_style(theme: ThemeTokens) -> SoftRecoveryStyle {
+    let surface = theme.popup_surface;
     let button_bg = theme.accent;
     SoftRecoveryStyle {
-        surface: theme.popup_surface,
+        surface,
         border: theme.border_strong,
         copy: theme.muted,
         button_bg,
         button_hover: theme.accent_hover,
         button_fg: contrasting_foreground(
-            theme.surface,
+            surface,
             button_bg,
             theme.dark_foreground,
             theme.primary_foreground,
         ),
-        focus_ring: theme.foreground,
+        focus_ring: contrasting_foreground(
+            surface,
+            surface,
+            theme.dark_foreground,
+            theme.primary_foreground,
+        ),
+    }
+}
+
+/// 选中时同时提供外环和按钮内边框，未选中时双层均透明且保留相同布局。
+pub(super) fn soft_action_focus_colors(
+    style: SoftRecoveryStyle,
+    selected: bool,
+) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+    if selected {
+        (style.focus_ring, style.button_fg)
+    } else {
+        (style.surface.opacity(0.0), style.button_bg)
     }
 }
 
@@ -102,31 +120,44 @@ pub(super) fn render_soft_pill(
         .text_color(style.copy)
         .child(div().min_w_0().truncate().child(message));
     if let Some(label) = action_label {
+        let selected = !view.interaction.menu_open && view.selection == 0;
+        let (focus_ring, focus_border) = soft_action_focus_colors(style, selected);
         pill = pill.child(
             div()
-                .id("app-soft-recovery-action")
-                .role(Role::Button)
-                .tab_index(0)
-                .aria_label(label)
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
+                .p(px(2.0))
                 .rounded(theme.radius_ctrl)
-                .border_2()
-                .border_color(style.button_bg)
-                .focus_visible(move |focused| focused.border_color(style.focus_ring))
-                .px(metrics.gap)
-                .py(metrics.gap_sm)
-                .bg(style.button_bg)
-                .text_color(style.button_fg)
-                .hover(move |hovered| hovered.bg(style.button_hover))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.activate(Action::Focus, window, cx);
-                    cx.stop_propagation();
-                }))
-                .child(label),
+                .bg(focus_ring)
+                .child(
+                    div()
+                        .id("app-soft-recovery-action")
+                        .test_support()
+                        .role(Role::Button)
+                        // P1-06 根因修复：移除 .tab_index(0)，避免胶囊按钮成为独立 GPUI 焦点目标。
+                        // 旧实现鼠标按下瞬间 GPUI 焦点从根视图切到按钮，触发根视图 on_blur →
+                        // set_focused(false) + reset_input() → 胶囊依赖 self.focused 直接消失导致点击失效。
+                        // 键盘操作已由根视图 key_down 中的 selection模型统一处理（Tab/Enter/Space/Esc），
+                        // 按钮无需独立 tab stop，视觉焦点环与真实焦点不再分裂。
+                        .aria_label(label)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .rounded(theme.radius_ctrl)
+                        .border_2()
+                        .border_color(focus_border)
+                        .px(metrics.gap)
+                        .py(metrics.gap_sm)
+                        .bg(style.button_bg)
+                        .text_color(style.button_fg)
+                        .hover(move |hovered| hovered.bg(style.button_hover))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.selection = 0;
+                            view.activate(Action::Focus, window, cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(label),
+                ),
         );
     }
     div()
