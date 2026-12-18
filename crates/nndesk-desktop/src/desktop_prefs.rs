@@ -12,8 +12,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -38,6 +38,128 @@ const SLEEP_INHIBIT_REASON: &str = "nnDesk 远程协助防休眠保护";
 pub struct PersistedPortForwardRule {
     pub device_id: Option<DeviceId>,
     pub rule: PortMappingRule,
+}
+
+/// 偏好事务栅栏所处的生命周期阶段；`Writing` 期间取消请求等待落盘结束，
+/// 提交后取消则携带快照进入回退，避免超时后的旧写入继续生效。
+enum FencePhase {
+    Active,
+    Writing,
+    Committed(FenceRollback),
+    Finalized,
+    Cancelled,
+    Failed,
+    RollingBack,
+    RolledBack,
+}
+
+/// 偏好事务提交前捕获的完整回退快照：除内存偏好外还保留显式标记与磁盘旧字节，
+/// 使延迟回退能精确还原到事务前状态，不污染其他偏好字段。
+struct FenceRollback {
+    previous_prefs: UiExtraPreferences,
+    previous_has_explicit_ui_prefs: bool,
+    previous_has_explicit_assist_auth_mode: bool,
+    previous_file_bytes: Option<Vec<u8>>,
+    committed_revision: u64,
+}
+
+/// 偏好事务取消后的处理决定。
+enum CancelDecision {
+    NothingToRollback,
+    Rollback(FenceRollback),
+}
+
+/// 跨线程偏好事务栅栏：调用方在持锁前登记事务，阻塞任务即使在别的线程排队，
+/// 取消后也会在提交前检查栅栏并拒绝延后写盘；已提交则在版本未前进时按快照回滚。
+pub struct PreferencesFence {
+    phase: Mutex<FencePhase>,
+    finished: Condvar,
+}
+
+impl PreferencesFence {
+    /// 构造处于 `Active` 阶段的新栅栏，等待事务所有者提交或取消。
+    fn new() -> Self {
+        Self {
+            phase: Mutex::new(FencePhase::Active),
+            finished: Condvar::new(),
+        }
+    }
+
+    /// 在已持有 `prefs_mutation` 锁后把栅栏推进到 `Writing`；已取消的栅栏必须拒绝落盘，
+    /// 根除超时后阻塞线程延迟获得锁再把旧模式写入磁盘的竞态。
+    fn begin_write(&self) -> Result<(), String> {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        match *phase {
+            FencePhase::Active => {
+                *phase = FencePhase::Writing;
+                Ok(())
+            }
+            _ => Err("偏好事务已取消，拒绝延后落盘".to_owned()),
+        }
+    }
+
+    /// 记录成功提交对应的回退快照并唤醒可能正在等待写入结束的取消方。
+    fn complete_committed(&self, rollback: FenceRollback) {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*phase, FencePhase::Writing) {
+            *phase = FencePhase::Committed(rollback);
+        }
+        self.finished.notify_all();
+    }
+
+    /// 标记本次写盘失败；释放任何等待中的取消方且不留下可回退快照。
+    fn complete_failed(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*phase, FencePhase::Writing) {
+            *phase = FencePhase::Failed;
+        }
+        self.finished.notify_all();
+    }
+
+    /// 正向事务已成功收尾后固化结果，此后取消方不得再回退已确认的偏好。
+    fn finalize(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*phase, FencePhase::Committed(_)) {
+            *phase = FencePhase::Finalized;
+        }
+        self.finished.notify_all();
+    }
+
+    /// 请求取消事务：未落盘立即原子切换到 `Cancelled`；正在落盘则等待其结束；
+    /// 已落盘则取走回退快照交由管理器在偏好锁内精确撤销。
+    fn request_cancel(&self) -> CancelDecision {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            match *phase {
+                FencePhase::Active => {
+                    *phase = FencePhase::Cancelled;
+                    return CancelDecision::NothingToRollback;
+                }
+                FencePhase::Writing => {
+                    phase = self.finished.wait(phase).unwrap_or_else(|p| p.into_inner());
+                }
+                FencePhase::Committed(_) => {
+                    let previous = std::mem::replace(&mut *phase, FencePhase::RollingBack);
+                    if let FencePhase::Committed(rollback) = previous {
+                        return CancelDecision::Rollback(rollback);
+                    }
+                    unreachable!("匹配分支后阶段必须仍为 Committed");
+                }
+                FencePhase::Finalized
+                | FencePhase::Cancelled
+                | FencePhase::Failed
+                | FencePhase::RollingBack
+                | FencePhase::RolledBack => return CancelDecision::NothingToRollback,
+            }
+        }
+    }
+
+    /// 标记回退流程已结束，避免同一栅栏被重复处理。
+    fn finish_rollback(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        *phase = FencePhase::RolledBack;
+        self.finished.notify_all();
+    }
 }
 
 /// 默认布尔真值，供 `PersistedUiPrefs` 旧版缺字段兼容反序列化复用。
@@ -169,6 +291,8 @@ pub struct DesktopPrefsManager {
     has_explicit_assist_auth_mode: AtomicBool,
     /// 串行化全部界面偏好读改写（普通偏好保存与硬件编解码开关并发时互不覆盖）。
     prefs_mutation: Mutex<()>,
+    /// 单调递增的偏好持久化修订号，供事务栅栏判断提交后是否已有新写入。
+    prefs_revision: AtomicU64,
     prefs: Mutex<UiExtraPreferences>,
     recent_targets: Mutex<Vec<String>>,
     port_forward_rules: Mutex<Vec<PersistedPortForwardRule>>,
@@ -222,6 +346,7 @@ impl DesktopPrefsManager {
             has_explicit_ui_prefs: AtomicBool::new(has_explicit_ui_prefs),
             has_explicit_assist_auth_mode: AtomicBool::new(has_explicit_assist_auth_mode),
             prefs_mutation: Mutex::new(()),
+            prefs_revision: AtomicU64::new(0),
             prefs: Mutex::new(prefs.clone()),
             recent_targets: Mutex::new(recent),
             port_forward_rules: Mutex::new(persisted_rules),
@@ -262,24 +387,156 @@ impl DesktopPrefsManager {
             .assist_auth_mode = mode;
     }
 
-    /// 持有专用偏好变更锁时落盘并投影防休眠状态；调用方必须已持有 `prefs_mutation`。
+    /// 持有专用偏好变更锁时先原子落盘再投影防休眠状态；调用方必须已持有 `prefs_mutation`。
+    ///
+    /// 设计约束：防休眠系统调用只在磁盘保存成功后执行，写盘失败时 OS 抑制状态保持原样；
+    /// 若写盘成功但防休眠调用失败，则回滚旧偏好文件，避免磁盘与运行态分叉。
     fn persist_ui_preferences_locked(
         &self,
         next: &UiExtraPreferences,
         mark_explicit_auth_mode: bool,
     ) -> Result<(), String> {
-        self.apply_prevent_sleep(next.prevent_sleep)?;
+        let path = self.root_dir.join(UI_PREFS_FILE);
+        let previous_file_bytes = fs::read(&path).ok();
         let mut persisted = PersistedUiPrefs::from(next);
         if !mark_explicit_auth_mode && !self.has_explicit_assist_auth_mode.load(Ordering::Acquire) {
             persisted.assist_auth_mode = None;
         }
-        write_json_atomic(&self.root_dir.join(UI_PREFS_FILE), &persisted)?;
+        write_json_atomic(&path, &persisted)?;
+        if let Err(err) = self.apply_prevent_sleep(next.prevent_sleep) {
+            let restore = restore_raw_preference_file(&path, previous_file_bytes.as_deref());
+            return Err(match restore {
+                Ok(()) => err,
+                Err(restore_err) => {
+                    format!("{err}；恢复旧偏好文件失败：{restore_err}")
+                }
+            });
+        }
         self.has_explicit_ui_prefs.store(true, Ordering::Release);
         if mark_explicit_auth_mode {
             self.has_explicit_assist_auth_mode
                 .store(true, Ordering::Release);
         }
         *self.prefs.lock().unwrap_or_else(|p| p.into_inner()) = next.clone();
+        self.prefs_revision.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// 登记一个跨线程偏好事务栅栏；密码切换等需要超时取消的调用方在写盘前检查它，
+    /// 防止阻塞任务脱离截止时间后继续把旧鉴权模式落盘。
+    pub fn begin_preferences_fence(&self) -> Arc<PreferencesFence> {
+        Arc::new(PreferencesFence::new())
+    }
+
+    /// 在偏好锁内执行带栅栏的读改写：只有持锁并通过栅栏检查的提交才能写盘，
+    /// 提交后记录旧快照与修订号供超时取消精确回退。
+    pub fn update_ui_preferences_with_fence(
+        &self,
+        fence: &PreferencesFence,
+        mutator: impl FnOnce(&mut UiExtraPreferences),
+    ) -> Result<UiExtraPreferences, String> {
+        let _guard = self
+            .prefs_mutation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        fence.begin_write()?;
+        match self.update_ui_preferences_with_fence_locked(fence, mutator) {
+            Ok(next) => Ok(next),
+            Err(err) => {
+                fence.complete_failed();
+                Err(err)
+            }
+        }
+    }
+
+    /// 持偏好锁执行带栅栏事务的实际计算、落盘与提交；调用方必须已持有 `prefs_mutation`。
+    fn update_ui_preferences_with_fence_locked(
+        &self,
+        fence: &PreferencesFence,
+        mutator: impl FnOnce(&mut UiExtraPreferences),
+    ) -> Result<UiExtraPreferences, String> {
+        let previous_prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let previous_has_explicit_ui_prefs = self.has_explicit_ui_prefs.load(Ordering::Acquire);
+        let previous_has_explicit_assist_auth_mode =
+            self.has_explicit_assist_auth_mode.load(Ordering::Acquire);
+        let mut next = previous_prefs.clone();
+        let authoritative_hardware_codec = next.hardware_codec_enabled;
+        mutator(&mut next);
+        next.hardware_codec_enabled = authoritative_hardware_codec;
+        next.preferred_virtual_display_driver =
+            normalize_driver_pref(next.preferred_virtual_display_driver.as_deref());
+        next.preferred_virtual_audio_driver =
+            normalize_driver_pref(next.preferred_virtual_audio_driver.as_deref());
+        let mark_explicit_auth_mode = previous_prefs.assist_auth_mode != next.assist_auth_mode;
+        let path = self.root_dir.join(UI_PREFS_FILE);
+        let previous_file_bytes = fs::read(&path).ok();
+        let mut persisted = PersistedUiPrefs::from(&next);
+        if !mark_explicit_auth_mode && !previous_has_explicit_assist_auth_mode {
+            persisted.assist_auth_mode = None;
+        }
+        write_json_atomic(&path, &persisted)?;
+        if let Err(err) = self.apply_prevent_sleep(next.prevent_sleep) {
+            let restore = restore_raw_preference_file(&path, previous_file_bytes.as_deref());
+            return Err(match restore {
+                Ok(()) => err,
+                Err(restore_err) => {
+                    format!("{err}；恢复旧偏好文件失败：{restore_err}")
+                }
+            });
+        }
+        self.has_explicit_ui_prefs.store(true, Ordering::Release);
+        if mark_explicit_auth_mode {
+            self.has_explicit_assist_auth_mode
+                .store(true, Ordering::Release);
+        }
+        *self.prefs.lock().unwrap_or_else(|p| p.into_inner()) = next.clone();
+        let committed_revision = self.prefs_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        fence.complete_committed(FenceRollback {
+            previous_prefs,
+            previous_has_explicit_ui_prefs,
+            previous_has_explicit_assist_auth_mode,
+            previous_file_bytes,
+            committed_revision,
+        });
+        Ok(next)
+    }
+
+    /// 正向提交成功后固化栅栏，避免后续清理误回退已确认的偏好。
+    pub fn finish_preferences_fence(&self, fence: &PreferencesFence) {
+        fence.finalize();
+    }
+
+    /// 取消偏好事务并返回是否已完整撤销；已落盘且在提交后无新修订时，
+    /// 在偏好锁内还原旧文件字节、内存偏好与显式标记，任何恢复失败都向上抛出。
+    pub fn cancel_preferences_fence(&self, fence: &PreferencesFence) -> Result<(), String> {
+        let rollback = match fence.request_cancel() {
+            CancelDecision::NothingToRollback => return Ok(()),
+            CancelDecision::Rollback(rollback) => rollback,
+        };
+        let _guard = self
+            .prefs_mutation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.prefs_revision.load(Ordering::Acquire) != rollback.committed_revision {
+            fence.finish_rollback();
+            return Err("偏好事务提交后已有新的偏好修改，无法自动回退旧鉴权模式".to_owned());
+        }
+        let path = self.root_dir.join(UI_PREFS_FILE);
+        if let Err(err) =
+            restore_raw_preference_file(&path, rollback.previous_file_bytes.as_deref())
+        {
+            fence.finish_rollback();
+            return Err(format!("恢复旧偏好文件失败：{err}"));
+        }
+        self.has_explicit_ui_prefs
+            .store(rollback.previous_has_explicit_ui_prefs, Ordering::Release);
+        self.has_explicit_assist_auth_mode.store(
+            rollback.previous_has_explicit_assist_auth_mode,
+            Ordering::Release,
+        );
+        *self.prefs.lock().unwrap_or_else(|p| p.into_inner()) = rollback.previous_prefs;
+        self.prefs_revision.fetch_add(1, Ordering::AcqRel);
+        fence.finish_rollback();
         Ok(())
     }
 
@@ -571,11 +828,17 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// 将可序列化偏好值编码为 JSON，再通过同目录临时文件原子落盘。
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|err| format!("序列化偏好失败：{err}"))?;
+    write_raw_atomic(path, &bytes)
+}
+
+/// 以同目录临时文件原子替换目标路径，保证写入或替换失败时原文件保持完整。
+fn write_raw_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("创建偏好存储目录失败：{err}"))?;
     }
-    let bytes = serde_json::to_vec_pretty(value).map_err(|err| format!("序列化偏好失败：{err}"))?;
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
     fs::write(&tmp, bytes).map_err(|err| format!("写入偏好临时文件失败：{err}"))?;
     if let Err(err) = fs::rename(&tmp, path) {
@@ -583,4 +846,16 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
         return Err(format!("替换偏好文件失败：{err}"));
     }
     Ok(())
+}
+
+/// 按事务前捕获的原始字节精确恢复偏好文件；此前不存在文件时删除当前文件。
+fn restore_raw_preference_file(path: &Path, previous: Option<&[u8]>) -> Result<(), String> {
+    match previous {
+        Some(bytes) => write_raw_atomic(path, bytes),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("删除新建偏好文件失败：{err}")),
+        },
+    }
 }

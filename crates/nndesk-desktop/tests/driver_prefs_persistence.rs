@@ -2,11 +2,20 @@
 //!
 //! @author kongweiguang
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use nndesk_application::{
-    AssistAuthMode as AppAssistAuthMode, ShutdownDeadline,
-    ports::storage::{AppSettings, SecretVault, SettingsStore},
+    AppError, AssistAuthMode as AppAssistAuthMode, ShutdownDeadline,
+    ports::{
+        storage::{AppSettings, SecretVault, SettingsStore},
+        system::{AutoStartPort, SleepInhibitPort},
+    },
 };
 use nndesk_desktop::{
     desktop_prefs::DesktopPrefsManager,
@@ -19,6 +28,42 @@ use nndesk_infrastructure::{
     PatchValue, TomlSettingsStore,
 };
 use nndesk_ui::{AssistAuthMode, UiExtraPreferences};
+
+/// 记录防休眠调用次数与最终状态的测试端口，用于证明写盘失败时绝不触碰 OS 抑制状态。
+#[derive(Default)]
+struct RecordingSleepInhibitor {
+    inhibited: AtomicBool,
+    calls: AtomicUsize,
+}
+
+impl SleepInhibitPort for RecordingSleepInhibitor {
+    /// 记录调用次数并更新模拟的 OS 抑制状态。
+    fn set_inhibited(&self, inhibited: bool, _reason: &str) -> Result<(), AppError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inhibited.store(inhibited, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// 返回模拟的 OS 抑制状态供断言读取。
+    fn is_inhibited(&self) -> bool {
+        self.inhibited.load(Ordering::SeqCst)
+    }
+}
+
+/// 不触碰宿主机自启状态的空实现，仅为 `load_with_ports` 提供可注入端口。
+struct NoopAutoStart;
+
+impl AutoStartPort for NoopAutoStart {
+    /// 测试端口始终报告未启用自启。
+    fn is_enabled(&self) -> Result<bool, AppError> {
+        Ok(false)
+    }
+
+    /// 测试端口忽略自启写入，避免触碰宿主机注册表或 LaunchAgent。
+    fn set_enabled(&self, _enabled: bool) -> Result<(), AppError> {
+        Ok(())
+    }
+}
 
 /// 验证首选驱动偏好可跨重载持久化、自动将 `"auto"` 与空白归一化为 `None`，且兼容缺失新字段的旧版 `ui_preferences.json`。
 #[test]
@@ -346,5 +391,73 @@ fn unrelated_ui_prefs_updates_preserve_non_explicit_assist_auth_mode_flag() {
     assert!(
         mgr.has_explicit_assist_auth_mode(),
         "真实修改 assist_auth_mode 后才应置位显式标记"
+    );
+}
+
+/// P2 回归：`prevent_sleep` 偏好落盘失败时不得先改变 OS 休眠抑制状态；
+/// 无论是首次开启还是已开启后关闭，写盘失败都必须保持原有抑制状态与内存偏好。
+#[test]
+fn failed_prevent_sleep_persistence_never_mutates_os_sleep_inhibition() {
+    if std::env::var_os(nndesk_infrastructure::CONFIG_ROOT_ENV_VAR).is_some() {
+        // 外部隔离环境会跳过真实 SleepInhibitPort，无法验证系统副作用顺序。
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let inhibitor = Arc::new(RecordingSleepInhibitor::default());
+    let mgr = DesktopPrefsManager::load_with_ports(
+        dir.path(),
+        false,
+        Arc::new(NoopAutoStart),
+        Arc::clone(&inhibitor) as Arc<dyn SleepInhibitPort>,
+    );
+    let prefs_path = dir.path().join("ui_preferences.json");
+
+    // 1. 让目标路径成为目录，迫使原子 rename 失败；首次开启防休眠不得调用 OS 端口。
+    std::fs::create_dir(&prefs_path).expect("block prefs path with directory");
+    let mut enable = mgr.ui_preferences();
+    enable.prevent_sleep = true;
+    let err = mgr
+        .save_ui_preferences(enable)
+        .expect_err("偏好写盘失败必须返回错误");
+    assert!(
+        err.contains("偏好") || err.contains("替换"),
+        "意外错误：{err}"
+    );
+    assert_eq!(
+        inhibitor.calls.load(Ordering::SeqCst),
+        0,
+        "写盘失败时不得提前调用防休眠系统接口"
+    );
+    assert!(!inhibitor.is_inhibited());
+    assert!(!mgr.ui_preferences().prevent_sleep);
+
+    // 2. 修复路径后成功开启，确认测试端口确实处于抑制状态。
+    std::fs::remove_dir(&prefs_path).expect("unblock prefs path");
+    let mut enable = mgr.ui_preferences();
+    enable.prevent_sleep = true;
+    mgr.save_ui_preferences(enable)
+        .expect("save prevent_sleep = true");
+    assert!(inhibitor.is_inhibited());
+    assert_eq!(inhibitor.calls.load(Ordering::SeqCst), 1);
+
+    // 3. 再次阻塞写盘并尝试关闭：失败必须保留此前已生效的 OS 抑制状态。
+    std::fs::remove_file(&prefs_path).expect("remove saved prefs");
+    std::fs::create_dir(&prefs_path).expect("block prefs path again");
+    let mut disable = mgr.ui_preferences();
+    disable.prevent_sleep = false;
+    mgr.save_ui_preferences(disable)
+        .expect_err("关闭偏好的写盘失败必须返回错误");
+    assert!(
+        inhibitor.is_inhibited(),
+        "关闭写盘失败不得把已有 OS 防休眠状态提前释放"
+    );
+    assert_eq!(
+        inhibitor.calls.load(Ordering::SeqCst),
+        1,
+        "失败的关闭保存不得再次调用防休眠系统接口"
+    );
+    assert!(
+        mgr.ui_preferences().prevent_sleep,
+        "写盘失败时内存偏好也必须保持旧值"
     );
 }
