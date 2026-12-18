@@ -8,17 +8,18 @@ mod support;
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use nndesk_application::{
-    AppError, AssistAuthMode, AuthMethod, CodecCapabilities, DefaultHostAuthVerifier,
-    DisplayDescriptor, HostPlatformCapabilities, HostSessionConfig, HostSessionOrchestrator,
-    RemotePowerAction, ShutdownDeadline, ViewerConnectRequest, ViewerSessionOrchestrator,
+    AppError, AssistAuthMode, AuthMethod, AuthProof, CodecCapabilities, ControlMessage,
+    DefaultHostAuthVerifier, DisplayDescriptor, HostPlatformCapabilities, HostSessionConfig,
+    HostSessionOrchestrator, PROTOCOL_VERSION, RemotePowerAction, ShutdownDeadline,
+    ViewerConnectRequest, ViewerSessionOrchestrator, compute_auth_proof_digest,
     ports::{
         media::{
             CapturedFrame, DisplayInfo, EncodedPacketMeta, EncoderConfig, H264ProfileHint,
@@ -28,17 +29,17 @@ use nndesk_application::{
             AutoStartPort, HostPowerControlPort, PermissionStatus, PlatformPermissionPort,
             PlatformPermissionState, SleepInhibitPort,
         },
-        transport::{PeerAddress, TransportEndpoint},
+        transport::{PeerAddress, PeerTransport, TransportEndpoint},
     },
     resolve_h264_profile_hint,
 };
 use nndesk_domain::{
-    AccessMode, AccessPolicy, DeviceOs, EndpointIdentity, SessionGeneration, StreamProfile,
-    VideoCodecKind,
+    AccessMode, AccessPolicy, DeviceOs, DomainError, EndpointIdentity, SessionGeneration,
+    StreamProfile, TrustRecord, VideoCodecKind,
 };
-use nndesk_protocol::ReliableInputEvent;
+use nndesk_protocol::{HandshakeHello, ReliableInputEvent};
 
-use crate::support::MemoryEndpoint;
+use crate::support::{MemoryEndpoint, MemoryPeerTransport};
 
 /// 构造测试用合法节点标识。
 fn make_endpoint_id(label: &str) -> EndpointIdentity {
@@ -762,4 +763,1303 @@ async fn view_only_rejects_set_voice_intercom_and_capabilities_json_defaults_fal
             &mut injector,
         )
         .expect("FullControl should allow disabling SetVoiceIntercom");
+}
+
+/// 回归测试：验证 `HostSessionOrchestrator::new` 根据 `policy.allow_unattended`
+/// 正确推导初始 `assist_auth_mode`（`false -> TempPinOnly`，`true -> Both`），
+/// 且 `set_assist_auth_mode` 同步驱动 `policy.allow_unattended`，后续调用
+/// `update_access_policy` 时不会把 `allow_unattended` 覆盖回退导致状态脑裂。
+#[test]
+fn host_orchestrator_derives_initial_auth_mode_and_prevents_policy_overwrite() {
+    // 1. allow_unattended == false -> TempPinOnly
+    let pin_only_host = HostSessionOrchestrator::new(
+        AccessPolicy {
+            allow_unattended: false,
+            ..AccessPolicy::default()
+        },
+        sample_host_config(DeviceOs::Windows, "init-pin-only"),
+        Arc::new(DefaultHostAuthVerifier),
+        None,
+    )
+    .expect("pin_only_host");
+    assert_eq!(
+        pin_only_host.assist_auth_mode(),
+        AssistAuthMode::TempPinOnly
+    );
+    assert!(!pin_only_host.access_policy().allow_unattended);
+
+    // 2. allow_unattended == true -> Both
+    let both_host = HostSessionOrchestrator::new(
+        AccessPolicy {
+            allow_unattended: true,
+            ..AccessPolicy::default()
+        },
+        sample_host_config(DeviceOs::Windows, "init-both"),
+        Arc::new(DefaultHostAuthVerifier),
+        None,
+    )
+    .expect("both_host");
+    assert_eq!(both_host.assist_auth_mode(), AssistAuthMode::Both);
+    assert!(both_host.access_policy().allow_unattended);
+
+    // 3. set_assist_auth_mode(UnattendedOnly) 同步将 policy.allow_unattended 置为 true，
+    //    后续 update_access_policy 携带旧的 allow_unattended = false 也不得回退覆盖
+    pin_only_host.set_assist_auth_mode(AssistAuthMode::UnattendedOnly);
+    assert_eq!(
+        pin_only_host.assist_auth_mode(),
+        AssistAuthMode::UnattendedOnly
+    );
+    assert!(pin_only_host.access_policy().allow_unattended);
+
+    pin_only_host
+        .update_access_policy(AccessPolicy {
+            allow_incoming: false,
+            allow_unattended: false,
+            ..AccessPolicy::default()
+        })
+        .expect("update_access_policy");
+    assert_eq!(
+        pin_only_host.assist_auth_mode(),
+        AssistAuthMode::UnattendedOnly
+    );
+    assert!(!pin_only_host.access_policy().allow_incoming);
+    assert!(
+        pin_only_host.access_policy().allow_unattended,
+        "update_access_policy 不得把 UnattendedOnly 下的 allow_unattended 覆盖回 false"
+    );
+
+    // 4. 反向校验：切回 TempPinOnly 后，update_access_policy 携带 allow_unattended = true 也不得回升
+    pin_only_host.set_assist_auth_mode(AssistAuthMode::TempPinOnly);
+    assert!(!pin_only_host.access_policy().allow_unattended);
+    pin_only_host
+        .update_access_policy(AccessPolicy {
+            allow_incoming: true,
+            allow_unattended: true,
+            ..AccessPolicy::default()
+        })
+        .expect("update_access_policy back");
+    assert_eq!(
+        pin_only_host.assist_auth_mode(),
+        AssistAuthMode::TempPinOnly
+    );
+    assert!(
+        !pin_only_host.access_policy().allow_unattended,
+        "update_access_policy 不得把 TempPinOnly 下的 allow_unattended 覆盖回 true"
+    );
+}
+
+/// 回归测试：`UnattendedOnly` 且尚未设置无人值守密码（或密码为空）时，
+/// 入站握手直接拒绝（返回 `AppError::AuthFailed` 且包含 `"尚未设置无人值守密码"`），
+/// 既不下发空 `AuthChallenge`，也不计入防爆破失败次数。
+#[tokio::test]
+async fn unattended_only_without_password_rejects_before_challenge_and_skips_brute_force() {
+    let viewer_id = make_endpoint_id("viewer-unattended-unset");
+    let host_id = make_endpoint_id("host-unattended-unset");
+
+    // 故意将失败锁定阈值设为 1：一旦误计入任何防爆破失败，后续合法连接必被锁定
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy {
+                allow_unattended: true,
+                max_auth_failures_before_lockout: 1,
+                ..AccessPolicy::default()
+            },
+            sample_host_config(DeviceOs::Windows, "unattended-unset-host"),
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host"),
+    );
+    host.set_assist_auth_mode(AssistAuthMode::UnattendedOnly);
+    let now = Utc::now();
+
+    // 场景 1（None）与场景 2（空切片）：均应在预检阶段直接拒绝，不下发空 AuthChallenge
+    for empty_secret in [None, Some(Vec::new())] {
+        host.set_unattended_secret(empty_secret);
+        let (viewer_transport, host_transport) =
+            MemoryPeerTransport::pair(viewer_id.clone(), host_id.clone());
+        let host_clone = Arc::clone(&host);
+        let host_task = tokio::spawn(async move {
+            host_clone
+                .handle_incoming_peer(
+                    Box::new(host_transport),
+                    now,
+                    ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+                )
+                .await
+        });
+
+        let host_res = host_task.await.expect("host task join");
+        match host_res {
+            Err(AppError::AuthFailed(msg)) => assert!(
+                msg.contains("尚未设置无人值守密码"),
+                "拒绝消息应包含“尚未设置无人值守密码”，实际：{msg}"
+            ),
+            other => panic!("期望返回 AppError::AuthFailed，实际：{other:?}"),
+        }
+
+        // 客户端侧只应收到拒绝 AuthResult，绝不能收到空 methods 的 AuthChallenge
+        let msg = viewer_transport
+            .recv_control()
+            .await
+            .expect("recv control")
+            .expect("expected AuthResult");
+        match msg {
+            ControlMessage::AuthResult {
+                accepted: false,
+                reason: Some(reason),
+                ..
+            } => assert!(
+                reason.contains("尚未设置无人值守密码"),
+                "下发拒绝原因应包含“尚未设置无人值守密码”，实际：{reason}"
+            ),
+            other => panic!("不得下发空 AuthChallenge，期望 AuthResult(false)，实际：{other:?}"),
+        }
+    }
+
+    // 配置合法无人值守密码后，同一 viewer_id 必须直接成功（证明未误记防爆破失败）
+    let secret = b"configured-unattended-pass".to_vec();
+    host.set_unattended_secret(Some(secret.clone()));
+    let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
+    let host_clone = Arc::clone(&host);
+    let host_ep_clone = Arc::clone(&host_ep);
+    let host_task = tokio::spawn(async move {
+        let incoming = host_ep_clone.accept().await.expect("accept");
+        host_clone
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+
+    let viewer = ViewerSessionOrchestrator::new(
+        viewer_ep,
+        host_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer");
+    viewer
+        .connect(
+            ViewerConnectRequest {
+                target: PeerAddress::from_endpoint(host_id),
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::UnattendedPassword,
+                credential: secret,
+                capabilities: CodecCapabilities::baseline(),
+                client_name: "Client".to_owned(),
+                client_os: DeviceOs::Windows,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+        )
+        .await
+        .expect("未触发防爆破误锁定时，设置密码后同对端应正常接入");
+    host_task.await.expect("join").expect("host accept");
+}
+
+/// 回归测试：`TrustedDirect` 且 `allow_incoming == false` 时，
+/// 即使本机已配置有效临时 PIN 与无人值守密码，挑战下发也只能包含 `AuthMethod::TrustedPeerKey`，
+/// 绝不能混入 `TemporaryPin` 或 `UnattendedPassword`。
+#[tokio::test]
+async fn trusted_direct_with_allow_incoming_false_only_offers_trusted_peer_key() {
+    let viewer_id = make_endpoint_id("viewer-trusted-only");
+    let host_id = make_endpoint_id("host-trusted-only");
+    let now = Utc::now();
+
+    let policy = AccessPolicy {
+        allow_incoming: false,
+        allow_unattended: true,
+        trusted_peers: vec![TrustRecord {
+            peer_endpoint: viewer_id.clone(),
+            display_name: "Trusted-Peer".to_owned(),
+            granted_mode: AccessMode::FullControl,
+            trusted_at: now,
+            expires_at: None,
+            revoked: false,
+        }],
+        ..AccessPolicy::default()
+    };
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            policy,
+            sample_host_config(DeviceOs::Windows, "trusted-only-host"),
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host"),
+    );
+    host.rotate_temporary_pin([2, 4, 6, 8, 1, 3, 5, 7], now, 600, false)
+        .expect("rotate pin");
+    host.set_unattended_secret(Some(b"secret-must-not-leak".to_vec()));
+    assert_eq!(host.assist_auth_mode(), AssistAuthMode::Both);
+
+    let (viewer_transport, host_transport) = MemoryPeerTransport::pair(viewer_id.clone(), host_id);
+    let host_clone = Arc::clone(&host);
+    let host_task = tokio::spawn(async move {
+        host_clone
+            .handle_incoming_peer(
+                Box::new(host_transport),
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+
+    viewer_transport
+        .send_control(&ControlMessage::Hello(HandshakeHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "TrustedClient".to_owned(),
+            os: DeviceOs::Windows,
+            capabilities: CodecCapabilities::baseline(),
+            requested_mode: AccessMode::FullControl,
+        }))
+        .await
+        .expect("send hello");
+
+    let challenge = viewer_transport
+        .recv_control()
+        .await
+        .expect("recv challenge")
+        .expect("some challenge");
+    let nonce = match challenge {
+        ControlMessage::AuthChallenge { nonce, methods } => {
+            assert_eq!(
+                methods,
+                vec![AuthMethod::TrustedPeerKey],
+                "allow_incoming == false 的受信任节点仅允许 TrustedPeerKey，实际：{methods:?}"
+            );
+            nonce
+        }
+        other => panic!("期望 AuthChallenge，实际：{other:?}"),
+    };
+
+    // 使用 TrustedPeerKey 完成握手收尾
+    let client_nonce = [0x33u8; 16];
+    let proof_bytes = compute_auth_proof_digest(&nonce, &client_nonce, b"trusted-peer");
+    viewer_transport
+        .send_control(&ControlMessage::AuthResponse(AuthProof {
+            method: AuthMethod::TrustedPeerKey,
+            proof_bytes,
+            client_nonce,
+        }))
+        .await
+        .expect("send auth response");
+
+    match viewer_transport
+        .recv_control()
+        .await
+        .expect("recv auth result")
+        .expect("some auth result")
+    {
+        ControlMessage::AuthResult {
+            accepted: true,
+            granted_mode: AccessMode::FullControl,
+            ..
+        } => {}
+        other => panic!("期望 AuthResult(accepted = true)，实际：{other:?}"),
+    }
+
+    viewer_transport
+        .send_control(&ControlMessage::UpdateProfile(StreamProfile::balanced()))
+        .await
+        .expect("send update profile");
+    let record = host_task
+        .await
+        .expect("host task join")
+        .expect("trusted peer handshake");
+    assert_eq!(record.auth_method, AuthMethod::TrustedPeerKey);
+    assert_eq!(record.granted_mode, AccessMode::FullControl);
+}
+
+/// 回归测试：握手 TOCTOU 防护。
+/// 若对端开始握手拿到挑战后、在提交 `AuthResponse` 前服务端关闭 `allow_incoming`
+/// 或切换鉴权模式禁用原方法，`handle_incoming_peer` 最终必须拒绝接入，且不会误计入防爆破失败次数。
+#[tokio::test]
+async fn handshake_toctou_rejects_after_policy_or_mode_change_without_brute_force_penalty() {
+    let now = Utc::now();
+
+    // 场景 A：拿到挑战后、提交 AuthResponse 前关闭 allow_incoming
+    let viewer_a = make_endpoint_id("viewer-toctou-incoming");
+    let host_a_id = make_endpoint_id("host-toctou-incoming");
+    let host_a = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy {
+                allow_incoming: true,
+                allow_unattended: false,
+                max_auth_failures_before_lockout: 1,
+                ..AccessPolicy::default()
+            },
+            sample_host_config(DeviceOs::Windows, "toctou-incoming-host"),
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host_a"),
+    );
+    let pin_a = host_a
+        .rotate_temporary_pin([4, 2, 4, 2, 4, 2, 4, 2], now, 600, false)
+        .expect("pin_a");
+
+    let (viewer_tx_a, host_tx_a) = MemoryPeerTransport::pair(viewer_a.clone(), host_a_id.clone());
+    let host_a_clone = Arc::clone(&host_a);
+    let host_a_task = tokio::spawn(async move {
+        host_a_clone
+            .handle_incoming_peer(
+                Box::new(host_tx_a),
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+
+    viewer_tx_a
+        .send_control(&ControlMessage::Hello(HandshakeHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "ToctouClientA".to_owned(),
+            os: DeviceOs::Windows,
+            capabilities: CodecCapabilities::baseline(),
+            requested_mode: AccessMode::FullControl,
+        }))
+        .await
+        .expect("send hello a");
+
+    let nonce_a = match viewer_tx_a
+        .recv_control()
+        .await
+        .expect("recv challenge a")
+        .expect("some challenge a")
+    {
+        ControlMessage::AuthChallenge { nonce, methods } => {
+            assert!(methods.contains(&AuthMethod::TemporaryPin));
+            nonce
+        }
+        other => panic!("期望 AuthChallenge，实际：{other:?}"),
+    };
+
+    // 挑战发出后、AuthResponse 到达前关闭入站协助开关
+    let mut closed_policy = host_a.access_policy();
+    closed_policy.allow_incoming = false;
+    host_a
+        .update_access_policy(closed_policy)
+        .expect("disable allow_incoming");
+
+    let client_nonce_a = [0x44u8; 16];
+    let proof_a = compute_auth_proof_digest(&nonce_a, &client_nonce_a, pin_a.code().as_bytes());
+    viewer_tx_a
+        .send_control(&ControlMessage::AuthResponse(AuthProof {
+            method: AuthMethod::TemporaryPin,
+            proof_bytes: proof_a,
+            client_nonce: client_nonce_a,
+        }))
+        .await
+        .expect("send auth response a");
+
+    match viewer_tx_a
+        .recv_control()
+        .await
+        .expect("recv reject a")
+        .expect("some reject a")
+    {
+        ControlMessage::AuthResult {
+            accepted: false, ..
+        } => {}
+        other => panic!("期望 AuthResult(false)，实际：{other:?}"),
+    }
+    let res_a = host_a_task.await.expect("join a");
+    assert!(
+        matches!(res_a, Err(AppError::PermissionDenied(_))),
+        "关闭 allow_incoming 后必须拒绝接入，实际：{res_a:?}"
+    );
+
+    // 重新打开 allow_incoming，同一 viewer_a（阈值=1）再次使用有效 PIN 必须直接通过
+    let mut reopened_policy = host_a.access_policy();
+    reopened_policy.allow_incoming = true;
+    host_a
+        .update_access_policy(reopened_policy)
+        .expect("re-enable allow_incoming");
+    let (viewer_ep_a, host_ep_a) = MemoryEndpoint::pair(viewer_a, host_a_id.clone());
+    let host_a_clone = Arc::clone(&host_a);
+    let host_ep_a_clone = Arc::clone(&host_ep_a);
+    let reconnect_a_task = tokio::spawn(async move {
+        let incoming = host_ep_a_clone.accept().await.expect("accept");
+        host_a_clone
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+    ViewerSessionOrchestrator::new(
+        viewer_ep_a,
+        host_a_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer a")
+    .connect(
+        ViewerConnectRequest {
+            target: PeerAddress::from_endpoint(host_a_id),
+            device_id: None,
+            access_mode: AccessMode::FullControl,
+            profile: StreamProfile::balanced(),
+            auth_method: AuthMethod::TemporaryPin,
+            credential: pin_a.code().as_bytes().to_vec(),
+            capabilities: CodecCapabilities::baseline(),
+            client_name: "ToctouClientA".to_owned(),
+            client_os: DeviceOs::Windows,
+        },
+        ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+    )
+    .await
+    .expect("TOCTOU 拒绝不得误计入防爆破失败，重开开关后应允许接入");
+    reconnect_a_task.await.expect("join").expect("accept");
+
+    // 场景 B：拿到挑战后、提交 AuthResponse 前切换 assist_auth_mode 禁用 TemporaryPin
+    let viewer_b = make_endpoint_id("viewer-toctou-mode");
+    let host_b_id = make_endpoint_id("host-toctou-mode");
+    let host_b = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy {
+                allow_incoming: true,
+                allow_unattended: true,
+                max_auth_failures_before_lockout: 1,
+                ..AccessPolicy::default()
+            },
+            sample_host_config(DeviceOs::Windows, "toctou-mode-host"),
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host_b"),
+    );
+    let pin_b = host_b
+        .rotate_temporary_pin([5, 3, 5, 3, 5, 3, 5, 3], now, 600, false)
+        .expect("pin_b");
+    let unattended_secret_b = b"toctou-unattended-secret".to_vec();
+    host_b.set_unattended_secret(Some(unattended_secret_b.clone()));
+
+    let (viewer_tx_b, host_tx_b) = MemoryPeerTransport::pair(viewer_b.clone(), host_b_id.clone());
+    let host_b_clone = Arc::clone(&host_b);
+    let host_b_task = tokio::spawn(async move {
+        host_b_clone
+            .handle_incoming_peer(
+                Box::new(host_tx_b),
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+
+    viewer_tx_b
+        .send_control(&ControlMessage::Hello(HandshakeHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "ToctouClientB".to_owned(),
+            os: DeviceOs::Windows,
+            capabilities: CodecCapabilities::baseline(),
+            requested_mode: AccessMode::FullControl,
+        }))
+        .await
+        .expect("send hello b");
+
+    let nonce_b = match viewer_tx_b
+        .recv_control()
+        .await
+        .expect("recv challenge b")
+        .expect("some challenge b")
+    {
+        ControlMessage::AuthChallenge { nonce, methods } => {
+            assert!(methods.contains(&AuthMethod::TemporaryPin));
+            assert!(methods.contains(&AuthMethod::UnattendedPassword));
+            nonce
+        }
+        other => panic!("期望 AuthChallenge，实际：{other:?}"),
+    };
+
+    // 挑战发出后、AuthResponse 到达前切换为 UnattendedOnly，禁用 TemporaryPin
+    host_b.set_assist_auth_mode(AssistAuthMode::UnattendedOnly);
+
+    let client_nonce_b = [0x55u8; 16];
+    let proof_b = compute_auth_proof_digest(&nonce_b, &client_nonce_b, pin_b.code().as_bytes());
+    viewer_tx_b
+        .send_control(&ControlMessage::AuthResponse(AuthProof {
+            method: AuthMethod::TemporaryPin,
+            proof_bytes: proof_b,
+            client_nonce: client_nonce_b,
+        }))
+        .await
+        .expect("send auth response b");
+
+    match viewer_tx_b
+        .recv_control()
+        .await
+        .expect("recv reject b")
+        .expect("some reject b")
+    {
+        ControlMessage::AuthResult {
+            accepted: false,
+            reason: Some(reason),
+            ..
+        } => assert!(
+            reason.contains("已被被控端关闭"),
+            "禁用原方法后拒绝消息应明确提示，实际：{reason}"
+        ),
+        other => panic!("期望 AuthResult(false)，实际：{other:?}"),
+    }
+    let res_b = host_b_task.await.expect("join b");
+    assert!(
+        matches!(res_b, Err(AppError::AuthFailed(_))),
+        "切换鉴权模式禁用原方法后必须拒绝接入，实际：{res_b:?}"
+    );
+
+    // 同一 viewer_b（阈值=1）改用当前允许的无人值守密码接入，验证未触发防爆破锁定
+    let (viewer_ep_b, host_ep_b) = MemoryEndpoint::pair(viewer_b, host_b_id.clone());
+    let host_b_clone = Arc::clone(&host_b);
+    let host_ep_b_clone = Arc::clone(&host_ep_b);
+    let reconnect_b_task = tokio::spawn(async move {
+        let incoming = host_ep_b_clone.accept().await.expect("accept");
+        host_b_clone
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+    ViewerSessionOrchestrator::new(
+        viewer_ep_b,
+        host_b_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer b")
+    .connect(
+        ViewerConnectRequest {
+            target: PeerAddress::from_endpoint(host_b_id),
+            device_id: None,
+            access_mode: AccessMode::FullControl,
+            profile: StreamProfile::balanced(),
+            auth_method: AuthMethod::UnattendedPassword,
+            credential: unattended_secret_b,
+            capabilities: CodecCapabilities::baseline(),
+            client_name: "ToctouClientB".to_owned(),
+            client_os: DeviceOs::Windows,
+        },
+        ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+    )
+    .await
+    .expect("切换模式拒绝原方法不得误计入防爆破失败");
+    reconnect_b_task.await.expect("join").expect("accept");
+}
+
+/// 回归测试：注入可控时钟后，挑战发出与提交核验之间时间推进导致临时 PIN 或信任过期时，
+/// 必须在核验阶段被拒绝，且防爆破锁定时间戳按核验时刻 `verify_now` 计算而非入站基准时间 `now`。
+#[tokio::test]
+async fn with_clock_rejects_expired_pin_or_trust_at_verify_and_tracks_verify_time_lockout() {
+    let t0 = Utc::now();
+    let clock_time = Arc::new(Mutex::new(t0));
+    let make_clock = {
+        let clock_ref = Arc::clone(&clock_time);
+        Arc::new(move || *clock_ref.lock().expect("clock mutex poisoned"))
+    };
+
+    // 1. 临时 PIN 在挑战发出后、AuthResponse 核验前过期，核验必须拒绝且不触发防爆破锁定
+    let viewer_pin_id = make_endpoint_id("viewer-clock-pin");
+    let host_pin_id = make_endpoint_id("host-clock-pin");
+    let host_pin = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy {
+                max_auth_failures_before_lockout: 1,
+                base_lockout_secs: 30,
+                max_lockout_secs: 60,
+                ..AccessPolicy::default()
+            },
+            sample_host_config(DeviceOs::Windows, "clock-pin-host"),
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host_pin")
+        .with_clock(make_clock.clone()),
+    );
+    let expiring_pin = host_pin
+        .rotate_temporary_pin([1, 2, 3, 4, 5, 6, 7, 8], t0, 60, false)
+        .expect("expiring_pin");
+
+    let (viewer_tx, host_tx) =
+        MemoryPeerTransport::pair(viewer_pin_id.clone(), host_pin_id.clone());
+    let host_pin_clone = Arc::clone(&host_pin);
+    let pin_task = tokio::spawn(async move {
+        host_pin_clone
+            .handle_incoming_peer(
+                Box::new(host_tx),
+                t0,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+
+    viewer_tx
+        .send_control(&ControlMessage::Hello(HandshakeHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "ClockPinClient".to_owned(),
+            os: DeviceOs::Windows,
+            capabilities: CodecCapabilities::baseline(),
+            requested_mode: AccessMode::FullControl,
+        }))
+        .await
+        .expect("send hello");
+
+    let nonce = match viewer_tx
+        .recv_control()
+        .await
+        .expect("recv challenge")
+        .expect("some challenge")
+    {
+        ControlMessage::AuthChallenge { nonce, methods } => {
+            assert!(methods.contains(&AuthMethod::TemporaryPin));
+            nonce
+        }
+        other => panic!("期望 AuthChallenge，实际：{other:?}"),
+    };
+
+    // 挑战已发出但尚未提交 AuthResponse：推进模拟时钟越过 60s 有效期
+    *clock_time.lock().expect("clock") = t0 + ChronoDuration::seconds(61);
+
+    let client_nonce = [0x12u8; 16];
+    let proof_bytes =
+        compute_auth_proof_digest(&nonce, &client_nonce, expiring_pin.code().as_bytes());
+    viewer_tx
+        .send_control(&ControlMessage::AuthResponse(AuthProof {
+            method: AuthMethod::TemporaryPin,
+            proof_bytes,
+            client_nonce,
+        }))
+        .await
+        .expect("send expired pin response");
+
+    match viewer_tx
+        .recv_control()
+        .await
+        .expect("recv auth result")
+        .expect("some auth result")
+    {
+        ControlMessage::AuthResult {
+            accepted: false, ..
+        } => {}
+        other => panic!("期望 AuthResult(false)，实际：{other:?}"),
+    }
+    let pin_res = pin_task.await.expect("join pin task");
+    assert!(
+        matches!(pin_res, Err(AppError::AuthFailed(_))),
+        "核验时刻 PIN 已过期必须拒绝，实际：{pin_res:?}"
+    );
+
+    // 签发新 PIN 后同一对端立即重连应直接放行（证明过期撤销未误记防爆破失败）
+    let fresh_now = *clock_time.lock().expect("clock");
+    let fresh_pin = host_pin
+        .rotate_temporary_pin([8, 7, 6, 5, 4, 3, 2, 1], fresh_now, 300, false)
+        .expect("fresh_pin");
+    let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_pin_id, host_pin_id.clone());
+    let host_pin_clone = Arc::clone(&host_pin);
+    let host_ep_clone = Arc::clone(&host_ep);
+    let reconnect_pin_task = tokio::spawn(async move {
+        let incoming = host_ep_clone.accept().await.expect("accept");
+        host_pin_clone
+            .handle_incoming_peer(
+                incoming,
+                fresh_now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+    ViewerSessionOrchestrator::new(
+        viewer_ep,
+        host_pin_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer fresh pin")
+    .connect(
+        ViewerConnectRequest {
+            target: PeerAddress::from_endpoint(host_pin_id),
+            device_id: None,
+            access_mode: AccessMode::FullControl,
+            profile: StreamProfile::balanced(),
+            auth_method: AuthMethod::TemporaryPin,
+            credential: fresh_pin.code().as_bytes().to_vec(),
+            capabilities: CodecCapabilities::baseline(),
+            client_name: "ClockPinClient".to_owned(),
+            client_os: DeviceOs::Windows,
+        },
+        ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+    )
+    .await
+    .expect("PIN 过期拒绝不得误计入防爆破锁定");
+    reconnect_pin_task.await.expect("join").expect("accept");
+
+    // 2. 受信任设备授权在挑战发出后、核验前过期，核验时刻必须按最新时间拒绝
+    *clock_time.lock().expect("clock") = t0;
+    let viewer_trust_id = make_endpoint_id("viewer-clock-trust");
+    let host_trust_id = make_endpoint_id("host-clock-trust");
+    let host_trust = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy {
+                allow_incoming: false,
+                trusted_peers: vec![TrustRecord {
+                    peer_endpoint: viewer_trust_id.clone(),
+                    display_name: "ExpiringTrust".to_owned(),
+                    granted_mode: AccessMode::FullControl,
+                    trusted_at: t0,
+                    expires_at: Some(t0 + ChronoDuration::seconds(60)),
+                    revoked: false,
+                }],
+                ..AccessPolicy::default()
+            },
+            sample_host_config(DeviceOs::Windows, "clock-trust-host"),
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host_trust")
+        .with_clock(make_clock.clone()),
+    );
+
+    let (viewer_trust_tx, host_trust_tx) =
+        MemoryPeerTransport::pair(viewer_trust_id, host_trust_id);
+    let host_trust_clone = Arc::clone(&host_trust);
+    let trust_task = tokio::spawn(async move {
+        host_trust_clone
+            .handle_incoming_peer(
+                Box::new(host_trust_tx),
+                t0,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+
+    viewer_trust_tx
+        .send_control(&ControlMessage::Hello(HandshakeHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "ClockTrustClient".to_owned(),
+            os: DeviceOs::Windows,
+            capabilities: CodecCapabilities::baseline(),
+            requested_mode: AccessMode::FullControl,
+        }))
+        .await
+        .expect("send trust hello");
+
+    let trust_nonce = match viewer_trust_tx
+        .recv_control()
+        .await
+        .expect("recv trust challenge")
+        .expect("some trust challenge")
+    {
+        ControlMessage::AuthChallenge { nonce, methods } => {
+            assert_eq!(methods, vec![AuthMethod::TrustedPeerKey]);
+            nonce
+        }
+        other => panic!("期望 AuthChallenge，实际：{other:?}"),
+    };
+
+    // 推进模拟时钟使信任记录在核验时刻过期
+    *clock_time.lock().expect("clock") = t0 + ChronoDuration::seconds(61);
+
+    let trust_client_nonce = [0x24u8; 16];
+    let trust_proof = compute_auth_proof_digest(&trust_nonce, &trust_client_nonce, b"trusted-peer");
+    viewer_trust_tx
+        .send_control(&ControlMessage::AuthResponse(AuthProof {
+            method: AuthMethod::TrustedPeerKey,
+            proof_bytes: trust_proof,
+            client_nonce: trust_client_nonce,
+        }))
+        .await
+        .expect("send expired trust response");
+
+    match viewer_trust_tx
+        .recv_control()
+        .await
+        .expect("recv trust reject")
+        .expect("some trust reject")
+    {
+        ControlMessage::AuthResult {
+            accepted: false, ..
+        } => {}
+        other => panic!("期望 AuthResult(false)，实际：{other:?}"),
+    }
+    let trust_res = trust_task.await.expect("join trust task");
+    assert!(
+        matches!(trust_res, Err(AppError::PermissionDenied(_))),
+        "核验时刻信任记录已过期必须拒绝接入，实际：{trust_res:?}"
+    );
+
+    // 3. 验证防爆破锁定时间戳基于 verify_now（t0 + 100s）而非入口 fallback now（t0）
+    *clock_time.lock().expect("clock") = t0;
+    let viewer_bf_id = make_endpoint_id("viewer-clock-bf");
+    let host_bf_id = make_endpoint_id("host-clock-bf");
+    let host_bf = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy {
+                max_auth_failures_before_lockout: 1,
+                base_lockout_secs: 30,
+                max_lockout_secs: 60,
+                ..AccessPolicy::default()
+            },
+            sample_host_config(DeviceOs::Windows, "clock-bf-host"),
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host_bf")
+        .with_clock(make_clock),
+    );
+    let long_pin = host_bf
+        .rotate_temporary_pin([9, 1, 2, 3, 4, 5, 6, 7], t0, 600, false)
+        .expect("long_pin");
+
+    let (viewer_bf_tx, host_bf_tx) =
+        MemoryPeerTransport::pair(viewer_bf_id.clone(), host_bf_id.clone());
+    let host_bf_clone = Arc::clone(&host_bf);
+    let bf_fail_task = tokio::spawn(async move {
+        host_bf_clone
+            .handle_incoming_peer(
+                Box::new(host_bf_tx),
+                t0,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+
+    viewer_bf_tx
+        .send_control(&ControlMessage::Hello(HandshakeHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "ClockBfClient".to_owned(),
+            os: DeviceOs::Windows,
+            capabilities: CodecCapabilities::baseline(),
+            requested_mode: AccessMode::FullControl,
+        }))
+        .await
+        .expect("send bf hello");
+
+    let bf_nonce = match viewer_bf_tx
+        .recv_control()
+        .await
+        .expect("recv bf challenge")
+        .expect("some bf challenge")
+    {
+        ControlMessage::AuthChallenge { nonce, methods } => {
+            assert!(methods.contains(&AuthMethod::TemporaryPin));
+            nonce
+        }
+        other => panic!("期望 AuthChallenge，实际：{other:?}"),
+    };
+
+    // 挑战发出后推进时钟至 t0 + 100s，再提交错误 PIN：锁定截止应为 (t0 + 100s) + 30s = t0 + 130s
+    *clock_time.lock().expect("clock") = t0 + ChronoDuration::seconds(100);
+    let wrong_client_nonce = [0x36u8; 16];
+    let wrong_proof = compute_auth_proof_digest(&bf_nonce, &wrong_client_nonce, b"000000");
+    viewer_bf_tx
+        .send_control(&ControlMessage::AuthResponse(AuthProof {
+            method: AuthMethod::TemporaryPin,
+            proof_bytes: wrong_proof,
+            client_nonce: wrong_client_nonce,
+        }))
+        .await
+        .expect("send wrong pin");
+
+    match viewer_bf_tx
+        .recv_control()
+        .await
+        .expect("recv bf fail")
+        .expect("some bf fail")
+    {
+        ControlMessage::AuthResult {
+            accepted: false, ..
+        } => {}
+        other => panic!("期望 AuthResult(false)，实际：{other:?}"),
+    }
+    let bf_fail_res = bf_fail_task.await.expect("join bf fail");
+    assert!(matches!(bf_fail_res, Err(AppError::AuthFailed(_))));
+
+    // 推进至 t0 + 110s：若错误使用 t0 则 30s 锁定期早已过去；基于 verify_now(t0 + 100s) 此时仍剩 20s 锁定
+    *clock_time.lock().expect("clock") = t0 + ChronoDuration::seconds(110);
+    let (viewer_locked_tx, host_locked_tx) =
+        MemoryPeerTransport::pair(viewer_bf_id.clone(), host_bf_id.clone());
+    let host_bf_clone = Arc::clone(&host_bf);
+    let bf_locked_task = tokio::spawn(async move {
+        host_bf_clone
+            .handle_incoming_peer(
+                Box::new(host_locked_tx),
+                t0,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+    match viewer_locked_tx
+        .recv_control()
+        .await
+        .expect("recv lockout auth result")
+        .expect("some lockout auth result")
+    {
+        ControlMessage::AuthResult {
+            accepted: false, ..
+        } => {}
+        other => panic!("锁定期间应直接返回 AuthResult(false)，实际：{other:?}"),
+    }
+    let locked_res = bf_locked_task.await.expect("join locked");
+    match locked_res {
+        Err(AppError::Domain(DomainError::AuthLockedOut { retry_after_secs })) => assert_eq!(
+            retry_after_secs, 20,
+            "锁定期剩余时间应按 verify_now(t0+100s)+30s-(t0+110s)=20s 计算，实际：{retry_after_secs}"
+        ),
+        other => panic!("期望 AuthLockedOut，实际：{other:?}"),
+    }
+
+    // 推进至 t0 + 130s（锁定期刚好届满）后，使用正确 PIN 必须成功解锁接入
+    *clock_time.lock().expect("clock") = t0 + ChronoDuration::seconds(130);
+    let (viewer_ok_ep, host_ok_ep) = MemoryEndpoint::pair(viewer_bf_id, host_bf_id.clone());
+    let host_bf_clone = Arc::clone(&host_bf);
+    let host_ok_ep_clone = Arc::clone(&host_ok_ep);
+    let bf_ok_task = tokio::spawn(async move {
+        let incoming = host_ok_ep_clone.accept().await.expect("accept");
+        host_bf_clone
+            .handle_incoming_peer(
+                incoming,
+                t0,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+    ViewerSessionOrchestrator::new(
+        viewer_ok_ep,
+        host_bf_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer ok")
+    .connect(
+        ViewerConnectRequest {
+            target: PeerAddress::from_endpoint(host_bf_id),
+            device_id: None,
+            access_mode: AccessMode::FullControl,
+            profile: StreamProfile::balanced(),
+            auth_method: AuthMethod::TemporaryPin,
+            credential: long_pin.code().as_bytes().to_vec(),
+            capabilities: CodecCapabilities::baseline(),
+            client_name: "ClockBfClient".to_owned(),
+            client_os: DeviceOs::Windows,
+        },
+        ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+    )
+    .await
+    .expect("锁定期满后使用正确 PIN 应恢复接入");
+    bf_ok_task.await.expect("join ok").expect("accept ok");
+}
+
+/// 回归测试：区分“提交挑战未提供的方法（`!method_in_challenge`）”与
+/// “提交挑战已提供但核验前被撤销的方法（`method_in_challenge && !method_still_allowed`）”——
+/// 前者返回未启用拒绝原因并计入防爆破失败（触发锁定），后者返回方式被关闭原因且不计入防爆破惩罚。
+#[tokio::test]
+async fn unoffered_vs_revoked_auth_method_produces_distinct_rejection_and_brute_force_behavior() {
+    let now = Utc::now();
+
+    // 1. 方法未在 AuthChallenge 中提供（TempPinOnly 下强行提交 UnattendedPassword）：
+    //    必须返回“被控端未启用所选鉴权方式”并计入防爆破失败（阈值=1 立即锁定）。
+    let viewer_unoffered = make_endpoint_id("viewer-unoffered-method");
+    let host_unoffered_id = make_endpoint_id("host-unoffered-method");
+    let host_unoffered = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy {
+                allow_incoming: true,
+                allow_unattended: false,
+                max_auth_failures_before_lockout: 1,
+                base_lockout_secs: 30,
+                max_lockout_secs: 60,
+                ..AccessPolicy::default()
+            },
+            sample_host_config(DeviceOs::Windows, "unoffered-method-host"),
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host_unoffered"),
+    );
+    let pin_a = host_unoffered
+        .rotate_temporary_pin([2, 3, 4, 5, 6, 7, 8, 9], now, 600, false)
+        .expect("pin_a");
+    let secret_a = b"unused-in-temp-pin-only".to_vec();
+    host_unoffered.set_unattended_secret(Some(secret_a.clone()));
+    host_unoffered.set_assist_auth_mode(AssistAuthMode::TempPinOnly);
+
+    let (viewer_tx_a, host_tx_a) =
+        MemoryPeerTransport::pair(viewer_unoffered.clone(), host_unoffered_id.clone());
+    let host_a_clone = Arc::clone(&host_unoffered);
+    let task_a = tokio::spawn(async move {
+        host_a_clone
+            .handle_incoming_peer(
+                Box::new(host_tx_a),
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+
+    viewer_tx_a
+        .send_control(&ControlMessage::Hello(HandshakeHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "UnofferedClient".to_owned(),
+            os: DeviceOs::Windows,
+            capabilities: CodecCapabilities::baseline(),
+            requested_mode: AccessMode::FullControl,
+        }))
+        .await
+        .expect("send hello a");
+
+    let nonce_a = match viewer_tx_a
+        .recv_control()
+        .await
+        .expect("recv challenge a")
+        .expect("some challenge a")
+    {
+        ControlMessage::AuthChallenge { nonce, methods } => {
+            assert_eq!(methods, vec![AuthMethod::TemporaryPin]);
+            nonce
+        }
+        other => panic!("期望 AuthChallenge，实际：{other:?}"),
+    };
+
+    let client_nonce_a = [0x61u8; 16];
+    let unoffered_proof = compute_auth_proof_digest(&nonce_a, &client_nonce_a, &secret_a);
+    viewer_tx_a
+        .send_control(&ControlMessage::AuthResponse(AuthProof {
+            method: AuthMethod::UnattendedPassword,
+            proof_bytes: unoffered_proof,
+            client_nonce: client_nonce_a,
+        }))
+        .await
+        .expect("send unoffered auth response");
+
+    let unoffered_reason = match viewer_tx_a
+        .recv_control()
+        .await
+        .expect("recv auth result a")
+        .expect("some auth result a")
+    {
+        ControlMessage::AuthResult {
+            accepted: false,
+            reason: Some(reason),
+            ..
+        } => reason,
+        other => panic!("期望 AuthResult(false, reason)，实际：{other:?}"),
+    };
+    assert_eq!(unoffered_reason, "被控端未启用所选鉴权方式");
+    let res_a = task_a.await.expect("join a");
+    assert!(
+        matches!(res_a, Err(AppError::AuthFailed(ref msg)) if msg == "被控端未启用所选鉴权方式"),
+        "未提供的方法必须返回 AuthFailed(被控端未启用所选鉴权方式)，实际：{res_a:?}"
+    );
+
+    // 同一对端紧接着改用合法 TemporaryPin 必须被防爆破锁定拦截
+    let (viewer_ep_a, host_ep_a) =
+        MemoryEndpoint::pair(viewer_unoffered, host_unoffered_id.clone());
+    let host_a_clone = Arc::clone(&host_unoffered);
+    let host_ep_a_clone = Arc::clone(&host_ep_a);
+    let locked_task_a = tokio::spawn(async move {
+        let incoming = host_ep_a_clone.accept().await.expect("accept");
+        host_a_clone
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+    let locked_err = ViewerSessionOrchestrator::new(
+        viewer_ep_a,
+        host_unoffered_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer locked")
+    .connect(
+        ViewerConnectRequest {
+            target: PeerAddress::from_endpoint(host_unoffered_id),
+            device_id: None,
+            access_mode: AccessMode::FullControl,
+            profile: StreamProfile::balanced(),
+            auth_method: AuthMethod::TemporaryPin,
+            credential: pin_a.code().as_bytes().to_vec(),
+            capabilities: CodecCapabilities::baseline(),
+            client_name: "UnofferedClient".to_owned(),
+            client_os: DeviceOs::Windows,
+        },
+        ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+    )
+    .await
+    .expect_err("提交未提供方法计入防爆破失败后应触发锁定");
+    assert!(
+        matches!(locked_err, AppError::AuthFailed(_)),
+        "主控端应收到锁定 AuthResult 拒绝，实际：{locked_err:?}"
+    );
+    let host_locked_res = locked_task_a.await.expect("join locked a");
+    assert!(
+        matches!(
+            host_locked_res,
+            Err(AppError::Domain(DomainError::AuthLockedOut { .. }))
+        ),
+        "被控端应以 AuthLockedOut 拦截后续连接，实际：{host_locked_res:?}"
+    );
+
+    // 2. 方法已在 AuthChallenge 中提供（TrustedPeerKey），但在 AuthResponse 核验前信任被撤销：
+    //    必须返回“所选鉴权方式已被被控端关闭或当前不可用”且不计入防爆破失败。
+    let viewer_revoked = make_endpoint_id("viewer-revoked-method");
+    let host_revoked_id = make_endpoint_id("host-revoked-method");
+    let host_revoked = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy {
+                allow_incoming: true,
+                allow_unattended: false,
+                max_auth_failures_before_lockout: 1,
+                base_lockout_secs: 30,
+                max_lockout_secs: 60,
+                trusted_peers: vec![TrustRecord {
+                    peer_endpoint: viewer_revoked.clone(),
+                    display_name: "RevokedPeer".to_owned(),
+                    granted_mode: AccessMode::FullControl,
+                    trusted_at: now,
+                    expires_at: None,
+                    revoked: false,
+                }],
+                ..AccessPolicy::default()
+            },
+            sample_host_config(DeviceOs::Windows, "revoked-method-host"),
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host_revoked"),
+    );
+    let pin_b = host_revoked
+        .rotate_temporary_pin([3, 4, 5, 6, 7, 8, 9, 1], now, 600, false)
+        .expect("pin_b");
+
+    let (viewer_tx_b, host_tx_b) =
+        MemoryPeerTransport::pair(viewer_revoked.clone(), host_revoked_id.clone());
+    let host_b_clone = Arc::clone(&host_revoked);
+    let task_b = tokio::spawn(async move {
+        host_b_clone
+            .handle_incoming_peer(
+                Box::new(host_tx_b),
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+
+    viewer_tx_b
+        .send_control(&ControlMessage::Hello(HandshakeHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "RevokedClient".to_owned(),
+            os: DeviceOs::Windows,
+            capabilities: CodecCapabilities::baseline(),
+            requested_mode: AccessMode::FullControl,
+        }))
+        .await
+        .expect("send hello b");
+
+    let nonce_b = match viewer_tx_b
+        .recv_control()
+        .await
+        .expect("recv challenge b")
+        .expect("some challenge b")
+    {
+        ControlMessage::AuthChallenge { nonce, methods } => {
+            assert!(methods.contains(&AuthMethod::TrustedPeerKey));
+            assert!(methods.contains(&AuthMethod::TemporaryPin));
+            nonce
+        }
+        other => panic!("期望 AuthChallenge，实际：{other:?}"),
+    };
+
+    // 挑战发出后、核验提交前撤销该对端信任记录
+    let mut revoked_policy = host_revoked.access_policy();
+    assert!(revoked_policy.revoke_trust(&viewer_revoked));
+    host_revoked
+        .update_access_policy(revoked_policy)
+        .expect("revoke trust");
+
+    let client_nonce_b = [0x72u8; 16];
+    let revoked_proof = compute_auth_proof_digest(&nonce_b, &client_nonce_b, b"trusted-peer");
+    viewer_tx_b
+        .send_control(&ControlMessage::AuthResponse(AuthProof {
+            method: AuthMethod::TrustedPeerKey,
+            proof_bytes: revoked_proof,
+            client_nonce: client_nonce_b,
+        }))
+        .await
+        .expect("send revoked trust response");
+
+    let revoked_reason = match viewer_tx_b
+        .recv_control()
+        .await
+        .expect("recv auth result b")
+        .expect("some auth result b")
+    {
+        ControlMessage::AuthResult {
+            accepted: false,
+            reason: Some(reason),
+            ..
+        } => reason,
+        other => panic!("期望 AuthResult(false, reason)，实际：{other:?}"),
+    };
+    assert_eq!(revoked_reason, "所选鉴权方式已被被控端关闭或当前不可用");
+    assert_ne!(revoked_reason, unoffered_reason);
+    let res_b = task_b.await.expect("join b");
+    assert!(
+        matches!(res_b, Err(AppError::AuthFailed(ref msg)) if msg == "所选鉴权方式已被被控端关闭或当前不可用"),
+        "挑战后被撤销的方法必须返回 AuthFailed(所选鉴权方式已被被控端关闭或当前不可用)，实际：{res_b:?}"
+    );
+
+    // 同一对端紧接着改用仍在挑战列表内的合法 TemporaryPin，应直接通过（未触发防爆破惩罚）
+    let (viewer_ep_b, host_ep_b) = MemoryEndpoint::pair(viewer_revoked, host_revoked_id.clone());
+    let host_b_clone = Arc::clone(&host_revoked);
+    let host_ep_b_clone = Arc::clone(&host_ep_b);
+    let ok_task_b = tokio::spawn(async move {
+        let incoming = host_ep_b_clone.accept().await.expect("accept");
+        host_b_clone
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+    });
+    ViewerSessionOrchestrator::new(
+        viewer_ep_b,
+        host_revoked_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer ok b")
+    .connect(
+        ViewerConnectRequest {
+            target: PeerAddress::from_endpoint(host_revoked_id),
+            device_id: None,
+            access_mode: AccessMode::FullControl,
+            profile: StreamProfile::balanced(),
+            auth_method: AuthMethod::TemporaryPin,
+            credential: pin_b.code().as_bytes().to_vec(),
+            capabilities: CodecCapabilities::baseline(),
+            client_name: "RevokedClient".to_owned(),
+            client_os: DeviceOs::Windows,
+        },
+        ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+    )
+    .await
+    .expect("挑战后方法被撤销的拒绝不得误计入防爆破失败");
+    ok_task_b.await.expect("join ok b").expect("accept ok b");
 }

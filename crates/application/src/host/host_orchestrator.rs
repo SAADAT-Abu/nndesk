@@ -181,10 +181,15 @@ pub struct HostSessionOrchestrator {
     pub(crate) verifier: Arc<dyn HostAuthVerifier>,
     pub(crate) virtual_display_port: Option<Arc<dyn VirtualDisplayPort>>,
     pub(crate) display_enumerator: Option<DisplayEnumerator>,
+    pub(crate) clock: Option<Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>>,
 }
 
 impl HostSessionOrchestrator {
     /// 创建被控端编排器，注入安全策略、本机能力配置、鉴权核验器与可选多槽位虚拟屏端口。
+    ///
+    /// 设计原因：在构造阶段即由 `policy.allow_unattended` 推导初始 `assist_auth_mode`（`Both` 或
+    /// `TempPinOnly`），避免早期硬编码 `Both` 导致策略与运行态鉴权门控出现初始不一致。
+    /// 约束：策略与默认流配置必须先通过领域校验；此后运行期由 `assist_auth_mode` 作为权威门控。
     pub fn new(
         policy: AccessPolicy,
         config: HostSessionConfig,
@@ -194,6 +199,11 @@ impl HostSessionOrchestrator {
         policy.validate()?;
         config.default_profile.validate()?;
         let last_physical_displays = extract_physical_displays(&config.displays);
+        let assist_auth_mode = if policy.allow_unattended {
+            AssistAuthMode::Both
+        } else {
+            AssistAuthMode::TempPinOnly
+        };
         Ok(Self {
             admission: tokio::sync::Mutex::new(()),
             interactive_desktop: || false,
@@ -201,7 +211,7 @@ impl HostSessionOrchestrator {
             peer_handshake_locks: Mutex::new(HashMap::new()),
             state: Mutex::new(HostInternalState {
                 policy,
-                assist_auth_mode: AssistAuthMode::Both,
+                assist_auth_mode,
                 platform_capabilities: HostPlatformCapabilities::default(),
                 brute_force: BruteForceGuard::new(),
                 temporary_pin: None,
@@ -221,6 +231,7 @@ impl HostSessionOrchestrator {
             verifier,
             virtual_display_port,
             display_enumerator: None,
+            clock: None,
         })
     }
 
@@ -241,12 +252,30 @@ impl HostSessionOrchestrator {
         self
     }
 
+    /// 组合根注入实时时钟回调，使异步握手在跨网络往返阶段能读取最新时间而非入站快照时间。
+    ///
+    /// 设计原因：保留入站方法签名中的 `now` 参数以兼容确定性单测；生产组合根注入实时时钟后，
+    /// 预检与最终核验可分别读取最新时间戳，避免等待对端报文期间临时 PIN 或信任过期判定滞后。
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// 解析当前阶段应采用的时间戳：若已注入实时时钟则调用时钟回调，否则回退到 `fallback`。
+    pub(super) fn resolve_now(&self, fallback: DateTime<Utc>) -> DateTime<Utc> {
+        self.clock.as_ref().map_or(fallback, |clock| clock())
+    }
+
     /// 热更新远程协助鉴权模式（`TempPinOnly` / `UnattendedOnly` / `Both`）。
+    ///
+    /// 设计原因：确立 `assist_auth_mode` 为运行态唯一权威，并在同一把状态锁内同步维护派生位
+    /// `policy.allow_unattended`，使 `AccessPolicy::evaluate_peer` 的确认提示语义与门控保持一致。
+    /// 取舍：以 `assist_auth_mode` 反向覆盖 `policy.allow_unattended`，避免外部双写时产生状态脑裂。
     pub fn set_assist_auth_mode(&self, mode: AssistAuthMode) {
-        self.state
-            .lock()
-            .expect("host state mutex poisoned")
-            .assist_auth_mode = mode;
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        guard.assist_auth_mode = mode;
+        guard.policy.allow_unattended =
+            matches!(mode, AssistAuthMode::UnattendedOnly | AssistAuthMode::Both);
     }
 
     /// 查询当前生效的远程协助鉴权模式。
@@ -371,8 +400,23 @@ impl HostSessionOrchestrator {
             .unattended_secret = secret;
     }
 
+    /// 查询当前是否已配置非空无人值守接入密钥。
+    ///
+    /// 设计原因：统一将 `None` 与空字节切片视为未配置，供预检与宿主状态诊断复用同一口径，不暴露密钥内容。
+    /// 约束：仅反映密钥是否存在，不替代 `assist_auth_mode` 的模式启用判断。
+    pub fn has_unattended_secret(&self) -> bool {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        guard
+            .unattended_secret
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+    }
+
     /// 使用当前运行时密钥和鉴权策略核验无人值守 proof，不修改 PIN、会话或暴力破解计数。
-    /// 供诊断与端到端回归复用与真实握手相同的 verifier，清除密钥后旧 proof 必然失败。
+    ///
+    /// 设计原因：直接以 `assist_auth_mode`（`UnattendedOnly | Both`）作为唯一模式门控并校验非空
+    /// `unattended_secret`，消除对派生位 `policy.allow_unattended` 的冗余依赖，避免脑裂导致误拒或误放。
+    /// 约束：供诊断与端到端回归复用与真实握手相同的 verifier，清除或置空密钥后旧 proof 必然失败。
     pub fn verify_unattended_proof(
         &self,
         peer: &EndpointIdentity,
@@ -382,26 +426,32 @@ impl HostSessionOrchestrator {
     ) -> bool {
         let guard = self.state.lock().expect("host state mutex poisoned");
         let method_allowed = proof.method == AuthMethod::UnattendedPassword
-            && guard.policy.allow_unattended
             && matches!(
                 guard.assist_auth_mode,
                 AssistAuthMode::UnattendedOnly | AssistAuthMode::Both
             );
+        let secret = guard.unattended_secret.as_deref().filter(|s| !s.is_empty());
         method_allowed
-            && self.verifier.verify_proof(
-                peer,
-                nonce,
-                proof,
-                None,
-                guard.unattended_secret.as_deref(),
-                now,
-            )
+            && secret.is_some()
+            && self
+                .verifier
+                .verify_proof(peer, nonce, proof, None, secret, now)
     }
 
     /// 更新运行期安全访问策略。
-    pub fn update_access_policy(&self, policy: AccessPolicy) -> Result<(), AppError> {
+    ///
+    /// 设计原因：保留调用方更新的 `allow_incoming`、`trusted_peers`、`pin_rotation` 等字段，
+    /// 同时强制将 `policy.allow_unattended` 维持与当前 `assist_auth_mode` 一致，防止外部同步旧
+    /// `AccessPolicy` 快照时把 `allow_unattended` 覆盖回 `false` 造成策略脑裂。
+    /// 约束：调用前仍需满足 `AccessPolicy::validate` 校验；若需调整无人值守启用状态应调用 `set_assist_auth_mode`。
+    pub fn update_access_policy(&self, mut policy: AccessPolicy) -> Result<(), AppError> {
         policy.validate()?;
-        self.state.lock().expect("host state mutex poisoned").policy = policy;
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        policy.allow_unattended = matches!(
+            guard.assist_auth_mode,
+            AssistAuthMode::UnattendedOnly | AssistAuthMode::Both
+        );
+        guard.policy = policy;
         Ok(())
     }
 

@@ -103,7 +103,9 @@ pub(crate) struct TrustRecordDto {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AccessPolicyDto {
     pub allow_incoming: bool,
+    #[serde(default)]
     pub allow_unattended: bool,
+    #[serde(default = "default_true")]
     pub require_confirmation_for_untrusted: bool,
     pub default_access_mode: String,
     pub pin_rotation: PinRotationDto,
@@ -112,6 +114,11 @@ pub(crate) struct AccessPolicyDto {
     pub max_lockout_secs: u64,
     #[serde(default)]
     pub trusted_peers: Vec<TrustRecordDto>,
+}
+
+/// Serde 向后兼容默认值：旧配置缺失 `require_confirmation_for_untrusted` 时默认要求确认。
+fn default_true() -> bool {
+    true
 }
 
 /// 先校验 `schema_version` 再完整解码 TOML 配置文档，区分未知未来版本与损坏配置。

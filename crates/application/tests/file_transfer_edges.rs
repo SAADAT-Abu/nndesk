@@ -276,7 +276,10 @@ async fn host_filters_expired_pin_and_blocks_all_view_only_mutations() {
         )
         .await
         .expect_err("expired pin must not be offered");
-    assert!(matches!(err, AppError::AuthFailed(msg) if msg.contains("未启用")));
+    assert!(matches!(
+        err,
+        AppError::AuthFailed(msg) if msg == "被控端当前无可用的外部验证方式"
+    ));
     expired_task.await.expect("expired task");
 
     // 2. 有效 PIN 建链进入 ViewOnly 后，所有宿主机变更指令必须全部返回 PermissionDenied
