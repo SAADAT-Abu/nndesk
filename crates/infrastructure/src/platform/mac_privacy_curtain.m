@@ -37,10 +37,7 @@ static bool g_pointer_hidden = false;
 static bool g_gamma_dark = false;
 // 独立记录 Gamma 真实副作用：只要曾成功改写任一物理屏 LUT，就必须在降级/退出时显式恢复 ColorSync。
 static bool g_gamma_applied = false;
-static uint32_t g_gamma_eligible = 0;
-static uint32_t g_gamma_darkened = 0;
 static uint64_t g_layout_epoch = 0;
-static uint64_t g_pending_layout_epoch = 0;
 static bool g_layout_pending = false;
 // 独立记录防窥遮罩是否已实际显影（alpha=1.0）：首次两阶段开启期间为 false（全透明防黑屏自锁），
 // 显影后热插拔换代时仅已被旧代可见幕布覆盖的屏幕保持 alpha=0.0 延迟切换，新增屏幕立即 alpha=1.0 遮挡。
@@ -133,8 +130,6 @@ static void apply_zero_gamma_on_real_displays(uint32_t *out_eligible, uint32_t *
             }
         }
     }
-    g_gamma_eligible = eligible;
-    g_gamma_darkened = darkened;
     if (out_eligible) {
         *out_eligible = eligible;
     }
@@ -739,7 +734,6 @@ static uint64_t rebuild_transparent_windows_on_main(void) {
         (void)rollback_layout_on_main(__atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE));
     }
     uint64_t next_epoch = __atomic_add_fetch(&g_layout_epoch, 1, __ATOMIC_ACQ_REL);
-    g_pending_layout_epoch = next_epoch;
     g_layout_pending = true;
     NSMutableArray<NNDeskCurtainSlot *> *previous = g_privacy_slots;
     NSMutableArray<NNDeskCurtainSlot *> *fresh =
@@ -909,7 +903,6 @@ static int32_t hide_all_on_main(void) {
     stop_gamma_timer_and_restore_colorsync();
     g_layout_pending = false;
     g_curtain_revealed = false;
-    g_pending_layout_epoch = 0;
     __atomic_add_fetch(&g_layout_epoch, 1, __ATOMIC_ACQ_REL);
     g_eaten_p = false;
     int32_t cursor_status = 0;
@@ -995,17 +988,23 @@ int32_t nndesk_mac_privacy_prepare_hidden(
                     slot.window.contentView = build_curtain_view(slot.window.frame.size, g_show_notice);
                 }
                 epoch = __atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE);
-                g_pending_layout_epoch = epoch;
                 g_layout_pending = true;
             }
         }
         install_hotkey_and_screen_observer_on_main();
-        size_t n = g_privacy_slots.count;
-        if (n > max_window_ids) {
-            n = max_window_ids;
+        // 热插拔或二次模式切换期间 `g_retiring_slots` 仍在屏幕可见，必须一并写入 SCK 排除列表防止反采入黑幕。
+        size_t n = 0;
+        for (NNDeskCurtainSlot *slot in g_privacy_slots) {
+            if (n >= max_window_ids) {
+                break;
+            }
+            out_window_ids[n++] = (uint32_t)slot.window.windowNumber;
         }
-        for (size_t i = 0; i < n; i++) {
-            out_window_ids[i] = (uint32_t)g_privacy_slots[i].window.windowNumber;
+        for (NNDeskCurtainSlot *slot in g_retiring_slots) {
+            if (n >= max_window_ids) {
+                break;
+            }
+            out_window_ids[n++] = (uint32_t)slot.window.windowNumber;
         }
         written = n;
         if (out_layout_epoch) {

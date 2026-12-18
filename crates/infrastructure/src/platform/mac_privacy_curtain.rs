@@ -6,7 +6,7 @@
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
 use std::sync::{
-    Arc, Condvar, Mutex, OnceLock, Weak,
+    Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
@@ -137,31 +137,40 @@ pub(crate) fn set_global_mac_privacy_mode_tag(mode: PrivacyScreenMode) {
 }
 
 /// 绑定到 `MacPowerControl` 实例的共享运行态弱引用：热键紧急退出时同步撤销模式、生命周期、真实资源标记并唤醒重试线程。
+/// macOS 拓扑排除重试取消接口：用于在 `⌃⌥P` 物理紧急退出时立即取消退避状态并唤醒后台线程。
+pub(crate) trait MacLayoutResyncCanceller: Send + Sync {
+    fn cancel_resync(&self);
+}
+
 struct BoundMacPrivacyState {
     mode: Weak<Mutex<PrivacyScreenMode>>,
     lifecycle: Weak<Mutex<crate::platform::privacy_lifecycle::PrivacyLifecycleController>>,
     gamma_dark: Weak<std::sync::atomic::AtomicBool>,
     cursor_hidden: Weak<std::sync::atomic::AtomicBool>,
-    resync_wake: Weak<Condvar>,
+    resync_canceller: Weak<dyn MacLayoutResyncCanceller>,
 }
 
-/// 将 `MacPowerControl` 实例的共享状态弱引用注册到 `⌃⌥P` 自动归零列表，防止单槽上层回调覆盖后状态失步。
+/// 将 `MacPowerControl` 实例的共享状态弱引用注册到 `⌃⌥P` 自动归零列表，并按 `mode` 弱指针去重防止重复触发。
 pub(crate) fn bind_mac_power_mode_slot(
     slot: &Arc<Mutex<PrivacyScreenMode>>,
     lifecycle: &Arc<Mutex<crate::platform::privacy_lifecycle::PrivacyLifecycleController>>,
     gamma_dark: &Arc<std::sync::atomic::AtomicBool>,
     cursor_hidden: &Arc<std::sync::atomic::AtomicBool>,
-    resync_wake: &Arc<Condvar>,
+    resync_canceller: &Arc<dyn MacLayoutResyncCanceller>,
 ) {
     let list = MAC_BOUND_MODE_SLOTS.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(mut guard) = list.lock() {
+        let mode_weak = Arc::downgrade(slot);
         guard.retain(|b| b.mode.strong_count() > 0);
+        if guard.iter().any(|b| Weak::ptr_eq(&b.mode, &mode_weak)) {
+            return;
+        }
         guard.push(BoundMacPrivacyState {
-            mode: Arc::downgrade(slot),
+            mode: mode_weak,
             lifecycle: Arc::downgrade(lifecycle),
             gamma_dark: Arc::downgrade(gamma_dark),
             cursor_hidden: Arc::downgrade(cursor_hidden),
-            resync_wake: Arc::downgrade(resync_wake),
+            resync_canceller: Arc::downgrade(resync_canceller),
         });
     }
 }
@@ -232,8 +241,8 @@ pub fn handle_mac_emergency_hotkey_reset_with_cleanup_status(cleanup_status: i32
                     );
                 }
             }
-            if let Some(wake) = bound.resync_wake.upgrade() {
-                wake.notify_all();
+            if let Some(canceller) = bound.resync_canceller.upgrade() {
+                canceller.cancel_resync();
             }
             true
         });
@@ -285,7 +294,7 @@ pub fn handle_mac_gamma_downgraded() {
                 if let Some(lifecycle) = bound.lifecycle.upgrade()
                     && let Ok(mut lc) = lifecycle.lock()
                 {
-                    lc.note_layout_committed(
+                    lc.note_mode_downgraded(
                         PrivacyScreenMode::BlackoutCurtain,
                         std::time::Instant::now(),
                     );

@@ -810,9 +810,8 @@ pub fn security_resource_recovery_pending_for_owner(owner: &str, target: &'stati
 
 /// 守卫确认自身资源已恢复后清除归属与恢复责任（不得影响其他会话）。
 /// 隐私屏为进程级全局单例：只要当前没有其他 owner 持有 held_resources（为空或持有者就是本 owner），
-/// 一律推进 `committed_owner_generation` 至严格大于此前所有命令代次，令断线前任何迟到补偿票据全部失效。
-/// 即使关闭命令的 `try_commit_effect(false)` 已提前移除 held_resources（此时 clear_held == false），
-/// 断线清理仍须推进代次，防止旧关闭命令超时迟到补偿按 `prior_mode` 重新开启黑幕。
+/// 以其他会话最早活跃代次为上限推进 `committed_owner_generation`，令断线前任何迟到补偿票据失效而不误伤已登记的新会话；
+/// 若当前不存在其他会话的活跃命令，则同步推进 `next_generation` 保证未来新会话获得严格更大的代次。
 pub fn clear_security_resource_ownership(owner: &str, target: &'static str) {
     let mut registry = global_registry().lock().unwrap_or_else(|p| p.into_inner());
     let clear_held = registry
@@ -829,7 +828,23 @@ pub fn clear_security_resource_ownership(owner: &str, target: &'static str) {
             .is_some_and(|(held_owner, _)| held_owner != owner);
         if !held_by_other {
             let key = resource_key(owner, target);
-            let advanced = registry.next_generation.saturating_add(1);
+            // 共享隐私屏全部会话复用同一 key，须从凭证项反查是否存在其他会话的活跃命令。
+            let active = registry.active.get(&key);
+            let min_other_gen = registry
+                .entries
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|entry| {
+                    entry.target == target
+                        && entry.owner != owner
+                        && active.is_some_and(|set| set.contains(&entry.generation))
+                })
+                .map(|entry| entry.generation)
+                .min();
+            let advanced = min_other_gen.unwrap_or_else(|| {
+                registry.next_generation = registry.next_generation.saturating_add(1);
+                registry.next_generation
+            });
             let entry = registry.committed_owner_generation.entry(key).or_insert(0);
             if *entry < advanced {
                 *entry = advanced;
@@ -967,10 +982,35 @@ where
     F: FnOnce(&SecurityCommandTicket) -> Result<(), AppError> + Send + 'static,
     C: Fn(&SecurityCommandTicket) -> Result<(), AppError> + Send + Sync + 'static,
 {
+    run_security_command_with_cancel(credential, timeout, op, compensate, || false).await
+}
+
+/// 带外部取消谓词的安全命令执行器：在释放 `finished` 标记前复核会话级取消信号，
+/// 确保“副作用刚完成同时会话断开”场景能真实触发撤销补偿而非因提前 `mark_finished` 变成死路径。
+pub async fn run_security_command_with_cancel<F, C, S>(
+    credential: SecurityCommandCredential,
+    timeout: Duration,
+    op: F,
+    compensate: C,
+    should_cancel: S,
+) -> SecurityCommandOutcome
+where
+    F: FnOnce(&SecurityCommandTicket) -> Result<(), AppError> + Send + 'static,
+    C: Fn(&SecurityCommandTicket) -> Result<(), AppError> + Send + Sync + 'static,
+    S: Fn() -> bool + Send + Sync + 'static,
+{
     let compensate = Arc::new(compensate);
+    let should_cancel = Arc::new(should_cancel);
     let worker_credential = credential.clone();
     let worker_compensate = Arc::clone(&compensate);
+    let worker_should_cancel = Arc::clone(&should_cancel);
     let mut handle = tokio::task::spawn_blocking(move || {
+        if worker_should_cancel() {
+            let _ = worker_credential.cancel("会话已断开");
+            revoke_security_commands_for_owner(&worker_credential.inner.owner);
+            worker_credential.mark_finished();
+            return SecurityCommandOutcome::AbortedBeforeEffect;
+        }
         if !worker_credential.can_apply_side_effect_at(Instant::now()) {
             worker_credential.mark_finished();
             return SecurityCommandOutcome::AbortedBeforeEffect;
@@ -981,8 +1021,12 @@ where
             let ticket = SecurityCommandTicket::effect(&worker_credential);
             op(&ticket)
         };
-        if !worker_credential.can_apply_side_effect_at(Instant::now()) {
-            if !worker_credential.is_cancelled() {
+        let cancelled_during_op = worker_should_cancel();
+        if cancelled_during_op || !worker_credential.can_apply_side_effect_at(Instant::now()) {
+            if cancelled_during_op {
+                let _ = worker_credential.cancel("会话已断开");
+                revoke_security_commands_for_owner(&worker_credential.inner.owner);
+            } else if !worker_credential.is_cancelled() {
                 let _ = worker_credential.cancel("安全命令执行超过截止时间");
             }
             if op_result.is_err() && !worker_credential.effect_committed() {
@@ -1010,11 +1054,15 @@ where
     });
     match tokio::time::timeout(timeout, &mut handle).await {
         Ok(Ok(SecurityCommandOutcome::Applied)) => {
-            if credential.can_apply_side_effect_at(Instant::now()) {
+            let caller_cancelled = should_cancel();
+            if !caller_cancelled && credential.can_apply_side_effect_at(Instant::now()) {
                 credential.mark_finished();
                 SecurityCommandOutcome::Applied
             } else {
-                if !credential.is_cancelled() {
+                if caller_cancelled {
+                    let _ = credential.cancel("会话已断开");
+                    revoke_security_commands_for_owner(&credential.inner.owner);
+                } else if !credential.is_cancelled() {
                     let _ = credential.cancel("安全命令超过截止时间");
                 }
                 let compensation_error = compensate_outer_async(&credential, compensate).await;

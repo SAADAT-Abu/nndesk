@@ -9,7 +9,7 @@ use std::{
     error::Error,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -21,6 +21,7 @@ use nndesk_application::{
     compensate_privacy_mode_to_prior_mode, ensure_platform_security_effect_allowed,
     ports::system::HostPowerControlPort, record_platform_security_effect_outcome,
     register_security_command, revoke_security_commands_for_owner, run_security_command,
+    run_security_command_with_cancel,
     security_command::security_registry_diagnostics_for_owner_prefix, security_resource_owned_by,
     security_resource_recovery_pending_for_owner,
 };
@@ -1200,5 +1201,90 @@ async fn input_lock_reclaim_waits_for_inflight_compensation_and_recovery_while_p
         .privacy_committed_generation
         .expect("清理后共享隐私屏全局代次仍必须保留并单调推进");
     assert!(after_clear_priv_gen > before_clear_priv_gen);
+    Ok(())
+}
+
+/// 并发新会话已在登记表申请隐私屏代次时，旧会话断线清理推进全局代次必须以新会话代次为上限，
+/// 防止越界毒化新会话的 `try_commit_effect`，同时仍彻底淘汰旧会话的陈旧凭证。
+#[tokio::test]
+async fn clear_privacy_ownership_caps_generation_below_concurrent_new_session() -> TestResult {
+    let _serial = PRIVACY_RESOURCE_TEST_LOCK.lock().await;
+    let owner_old = "privacy-concurrent-old";
+    let owner_new = "privacy-concurrent-new";
+
+    let old_cred = register_security_command(
+        owner_old,
+        SECURITY_RESOURCE_PRIVACY_SCREEN,
+        Duration::from_secs(5),
+    );
+    let old_ticket = SecurityCommandTicket::effect(&old_cred);
+    assert!(old_ticket.try_commit_effect(true));
+    old_cred.mark_finished();
+
+    // 新会话在旧会话执行清属前已登记尚未提交的凭证。
+    let new_cred = register_security_command(
+        owner_new,
+        SECURITY_RESOURCE_PRIVACY_SCREEN,
+        Duration::from_secs(5),
+    );
+    let new_ticket = SecurityCommandTicket::effect(&new_cred);
+
+    clear_security_resource_ownership(owner_old, SECURITY_RESOURCE_PRIVACY_SCREEN);
+
+    // 新会话必须仍能正常原子提交；旧会话新登记前的旧票据继续失效。
+    assert!(
+        new_ticket.try_commit_effect(true),
+        "旧会话释放不得越过已登记新会话代次造成误拒"
+    );
+    new_cred.mark_finished();
+    clear_security_resource_ownership(owner_new, SECURITY_RESOURCE_PRIVACY_SCREEN);
+    Ok(())
+}
+
+/// 当副作用执行完成瞬间外层取消信号恰好置位时，`run_security_command_with_cancel` 必须在 `mark_finished`
+/// 前完成撤销与补偿，不得直接返回 `Applied` 或跳过补偿。
+#[tokio::test]
+async fn run_security_command_with_cancel_compensates_when_cancelled_right_after_op() -> TestResult
+{
+    let _serial = PRIVACY_RESOURCE_TEST_LOCK.lock().await;
+    let owner = "security-cancel-after-op";
+    let cred = register_security_command(
+        owner,
+        SECURITY_RESOURCE_PRIVACY_SCREEN,
+        Duration::from_secs(5),
+    );
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_in_op = Arc::clone(&cancelled);
+    let cancelled_pred = Arc::clone(&cancelled);
+    let comp_calls = Arc::new(AtomicUsize::new(0));
+    let comp_calls_cb = Arc::clone(&comp_calls);
+
+    let outcome = run_security_command_with_cancel(
+        cred,
+        Duration::from_secs(2),
+        move |ticket| {
+            assert!(ticket.try_commit_effect(true));
+            cancelled_in_op.store(true, Ordering::Release);
+            Ok(())
+        },
+        move |ticket| {
+            assert!(ticket.check().is_ok(), "补偿票据在标记 finished 前必须有效");
+            comp_calls_cb.fetch_add(1, Ordering::SeqCst);
+            ticket.record_outcome(false);
+            Ok(())
+        },
+        move || cancelled_pred.load(Ordering::Acquire),
+    )
+    .await;
+
+    assert!(matches!(
+        outcome,
+        SecurityCommandOutcome::RevokedAfterEffect {
+            op_error: None,
+            compensation_error: None,
+        }
+    ));
+    assert_eq!(comp_calls.load(Ordering::SeqCst), 1);
+    clear_security_resource_ownership(owner, SECURITY_RESOURCE_PRIVACY_SCREEN);
     Ok(())
 }

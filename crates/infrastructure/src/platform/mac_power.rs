@@ -41,9 +41,9 @@ use crate::{
     platform::{
         mac_privacy_curtain::{
             LayoutRollbackOutcome, MAC_PRIVACY_LAYOUT_RESYNC_MAX_ATTEMPTS,
-            MacLayoutResyncStateMachine, MacWindowExclusionSyncFn, bind_mac_power_mode_slot,
-            commit_mac_privacy_layout, current_mac_privacy_layout_epoch, current_mac_privacy_mode,
-            current_mac_privacy_window_ids, hide_mac_privacy_curtain,
+            MacLayoutResyncCanceller, MacLayoutResyncStateMachine, MacWindowExclusionSyncFn,
+            bind_mac_power_mode_slot, commit_mac_privacy_layout, current_mac_privacy_layout_epoch,
+            current_mac_privacy_mode, current_mac_privacy_window_ids, hide_mac_privacy_curtain,
             prepare_mac_privacy_curtain_hidden, register_mac_privacy_layout_change_callback,
             reveal_mac_privacy_curtain_effective, reveal_mac_privacy_curtain_effective_with_ticket,
             rollback_mac_privacy_layout, rollback_mac_privacy_layout_guarded,
@@ -240,6 +240,13 @@ impl MacLayoutResyncCoordinator {
     fn is_pending(&self) -> bool {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         !guard.stopped && guard.machine.is_pending()
+    }
+}
+
+impl MacLayoutResyncCanceller for MacLayoutResyncCoordinator {
+    /// 供 `⌃⌥P` 物理紧急退出直接取消拓扑重试状态机并唤醒工作线程。
+    fn cancel_resync(&self) {
+        self.cancel();
     }
 }
 
@@ -579,12 +586,14 @@ impl MacPowerControl {
         let actual_gamma_dark = Arc::new(AtomicBool::new(false));
         let actual_cursor_hidden = Arc::new(AtomicBool::new(false));
         let resync_coordinator = Arc::new(MacLayoutResyncCoordinator::default());
+        let resync_canceller: Arc<dyn MacLayoutResyncCanceller> =
+            Arc::clone(&resync_coordinator) as Arc<MacLayoutResyncCoordinator>;
         bind_mac_power_mode_slot(
             &active_privacy_mode,
             &privacy_lifecycle,
             &actual_gamma_dark,
             &actual_cursor_hidden,
-            &resync_coordinator.wake,
+            &resync_canceller,
         );
         Self {
             permission_checker: MacPermissionChecker::new(),
@@ -617,12 +626,14 @@ impl MacPowerControl {
         sync_fn: MacWindowExclusionSyncFn,
         hide_local_cursor: bool,
     ) -> Self {
+        let resync_canceller: Arc<dyn MacLayoutResyncCanceller> =
+            Arc::clone(&self.resync_coordinator) as Arc<MacLayoutResyncCoordinator>;
         bind_mac_power_mode_slot(
             &self.active_privacy_mode,
             &self.privacy_lifecycle,
             &self.actual_gamma_dark,
             &self.actual_cursor_hidden,
-            &self.resync_coordinator.wake,
+            &resync_canceller,
         );
         let runtime = MacPrivacySyncRuntime {
             sync_fn: Arc::clone(&sync_fn),
@@ -809,16 +820,15 @@ impl MacPowerControl {
                     reason: "macOS 防窥需绑定 ScreenCapturer 窗口排除协调器以防黑幕采入推流"
                         .to_owned(),
                 };
-                self.mark_apply_failed(token, &err.to_string(), now);
+                // 尚未触碰任何原生 OS 资源，必须直接回退未提交事务而不滞留 RecoveryPending。
+                if let Ok(mut f) = self.privacy_failure.lock() {
+                    *f = Some(err.to_string());
+                }
+                if let Ok(mut lifecycle) = self.lifecycle().lock() {
+                    lifecycle.abort_uncommitted(token);
+                }
                 return Err(err);
             };
-            {
-                let mut lc = self.lifecycle().lock().unwrap_or_else(|p| p.into_inner());
-                lc.activate_resource(PrivacyResource::CurtainWindows);
-                lc.activate_resource(PrivacyResource::CursorHidden);
-                lc.activate_resource(PrivacyResource::PhysicalDisplayTakeover);
-                lc.activate_resource(PrivacyResource::CcdWatchdog);
-            }
             let prior_slot_mode = self.privacy_screen_mode();
             let prior_mode = if prior_slot_mode != PrivacyScreenMode::Off {
                 prior_slot_mode
@@ -840,10 +850,23 @@ impl MacPowerControl {
                         }
                         return Err(mac_privacy_ticket_error(ticket_err));
                     }
-                    self.mark_apply_failed(token, &err.to_string(), now);
+                    // `prepare` 失败尚未创建有效透明窗口，同样直接取消未提交事务，避免虚假 RecoveryPending。
+                    if let Ok(mut f) = self.privacy_failure.lock() {
+                        *f = Some(err.to_string());
+                    }
+                    if let Ok(mut lifecycle) = self.lifecycle().lock() {
+                        lifecycle.abort_uncommitted(token);
+                    }
                     return Err(err);
                 }
             };
+            {
+                let mut lc = self.lifecycle().lock().unwrap_or_else(|p| p.into_inner());
+                lc.activate_resource(PrivacyResource::CurtainWindows);
+                lc.activate_resource(PrivacyResource::CursorHidden);
+                lc.activate_resource(PrivacyResource::PhysicalDisplayTakeover);
+                lc.activate_resource(PrivacyResource::CcdWatchdog);
+            }
             if let Err(err) = sync_fn(&window_ids) {
                 if let Some(ticket) = ticket
                     && let Err(ticket_err) = ticket.check()
@@ -860,16 +883,28 @@ impl MacPowerControl {
                 }
                 // 采集排除等待期间若已被新拓扑代次接管：回滚旧事务并收尾生命周期，绝不残留 Enabling。
                 if layout_epoch != current_mac_privacy_layout_epoch() {
-                    self.cleanup_failed_enable(Some(layout_epoch));
                     let reason = "macOS 防窥首次开启期间布局代次已推进，已回滚旧代事务";
-                    self.mark_apply_failed(token, reason, now);
+                    self.rollback_or_cleanup_enable_failure(
+                        layout_epoch,
+                        token,
+                        now,
+                        had_prior_active,
+                        prior_mode,
+                        reason,
+                    );
                     return Err(InfraError::SystemControl {
                         action: "privacy_screen",
                         reason: format!("{reason}：{err}"),
                     });
                 }
-                self.cleanup_failed_enable(Some(layout_epoch));
-                self.mark_apply_failed(token, &err.to_string(), now);
+                self.rollback_or_cleanup_enable_failure(
+                    layout_epoch,
+                    token,
+                    now,
+                    had_prior_active,
+                    prior_mode,
+                    &err.to_string(),
+                );
                 return Err(err);
             }
             // 排除同步是异步等待窗口：返回后必须复核凭证与目标代次，过期票据先回滚本轮已创建资源。
@@ -886,9 +921,15 @@ impl MacPowerControl {
                 return Err(mac_privacy_ticket_error(err));
             }
             if layout_epoch != current_mac_privacy_layout_epoch() {
-                self.cleanup_failed_enable(Some(layout_epoch));
                 let reason = "macOS 防窥首次开启期间布局代次已更新，已回滚旧代开启事务";
-                self.mark_apply_failed(token, reason, now);
+                self.rollback_or_cleanup_enable_failure(
+                    layout_epoch,
+                    token,
+                    now,
+                    had_prior_active,
+                    prior_mode,
+                    reason,
+                );
                 return Err(InfraError::SystemControl {
                     action: "privacy_screen",
                     reason: reason.to_owned(),
@@ -923,16 +964,28 @@ impl MacPowerControl {
                         return Err(err);
                     }
                     if layout_epoch != current_mac_privacy_layout_epoch() {
-                        self.cleanup_failed_enable(Some(layout_epoch));
                         let reason = "macOS 防窥首次开启期间布局代次已推进，已回滚显影失败事务";
-                        self.mark_apply_failed(token, reason, now);
+                        self.rollback_or_cleanup_enable_failure(
+                            layout_epoch,
+                            token,
+                            now,
+                            had_prior_active,
+                            prior_mode,
+                            reason,
+                        );
                         return Err(InfraError::SystemControl {
                             action: "privacy_screen",
                             reason: format!("{reason}：{err}"),
                         });
                     }
-                    self.cleanup_failed_enable(Some(layout_epoch));
-                    self.mark_apply_failed(token, &err.to_string(), now);
+                    self.rollback_or_cleanup_enable_failure(
+                        layout_epoch,
+                        token,
+                        now,
+                        had_prior_active,
+                        prior_mode,
+                        &err.to_string(),
+                    );
                     return Err(err);
                 }
             };
@@ -950,9 +1003,15 @@ impl MacPowerControl {
                 return Err(mac_privacy_ticket_error(err));
             }
             if layout_epoch != current_mac_privacy_layout_epoch() {
-                self.cleanup_failed_enable(Some(layout_epoch));
                 let reason = "macOS 防窥显影期间布局代次已更新，已回滚旧代显影事务";
-                self.mark_apply_failed(token, reason, now);
+                self.rollback_or_cleanup_enable_failure(
+                    layout_epoch,
+                    token,
+                    now,
+                    had_prior_active,
+                    prior_mode,
+                    reason,
+                );
                 return Err(InfraError::SystemControl {
                     action: "privacy_screen",
                     reason: reason.to_owned(),
@@ -1098,20 +1157,87 @@ impl MacPowerControl {
         }
     }
 
-    /// 开启失败后回滚新布局并隐藏残留幕布；清理失败保留恢复账本交给巡检重试。
-    fn cleanup_failed_enable(&self, layout_epoch: Option<u64>) {
-        if let Some(epoch) = layout_epoch {
-            rollback_mac_privacy_layout(epoch);
+    /// 开启/切换失败后统一收尾：
+    /// 已有活跃防窥幕时优先恢复 `prior_mode` 防止物理屏幕瞬间暴露，失败再撤幕并同步归零 `active_privacy_mode`；
+    /// 首次开启失败且撤幕完全成功时立即确认资源恢复并退出 `RecoveryPending`，绝不无端锁死恢复状态。
+    fn rollback_or_cleanup_enable_failure(
+        &self,
+        layout_epoch: u64,
+        token: crate::platform::privacy_lifecycle::PrivacyTransitionToken,
+        now: std::time::Instant,
+        had_prior_active: bool,
+        prior_mode: PrivacyScreenMode,
+        reason: &str,
+    ) {
+        rollback_mac_privacy_layout(layout_epoch);
+        if had_prior_active {
+            match reveal_mac_privacy_curtain_effective(
+                current_mac_privacy_layout_epoch(),
+                prior_mode,
+                self.privacy_hide_cursor,
+            ) {
+                Ok(actual) => {
+                    self.actual_gamma_dark.store(
+                        actual == PrivacyScreenMode::MonitorPowerOff,
+                        Ordering::Release,
+                    );
+                    self.actual_cursor_hidden.store(
+                        self.privacy_hide_cursor && actual != PrivacyScreenMode::Off,
+                        Ordering::Release,
+                    );
+                    if let Ok(mut mode) = self.active_privacy_mode.lock() {
+                        *mode = actual;
+                    }
+                    if let Ok(mut failure) = self.privacy_failure.lock() {
+                        *failure = Some(reason.to_owned());
+                    }
+                    if let Ok(mut lc) = self.lifecycle().lock() {
+                        if actual != PrivacyScreenMode::MonitorPowerOff {
+                            lc.confirm_resource_recovered(PrivacyResource::PhysicalDisplayTakeover);
+                            lc.confirm_resource_recovered(PrivacyResource::CcdWatchdog);
+                        }
+                        lc.abort_uncommitted(token);
+                    }
+                    return;
+                }
+                Err(restore_err) => {
+                    tracing::warn!(
+                        "macOS 模式切换失败后回滚原防窥模式失败，转入全量撤幕：{restore_err}"
+                    );
+                }
+            }
         }
         match hide_mac_privacy_curtain() {
             Ok(()) => {
                 self.actual_gamma_dark.store(false, Ordering::Release);
                 self.actual_cursor_hidden.store(false, Ordering::Release);
-                self.handle_cleanup_failure(None);
+                if let Ok(mut mode) = self.active_privacy_mode.lock() {
+                    *mode = PrivacyScreenMode::Off;
+                }
+                if let Ok(mut f) = self.privacy_failure.lock() {
+                    *f = Some(reason.to_owned());
+                }
+                let mut lc = self.lifecycle().lock().unwrap_or_else(|p| p.into_inner());
+                for resource in [
+                    PrivacyResource::CurtainWindows,
+                    PrivacyResource::CursorHidden,
+                    PrivacyResource::PhysicalDisplayTakeover,
+                    PrivacyResource::CcdWatchdog,
+                ] {
+                    lc.confirm_resource_recovered(resource);
+                }
+                let _ = lc.complete(token, Err(reason.to_owned()), now);
+                if !lc.ledger().needs_cleanup_on_exit() {
+                    let _ = lc.note_recovery_attempt(Ok(()), now);
+                }
             }
             Err(err) => {
                 self.actual_gamma_dark.store(false, Ordering::Release);
-                self.handle_cleanup_failure(Some(err.to_string()));
+                let combined = format!("{reason}；撤除残留幕布失败：{err}");
+                self.mark_apply_failed(token, &combined, now);
+                if let Ok(mut lc) = self.lifecycle().lock() {
+                    lc.note_layout_failure(err.to_string(), now);
+                }
             }
         }
     }
@@ -1154,6 +1280,9 @@ impl MacPowerControl {
             Ok(()) => {
                 self.actual_gamma_dark.store(false, Ordering::Release);
                 self.actual_cursor_hidden.store(false, Ordering::Release);
+                if let Ok(mut mode) = self.active_privacy_mode.lock() {
+                    *mode = PrivacyScreenMode::Off;
+                }
                 if let Ok(mut lc) = self.lifecycle().lock() {
                     for resource in [
                         PrivacyResource::CurtainWindows,
@@ -1178,26 +1307,6 @@ impl MacPowerControl {
                     action: "privacy_screen",
                     reason,
                 }
-            }
-        }
-    }
-
-    fn handle_cleanup_failure(&self, error: Option<String>) {
-        if let Some(error) = error {
-            if let Ok(mut f) = self.privacy_failure.lock() {
-                *f = Some(error.clone());
-            }
-            if let Ok(mut lc) = self.lifecycle().lock() {
-                lc.note_layout_failure(error, std::time::Instant::now());
-            }
-        } else if let Ok(mut lc) = self.lifecycle().lock() {
-            for resource in [
-                PrivacyResource::CurtainWindows,
-                PrivacyResource::CursorHidden,
-                PrivacyResource::PhysicalDisplayTakeover,
-                PrivacyResource::CcdWatchdog,
-            ] {
-                lc.confirm_resource_recovered(resource);
             }
         }
     }

@@ -175,7 +175,8 @@ impl CurtainRuntime {
             .map_err(|_| gui_err("等待 Windows 隐私幕布模式切换回执超时"))?
     }
 
-    /// 已有 Active 幕布二次切换中途票据失效时，在 GUI 线程本地恢复原模式与资源账本，不销毁原幕布。
+    /// 已有 Active 幕布二次切换中途票据失效时，在 GUI 线程本地恢复原模式与资源账本；
+    /// 若原模式为 `Off`，则同步完整拆卸本轮新建幕布与取色/光标资源，绝不留黑幕在屏。
     fn rollback_active_mode(
         &mut self,
         token: PrivacyTransitionToken,
@@ -380,9 +381,9 @@ fn set_mode_inner(
             if let Some(ticket) = &ticket
                 && let Err(err) = ticket.check()
             {
-                // 已有 Active 幕布二次切换中途失效：先在 GUI 线程恢复原模式与账本，不提交 effect_committed，
-                // 避免外层全局 Off 补偿误关原有有效幕布。
-                if mode != PrivacyScreenMode::Off && prior_mode != PrivacyScreenMode::Off {
+                // 副作用提交后票据恰好失效：无论此前是否已有幕布，一律回交 GUI 线程同步回滚/拆卸，
+                // 严禁在幕布仍挂在屏幕上时直接 `abort_uncommitted` 把生命周期重置为 Off。
+                if mode != PrivacyScreenMode::Off {
                     runtime.rollback_active_mode(token, prior_mode, prior_active_resources)?;
                 } else if with_lifecycle(|c| c.can_apply(token)) {
                     with_lifecycle(|c| c.abort_uncommitted(token));
@@ -417,7 +418,8 @@ fn set_mode_inner(
                             c.force_target_off("隐私屏资源恢复未确认，继续补偿关闭", Instant::now())
                         }
                     });
-                    runtime.enqueue_compensation(token_off, compensation_ticket(ticket.as_ref()));
+                    // 内部运行期失败补偿走生命周期 token_off 校验，不附带要求 `cancelled == true` 的撤销票据。
+                    runtime.enqueue_compensation(token_off, None);
                     with_lifecycle(publish_active_mode);
                     Err(gui_err(
                         "隐私屏资源恢复未确认，已转入 RecoveryPending 持续恢复",
@@ -445,7 +447,8 @@ fn set_mode_inner(
                     requested: PrivacyScreenMode::Off,
                 }
             });
-            runtime.enqueue_compensation(token_off, compensation_ticket(ticket.as_ref()));
+            // 原生 OS 失败但凭证尚未被撤销时，内部补偿关闭仅受生命周期代次门控。
+            runtime.enqueue_compensation(token_off, None);
             with_lifecycle(publish_active_mode);
             Err(err)
         }
@@ -641,7 +644,8 @@ fn run_curtain_gui_loop(
                         reply,
                     } => {
                         let result = rollback_active_mode_on_gui_thread(
-                            &curtain_hwnds,
+                            &mut curtain_hwnds,
+                            &mut pending_reclaim,
                             token,
                             prior_mode,
                             &prior_resources,
@@ -706,13 +710,42 @@ fn run_curtain_gui_loop(
     hooks.teardown(Some(cmd_hwnd));
 }
 
-/// 二次切换中途票据失效：在 GUI 线程恢复原 Active 模式与资源账本，保留原幕布窗口与热键。
+/// 按给定资源快照精确还原生命周期账本的正常持有集合，避免回滚/失效路径残留幽灵资源记录。
+fn restore_lifecycle_resources(
+    lifecycle: &mut PrivacyLifecycleController,
+    resources: &[PrivacyResource],
+) {
+    for resource in [
+        PrivacyResource::CurtainWindows,
+        PrivacyResource::CursorHidden,
+        PrivacyResource::CursorWatchdog,
+        PrivacyResource::PhysicalDisplayTakeover,
+        PrivacyResource::VirtualDisplaySlot,
+        PrivacyResource::CcdWatchdog,
+    ] {
+        if resources.contains(&resource) {
+            lifecycle.activate_resource(resource);
+        } else {
+            lifecycle.confirm_resource_recovered(resource);
+        }
+    }
+}
+
+/// 票据在副作用提交后失效时的 GUI 线程同步回滚：
+/// 原为 Active 则恢复原模式与原幕布，原为 Off 则立即拆卸新建幕布与取色/光标资源。
 fn rollback_active_mode_on_gui_thread(
-    curtain_hwnds: &[HWND],
+    curtain_hwnds: &mut Vec<HWND>,
+    pending_reclaim: &mut Vec<HWND>,
     token: PrivacyTransitionToken,
     prior_mode: PrivacyScreenMode,
     prior_resources: &[PrivacyResource],
 ) -> Result<(), InfraError> {
+    if prior_mode == PrivacyScreenMode::Off {
+        let now = Instant::now();
+        let off_token =
+            with_lifecycle(|c| c.force_target_off("票据在提交后失效，回滚关闭新建防窥幕布", now));
+        return teardown_and_confirm_on_gui_thread(curtain_hwnds, pending_reclaim, off_token, now);
+    }
     let restored = match apply_true_power_off_or_cursor_fallback(prior_mode) {
         Ok(restored) => restored,
         Err(err) => {
@@ -739,20 +772,7 @@ fn rollback_active_mode_on_gui_thread(
         }
     }
     with_lifecycle(|c| {
-        for resource in [
-            PrivacyResource::CurtainWindows,
-            PrivacyResource::CursorHidden,
-            PrivacyResource::CursorWatchdog,
-            PrivacyResource::PhysicalDisplayTakeover,
-            PrivacyResource::VirtualDisplaySlot,
-            PrivacyResource::CcdWatchdog,
-        ] {
-            if prior_resources.contains(&resource) {
-                c.activate_resource(resource);
-            } else {
-                c.confirm_resource_recovered(resource);
-            }
-        }
+        restore_lifecycle_resources(c, prior_resources);
         c.abort_uncommitted(token);
         publish_active_mode(c);
     });
@@ -902,10 +922,25 @@ fn apply_mode_step(
                 &err.to_string(),
             ));
         }
+        // 二次切换尚未发生实质模式变更时撤销预先登记的资源槽，避免幽灵资源污染账本。
+        with_lifecycle(|c| restore_lifecycle_resources(c, &previously_active));
         return Err(gui_err(err.to_string()));
     }
     let prior_mode = active_mode();
-    let actual = apply_true_power_off_or_cursor_fallback(token.requested)?;
+    let actual = match apply_true_power_off_or_cursor_fallback(token.requested) {
+        Ok(actual) => actual,
+        Err(err) => {
+            // 新建幕布后若底层熄屏/光标隐藏失败，必须同步销毁新建全屏黑幕再交还错误，避免屏幕被黑幕卡死。
+            if created_new_windows {
+                let _ = destroy_all_curtain_windows(curtain_hwnds, pending_reclaim);
+                clear_curtain_artwork_cache();
+                sync_tls_curtains(&[]);
+            } else {
+                with_lifecycle(|c| restore_lifecycle_resources(c, &previously_active));
+            }
+            return Err(err);
+        }
+    };
     // GUI 线程已确定真实生效模式（含真熄屏失败回退黑幕）：必须在返回调用方前立即更新绘制模式标签，
     // 否则首次创建窗口时 ACTIVE_MODE_TAG 仍为 Off，紧跟的 WM_PAINT 会把幕布错误绘制成纯黑。
     ACTIVE_MODE_TAG.store(encode_mode_tag(actual), Ordering::Release);
@@ -935,6 +970,7 @@ fn apply_mode_step(
             if prior_mode != PrivacyScreenMode::Off {
                 rollback_active_mode_on_gui_thread(
                     curtain_hwnds,
+                    pending_reclaim,
                     token,
                     prior_mode,
                     &previously_active,
@@ -980,10 +1016,15 @@ fn compensate_off_on_gui_thread(
     token: PrivacyTransitionToken,
     ticket: Option<&nndesk_application::SecurityCommandTicket>,
 ) {
-    if let Some(ticket) = ticket
-        && let Err(err) = ticket.check()
-    {
-        warn!("补偿关闭票据代次已失效，拒绝执行旧代次副作用：{err}");
+    if let Some(ticket) = ticket {
+        if let Err(err) = ticket.check() {
+            warn!("补偿关闭票据代次已失效，拒绝执行旧代次副作用：{err}");
+            return;
+        }
+    } else if !with_lifecycle(|c| {
+        c.generation() == token.generation && c.target() == PrivacyScreenMode::Off
+    }) {
+        warn!("内部补偿关闭已过期或被更新防窥代次接管，跳过旧代清理");
         return;
     }
     let now = Instant::now();

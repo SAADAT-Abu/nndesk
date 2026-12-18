@@ -24,10 +24,9 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use nndesk_application::{
     AppError, ControlMessage, SECURITY_RESOURCE_INPUT_LOCK, SECURITY_RESOURCE_PRIVACY_SCREEN,
-    SecurityCommandOutcome, SecurityCompensationOutcome, SystemControlKind,
-    compensate_privacy_mode_to_prior_mode, compensate_security_command_if_revoked_with_ticket,
+    SecurityCommandOutcome, SystemControlKind, compensate_privacy_mode_to_prior_mode,
     host::host_orchestrator::PendingDisplayAttach, register_security_command,
-    revoke_security_commands_for_owner, run_security_command,
+    run_security_command_with_cancel,
 };
 use nndesk_domain::{PrivacyScreenMode, VirtualDisplayMode};
 use tracing::warn;
@@ -107,55 +106,20 @@ fn spawn_security_control_op<F, M, C>(
         _ => op_label,
     };
     let credential = register_security_command(&owner, canonical_target, OS_CONTROL_OP_TIMEOUT);
-    let credential_for_cancel = credential.clone();
-    let compensate_arc: Arc<nndesk_application::SecurityCompensationCallback> =
-        Arc::new(compensate);
-    let compensate_worker = Arc::clone(&compensate_arc);
-    let compensate_outer = Arc::clone(&compensate_arc);
+    let cancel_ctrl = ctx.cancel_ctrl.clone();
     tokio::spawn(async move {
-        let outcome = run_security_command(credential, OS_CONTROL_OP_TIMEOUT, op, move |ticket| {
-            compensate_worker(ticket)
-        })
+        let outcome = run_security_command_with_cancel(
+            credential,
+            OS_CONTROL_OP_TIMEOUT,
+            op,
+            compensate,
+            move || cancel_ctrl.is_cancelled(),
+        )
         .await;
         let (accepted, detail) = match outcome {
             SecurityCommandOutcome::Applied => {
-                if ctx.cancel_ctrl.is_cancelled() {
-                    let _ = credential_for_cancel.cancel("会话已断开");
-                    revoke_security_commands_for_owner(&owner);
-                    let compensation_outcome = {
-                        let credential_for_comp = credential_for_cancel.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let result = compensate_security_command_if_revoked_with_ticket(
-                                &credential_for_comp,
-                                |ticket| compensate_outer(ticket),
-                            );
-                            credential_for_comp.mark_finished();
-                            result
-                        })
-                        .await
-                        .unwrap_or_else(|err| {
-                            SecurityCompensationOutcome::Failed(format!(
-                                "补偿阻塞任务异常终止：{err}"
-                            ))
-                        })
-                    };
-                    restore_power_guard_bounded(ctx.power_guard.clone(), true).await;
-                    let detail = match compensation_outcome {
-                        SecurityCompensationOutcome::Applied => {
-                            "会话已断开，安全命令已撤销并触发补偿恢复".to_owned()
-                        }
-                        SecurityCompensationOutcome::SkippedSuperseded => {
-                            "会话已断开且已有更新代次承接，已跳过陈旧补偿恢复".to_owned()
-                        }
-                        SecurityCompensationOutcome::Failed(err) => {
-                            format!("会话已断开，安全命令已撤销且补偿恢复失败：{err}")
-                        }
-                    };
-                    (false, Some(detail))
-                } else {
-                    on_success(&ctx.power_guard);
-                    (true, None)
-                }
+                on_success(&ctx.power_guard);
+                (true, None)
             }
             SecurityCommandOutcome::Failed(reason) => {
                 warn!(session_id = %ctx.session_id, action = ?kind, "{op_label}失败：{reason}");
@@ -169,6 +133,9 @@ fn spawn_security_control_op<F, M, C>(
                 op_error,
                 compensation_error,
             } => {
+                if ctx.cancel_ctrl.is_cancelled() {
+                    restore_power_guard_bounded(ctx.power_guard.clone(), true).await;
+                }
                 warn!(
                     session_id = %ctx.session_id,
                     action = ?kind,

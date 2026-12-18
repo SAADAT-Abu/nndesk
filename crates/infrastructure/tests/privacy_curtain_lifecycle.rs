@@ -709,3 +709,87 @@ fn rebuild_curtain_visibility_defers_only_previously_covered_screens() {
         vec![(display_a, CurtainSlotInitialVisibility::DeferredHidden)]
     );
 }
+
+/// Gamma/真熄屏强制降级为黑幕时只能更新生效模式与接管状态，绝不能清除未解决的热插拔 `RecoveryPending`。
+#[test]
+fn note_mode_downgraded_updates_effective_without_clearing_recovery_pending() {
+    let t0 = Instant::now();
+    let mut controller = PrivacyLifecycleController::new();
+    let token = controller.begin(PrivacyScreenMode::MonitorPowerOff, t0);
+    controller.activate_resource(PrivacyResource::CurtainWindows);
+    controller.activate_resource(PrivacyResource::PhysicalDisplayTakeover);
+    controller.activate_resource(PrivacyResource::CcdWatchdog);
+    assert!(matches!(
+        controller.complete(token, Ok(PrivacyScreenMode::MonitorPowerOff), t0),
+        PrivacyCompletionDecision::Applied {
+            phase: PrivacyLifecyclePhase::Active,
+            ..
+        }
+    ));
+
+    controller.note_layout_failure("热插拔 SCK 同步失败", t0);
+    assert!(controller.recovery_pending());
+
+    controller.note_mode_downgraded(PrivacyScreenMode::BlackoutCurtain, t0);
+    assert_eq!(
+        controller.effective_mode(),
+        PrivacyScreenMode::BlackoutCurtain
+    );
+    assert!(
+        controller.recovery_pending(),
+        "Gamma 降级绝不能掩盖未完成的热插拔 SCK RecoveryPending"
+    );
+    assert!(
+        controller
+            .ledger()
+            .pending_recovery_resources()
+            .contains(&PrivacyResource::CurtainWindows)
+    );
+    assert!(
+        !controller
+            .ledger()
+            .has_active_resource(PrivacyResource::PhysicalDisplayTakeover)
+    );
+}
+
+/// macOS 未绑定 SCK 排除器时直接拒绝开启且不滞留 `RecoveryPending`；物理紧急退出 `⌃⌥P` 立即取消挂起重试。
+#[test]
+fn mac_power_unsupported_without_sync_and_emergency_hotkey_cancels_resync() {
+    let _serial = PRIVACY_PUSH_AND_LAYOUT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let mp = MacPowerControl::new();
+    let err = mp
+        .set_privacy_mode(PrivacyScreenMode::BlackoutCurtain)
+        .expect_err("未绑定窗口排除同步器时必须拒绝开启防窥");
+    assert!(err.to_string().contains("窗口排除协调器"));
+    assert!(
+        !mp.privacy_recovery_pending(),
+        "零 OS 资源创建前拒绝不得残留 RecoveryPending"
+    );
+
+    let display_a = DisplayCoverageBounds::new(1, 0, 0, 1920, 1080);
+    let display_b = DisplayCoverageBounds::new(2, 1920, 0, 2560, 1440);
+    let mp_sync = MacPowerControl::new().with_privacy_exclusion_synchronizer(
+        Arc::new(|_| {
+            Err(InfraError::InvalidInput {
+                field: "privacy_exclusion",
+                reason: "模拟热插拔同步失败".to_owned(),
+            })
+        }),
+        true,
+    );
+    mp_sync.set_simulated_privacy_mode_for_test(PrivacyScreenMode::BlackoutCurtain);
+    set_simulated_mac_layout_screens_for_test(vec![display_a], vec![101], true);
+    notify_mac_layout_topology_changed_for_test(vec![display_a, display_b], vec![201, 202]);
+    assert!(mp_sync.has_pending_layout_resync());
+
+    nndesk_infrastructure::handle_mac_emergency_hotkey_reset();
+    assert!(
+        !mp_sync.has_pending_layout_resync(),
+        "⌃⌥P 紧急退出必须立即取消排队的拓扑重试"
+    );
+    assert_eq!(mp_sync.effective_privacy_mode(), PrivacyScreenMode::Off);
+    register_mac_privacy_layout_change_callback(None);
+}

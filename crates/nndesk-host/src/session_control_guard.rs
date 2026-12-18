@@ -184,7 +184,7 @@ pub(super) fn try_intercept_blocking_display_msg(
                 enqueue_system_control_ack(
                     &ctx.peer,
                     &ctx.webrtc_slot,
-                    SystemControlKind::VirtualDisplay,
+                    SystemControlKind::DetachVirtualDisplay,
                     false,
                     Some("观看模式会话禁止卸载远端虚拟显示器".to_owned()),
                 );

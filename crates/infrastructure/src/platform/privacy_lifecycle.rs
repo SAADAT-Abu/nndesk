@@ -528,6 +528,22 @@ impl PrivacyLifecycleController {
         self.ledger.activate(PrivacyResource::CurtainWindows);
     }
 
+    /// 记录物理熄屏/Gamma LUT 被系统或热插拔强制降级为黑幕：
+    /// 仅更新实际生效模式并解除已回退的接管/看门狗资源；若当前另有未确认恢复责任（如热插拔 SCK 失败），
+    /// 必须完整保留 `RecoveryPending` 与 `CurtainWindows` 待恢复状态，绝不覆盖清除。
+    pub fn note_mode_downgraded(&mut self, actual: PrivacyScreenMode, now: Instant) {
+        if self.target == PrivacyScreenMode::Off || actual == PrivacyScreenMode::Off {
+            return;
+        }
+        self.last_activity = Some(now);
+        self.effective = actual;
+        if actual != PrivacyScreenMode::MonitorPowerOff {
+            self.ledger
+                .confirm_recovered(PrivacyResource::PhysicalDisplayTakeover);
+            self.ledger.confirm_recovered(PrivacyResource::CcdWatchdog);
+        }
+    }
+
     /// 记录屏幕拓扑换代失败：保留旧幕布但如实进入 RecoveryPending，避免无声撤防伪报正常。
     pub fn note_layout_failure(&mut self, reason: impl Into<String>, now: Instant) {
         self.last_activity = Some(now);

@@ -63,6 +63,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
                 ctx.virtual_clip_shelf.clear_and_withdraw();
                 ctx.file_guard.clear_clipboard_offered_files();
                 ctx.vclip_mount.withdraw();
+                ctx.orchestrator.release_clipboard_owner_if(ctx.session_id);
             }
         }
         if let Some(app) = &ctx.app {

@@ -237,7 +237,17 @@ pub(super) fn spawn_proactive_security_push_worker(
                     drop(tx_guard);
                     break;
                 }
-                PushAttempt::Unsupported | PushAttempt::Congested => {
+                PushAttempt::Unsupported => {
+                    // 明确已收到对端扩展能力且不支持 TrackedAck 时立即确认消化样本并静默等待，避免 10Hz 死循环空转。
+                    mailbox.confirm_sample_served(sample_generation);
+                    drop(tx_guard);
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancel.cancelled() => break,
+                        _ = notified => {}
+                    }
+                }
+                PushAttempt::CapsPending | PushAttempt::Congested => {
                     mailbox.retain_if_empty(pending);
                     drop(tx_guard);
                     let notified = mailbox.notify.notified();
@@ -258,6 +268,7 @@ pub(super) fn spawn_proactive_security_push_worker(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PushAttempt {
     Sent,
+    CapsPending,
     Unsupported,
     Congested,
     SessionGone,
@@ -271,7 +282,7 @@ fn try_send_pending(ctx: &ControlContext, pending: &mut PendingPush) -> PushAtte
         return PushAttempt::SessionGone;
     }
     let Some(caps) = ctx.orchestrator.peer_capabilities_ext(ctx.session_id) else {
-        return PushAttempt::Unsupported;
+        return PushAttempt::CapsPending;
     };
     if !caps.supports(FEAT_SYSTEM_CONTROL_TRACKED_ACK) {
         return PushAttempt::Unsupported;
