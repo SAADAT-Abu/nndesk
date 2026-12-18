@@ -458,7 +458,7 @@ fn render_advertised_relay_banner(
                 div()
                     .text_size(theme.text_xs)
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.success)
+                    .text_color(theme.success_text)
                     .child(message),
             )
             .into_any_element();

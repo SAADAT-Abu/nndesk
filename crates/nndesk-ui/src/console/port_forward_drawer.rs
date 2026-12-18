@@ -411,7 +411,7 @@ fn render_add_rule_form(
                             .flex_1()
                             .min_w_0()
                             .text_size(px(11.0))
-                            .text_color(theme.warning)
+                            .text_color(theme.warning_text)
                             .child(advice.reason),
                     )
                     .child(

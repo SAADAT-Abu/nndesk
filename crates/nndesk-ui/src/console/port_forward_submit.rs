@@ -154,7 +154,11 @@ pub(super) fn render_rule_card(
                             div()
                                 .flex_shrink_0()
                                 .text_size(theme.text_xs)
-                                .text_color(if active { theme.success } else { theme.muted })
+                                .text_color(if active {
+                                    theme.success_text
+                                } else {
+                                    theme.muted
+                                })
                                 .child(status_text),
                         ),
                 )

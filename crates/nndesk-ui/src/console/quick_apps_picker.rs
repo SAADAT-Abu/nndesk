@@ -160,7 +160,7 @@ fn row(
                 div()
                     .flex_shrink_0()
                     .text_size(theme.text_xs)
-                    .text_color(theme.success)
+                    .text_color(theme.success_text)
                     .child("运行中"),
             )
         })

@@ -163,7 +163,7 @@ pub(crate) fn render_network_tab(
             card.child(
                 div()
                     .text_size(theme.text_xs)
-                    .text_color(if ok { theme.success } else { theme.danger })
+                    .text_color(if ok { theme.success_text } else { theme.danger })
                     .child(text),
             )
         })
@@ -181,7 +181,7 @@ pub(crate) fn render_network_tab(
                         .items_center()
                         .gap(px(6.0))
                         .text_size(theme.text_xs)
-                        .text_color(theme.success)
+                        .text_color(theme.success_text)
                         .child(status_dot(theme, true))
                         .child(active_label),
                 )

@@ -81,7 +81,11 @@ pub(super) fn render_session_rule_row(
                             div()
                                 .flex_shrink_0()
                                 .text_size(theme.text_xs)
-                                .text_color(if active { theme.success } else { theme.muted })
+                                .text_color(if active {
+                                    theme.success_text
+                                } else {
+                                    theme.muted
+                                })
                                 .child(if active { "运行中" } else { "已停止" }),
                         ),
                 )

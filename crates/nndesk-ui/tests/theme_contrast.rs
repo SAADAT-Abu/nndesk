@@ -509,3 +509,42 @@ fn semantic_text_tokens_meet_wcag_aa_on_surfaces_and_tinted_pills() {
         );
     }
 }
+
+/// 回归测试：端口转发运行态与冲突警告等语义角色实际前景/背景组合在浅/深双模式下均满足 WCAG AA (>= 4.5)。
+#[test]
+fn rendered_semantic_role_text_pairs_meet_wcag_aa_in_both_themes() {
+    use gpui_kit::Rgba;
+
+    for dark in [false, true] {
+        let tokens = ThemeTokens::from_dark(dark, px(16.0));
+        let mode = if dark { "dark" } else { "light" };
+
+        // 运行中的端口转发规则文字使用 success_text，落在卡片表面与次级表面之上。
+        for (bg_label, bg) in [
+            ("surface", tokens.surface),
+            ("surface_subtle", tokens.surface_subtle),
+        ] {
+            let ratio = contrast_ratio(tokens.success_text, bg);
+            assert!(
+                ratio >= 4.5,
+                "{mode}: success_text on {bg_label} contrast {ratio:.2} < 4.5"
+            );
+        }
+
+        // 端口冲突建议文字使用 warning_text，覆盖弹层表面与叠加 warning 色调的提示底色。
+        let warning_on_popup = contrast_ratio(tokens.warning_text, tokens.popup_surface);
+        assert!(
+            warning_on_popup >= 4.5,
+            "{mode}: warning_text on popup_surface contrast {warning_on_popup:.2} < 4.5"
+        );
+        let warning_tint = if dark { 0.18 } else { 0.12 };
+        let tinted_popup: gpui_kit::Hsla = Rgba::from(tokens.popup_surface)
+            .blend(Rgba::from(tokens.warning.opacity(warning_tint)))
+            .into();
+        let warning_on_tinted = contrast_ratio(tokens.warning_text, tinted_popup);
+        assert!(
+            warning_on_tinted >= 4.5,
+            "{mode}: warning_text on tinted warning background contrast {warning_on_tinted:.2} < 4.5"
+        );
+    }
+}
