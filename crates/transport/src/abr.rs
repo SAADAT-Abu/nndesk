@@ -15,10 +15,7 @@ use nndesk_application::ports::transport::PeerConnectionStats;
 use nndesk_domain::{StreamProfile, TransportPathKind};
 
 pub use crate::abr_config::{AbrConfig, initial_bitrate_for_path};
-use crate::{
-    abr_config::{RELAY_EMERGENCY_MIN_BITRATE_KBPS, path_tier},
-    stats::SlidingMinRttTracker,
-};
+use crate::{abr_config::path_tier, stats::SlidingMinRttTracker};
 
 /// 采样到的实时链路拥塞等级。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,6 +156,8 @@ pub struct AbrController {
     pub(crate) current_bitrate_kbps: f32,
     pub(crate) current_fps: u16,
     pub(crate) last_path: TransportPathKind,
+    /// 是否已绑定真实启动路径或收到过真实链路采样；未绑定时热重配仅按安全下限钳位，避免推断路径造成中继抬升。
+    pub(crate) has_known_path: bool,
     pub(crate) last_quic_path_id: Option<PathId>,
     pub(crate) rtt_window: SlidingMinRttTracker,
     pub(crate) baseline_rtt_ms: Option<f32>,
@@ -182,16 +181,23 @@ pub struct AbrController {
 
 impl AbrController {
     /// 使用指定调优参数创建 ABR 控制器，并钳位初始码率与帧率。
+    ///
+    /// 初始码率仅按 `Connecting` 路径的紧急安全下限（350 kbps 或配置最小值）与全局上限钳位，
+    /// 不强制抬升至 `min_bitrate_kbps`：宿主可在启动瞬间根据真实 Relay/Connecting 路径写入
+    /// 2.5~3 Mbps 的低初始码率，避免高画质档位一开机就被抬回 8~10 Mbps 撑爆中继首帧缓冲。
     pub fn new(config: AbrConfig) -> Self {
+        let (safe_floor, _) =
+            config.effective_path_bitrate_bounds(TransportPathKind::Connecting, 0);
         let initial_bitrate = config
             .initial_bitrate_kbps
-            .clamp(config.min_bitrate_kbps, config.max_bitrate_kbps);
+            .clamp(safe_floor, config.max_bitrate_kbps);
         let initial_fps = config.max_fps.max(config.min_fps);
         Self {
             config,
             current_bitrate_kbps: initial_bitrate as f32,
             current_fps: initial_fps,
             last_path: TransportPathKind::Connecting,
+            has_known_path: false,
             last_quic_path_id: None,
             rtt_window: SlidingMinRttTracker::new(),
             baseline_rtt_ms: None,
@@ -219,22 +225,51 @@ impl AbrController {
         Self::new(AbrConfig::from_profile(profile))
     }
 
+    /// 以真实启动路径与 RTT 构造 ABR 控制器，并立即按该路径有效边界钳位首帧码率。
+    ///
+    /// 设计原因：宿主在首拍采样前就可能收到画质热切换，必须在构造时保留启动路径与 RTT，
+    /// 避免 `reconfigure_from_profile` 退回裸区间而把慢速中继码率抬升至 `min_bitrate_kbps`。
+    pub fn new_for_path(config: AbrConfig, path: TransportPathKind, rtt_ms: u32) -> Self {
+        let mut controller = Self::new(config);
+        controller.last_path = path;
+        controller.has_known_path = true;
+        controller.last_raw_rtt_ms = Some(rtt_ms as f32);
+        let (floor, cap) = controller
+            .config
+            .effective_path_bitrate_bounds(path, rtt_ms);
+        controller.current_bitrate_kbps = controller
+            .current_bitrate_kbps
+            .clamp(floor as f32, cap as f32);
+        controller
+    }
+
     /// 热更新目标 `StreamProfile` 上下限（如控制中心切换画质档位或帧率），不断开连接即刻生效。
+    ///
+    /// 码率上下限始终按 `last_path` 与最近 RTT 的 `effective_path_bitrate_bounds` 钳位（无采样时
+    /// 以保守的 `Connecting`/启动路径边界处理），绝不在首拍前退回裸 `min..=max` 跳升中继码率。
     pub fn reconfigure_from_profile(&mut self, profile: &StreamProfile) {
         let new_config = AbrConfig::from_profile(profile);
         let max_increased = new_config.max_bitrate_kbps > self.config.max_bitrate_kbps;
         let fps_increased = new_config.max_fps > self.config.max_fps;
         let last_rtt_ms = self.last_raw_rtt_ms.unwrap_or(0.0).ceil().max(0.0) as u32;
-        let path_cap = new_config.effective_path_bitrate_cap(self.last_path, last_rtt_ms) as f32;
-
-        if self.prev_congestion == CongestionLevel::Healthy && max_increased {
-            let boost = (new_config.initial_bitrate_kbps as f32).min(path_cap);
-            self.current_bitrate_kbps = self.current_bitrate_kbps.max(boost);
+        if self.has_known_path {
+            let (path_floor, path_cap) =
+                new_config.effective_path_bitrate_bounds(self.last_path, last_rtt_ms);
+            let path_floor = path_floor as f32;
+            let path_cap_f32 = path_cap as f32;
+            if self.prev_congestion == CongestionLevel::Healthy && max_increased {
+                let boost = (new_config.initial_bitrate_kbps as f32).min(path_cap_f32);
+                self.current_bitrate_kbps = self.current_bitrate_kbps.max(boost);
+            }
+            self.current_bitrate_kbps = self.current_bitrate_kbps.clamp(path_floor, path_cap_f32);
+        } else {
+            // 尚未绑定路径的控制器不得凭空推断路径：不执行扩容 boost，仅按保守安全下限与档位上限钳位。
+            let (safe_floor, _) =
+                new_config.effective_path_bitrate_bounds(TransportPathKind::Connecting, 0);
+            self.current_bitrate_kbps = self
+                .current_bitrate_kbps
+                .clamp(safe_floor as f32, new_config.max_bitrate_kbps as f32);
         }
-        self.current_bitrate_kbps = self.current_bitrate_kbps.clamp(
-            new_config.min_bitrate_kbps as f32,
-            new_config.max_bitrate_kbps as f32,
-        );
 
         if self.prev_congestion == CongestionLevel::Healthy
             && fps_increased
@@ -306,8 +341,10 @@ impl AbrController {
         sample: &AbrSample,
         activity: Option<AbrLinkActivity>,
     ) -> AbrDecision {
-        let path_changed =
-            self.last_update_at.is_some() && sample.stats.path_kind != self.last_path;
+        // 构造时已绑定启动路径（new_for_path）也视为“已有前序路径”，
+        // 使首拍即切换路径时仍触发基线重置与直连跃迁，不继承旧中继 RTT 造成人工抖动。
+        let had_prior_path = self.has_known_path || self.last_update_at.is_some();
+        let path_changed = had_prior_path && sample.stats.path_kind != self.last_path;
         let incoming_path_id = activity.and_then(|act| act.quic_path_id);
         let quic_path_id_changed = match (self.last_quic_path_id, incoming_path_id) {
             (Some(prev_id), Some(cur_id)) => prev_id != cur_id,
@@ -333,6 +370,7 @@ impl AbrController {
             .dropped_video_frames
             .saturating_sub(self.last_dropped_frames);
         self.last_dropped_frames = sample.dropped_video_frames;
+        self.has_known_path = true;
         self.last_update_at = Some(sample.sampled_at);
         if let Some(pid) = incoming_path_id {
             self.last_quic_path_id = Some(pid);
@@ -387,22 +425,15 @@ impl AbrController {
                 }
             })
             .unwrap_or(sample.stats.rtt_ms);
-        let cap_kbps = self
+        let (floor_kbps_u32, cap_kbps_u32) = self
             .config
-            .effective_path_bitrate_cap(sample.stats.path_kind, effective_rtt_u32)
-            as f32;
+            .effective_path_bitrate_bounds(sample.stats.path_kind, effective_rtt_u32);
+        let cap_kbps = cap_kbps_u32 as f32;
+        let floor_kbps = floor_kbps_u32 as f32;
         let relay_emergency = matches!(
             sample.stats.path_kind,
             TransportPathKind::Relay | TransportPathKind::Connecting
         ) && effective_rtt_u32 >= 500;
-        let floor_kbps = if relay_emergency {
-            self.config
-                .min_bitrate_kbps
-                .min(RELAY_EMERGENCY_MIN_BITRATE_KBPS)
-                .min(self.config.max_bitrate_kbps) as f32
-        } else {
-            self.config.min_bitrate_kbps as f32
-        };
 
         let was_in_warmup = self.bbr_warmup_ticks > 0 && !is_idle_window;
         let (raw_target, reason, should_request_idr) =

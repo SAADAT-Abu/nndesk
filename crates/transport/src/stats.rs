@@ -83,28 +83,66 @@ pub use crate::path_addr::{
     select_local_display_ip_for_remote,
 };
 
-/// 保留原有统计在切换期间使用候选路径的行为，避免改变发送预算和升级判定。
+/// 返回当前已选活跃路径的操作快照；若尚无 `is_selected()` 路径则返回 `Connecting` 空快照。
+///
+/// 设计原因：未选中候选路径不得驱动 ABR、视频发送预算或升级状态机，
+/// 因此这里只暴露已选路径的 RTT / 丢包 / 地址信息，避免连接初期被候选直连误判为局域网。
 pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
     inspect_iroh_path(conn).0
 }
 
-/// 同一次读取中区分统计候选与已选路径，防止把尚未承载业务的首个候选报告为直连。
+/// 返回当前真正选中的活跃路径类型；若有候选路径但尚无 `is_selected()` 路径则返回 `Connecting`。
+///
+/// 设计原因：P2P 升级状态机不得把尚未接管的候选直连误判为原生直连，否则会提前取消/接管升级轮次。
+pub fn inspect_active_path_kind(conn: &Connection) -> TransportPathKind {
+    inspect_iroh_path(conn).1
+}
+
+/// 按“是否已有选中路径”归约活跃路径类型，供同一次路径读取与单元测试复用。
+pub(crate) fn active_path_kind_for_selection(
+    has_selected: bool,
+    candidate_kind: TransportPathKind,
+) -> TransportPathKind {
+    if has_selected {
+        candidate_kind
+    } else {
+        TransportPathKind::Connecting
+    }
+}
+
+/// 构造未选中任何路径时的保守 `Connecting` 空快照（零 RTT、无统计、无远端地址）。
+fn connecting_snapshot() -> ConnectionPathSnapshot {
+    ConnectionPathSnapshot {
+        path_id: None,
+        path_kind: TransportPathKind::Connecting,
+        rtt: Duration::ZERO,
+        rtt_ms_f32: 0.0,
+        rtt_ms: 0,
+        remote_addr: None,
+        path_stats: None,
+    }
+}
+
+/// 按选中状态投影路径快照：未选中时丢弃候选的 LAN/直连/RTT 详情，只保留 `Connecting` 空快照。
+///
+/// `inspect_route`、`sample_route` 与 `inspect_connection_path` 共用该投影，
+/// 确保候选路径无法通过任何操作入口影响 ABR 或视频节流预算。
+pub(crate) fn snapshot_for_path_selection(
+    candidate: ConnectionPathSnapshot,
+    has_selected: bool,
+) -> ConnectionPathSnapshot {
+    if has_selected {
+        candidate
+    } else {
+        connecting_snapshot()
+    }
+}
+
+/// 同一次读取中仅提取 `is_selected()` 路径，绝不用未选中候选路径兜底驱动运营统计。
 fn inspect_iroh_path(conn: &Connection) -> (ConnectionPathSnapshot, TransportPathKind) {
     let paths = conn.paths();
-    let selected = paths.iter().find(|path| path.is_selected());
-    let has_selected = selected.is_some();
-
-    let Some(path) = selected.or_else(|| paths.iter().next()) else {
-        let snapshot = ConnectionPathSnapshot {
-            path_id: None,
-            path_kind: TransportPathKind::Connecting,
-            rtt: Duration::ZERO,
-            rtt_ms_f32: 0.0,
-            rtt_ms: 0,
-            remote_addr: None,
-            path_stats: None,
-        };
-        return (snapshot, TransportPathKind::Connecting);
+    let Some(path) = paths.iter().find(|path| path.is_selected()) else {
+        return (connecting_snapshot(), TransportPathKind::Connecting);
     };
 
     let path_id = Some(path.id());
@@ -124,7 +162,7 @@ fn inspect_iroh_path(conn: &Connection) -> (ConnectionPathSnapshot, TransportPat
     let rtt_ms_f32 = duration_to_millis_f32(rtt);
     let rtt_ms = duration_to_ceil_millis_u32(rtt);
 
-    let snapshot = ConnectionPathSnapshot {
+    let candidate = ConnectionPathSnapshot {
         path_id,
         path_kind,
         rtt,
@@ -133,12 +171,8 @@ fn inspect_iroh_path(conn: &Connection) -> (ConnectionPathSnapshot, TransportPat
         remote_addr,
         path_stats: Some(stats),
     };
-    let active = if has_selected {
-        path_kind
-    } else {
-        TransportPathKind::Connecting
-    };
-    (snapshot, active)
+    let active = active_path_kind_for_selection(true, path_kind);
+    (snapshot_for_path_selection(candidate, true), active)
 }
 
 /// 提取当前活跃路径扣除 PLPMTUD MTU 探针后的有效已发包与真实丢包计数。
@@ -466,7 +500,9 @@ pub(crate) fn inspect_route(
     epoch: u64,
 ) -> ConnectionPathSnapshot {
     match conn {
-        crate::quic_adapter::QuicConn::Iroh(primary) => inspect_connection_path(primary),
+        crate::quic_adapter::QuicConn::Iroh(primary) => {
+            snapshot_for_path_selection(inspect_connection_path(primary), true)
+        }
         crate::quic_adapter::QuicConn::Noq(direct) => {
             let path_stats = direct.path_stats(noq::PathId::ZERO);
             let rtt = path_stats
@@ -503,3 +539,7 @@ fn bytes_to_kbps(bytes: u64, elapsed_secs: f64) -> u32 {
         kbps.round() as u32
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/stats_path_selection.rs"]
+mod tests;

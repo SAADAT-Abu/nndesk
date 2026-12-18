@@ -52,6 +52,7 @@ pub mod video_plane;
 pub mod video_queue;
 pub mod video_receiver;
 pub mod video_sender;
+pub mod video_sender_recovery;
 #[cfg(feature = "webrtc-host")]
 pub mod webrtc_host_bridge;
 #[cfg(feature = "webrtc-host")]
@@ -148,7 +149,8 @@ pub use video_gop_stream::{
 };
 pub use video_queue::{
     DEFAULT_MAX_PENDING_VIDEO_FRAMES, DEFAULT_VIDEO_FRAME_TIMEOUT, QueuedVideoFrame,
-    VideoFrameBacklog, VideoQueueConfig, VideoQueueMetrics,
+    SenderDequeueOutcome, SenderQueueMaintenance, VideoFrameBacklog, VideoQueueConfig,
+    VideoQueueMetrics,
 };
 pub use video_receiver::{
     IncomingVideoQueue, MAX_BUFFERED_FRAMES_PER_DISPLAY, MAX_TRACKED_DISPLAYS,
@@ -159,6 +161,9 @@ pub use video_sender::{
     IDR_CALLBACK_THROTTLE, IDR_STALL_REMINDER_INTERVAL, IdrNeededCallback, SenderIdrDemandState,
     VIDEO_RESET_ERROR_CODE, VideoWriteGuard, VideoWriteOutcome, execute_guarded_video_write,
     in_flight_budget_for_link, run_video_sender,
+};
+pub use video_sender_recovery::{
+    SenderDeferredOutcome, SenderFrameSelection, SenderRecoveryCoordinator,
 };
 #[cfg(feature = "webrtc-host")]
 pub use webrtc_host_bridge::{

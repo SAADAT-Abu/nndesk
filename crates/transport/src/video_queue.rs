@@ -12,12 +12,13 @@ use bytes::Bytes;
 use nndesk_domain::TransportPathKind;
 use nndesk_protocol::{FrameFlags, VideoFrameHeader};
 
+use crate::video_idr_demand::relay_delta_deadline;
+
 /// 默认视频待发队列上限：最多保留 4 帧（容忍 30fps 下约 130ms 瞬时抖动，避免误丢 P 帧破坏参考链）。
 pub const DEFAULT_MAX_PENDING_VIDEO_FRAMES: usize = 4;
 /// 默认单帧视频发送超时预算（毫秒），超时触发流 `reset()` 防止陈旧帧阻塞新帧。
 pub const DEFAULT_VIDEO_FRAME_TIMEOUT: Duration = Duration::from_millis(120);
 
-const RELAY_MIN_DELTA_BUDGET: Duration = Duration::from_millis(1_000);
 const MAX_DELTA_BUDGET: Duration = Duration::from_millis(2_500);
 const RELAY_MIN_KEYFRAME_BUDGET: Duration = Duration::from_millis(2_500);
 const FIRST_FRAME_SLOW_LINK_MIN_BUDGET: Duration = Duration::from_millis(6_000);
@@ -105,6 +106,30 @@ impl VideoQueueMetrics {
     }
 }
 
+/// 发送循环周期维护结果：单次队列锁内完成过期修剪、断链需求消费与调度快照采集。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SenderQueueMaintenance {
+    /// 本次维护后是否存在需要驱动恢复回调的参考链断裂需求。
+    pub chain_broken: bool,
+    pub is_empty: bool,
+    pub oldest_pending_lag: Duration,
+    pub first_idr_stream_draining: bool,
+}
+
+/// 发送侧一次原子出队的结果：同时给出帧、断链恢复裁决与最新排队滞留快照。
+#[derive(Clone, Debug)]
+pub struct SenderDequeueOutcome {
+    /// 本次弹出的待发帧（队列为空或全部过期时为 `None`）。
+    pub frame: Option<(QueuedVideoFrame, bool)>,
+    /// 本次出队或过期修剪产生了新的断链需求且弹出的关键帧不足以修复链时为 `true`；
+    /// 调用方必须疏散在途 GoP 并向发送端 IDR 需求状态机报告断链。
+    pub chain_broken: bool,
+    /// 弹出的关键帧是否真正满足修复阈值并已确认清除队列断链状态。
+    pub keyframe_repairs_chain: bool,
+    /// 出队完成后队首最旧待发帧的当前滞留时长。
+    pub oldest_pending_lag: Duration,
+}
+
 /// 队列中等待发送的单帧编码视频数据。
 #[derive(Clone, Debug)]
 pub struct QueuedVideoFrame {
@@ -140,8 +165,18 @@ pub struct VideoFrameBacklog {
     current_rtt: Duration,
     current_path: TransportPathKind,
     target_bitrate_kbps: Option<u32>,
-    /// 当队列因满队或超时主动丢弃了帧（且尚无新关键帧补位）时置 `true`，驱动发送循环立即请求 IDR。
+    /// 当队列因满队或超时主动丢弃了帧时置 `true`，驱动发送循环立即请求 IDR。
     drop_broke_reference_chain: bool,
+    /// 参考链已断裂且尚未遇到足够新的修复 IDR：后续到达的增量 P 帧仍依赖已丢失帧。
+    reference_chain_broken: bool,
+    /// 断链后修复 IDR 必须严格超过的丢失帧序号（`frame_seq > broken_after_seq`）。
+    broken_after_seq: Option<u64>,
+    /// 发送侧是否已接管首帧交付追踪（启用后不再以 `sent_frames > 0` 误判首帧已送达）。
+    first_idr_armed: bool,
+    /// 首个完整 IDR 已写入 GoP 流但该流仍在排空出网中（此时禁止新 IDR 抢占/重置首帧流）。
+    first_idr_stream_draining: bool,
+    /// 首个完整 IDR 流已完全排空（或经确认交付）。
+    first_idr_confirmed: bool,
 }
 
 impl VideoFrameBacklog {
@@ -157,6 +192,11 @@ impl VideoFrameBacklog {
             current_path: TransportPathKind::DirectLan,
             target_bitrate_kbps: None,
             drop_broke_reference_chain: false,
+            reference_chain_broken: false,
+            broken_after_seq: None,
+            first_idr_armed: false,
+            first_idr_stream_draining: false,
+            first_idr_confirmed: false,
         }
     }
 
@@ -179,13 +219,97 @@ impl VideoFrameBacklog {
     }
 
     /// 返回是否已成功送达至少一帧视频画面（用于首帧 IDR 慢启动保护）。
+    /// 一旦发送侧接管追踪，不再仅凭 `sent_frames > 0` 推断首帧交付，
+    /// 而是等待首个完整 IDR 流排空/确认后才返回 `true`。
     pub fn has_delivered_first_frame(&self) -> bool {
-        self.metrics.sent_frames > 0
+        if self.first_idr_armed {
+            self.first_idr_confirmed
+        } else {
+            self.metrics.sent_frames > 0
+        }
+    }
+
+    /// 标记首个完整 IDR 已写入 GoP 流并进入排空期（后续新 IDR 必须延迟/合并而不重置该流）。
+    pub fn begin_first_idr_stream_drain(&mut self) {
+        if !self.first_idr_confirmed {
+            self.first_idr_armed = true;
+            self.first_idr_stream_draining = true;
+        }
+    }
+
+    /// 标记首个完整 IDR 流已完全排空，首帧交付正式确认。
+    pub fn mark_first_idr_stream_drained(&mut self) {
+        if !self.first_idr_confirmed {
+            self.first_idr_armed = true;
+            self.first_idr_confirmed = true;
+        }
+        self.first_idr_stream_draining = false;
+    }
+
+    /// 首个完整 IDR 所在流在确认交付前被 reset 损坏时调用：解除排空等待但仍保持未确认态。
+    pub fn abort_first_idr_stream_drain(&mut self) {
+        if !self.first_idr_confirmed {
+            self.first_idr_armed = true;
+            self.first_idr_stream_draining = false;
+        }
+    }
+
+    /// 返回首个完整 IDR 流是否仍在排空等待交付（用于延迟冗余新 IDR）。
+    pub fn is_first_idr_stream_draining(&self) -> bool {
+        self.first_idr_armed && !self.first_idr_confirmed && self.first_idr_stream_draining
     }
 
     /// 返回当前队列中是否存在待发送的 IDR 关键帧。
     pub fn has_pending_keyframe(&self) -> bool {
         self.pending.iter().any(|entry| entry.frame.is_keyframe())
+    }
+
+    /// 返回当前参考链是否仍处于断裂待修复状态。
+    pub fn is_reference_chain_broken(&self) -> bool {
+        self.reference_chain_broken
+    }
+
+    /// 返回断链修复 IDR 必须严格超过的丢失帧序号；未断链时返回 `None`。
+    pub fn broken_after_seq(&self) -> Option<u64> {
+        self.broken_after_seq
+    }
+
+    /// 判断给定关键帧是否足以修复当前断链：无断链或 `frame_seq > broken_after_seq`。
+    pub fn keyframe_repairs_reference_chain(&self, frame: &QueuedVideoFrame) -> bool {
+        !self.reference_chain_broken
+            || self
+                .broken_after_seq
+                .is_none_or(|after| frame.header.frame_seq > after)
+    }
+
+    /// 当关键帧被发送侧正式出队接收时确认修复：仅在关键帧足够新时清除断链需求并返回 `true`。
+    /// 旧保留/延迟 IDR 不得清除后续丢帧产生的新断链需求。
+    pub fn acknowledge_reference_chain_keyframe(&mut self, frame: &QueuedVideoFrame) -> bool {
+        if !self.keyframe_repairs_reference_chain(frame) {
+            return false;
+        }
+        self.reference_chain_broken = false;
+        self.broken_after_seq = None;
+        self.drop_broke_reference_chain = false;
+        true
+    }
+
+    /// 标记参考链因丢失指定序号帧而断裂，记录修复阈值并置即时 IDR 需求。
+    fn mark_reference_chain_broken(&mut self, dropped_seq: u64) {
+        self.reference_chain_broken = true;
+        self.broken_after_seq = Some(
+            self.broken_after_seq
+                .map_or(dropped_seq, |after| after.max(dropped_seq)),
+        );
+        self.drop_broke_reference_chain = true;
+    }
+
+    /// 判断队列中是否已存在足以修复当前断链的关键帧（允许其后继增量正常入队）。
+    fn has_pending_repair_keyframe(&self) -> bool {
+        self.reference_chain_broken
+            && self.pending.iter().any(|entry| {
+                entry.frame.is_keyframe() && self.keyframe_repairs_reference_chain(&entry.frame)
+            })
     }
 
     /// 原子消费一次因队列溢出或超时丢帧导致的参考链断裂标记。
@@ -264,19 +388,29 @@ impl VideoFrameBacklog {
         let mut evicted = self.prune_expired(now);
         self.metrics.enqueued_frames = self.metrics.enqueued_frames.saturating_add(1);
 
+        // 新 IDR 到达：旧待发关键帧同样被更新 IDR 取代，连同其后旧参考链增量一并清理，
+        // 避免慢速首帧排空期间积压多个冗余 IDR 形成雪崩。
         if frame.is_keyframe() {
-            self.drop_broke_reference_chain = false;
-            let mut retained = VecDeque::with_capacity(self.pending.len() + 1);
-            while let Some(existing) = self.pending.pop_front() {
-                if existing.frame.is_keyframe() {
-                    retained.push_back(existing);
-                } else {
-                    evicted.push(existing.frame.header.frame_seq);
-                    self.metrics.superseded_by_keyframe_frames =
-                        self.metrics.superseded_by_keyframe_frames.saturating_add(1);
-                }
+            if self.keyframe_repairs_reference_chain(&frame) {
+                self.drop_broke_reference_chain = false;
             }
-            self.pending = retained;
+            while let Some(existing) = self.pending.pop_front() {
+                evicted.push(existing.frame.header.frame_seq);
+                self.metrics.superseded_by_keyframe_frames =
+                    self.metrics.superseded_by_keyframe_frames.saturating_add(1);
+            }
+        } else if self.reference_chain_broken {
+            let frame_after_break = self
+                .broken_after_seq
+                .is_none_or(|after| frame.header.frame_seq > after);
+            if !(frame_after_break && self.has_pending_repair_keyframe()) {
+                // 已丢失的参考帧不会自行恢复：除已有足够新修复 IDR 之后的增量外，其余后续 P 帧均直接丢弃。
+                evicted.push(frame.header.frame_seq);
+                self.metrics.dropped_backlog_frames =
+                    self.metrics.dropped_backlog_frames.saturating_add(1);
+                self.mark_reference_chain_broken(frame.header.frame_seq);
+                return evicted;
+            }
         }
 
         let effective_keepalive =
@@ -294,10 +428,23 @@ impl VideoFrameBacklog {
                 .position(|item| !item.frame.is_keyframe())
             {
                 if let Some(removed) = self.pending.remove(pos) {
-                    evicted.push(removed.frame.header.frame_seq);
+                    let removed_seq = removed.frame.header.frame_seq;
+                    evicted.push(removed_seq);
                     self.metrics.dropped_backlog_frames =
                         self.metrics.dropped_backlog_frames.saturating_add(1);
                     dropped_overflow = true;
+                    self.mark_reference_chain_broken(removed_seq);
+                }
+                // 被淘汰的 P 帧之后的同链 P 帧均失去参考，需一并丢弃直到下一个关键帧；
+                // 绝不再因队列前部仍有 IDR 而掩盖该断链标记。
+                while pos < self.pending.len() && !self.pending[pos].frame.is_keyframe() {
+                    if let Some(removed) = self.pending.remove(pos) {
+                        let removed_seq = removed.frame.header.frame_seq;
+                        evicted.push(removed_seq);
+                        self.metrics.dropped_backlog_frames =
+                            self.metrics.dropped_backlog_frames.saturating_add(1);
+                        self.mark_reference_chain_broken(removed_seq);
+                    }
                 }
             } else if let Some(removed) = self.pending.pop_front() {
                 evicted.push(removed.frame.header.frame_seq);
@@ -314,23 +461,35 @@ impl VideoFrameBacklog {
     }
 
     /// 剔除所有超过发送时效预算的陈旧帧，返回被剔除帧的序号集合。
+    /// 任一关键帧或 P 帧被淘汰后，其后同链 P 帧同样不可解码，需连续清理直到下一个关键帧。
     pub fn prune_expired(&mut self, now: Instant) -> Vec<u64> {
         let mut expired_seqs = Vec::new();
         let mut retained = VecDeque::with_capacity(self.pending.len());
-        while let Some(entry) = self.pending.pop_front() {
-            let budget = self.frame_budget(&entry.frame);
-            if now.saturating_duration_since(entry.frame.enqueued_at) > budget {
-                expired_seqs.push(entry.frame.header.frame_seq);
+        let mut chain_broken = false;
+        let mut old = std::mem::take(&mut self.pending);
+        while let Some(entry) = old.pop_front() {
+            if chain_broken && !entry.frame.is_keyframe() {
+                let dropped_seq = entry.frame.header.frame_seq;
+                expired_seqs.push(dropped_seq);
                 self.metrics.dropped_expired_frames =
                     self.metrics.dropped_expired_frames.saturating_add(1);
+                self.mark_reference_chain_broken(dropped_seq);
+                continue;
+            }
+            let budget = self.frame_budget(&entry.frame);
+            if now.saturating_duration_since(entry.frame.enqueued_at) > budget {
+                let dropped_seq = entry.frame.header.frame_seq;
+                expired_seqs.push(dropped_seq);
+                self.metrics.dropped_expired_frames =
+                    self.metrics.dropped_expired_frames.saturating_add(1);
+                self.mark_reference_chain_broken(dropped_seq);
+                chain_broken = true;
             } else {
+                chain_broken = false;
                 retained.push_back(entry);
             }
         }
         self.pending = retained;
-        if !expired_seqs.is_empty() && !self.has_pending_keyframe() {
-            self.drop_broke_reference_chain = true;
-        }
         expired_seqs
     }
 
@@ -347,17 +506,59 @@ impl VideoFrameBacklog {
             .map(|entry| (entry.frame, entry.is_keepalive))
     }
 
+    /// 发送循环周期维护入口：在单次临界区内完成过期修剪、断链需求消费与队列快照采集。
+    pub fn maintain_for_sender(&mut self, now: Instant) -> SenderQueueMaintenance {
+        let _ = self.prune_expired(now);
+        SenderQueueMaintenance {
+            chain_broken: self.take_drop_idr_demand(),
+            is_empty: self.is_empty(),
+            oldest_pending_lag: self.oldest_pending_lag(now),
+            first_idr_stream_draining: self.is_first_idr_stream_draining(),
+        }
+    }
+
+    /// 发送侧原子出队与恢复裁决：在**同一个队列锁**内完成过期清理、取帧与断链需求归属判定。
+    ///
+    /// 仅当弹出的关键帧真正满足 `frame_seq > broken_after_seq` 并修复参考链时，才抑制并清除
+    /// 待触发断链需求；否则必须保留/消费 `take_drop_idr_demand()` 并在结果中报告 `chain_broken = true`，
+    /// 防止出队时刚过期的尾随增量因前面恰好存在旧 IDR 而永久丢失恢复需求。
+    pub fn dequeue_for_sender(&mut self, now: Instant) -> SenderDequeueOutcome {
+        let frame = self.pop_next_with_kind(now);
+        let popped_keyframe_repairs = frame.as_ref().is_some_and(|(popped, _)| {
+            popped.is_keyframe() && self.keyframe_repairs_reference_chain(popped)
+        });
+        let keyframe_repairs_chain = if popped_keyframe_repairs {
+            let (popped, _) = frame.as_ref().expect("已确认弹出关键帧存在");
+            self.acknowledge_reference_chain_keyframe(popped)
+        } else {
+            false
+        };
+        let chain_broken = if keyframe_repairs_chain {
+            false
+        } else {
+            self.take_drop_idr_demand()
+        };
+        let oldest_pending_lag = self.oldest_pending_lag(now);
+        SenderDequeueOutcome {
+            frame,
+            chain_broken,
+            keyframe_repairs_chain,
+            oldest_pending_lag,
+        }
+    }
+
     /// 判断当前待发队列是否已经饱和（需要抢占并 `reset()` 正在慢速发送的旧流）。
+    /// 首帧完整 IDR 流在慢速链路排空期间，任何入队增量或新 IDR 都不得抢占该首帧流。
     pub fn should_preempt_in_flight(&self, in_flight_is_keyframe: bool) -> bool {
         if self.pending.is_empty() {
+            return false;
+        }
+        if !self.has_delivered_first_frame() && self.is_slow_or_relay_link() {
             return false;
         }
         if !in_flight_is_keyframe {
             return self.has_pending_keyframe()
                 || self.pending.len() >= self.config.max_pending_frames;
-        }
-        if !self.has_delivered_first_frame() && self.is_slow_or_relay_link() {
-            return false;
         }
         self.has_pending_keyframe()
     }
@@ -409,16 +610,15 @@ impl VideoFrameBacklog {
                 budget = budget.max(FIRST_FRAME_SLOW_LINK_MIN_BUDGET);
             }
             budget.min(MAX_KEYFRAME_BUDGET)
+        } else if is_relay_like {
+            // Relay / Connecting 增量帧严格采用 160ms 耦合截止时间，绝不随高 RTT 膨胀到 1~2.5 秒。
+            relay_delta_deadline()
         } else {
             let rtt_budget = self
                 .current_rtt
                 .saturating_mul(3)
                 .saturating_add(Duration::from_millis(200));
-            let mut budget = base_delta.max(rtt_budget);
-            if is_relay_like {
-                budget = budget.max(RELAY_MIN_DELTA_BUDGET);
-            }
-            budget.min(MAX_DELTA_BUDGET)
+            base_delta.max(rtt_budget).min(MAX_DELTA_BUDGET)
         }
     }
 

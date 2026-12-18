@@ -114,9 +114,13 @@ pub async fn spawn_session_pumps(
     let st = peer.stats();
     let path_kbps = initial_bitrate_for_path(&clamped_profile, st.path_kind, st.rtt_ms);
     let mut abr_cfg = AbrConfig::from_profile(&clamped_profile);
+    // 按真实路径与 RTT 的有效边界钳位首帧码率：Relay/Connecting 绝不能被 profile 的
+    // `min_bitrate_kbps`（2~10 Mbps）反向抬升，否则启动瞬间即撑爆中继缓冲区。
+    let (path_floor_kbps, path_cap_kbps) =
+        abr_cfg.effective_path_bitrate_bounds(st.path_kind, st.rtt_ms);
     let initial_bitrate_kbps = path_kbps
         .min(record.negotiated.initial_bitrate_kbps)
-        .clamp(abr_cfg.min_bitrate_kbps, abr_cfg.max_bitrate_kbps);
+        .clamp(path_floor_kbps, path_cap_kbps);
     abr_cfg.initial_bitrate_kbps = initial_bitrate_kbps;
 
     let enc_cfg = EncoderConfig {
@@ -262,7 +266,11 @@ pub async fn spawn_session_pumps(
         }));
     }
 
-    let abr = Arc::new(Mutex::new(AbrController::new(abr_cfg.clone())));
+    let abr = Arc::new(Mutex::new(AbrController::new_for_path(
+        abr_cfg.clone(),
+        st.path_kind,
+        st.rtt_ms,
+    )));
     let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
     let audio_enabled = Arc::new(AtomicBool::new(
         !video_free && record.negotiated.audio_enabled && deps.enable_audio_capture,

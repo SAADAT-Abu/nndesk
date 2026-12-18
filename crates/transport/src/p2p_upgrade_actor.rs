@@ -6,7 +6,7 @@ use crate::{
     multiplexer_sidecar::SidecarMux,
     p2p_upgrade_round::{RoundContext, nonce, receive, signal},
     quic_adapter::QuicConn,
-    stats::{ConnectionStatsTracker, inspect_connection_path},
+    stats::{ConnectionStatsTracker, inspect_active_path_kind},
 };
 use iroh::Watcher as _;
 use nndesk_application::{
@@ -104,6 +104,29 @@ enum Start {
     Manual,
     Offer(Signal),
 }
+
+/// 升级轮次正常收敛的两种结果：交付本端直连，或探测期间原生路径已直连接管。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RoundCompletion {
+    Upgraded,
+    NativeDirect,
+}
+
+/// 活跃路径三态分类：明确区分已选中直连、已选中中继与尚未选路的 `Connecting`。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActivePathClass {
+    Relay,
+    Direct,
+    Connecting,
+}
+
+/// 轮次结算后的统一调度结果：驱动失败预算、诊断文案、撤销信令与退避节奏。
+struct RoundSettlement {
+    reason: &'static str,
+    started_direct: bool,
+    send_abort: bool,
+    reset_trigger: bool,
+}
 pub(crate) struct P2pUpgradeController {
     state: Arc<State>,
     start: mpsc::Sender<(Start, u64)>,
@@ -116,10 +139,42 @@ pub(crate) struct P2pUpgradeController {
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-/// 只在显式隔离环回测试中替代 Iroh 的实时路径判断。
+/// 将活跃路径类型与隔离演练开关归约为三态，禁止把 `Connecting` 误判为原生直连。
+fn classify_active_path_kind(
+    path_kind: TransportPathKind,
+    exercise_relay: bool,
+) -> ActivePathClass {
+    if exercise_relay {
+        return ActivePathClass::Relay;
+    }
+    match path_kind {
+        TransportPathKind::Relay => ActivePathClass::Relay,
+        TransportPathKind::DirectLan | TransportPathKind::DirectWan => ActivePathClass::Direct,
+        TransportPathKind::Connecting => ActivePathClass::Connecting,
+    }
+}
+
+/// 读取当前已选活跃路径并分类：仅将 `is_selected()` 的直连视为原生直连接管，
+/// 未选中候选路径本身归约为 `Connecting`。
+fn classify_active_path(session: &SidecarMux, exercise_relay: bool) -> ActivePathClass {
+    classify_active_path_kind(inspect_active_path_kind(&session.primary), exercise_relay)
+}
+
+/// 判断当前是否仍处于可执行 OOB 升级的中继态。
 fn is_relayed_now(session: &SidecarMux, exercise_relay: bool) -> bool {
-    exercise_relay
-        || inspect_connection_path(&session.primary).path_kind == TransportPathKind::Relay
+    classify_active_path(session, exercise_relay) == ActivePathClass::Relay
+}
+
+/// 统一评估 `activate()` 两处切换栅栏检查点：
+/// 已选直连返回 `NativeDirect` 成功收敛，已选中继继续，`Connecting` 视为本轮取消而非直连接管。
+fn evaluate_activation_checkpoint(
+    active: ActivePathClass,
+) -> Result<Option<RoundCompletion>, AppError> {
+    match active {
+        ActivePathClass::Relay => Ok(None),
+        ActivePathClass::Direct => Ok(Some(RoundCompletion::NativeDirect)),
+        ActivePathClass::Connecting => Err(AppError::Cancelled("原生路径连接中".into())),
+    }
 }
 
 /// 对端点当前通告地址做确定性签名：只有真实集合变化才算一次网络变化。
@@ -146,6 +201,48 @@ fn revoke_pending_cutover(policy: &tokio::sync::watch::Sender<UpgradePolicy>) {
     policy.send_modify(|policy| {
         policy.revocation = policy.revocation.wrapping_add(1);
     });
+}
+
+/// 统一结算升级轮次结果。
+///
+/// 设计原因：原生直连接管意味着目标已收敛，不得按错误累加 `failures` 或发送 `Abort`，
+/// 否则后续从直连回退到 Relay 时会陷入 30s/90s/300s 长退避；策略撤销导致的失败不计入预算。
+fn settle_round_result(
+    result: Result<RoundCompletion, AppError>,
+    failures: &mut usize,
+    policy_enabled: bool,
+) -> RoundSettlement {
+    match result {
+        Ok(RoundCompletion::NativeDirect) => {
+            *failures = 0;
+            RoundSettlement {
+                reason: "原生直连接管",
+                started_direct: true,
+                send_abort: false,
+                reset_trigger: true,
+            }
+        }
+        Ok(RoundCompletion::Upgraded) => {
+            *failures = 0;
+            RoundSettlement {
+                reason: "直连回退",
+                started_direct: true,
+                send_abort: false,
+                reset_trigger: true,
+            }
+        }
+        Err(err) => {
+            if policy_enabled {
+                *failures = failures.saturating_add(1);
+            }
+            RoundSettlement {
+                reason: upgrade_failure_reason(&err),
+                started_direct: false,
+                send_abort: true,
+                reset_trigger: false,
+            }
+        }
+    }
 }
 
 impl P2pUpgradeController {
@@ -330,12 +427,14 @@ impl P2pUpgradeController {
                             Err(AppError::Cancelled("升级许可已撤销".into()))
                         }
                         _ = native_direct(&session, exercise_relay) => {
-                            // 原生直连接管也必须撤销许可：否则已排队的 `Cutover` 仍会装直连写端。
-                            revoke_pending_cutover(&policy_in_task);
-                            Err(AppError::Cancelled("原生直连接管".into()))
+                            Ok(RoundCompletion::NativeDirect)
                         }
                         result = round => result,
                     };
+                    if matches!(&result, Ok(RoundCompletion::NativeDirect)) {
+                        // 无论由 watcher 还是 activate 检查点发现原生直连，都统一撤销已排队切换许可（审计 P1-09）。
+                        revoke_pending_cutover(&policy_in_task);
+                    }
                     restore_primary(&session, owned_sidecar.as_deref());
                     *actor.stage.lock().unwrap() = Stage::Cooldown;
                     match tokio::time::timeout(
@@ -358,31 +457,25 @@ impl P2pUpgradeController {
                             break;
                         }
                     }
-                    let (reason, started_direct) = match result {
-                        Err(err) => {
-                            let revoked = !policy_rx.borrow().enabled();
-                            if !revoked {
-                                failures = failures.saturating_add(1);
-                            }
-                            let _ = tokio::time::timeout(
-                                CONTROL_WRITE_BUDGET,
-                                signal(
-                                    &session,
-                                    Signal::Abort {
-                                        session_nonce: id,
-                                        reason: "升级轮次结束".into(),
-                                    },
-                                ),
-                            )
-                            .await;
-                            (upgrade_failure_reason(&err), false)
-                        }
-                        Ok(()) => {
-                            failures = 0;
-                            trigger = "自动首试";
-                            ("直连回退", true)
-                        }
-                    };
+                    let policy_enabled = policy_rx.borrow().enabled();
+                    let settlement = settle_round_result(result, &mut failures, policy_enabled);
+                    if settlement.send_abort {
+                        let _ = tokio::time::timeout(
+                            CONTROL_WRITE_BUDGET,
+                            signal(
+                                &session,
+                                Signal::Abort {
+                                    session_nonce: id,
+                                    reason: "升级轮次结束".into(),
+                                },
+                            ),
+                        )
+                        .await;
+                    }
+                    if settlement.reset_trigger {
+                        trigger = "自动首试";
+                    }
+                    let (reason, started_direct) = (settlement.reason, settlement.started_direct);
                     if let Some(sidecar) = owned_sidecar.as_ref() {
                         sidecar.close(b"failback").await;
                     }
@@ -557,7 +650,7 @@ async fn native_direct(session: &SidecarMux, exercise: bool) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let current = matches!(
-            inspect_connection_path(&session.primary).path_kind,
+            inspect_active_path_kind(&session.primary),
             TransportPathKind::DirectLan | TransportPathKind::DirectWan
         );
         if current && direct {
@@ -595,13 +688,16 @@ async fn activate(
     ),
     timing: &OobUpgradeTimingConfig,
     permit: CutoverPermit,
-) -> Result<(), AppError> {
+) -> Result<RoundCompletion, AppError> {
     let (sidecar, stream, recv) = sidecar;
     permit
         .if_current(|| ())
         .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
-    if !is_relayed_now(session, timing.exercise_loopback_relay) {
-        return Err(AppError::Cancelled("原生直连已就绪".into()));
+    if let Some(completion) = evaluate_activation_checkpoint(classify_active_path(
+        session,
+        timing.exercise_loopback_relay,
+    ))? {
+        return Ok(completion);
     }
     let connection = sidecar.connection().clone();
     let epoch = if initiator {
@@ -627,15 +723,18 @@ async fn activate(
     if initiator && marker(rx, id).await? != epoch {
         return Err(AppError::InvalidState("切换代次不匹配".into()));
     }
-    if !is_relayed_now(session, timing.exercise_loopback_relay) {
-        return Err(AppError::Cancelled("原生直连已就绪".into()));
+    if let Some(completion) = evaluate_activation_checkpoint(classify_active_path(
+        session,
+        timing.exercise_loopback_relay,
+    ))? {
+        return Ok(completion);
     }
     permit
         .if_current(|| session.switch(QuicConn::Noq(connection)))
         .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
     *state.stage.lock().unwrap() = Stage::ActiveDirect;
     session.serve(&sidecar, id, recv, timing).await;
-    Ok(())
+    Ok(RoundCompletion::Upgraded)
 }
 
 /// 同一主控制流上的消息类型和轮号必须同时匹配。

@@ -62,17 +62,29 @@ fn backlog_drops_oldest_delta_and_protects_keyframe() -> Result<(), Box<dyn std:
 
     assert!(push_frame(&mut backlog, 1, true, base).is_empty());
     assert!(push_frame(&mut backlog, 2, false, base).is_empty());
-    // 第 3 帧（普通增量帧）入队后，应淘汰最旧的普通增量帧 #2，而保留关键帧 #1！
+    // 第 3 帧（普通增量帧）入队后，应淘汰最旧的普通增量帧 #2；
+    // 依赖 #2 的后续尾帧 #3 已不可解码，必须一并清理并置断链标记（不得被前方关键帧 #1 掩盖）。
     let evicted = push_frame(&mut backlog, 3, false, base);
-    assert_eq!(evicted, vec![2]);
-    assert_eq!(backlog.len(), 2);
+    assert_eq!(evicted, vec![2, 3]);
+    assert_eq!(backlog.len(), 1);
+    assert!(
+        backlog.take_drop_idr_demand(),
+        "淘汰增量帧造成参考链断裂时，即使关键帧 #1 仍在队列前方也必须置断链标记"
+    );
+    // 断链后新到达的 P 帧仍依赖已丢帧，必须持续丢弃直到下一帧新 IDR 重建参考链。
+    let evicted_followup = push_frame(&mut backlog, 4, false, base);
+    assert_eq!(evicted_followup, vec![4]);
+    assert_eq!(backlog.len(), 1);
 
     let first = backlog.pop_next(base).ok_or("期望弹出关键帧 #1")?;
-    let second = backlog.pop_next(base).ok_or("期望弹出最新增量帧 #3")?;
     assert_eq!(first.header.frame_seq, 1);
     assert!(first.is_keyframe());
-    assert_eq!(second.header.frame_seq, 3);
-    assert_eq!(backlog.metrics().dropped_backlog_frames, 1);
+    assert!(backlog.pop_next(base).is_none());
+    assert_eq!(backlog.metrics().dropped_backlog_frames, 3);
+    // 新 IDR 重建参考链后恢复接收后续 P 帧。
+    assert!(push_frame(&mut backlog, 5, true, base).is_empty());
+    assert!(push_frame(&mut backlog, 6, false, base).is_empty());
+    assert_eq!(backlog.len(), 2);
     Ok(())
 }
 
@@ -296,9 +308,10 @@ async fn high_latency_relay_protects_first_keyframe_and_completes_slow_write()
             kf_budget >= Duration::from_millis(4_000),
             "首帧未送达的高延迟 Relay IDR 预算应 >= 4000ms，实际={kf_budget:?}"
         );
-        assert!(
-            delta_budget >= Duration::from_millis(600),
-            "240ms Relay 下普通 P 帧预算应远高于旧 120ms，实际={delta_budget:?}"
+        assert_eq!(
+            delta_budget,
+            Duration::from_millis(160),
+            "Relay 普通 P 帧截止时间必须严格收敛为 160ms，绝不再膨胀到 1000ms+"
         );
 
         // 首帧尚未送达时，即便队内已有更新关键帧等待，也不得抢占正在慢启动的首帧 IDR。
@@ -432,9 +445,13 @@ fn in_flight_budget_scales_with_path_and_rtt() {
     let (slow_relay_s, slow_relay_b) = in_flight_budget_for_link(TransportPathKind::Relay, 450);
 
     assert!(lan_streams >= wan_streams && wan_streams >= fast_relay_s);
-    assert_eq!((fast_relay_s, fast_relay_b), (4, 384 * 1024));
-    assert_eq!((mid_relay_s, mid_relay_b), (3, 256 * 1024));
-    assert_eq!((slow_relay_s, slow_relay_b), (2, 192 * 1024));
+    // Relay 字节水位按默认路径码率上限的 80ms 速率窗耦合计算，彻底移除旧 192~384 KiB 固定缓冲：
+    // 56ms -> 4000 kbps -> 500000 B/s * 80ms = 40000 B
+    // 220ms -> 3000 kbps -> 375000 B/s * 80ms = 30000 B
+    // 450ms -> 2000 kbps -> 250000 B/s * 80ms = 20000 B
+    assert_eq!((fast_relay_s, fast_relay_b), (4, 40_000));
+    assert_eq!((mid_relay_s, mid_relay_b), (3, 30_000));
+    assert_eq!((slow_relay_s, slow_relay_b), (2, 20_000));
     assert!(lan_bytes > wan_bytes && wan_bytes > fast_relay_b);
 }
 

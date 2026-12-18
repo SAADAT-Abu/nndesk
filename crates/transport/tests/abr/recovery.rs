@@ -161,3 +161,95 @@ fn manual_profile_upgrade_on_healthy_lan_boosts_immediately() {
     );
     assert_eq!(abr.current_fps(), 144);
 }
+
+/// 回归测试：启动时绑定慢速 Relay（1200ms）与 500 kbps 首帧码率，若首拍即切到直连
+/// 局域网（2ms），必须识别路径变化、重置旧 RTT/抖动基线并立即应用直连跃迁 boost。
+#[test]
+fn first_direct_sample_after_slow_relay_startup_resets_stale_rtt_and_boosts_immediately() {
+    let balanced = StreamProfile::balanced();
+    let mut cfg = AbrConfig::from_profile(&balanced);
+    cfg.initial_bitrate_kbps = 500;
+    let mut abr = AbrController::new_for_path(cfg, TransportPathKind::Relay, 1_200);
+    assert_eq!(abr.current_bitrate_kbps(), 500);
+
+    let t0 = Instant::now();
+    let upgraded = abr.observe(&sample(TransportPathKind::DirectLan, 2, 0.0, 0, t0));
+    assert_eq!(upgraded.reason, AbrAdjustmentReason::PathChanged);
+    assert_eq!(upgraded.congestion_level, CongestionLevel::Healthy);
+    assert_eq!(
+        abr.smoothed_jitter_ms(),
+        0.0,
+        "首拍不得继承旧中继 1200ms 的人工抖动"
+    );
+    assert!(
+        upgraded.recommended_bitrate_kbps >= balanced.min_bitrate_kbps,
+        "首拍直连必须立即跃迁到档位下限以上: {}",
+        upgraded.recommended_bitrate_kbps
+    );
+    assert!(
+        upgraded.recommended_bitrate_kbps >= 23_500,
+        "应直接应用均衡档中点跃迁: {}",
+        upgraded.recommended_bitrate_kbps
+    );
+
+    // 同一启动路径的首拍不视为路径切换，保留启动 RTT 基线而不人为抖动；
+    // 从 Connecting 首拍升级到 DirectLan 同样应重置并跃迁。
+    let mut same_cfg = AbrConfig::from_profile(&balanced);
+    same_cfg.initial_bitrate_kbps = 500;
+    let mut relay_same =
+        AbrController::new_for_path(same_cfg.clone(), TransportPathKind::Relay, 1_200);
+    let same = relay_same.observe(&sample(TransportPathKind::Relay, 1_200, 0.0, 0, t0));
+    assert_eq!(same.congestion_level, CongestionLevel::Healthy);
+    assert_eq!(relay_same.smoothed_jitter_ms(), 0.0);
+
+    let mut from_connecting =
+        AbrController::new_for_path(same_cfg, TransportPathKind::Connecting, 0);
+    let connecting_upgrade =
+        from_connecting.observe(&sample(TransportPathKind::DirectLan, 2, 0.0, 0, t0));
+    assert_eq!(connecting_upgrade.reason, AbrAdjustmentReason::PathChanged);
+    assert!(connecting_upgrade.recommended_bitrate_kbps >= 23_500);
+}
+
+/// 回归测试：所有画质档位在慢速 Relay/Connecting（1000ms）被压至 500 kbps 后，
+/// 一旦真实直连打通（DirectLan / DirectWan），首拍即恢复至不低于档位下限并明显高于中继码率。
+#[test]
+fn relay_or_connecting_high_floor_profiles_recover_immediately_on_direct_upgrade() {
+    let profiles = [
+        StreamProfile::balanced(),
+        StreamProfile::office_true_color(),
+        StreamProfile::high_refresh_game(),
+        StreamProfile::ultra_hdr(),
+    ];
+    for profile in profiles {
+        for relay_path in [TransportPathKind::Relay, TransportPathKind::Connecting] {
+            for direct_path in [TransportPathKind::DirectLan, TransportPathKind::DirectWan] {
+                let initial = initial_bitrate_for_path(&profile, relay_path, 1_000);
+                let mut cfg = AbrConfig::from_profile(&profile);
+                cfg.initial_bitrate_kbps = initial;
+                let mut abr = AbrController::new(cfg);
+                let t0 = Instant::now();
+                let relay_decision = abr.observe(&sample(relay_path, 1_000, 0.0, 0, t0));
+                assert!(
+                    relay_decision.recommended_bitrate_kbps <= 500,
+                    "慢速中继码率应压至 <=500 kbps，实际={}",
+                    relay_decision.recommended_bitrate_kbps
+                );
+
+                let t1 = t0 + Duration::from_millis(300);
+                let upgraded = abr.observe(&sample(direct_path, 2, 0.0, 0, t1));
+                assert_eq!(upgraded.reason, AbrAdjustmentReason::PathChanged);
+                assert!(
+                    upgraded.recommended_bitrate_kbps >= profile.min_bitrate_kbps,
+                    "{relay_path:?}->{direct_path:?} 首拍应恢复至档位下限以上: {} < {}",
+                    upgraded.recommended_bitrate_kbps,
+                    profile.min_bitrate_kbps
+                );
+                assert!(
+                    upgraded.recommended_bitrate_kbps > relay_decision.recommended_bitrate_kbps,
+                    "直连首拍码率必须高于中继保活码率"
+                );
+                assert!(upgraded.recommended_fps >= 30);
+            }
+        }
+    }
+}

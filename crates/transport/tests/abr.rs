@@ -478,5 +478,180 @@ fn connecting_or_relay_upgrade_to_lan_immediately_boosts_bitrate_and_fps() {
     assert_eq!(upgraded.recommended_fps, 60);
 }
 
+/// 验证所有画质档位在 Relay / Connecting 各 RTT 阈值处的边界统一且 `floor <= cap`：
+/// 高码率档位（游戏/4K）绝不能被 `min_bitrate_kbps` 反向抬高中继上限，
+/// 初始码率、控制器构造与热重配均严格落在有效边界内。
+#[test]
+fn all_profiles_respect_relay_and_connecting_bounds_at_rtt_boundaries() {
+    let mut smooth = StreamProfile::balanced();
+    smooth.target_fps = 30;
+    smooth.min_bitrate_kbps = 500;
+    smooth.max_bitrate_kbps = 1_500;
+    let profiles = [
+        ("balanced", StreamProfile::balanced()),
+        ("office", StreamProfile::office_true_color()),
+        ("game", StreamProfile::high_refresh_game()),
+        ("ultra", StreamProfile::ultra_hdr()),
+        ("smooth", smooth),
+    ];
+    let rtts = [149, 150, 249, 250, 499, 500, 999, 1_000];
+
+    for (name, profile) in &profiles {
+        let cfg = AbrConfig::from_profile(profile);
+        let expected_floor = profile
+            .min_bitrate_kbps
+            .min(nndesk_transport_emergency_floor())
+            .min(cfg.max_bitrate_kbps);
+        for path in [TransportPathKind::Relay, TransportPathKind::Connecting] {
+            for rtt in rtts {
+                let (floor, cap) = cfg.effective_path_bitrate_bounds(path, rtt);
+                assert_eq!(
+                    floor, expected_floor,
+                    "{name} {path:?} rtt={rtt} 下限应为紧急保活下限"
+                );
+                assert!(
+                    floor <= cap && cap <= cfg.max_bitrate_kbps,
+                    "{name} {path:?} rtt={rtt} 必须满足 floor <= cap <= max: {floor}/{cap}/{}",
+                    cfg.max_bitrate_kbps
+                );
+                let expected_cap = match (path, rtt) {
+                    (TransportPathKind::Relay, 0..=149) => 4_000,
+                    (TransportPathKind::Relay, 150..=249) => 3_000,
+                    (TransportPathKind::Relay, 250..=499) => 2_000,
+                    (TransportPathKind::Relay, 500..=999) => 1_000,
+                    (TransportPathKind::Relay, _) => 500,
+                    (TransportPathKind::Connecting, 0..=249) => 2_500,
+                    (TransportPathKind::Connecting, 250..=499) => 2_000,
+                    (TransportPathKind::Connecting, 500..=999) => 1_000,
+                    (TransportPathKind::Connecting, _) => 500,
+                    _ => unreachable!(),
+                }
+                .min(cfg.max_bitrate_kbps)
+                .max(floor);
+                assert_eq!(cap, expected_cap, "{name} {path:?} rtt={rtt} 上限阶梯不符");
+                assert_eq!(cfg.effective_path_bitrate_cap(path, rtt), cap);
+
+                let initial = initial_bitrate_for_path(profile, path, rtt);
+                assert!(
+                    (floor..=cap).contains(&initial),
+                    "{name} {path:?} rtt={rtt} 初始码率越界: {initial} not in [{floor},{cap}]"
+                );
+
+                let mut controller_cfg = cfg.clone();
+                controller_cfg.initial_bitrate_kbps = initial;
+                let controller = AbrController::new(controller_cfg);
+                assert!(
+                    (floor..=cap).contains(&controller.current_bitrate_kbps()),
+                    "{name} {path:?} rtt={rtt} 控制器初始码率越界: {}",
+                    controller.current_bitrate_kbps()
+                );
+
+                let mut abr = AbrController::from_profile(&StreamProfile::balanced());
+                let t0 = Instant::now();
+                let _ = abr.observe(&sample(path, rtt, 0.0, 0, t0));
+                let _ = abr.observe(&sample(path, rtt, 0.0, 0, t0 + Duration::from_millis(300)));
+                abr.reconfigure_from_profile(profile);
+                let (new_floor, new_cap) =
+                    AbrConfig::from_profile(profile).effective_path_bitrate_bounds(path, rtt);
+                assert!(
+                    (new_floor..=new_cap).contains(&abr.current_bitrate_kbps()),
+                    "{name} {path:?} rtt={rtt} 热重配后越界: {} not in [{new_floor},{new_cap}]",
+                    abr.current_bitrate_kbps()
+                );
+            }
+        }
+        // DirectLan / DirectWan 保留 min_bitrate_kbps 下限与既有上限策略。
+        let (lan_floor, lan_cap) =
+            cfg.effective_path_bitrate_bounds(TransportPathKind::DirectLan, 2);
+        assert_eq!(
+            lan_floor,
+            profile.min_bitrate_kbps.min(cfg.max_bitrate_kbps)
+        );
+        assert_eq!(lan_cap, cfg.max_bitrate_kbps);
+        let (wan_floor, wan_cap) =
+            cfg.effective_path_bitrate_bounds(TransportPathKind::DirectWan, 260);
+        assert_eq!(
+            wan_floor,
+            profile.min_bitrate_kbps.min(cfg.max_bitrate_kbps)
+        );
+        assert!(wan_floor <= wan_cap);
+    }
+}
+
+/// 首拍采样前收到 Ultra/4K 档位热重配时，已绑定启动路径的控制器必须按路径边界钳位，
+/// 未绑定路径的默认控制器只按安全下限与上限钳位且不执行扩容 boost，两者都绝不能把 500 kbps
+/// 跳升到 8~10 Mbps；而未绑定路径的 65 Mbps 协商档位收紧到均衡档时应落在 45 Mbps 上限。
+#[test]
+fn reconfigure_before_first_sample_respects_startup_relay_and_unbound_controller_bounds() {
+    let ultra = StreamProfile::ultra_hdr();
+    let mut cfg = AbrConfig::from_profile(&StreamProfile::balanced());
+    cfg.initial_bitrate_kbps = 500;
+    let mut relay_controller = AbrController::new_for_path(cfg, TransportPathKind::Relay, 1_200);
+    assert_eq!(relay_controller.current_bitrate_kbps(), 500);
+    relay_controller.reconfigure_from_profile(&ultra);
+    let (floor, cap) = AbrConfig::from_profile(&ultra)
+        .effective_path_bitrate_bounds(TransportPathKind::Relay, 1_200);
+    assert!((floor..=cap).contains(&relay_controller.current_bitrate_kbps()));
+    assert_eq!(relay_controller.current_bitrate_kbps(), 500);
+
+    // 默认 `new()` 未绑定路径时按安全下限/档位上限钳位且不 boost，500 kbps 绝不跳升至 8~10 Mbps。
+    let mut default_cfg = AbrConfig::from_profile(&StreamProfile::balanced());
+    default_cfg.initial_bitrate_kbps = 500;
+    let mut conservative = AbrController::new(default_cfg);
+    assert_eq!(conservative.current_bitrate_kbps(), 500);
+    conservative.reconfigure_from_profile(&ultra);
+    let (connecting_floor, _) = AbrConfig::from_profile(&ultra)
+        .effective_path_bitrate_bounds(TransportPathKind::Connecting, 0);
+    assert!(conservative.current_bitrate_kbps() >= connecting_floor);
+    assert!(conservative.current_bitrate_kbps() <= 500);
+
+    // 还原 `build_negotiated_abr_controller`：65 Mbps 协商初始值在首拍前收紧到均衡档应精确落在 45 Mbps。
+    let mut negotiated_cfg = AbrConfig::from_profile(&StreamProfile::high_refresh_game());
+    negotiated_cfg.initial_bitrate_kbps = 65_000;
+    let mut negotiated = AbrController::new(negotiated_cfg);
+    negotiated.reconfigure_from_profile(&StreamProfile::balanced());
+    assert_eq!(negotiated.current_bitrate_kbps(), 45_000);
+}
+
+/// 手工构造倒置区间（`min_bitrate_kbps > max_bitrate_kbps`）的 ABR 配置时，
+/// 所有路径边界与热重配/升级直连分支均须安全归一化，绝不能因 `clamp(min, max)` 产生 panic。
+#[test]
+fn inverted_manual_abr_bounds_are_normalized_without_panic() {
+    let cfg = AbrConfig {
+        min_bitrate_kbps: 8_000,
+        max_bitrate_kbps: 2_000,
+        initial_bitrate_kbps: 10_000,
+        ..AbrConfig::default()
+    };
+    for path in [
+        TransportPathKind::Connecting,
+        TransportPathKind::DirectLan,
+        TransportPathKind::DirectWan,
+        TransportPathKind::Relay,
+    ] {
+        let (floor, cap) = cfg.effective_path_bitrate_bounds(path, 300);
+        assert!(floor <= cap);
+        assert!(cap <= cfg.max_bitrate_kbps);
+    }
+
+    let mut abr = AbrController::new(cfg);
+    let t0 = Instant::now();
+    let _ = abr.observe(&sample(TransportPathKind::Connecting, 30, 0.0, 0, t0));
+    let _ = abr.observe(&sample(
+        TransportPathKind::DirectLan,
+        2,
+        0.0,
+        0,
+        t0 + Duration::from_millis(300),
+    ));
+    abr.reconfigure_from_profile(&StreamProfile::balanced());
+    assert!(abr.current_bitrate_kbps() > 0);
+}
+
+/// Relay/Connecting 紧急保活下限常量镜像（350 kbps），避免测试对私有常量直接依赖。
+fn nndesk_transport_emergency_floor() -> u32 {
+    350
+}
+
 #[path = "abr/recovery.rs"]
 mod recovery;

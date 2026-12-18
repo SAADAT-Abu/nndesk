@@ -8,12 +8,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use nndesk_application::ports::transport::{IncomingVideoFrame, PeerTransport, TransportEndpoint};
+use nndesk_domain::TransportPathKind;
 use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
 use nndesk_transport::{
     EndpointConfig, IncomingVideoQueue, IrohTransportEndpoint, MAX_BUFFERED_FRAMES_PER_DISPLAY,
-    VideoQueueConfig, VideoRecvEvent,
+    VideoQueueConfig, VideoRecvEvent, video_idr_demand::compute_relay_link_pacing,
 };
+use nndesk_transport::{QueuedVideoFrame, VideoFrameBacklog};
 
 fn make_header(
     seq: u64,
@@ -304,4 +307,63 @@ async fn loopback_multi_display_send_slots_isolate_backlog_gop_and_per_display_i
     host_ep.shutdown(close_at).await?;
     viewer_ep.shutdown(close_at).await?;
     Ok(())
+}
+
+/// 验证 2~5 屏 Relay 聚合预算守恒（总速率只均分一次，绝不被单屏 256 kbps 地板抬高），
+/// 且各屏幕队列的断链标记、首帧 IDR 排空状态完全独立，副屏退役不影响主屏状态。
+#[test]
+fn relay_pacing_conserves_aggregate_budget_and_isolates_display_slot_state() {
+    let rtt = Duration::from_millis(600);
+    let target_kbps = 2_000_u32;
+    let aggregate_bps = u64::from(target_kbps) * 1_000 / 8;
+    for slots in 2..=5_usize {
+        let pacing =
+            compute_relay_link_pacing(TransportPathKind::Relay, rtt, None, slots, target_kbps);
+        let expected_slot_bps = (aggregate_bps / slots as u64).max(1);
+        assert_eq!(pacing.slot_bps, expected_slot_bps);
+        assert!(
+            pacing.slot_bps * slots as u64 <= aggregate_bps,
+            "{slots} 屏均分后总速率不得超过聚合链路预算"
+        );
+        assert_eq!(pacing.budget_bytes, (pacing.slot_bps * 80).div_ceil(1_000));
+    }
+
+    // 350 kbps 共享 5 屏：单屏仅 70 kbps，不得被 256 kbps 编码下限抬高破坏聚合容量。
+    let low_five = compute_relay_link_pacing(TransportPathKind::Relay, rtt, None, 5, 350);
+    assert_eq!(low_five.slot_bps, 8_750);
+
+    let now = Instant::now();
+    let mk = |seq: u64, kf: bool| QueuedVideoFrame {
+        header: make_header(seq, 0, kf, 1_024),
+        payload: Bytes::from_static(&[0x11; 32]),
+        enqueued_at: now,
+    };
+    let tight = VideoQueueConfig {
+        max_pending_frames: 2,
+        ..VideoQueueConfig::default()
+    };
+    let mut primary = VideoFrameBacklog::new(tight);
+    let mut secondary = VideoFrameBacklog::new(tight);
+    for backlog in [&mut primary, &mut secondary] {
+        backlog.update_link_state(rtt, TransportPathKind::Relay);
+    }
+    primary.record_sent();
+    primary.begin_first_idr_stream_drain();
+    assert!(!primary.has_delivered_first_frame());
+    assert!(!secondary.has_delivered_first_frame());
+
+    // 副屏溢出断链只置副屏自身标记，绝不影响主屏首帧 IDR 排空与队列状态。
+    let _ = secondary.push(mk(1, false), now);
+    let _ = secondary.push(mk(2, false), now);
+    let _ = secondary.push(mk(3, false), now);
+    assert!(secondary.take_drop_idr_demand());
+    assert!(!primary.take_drop_idr_demand());
+    assert!(primary.is_first_idr_stream_draining());
+
+    // 首屏完成排空后独立恢复；副屏另行恢复自己的首帧确认。
+    primary.mark_first_idr_stream_drained();
+    assert!(primary.has_delivered_first_frame());
+    assert!(!secondary.has_delivered_first_frame());
+    secondary.mark_first_idr_stream_drained();
+    assert!(secondary.has_delivered_first_frame());
 }

@@ -6,6 +6,8 @@
 //!   - 未入流 P 帧在队列满溢、过期或写前预算等待超时（流内既有 IDR 帧边界完整）→ 严禁立即 `reset` 误杀在途 4K IDR，
 //!     将其迁入单槽 `draining_gop` 保活继续传完出画，同时置 `skip_deltas_until_idr = true` 请求下一帧 IDR；
 //!   - 新 IDR 真正出队时裁决 `draining_gop`（未排空立即 `reset(0x1002)` 斩断旧重传，已排空 `finish()`），确保单屏在途流 `<= 1`。
+//! - **首帧完整 IDR 排空保护**：首帧 IDR 写入后必须等其所在 GoP 流完全排空才确认交付；
+//!   期间到达的冗余新 IDR 延迟/合并，绝不提前重置仍在慢速 Relay 上传输的首帧救命流。
 //!
 //! @author kongweiguang
 
@@ -25,14 +27,17 @@ use tracing::{debug, warn};
 
 use crate::{
     multiplexer_sidecar::MediaRoute,
-    video_display_hub::DisplaySlotBackpressureHandle,
     video_gop_stream::{
         ActiveGopStream, DrainingGopAdjudication, DrainingGopSlot, GopBudgetWaitCtx,
-        SenderSlotHooks, estimate_gop_drain_rate_bps, mark_mid_write_reset_in_backlog,
-        mark_prewrite_drop_in_backlog, park_intact_active_gop, wait_for_gop_send_budget,
+        GopPacingSample, SenderSlotHooks, confirm_first_idr_drain_if_complete,
+        mark_mid_write_reset_in_backlog, mark_prewrite_drop_in_backlog, park_active_gop,
+        report_backlog_lag, wait_for_gop_send_budget,
     },
-    video_idr_demand::wait_optional_delay,
-    video_queue::VideoFrameBacklog,
+    video_idr_demand::{resolve_video_pacing, wait_optional_delay},
+    video_queue::{QueuedVideoFrame, VideoFrameBacklog},
+    video_sender_recovery::{
+        SenderDeferredOutcome, SenderFrameSelection, SenderRecoveryCoordinator,
+    },
 };
 
 pub use crate::video_idr_demand::{
@@ -43,34 +48,7 @@ pub use crate::video_idr_demand::{
 pub(crate) const VIDEO_KEYFRAME_PRIORITY: i32 = 50;
 pub(crate) const VIDEO_DELTA_PRIORITY: i32 = 30;
 pub const VIDEO_RESET_ERROR_CODE: u32 = 0x1002;
-
-/// 将发送端 GoP 参考链跳过标志原子同步至共享位以支持后置回调挂载，并在越过节流门限时触发 `on_idr_needed`。
-fn sync_and_fire_idr_if_needed(
-    idr_state: &SenderIdrDemandState,
-    shared_skip_flag: &AtomicBool,
-    should_fire: bool,
-    on_idr_needed: &IdrNeededCallback,
-) {
-    shared_skip_flag.store(idr_state.is_skipping_deltas(), Ordering::Release);
-    if should_fire {
-        on_idr_needed();
-    }
-}
-
-/// 读取当前待发队列队首最旧滞留时长并上报至屏幕槽位背压句柄，驱动多订阅者背压令牌即时刷新。
-fn report_backlog_lag(
-    backlog: &Arc<StdMutex<VideoFrameBacklog>>,
-    bp_handle: Option<&Arc<DisplaySlotBackpressureHandle>>,
-    now: Instant,
-) {
-    if let Some(bp) = bp_handle {
-        let lag = backlog
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .oldest_pending_lag(now);
-        bp.report_lag(lag);
-    }
-}
+const FIRST_IDR_WAIT_POLL: Duration = Duration::from_millis(5);
 
 /// 后台 Plane 2 视频帧 GoP 保序发送循环（支持外部注入无耦合 `on_idr_needed` 自愈回调）。
 pub async fn run_video_sender(
@@ -100,7 +78,7 @@ pub async fn run_video_sender(
 }
 
 /// 内部带屏幕槽位背压上报与单槽 `draining_gop` 保活的发送主循环。
-/// 连接总量按活跃槽数平分，保留最小在途窗口以免慢中继完全停流。
+/// 连接总量按活跃槽数平分，Relay / Connecting 不再对单槽字节预算保留 16 KiB 固定地板。
 pub(crate) async fn run_video_sender_with_slot(
     route: MediaRoute,
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
@@ -119,7 +97,7 @@ pub(crate) async fn run_video_sender_with_slot(
     let reset_code = VarInt::from_u32(VIDEO_RESET_ERROR_CODE);
     let mut active_gop: Option<ActiveGopStream> = None;
     let mut draining_gop = DrainingGopSlot::new();
-    let mut idr_state = SenderIdrDemandState::new();
+    let mut recovery = SenderRecoveryCoordinator::new();
     let mut last_epoch = 0;
 
     loop {
@@ -128,13 +106,7 @@ pub(crate) async fn run_video_sender_with_slot(
         wake.as_mut().enable();
 
         let now = Instant::now();
-        let scheduled_fire = idr_state.poll_scheduled_callback(now);
-        sync_and_fire_idr_if_needed(
-            &idr_state,
-            &shared_skip_flag,
-            scheduled_fire,
-            &on_idr_needed,
-        );
+        recovery.begin_cycle(&backlog, now, &shared_skip_flag, &on_idr_needed);
 
         let (epoch, conn) = route.snapshot();
         if epoch != last_epoch {
@@ -142,32 +114,26 @@ pub(crate) async fn run_video_sender_with_slot(
                 old.reset_corrupted(reset_code);
             }
             draining_gop.reset_on_shutdown(reset_code);
-            idr_state.on_gop_broken(now);
+            backlog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .abort_first_idr_stream_drain();
+            recovery.on_route_epoch_reset(now, &shared_skip_flag);
             last_epoch = epoch;
         }
         let link_snap = crate::stats::inspect_route(&conn, epoch);
-        let (_, max_bytes) = in_flight_budget_for_link(link_snap.path_kind, link_snap.rtt_ms);
-        let cwnd_bytes = link_snap.path_stats.as_ref().map(|s| s.cwnd);
         let slots_now = active_slot_count.load(Ordering::Acquire).max(1);
-        let max_bytes = (max_bytes / slots_now).max(16 * 1024);
-        let drain_rate_bps =
-            estimate_gop_drain_rate_bps(link_snap.path_kind, link_snap.rtt, cwnd_bytes, slots_now);
-        let drain_kbps =
-            ((drain_rate_bps.saturating_mul(8)) / 1_000).clamp(350, u64::from(u32::MAX)) as u32;
-        let configured_kbps = nndesk_domain::stream::display_bitrate_kbps(
-            target_bitrate_kbps.load(Ordering::Acquire),
-            slots_now,
-        );
-        let effective_kbps = if configured_kbps > 0 {
-            configured_kbps.min(drain_kbps)
-        } else if link_snap.path_stats.is_some() {
-            drain_kbps
-        } else {
-            0
-        };
-        draining_gop.poll_finish_if_drained(now, drain_rate_bps);
+        let configured_raw = target_bitrate_kbps.load(Ordering::Acquire);
+        let resolved = resolve_video_pacing(&link_snap, slots_now, configured_raw);
+        let drain_rate_bps = resolved.slot_bps;
+        let budget_bytes = resolved.budget_bytes;
+        let effective_kbps = resolved.effective_kbps;
+        let draining_finished_keyframe = draining_gop.poll_finish_if_drained(now, drain_rate_bps);
+        let active_first_drained = active_gop.as_ref().is_some_and(|gop| {
+            confirm_first_idr_drain_if_complete(&backlog, &gop.estimator, now, drain_rate_bps)
+        });
 
-        let (is_empty, queue_drop_broke_gop, oldest_lag) = {
+        let (is_empty, queue_drop_broke_gop, oldest_lag, first_idr_draining_now) = {
             let mut guard = backlog
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -175,85 +141,168 @@ pub(crate) async fn run_video_sender_with_slot(
             if effective_kbps > 0 {
                 guard.update_target_bitrate(effective_kbps);
             }
-            let _ = guard.prune_expired(now);
-            let broke = guard.take_drop_idr_demand();
-            (guard.is_empty(), broke, guard.oldest_pending_lag(now))
+            if draining_finished_keyframe || active_first_drained {
+                guard.mark_first_idr_stream_drained();
+            }
+            let maintenance = guard.maintain_for_sender(now);
+            (
+                maintenance.is_empty,
+                maintenance.chain_broken,
+                maintenance.oldest_pending_lag,
+                maintenance.first_idr_stream_draining,
+            )
         };
         if let Some(ref bp) = bp_handle {
             bp.report_lag(oldest_lag);
         }
+        recovery.release_protection_if_ready(&backlog, now, &shared_skip_flag, &on_idr_needed);
 
         if queue_drop_broke_gop {
-            park_intact_active_gop(
+            park_active_gop(
                 &mut active_gop,
                 &mut draining_gop,
                 &backlog,
+                Instant::now(),
                 drain_rate_bps,
                 reset_code,
             );
-            let fire = idr_state.on_gop_broken(Instant::now());
-            sync_and_fire_idr_if_needed(&idr_state, &shared_skip_flag, fire, &on_idr_needed);
+            recovery.recover_from_queue_break(
+                true,
+                Instant::now(),
+                &shared_skip_flag,
+                &on_idr_needed,
+            );
         }
 
-        if is_empty {
-            let now_wait = Instant::now();
-            let remind_delay = idr_state.next_wakeup_delay(now_wait);
-            let drain_delay = draining_gop.next_drain_delay(now_wait, drain_rate_bps);
-            let wakeup_delay = match (remind_delay, drain_delay) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => break,
-                _ = wake => continue,
-                _ = wait_optional_delay(wakeup_delay), if wakeup_delay.is_some() => continue,
+        let mut next_entry: Option<(QueuedVideoFrame, bool)> = None;
+        if recovery.has_deferred_keyframe() {
+            match recovery.resolve_deferred_keyframe(&backlog, Instant::now()) {
+                SenderDeferredOutcome::Idle | SenderDeferredOutcome::Superseded => {}
+                SenderDeferredOutcome::StillDraining => {
+                    let wait_now = Instant::now();
+                    let active_delay = active_gop
+                        .as_mut()
+                        .and_then(|gop| gop.remaining_drain_delay(wait_now, drain_rate_bps));
+                    let draining_delay = draining_gop.next_drain_delay(wait_now, drain_rate_bps);
+                    let wakeup_delay = match (active_delay, draining_delay) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    let sleep_for = wakeup_delay
+                        .map_or(FIRST_IDR_WAIT_POLL, |delay| delay.min(FIRST_IDR_WAIT_POLL))
+                        .max(Duration::from_millis(1));
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = wake => continue,
+                        _ = tokio::time::sleep(sleep_for) => continue,
+                    }
+                }
+                SenderDeferredOutcome::Ready {
+                    frame,
+                    is_keepalive,
+                } => next_entry = Some((frame, is_keepalive)),
             }
         }
 
-        let pop_now = Instant::now();
-        let (next_entry, drop_after_pop, post_pop_lag) = {
-            let mut guard = backlog
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entry = guard.pop_next_with_kind(pop_now);
-            let broke = guard.take_drop_idr_demand();
-            (entry, broke, guard.oldest_pending_lag(pop_now))
-        };
-        if let Some(ref bp) = bp_handle {
-            bp.report_lag(post_pop_lag);
-        }
-        if drop_after_pop {
-            let has_kf_now = next_entry.as_ref().is_some_and(|(f, _)| f.is_keyframe());
-            if !has_kf_now {
-                park_intact_active_gop(
+        if next_entry.is_none() {
+            if is_empty {
+                let now_wait = Instant::now();
+                let remind_delay = recovery.next_wakeup_delay(now_wait);
+                let active_drain_delay = if first_idr_draining_now {
+                    active_gop
+                        .as_mut()
+                        .and_then(|gop| gop.remaining_drain_delay(now_wait, drain_rate_bps))
+                } else {
+                    None
+                };
+                let draining_delay = draining_gop.next_drain_delay(now_wait, drain_rate_bps);
+                let drain_delay = match (active_drain_delay, draining_delay) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let mut wakeup_delay = match (remind_delay, drain_delay) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                if first_idr_draining_now && wakeup_delay.is_none() {
+                    // 首帧流可能在判定与调度之间刚排空：短轮询回顶确认交付并释放待触发恢复需求。
+                    wakeup_delay = Some(Duration::from_millis(1));
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = wake => continue,
+                    _ = wait_optional_delay(wakeup_delay), if wakeup_delay.is_some() => continue,
+                }
+            }
+
+            let pop_now = Instant::now();
+            let outcome = {
+                let mut guard = backlog
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.dequeue_for_sender(pop_now)
+            };
+            if let Some(ref bp) = bp_handle {
+                bp.report_lag(outcome.oldest_pending_lag);
+            }
+            if outcome.chain_broken {
+                park_active_gop(
                     &mut active_gop,
                     &mut draining_gop,
                     &backlog,
+                    Instant::now(),
                     drain_rate_bps,
                     reset_code,
                 );
-                let fire = idr_state.on_gop_broken(Instant::now());
-                sync_and_fire_idr_if_needed(&idr_state, &shared_skip_flag, fire, &on_idr_needed);
+                recovery.recover_from_queue_break(
+                    true,
+                    Instant::now(),
+                    &shared_skip_flag,
+                    &on_idr_needed,
+                );
             }
+            let Some((frame, is_keepalive)) = outcome.frame else {
+                continue;
+            };
+            next_entry = Some((frame, is_keepalive));
         }
+
         let Some((frame, is_keepalive)) = next_entry else {
             continue;
         };
-
+        let (frame, is_keepalive, keyframe_repairs_chain) = match recovery.handle_dequeued_frame(
+            &backlog,
+            frame,
+            is_keepalive,
+            Instant::now(),
+            &shared_skip_flag,
+            &on_idr_needed,
+        ) {
+            SenderFrameSelection::Ready {
+                frame,
+                is_keepalive,
+                keyframe_repairs_chain,
+            } => (frame, is_keepalive, keyframe_repairs_chain),
+            SenderFrameSelection::Deferred | SenderFrameSelection::SkippedDelta => continue,
+        };
+        let mut latest_slot_bps = drain_rate_bps;
         let is_keyframe = frame.is_keyframe();
-        if is_keyframe {
-            idr_state.on_keyframe_dequeued();
-            shared_skip_flag.store(false, Ordering::Release);
-        } else if idr_state.is_skipping_deltas() {
-            let remind = idr_state.poll_scheduled_callback(Instant::now());
-            sync_and_fire_idr_if_needed(&idr_state, &shared_skip_flag, remind, &on_idr_needed);
-            continue;
-        }
 
-        let frame_bytes = VIDEO_FRAME_HEADER_SIZE.saturating_add(frame.payload.len());
+        let base_frame_bytes = VIDEO_FRAME_HEADER_SIZE.saturating_add(frame.payload.len());
+        let delta_needs_prefix = active_gop.is_none() && epoch != 0;
+        let delta_wire_bytes = base_frame_bytes.saturating_add(if delta_needs_prefix {
+            VIDEO_FRAME_HEADER_SIZE
+        } else {
+            0
+        });
         let budget = {
             let guard = backlog
                 .lock()
@@ -261,17 +310,17 @@ pub(crate) async fn run_video_sender_with_slot(
             guard.frame_budget(&frame)
         };
         if budget.saturating_sub(frame.enqueued_at.elapsed()).is_zero() {
-            park_intact_active_gop(
+            park_active_gop(
                 &mut active_gop,
                 &mut draining_gop,
                 &backlog,
+                Instant::now(),
                 drain_rate_bps,
                 reset_code,
             );
             let superseded_by_idr = mark_prewrite_drop_in_backlog(&backlog, is_keyframe);
             if !superseded_by_idr {
-                let fire = idr_state.on_gop_broken(Instant::now());
-                sync_and_fire_idr_if_needed(&idr_state, &shared_skip_flag, fire, &on_idr_needed);
+                recovery.note_gop_broken(Instant::now(), &shared_skip_flag, &on_idr_needed);
             }
             continue;
         }
@@ -280,8 +329,15 @@ pub(crate) async fn run_video_sender_with_slot(
             Ok(bytes) => bytes,
             Err(err) => {
                 warn!(error = %err, "视频帧头编码失败，已跳过并请求新 IDR");
-                let fire = idr_state.on_gop_broken(Instant::now());
-                sync_and_fire_idr_if_needed(&idr_state, &shared_skip_flag, fire, &on_idr_needed);
+                park_active_gop(
+                    &mut active_gop,
+                    &mut draining_gop,
+                    &backlog,
+                    Instant::now(),
+                    drain_rate_bps,
+                    reset_code,
+                );
+                recovery.note_gop_broken(Instant::now(), &shared_skip_flag, &on_idr_needed);
                 continue;
             }
         };
@@ -308,38 +364,57 @@ pub(crate) async fn run_video_sender_with_slot(
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .record_superseded_by_keyframe();
             }
-        } else if let Some(ref gop) = active_gop {
-            let drain_outcome = wait_for_gop_send_budget(GopBudgetWaitCtx {
-                gop,
-                drain_rate_bps,
-                max_unsent_bytes: max_bytes as u64,
+        } else if active_gop.is_some() {
+            let gop = active_gop.as_mut().expect("已检查 active_gop 存在");
+            let strict_relay_pacing = resolved.strict_relay_pacing;
+            let mut sample_pacing = || -> GopPacingSample {
+                let (current_epoch, current_conn) = route.snapshot();
+                if current_epoch != epoch {
+                    return GopPacingSample {
+                        slot_bps: drain_rate_bps,
+                        budget_bytes,
+                        route_changed: true,
+                        strict_relay_pacing,
+                    };
+                }
+                let snap = crate::stats::inspect_route(&current_conn, current_epoch);
+                let slots = active_slot_count.load(Ordering::Acquire).max(1);
+                let configured = target_bitrate_kbps.load(Ordering::Acquire);
+                let pacing = resolve_video_pacing(&snap, slots, configured);
+                GopPacingSample {
+                    slot_bps: pacing.slot_bps,
+                    budget_bytes: pacing.budget_bytes,
+                    route_changed: false,
+                    strict_relay_pacing: pacing.strict_relay_pacing,
+                }
+            };
+            let wait_result = wait_for_gop_send_budget(GopBudgetWaitCtx {
+                estimator: &mut gop.estimator,
+                frame_bytes: delta_wire_bytes as u64,
                 enqueued_at: frame.enqueued_at,
                 budget,
                 backlog: &backlog,
                 bp_handle: bp_handle.as_deref(),
                 preempt_notify: &preempt_notify,
                 shutdown: &shutdown,
+                sample_pacing: &mut sample_pacing,
             })
             .await;
-            match drain_outcome {
+            latest_slot_bps = wait_result.slot_bps;
+            match wait_result.outcome {
                 VideoWriteOutcome::Sent => {}
                 VideoWriteOutcome::Reset => {
-                    park_intact_active_gop(
+                    park_active_gop(
                         &mut active_gop,
                         &mut draining_gop,
                         &backlog,
-                        drain_rate_bps,
+                        Instant::now(),
+                        latest_slot_bps,
                         reset_code,
                     );
                     let superseded_by_idr = mark_prewrite_drop_in_backlog(&backlog, false);
                     if !superseded_by_idr {
-                        let fire = idr_state.on_gop_broken(Instant::now());
-                        sync_and_fire_idr_if_needed(
-                            &idr_state,
-                            &shared_skip_flag,
-                            fire,
-                            &on_idr_needed,
-                        );
+                        recovery.note_gop_broken(Instant::now(), &shared_skip_flag, &on_idr_needed);
                     }
                     report_backlog_lag(&backlog, bp_handle.as_ref(), Instant::now());
                     continue;
@@ -350,23 +425,28 @@ pub(crate) async fn run_video_sender_with_slot(
 
         let open_budget = budget.saturating_sub(frame.enqueued_at.elapsed());
         if open_budget.is_zero() {
-            park_intact_active_gop(
+            park_active_gop(
                 &mut active_gop,
                 &mut draining_gop,
                 &backlog,
-                drain_rate_bps,
+                Instant::now(),
+                latest_slot_bps,
                 reset_code,
             );
             let superseded_by_idr = mark_prewrite_drop_in_backlog(&backlog, is_keyframe);
             if !superseded_by_idr {
-                let fire = idr_state.on_gop_broken(Instant::now());
-                sync_and_fire_idr_if_needed(&idr_state, &shared_skip_flag, fire, &on_idr_needed);
+                recovery.note_gop_broken(Instant::now(), &shared_skip_flag, &on_idr_needed);
             }
             report_backlog_lag(&backlog, bp_handle.as_ref(), Instant::now());
             continue;
         }
 
         let needs_epoch_prefix = active_gop.is_none() && epoch != 0;
+        let wire_frame_bytes = base_frame_bytes.saturating_add(if needs_epoch_prefix {
+            VIDEO_FRAME_HEADER_SIZE
+        } else {
+            0
+        });
         if active_gop.is_none() {
             let open_res = tokio::select! {
                 biased;
@@ -385,13 +465,7 @@ pub(crate) async fn run_video_sender_with_slot(
                 Err(_) => {
                     let superseded_by_idr = mark_prewrite_drop_in_backlog(&backlog, is_keyframe);
                     if !superseded_by_idr {
-                        let fire = idr_state.on_gop_broken(Instant::now());
-                        sync_and_fire_idr_if_needed(
-                            &idr_state,
-                            &shared_skip_flag,
-                            fire,
-                            &on_idr_needed,
-                        );
+                        recovery.note_gop_broken(Instant::now(), &shared_skip_flag, &on_idr_needed);
                     }
                     report_backlog_lag(&backlog, bp_handle.as_ref(), Instant::now());
                     continue;
@@ -439,30 +513,27 @@ pub(crate) async fn run_video_sender_with_slot(
         let finish_now = Instant::now();
         match write_outcome {
             VideoWriteOutcome::Sent => {
-                gop.record_written(frame_bytes, is_keyframe, finish_now, drain_rate_bps);
-                if is_keyframe {
-                    idr_state.on_keyframe_sent();
-                    shared_skip_flag.store(false, Ordering::Release);
-                }
-                backlog
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .record_sent_with_kind(is_keepalive);
+                gop.record_written(wire_frame_bytes, is_keyframe, finish_now, latest_slot_bps);
+                recovery.record_frame_write_success(
+                    &backlog,
+                    is_keyframe,
+                    is_keepalive,
+                    keyframe_repairs_chain,
+                    &shared_skip_flag,
+                );
             }
             VideoWriteOutcome::Reset => {
                 // 流内帧写半截超时/抢占（流已半帧损坏）：必须立即 reset(0x1002)，绝不迁入 draining_gop。
                 if let Some(corrupted) = active_gop.take() {
                     corrupted.reset_corrupted(reset_code);
                 }
+                backlog
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .abort_first_idr_stream_drain();
                 let superseded_by_idr = mark_mid_write_reset_in_backlog(&backlog, is_keyframe);
                 if !superseded_by_idr {
-                    let fire = idr_state.on_gop_broken(finish_now);
-                    sync_and_fire_idr_if_needed(
-                        &idr_state,
-                        &shared_skip_flag,
-                        fire,
-                        &on_idr_needed,
-                    );
+                    recovery.note_gop_broken(finish_now, &shared_skip_flag, &on_idr_needed);
                 }
             }
             VideoWriteOutcome::ConnectionClosed => {

@@ -97,7 +97,11 @@ impl AbrConfig {
         config
     }
 
-    /// 计算给定传输路径下允许的基础码率上限，避免 Relay 链路盲目探测导致队列膨胀。
+    /// 计算给定传输路径的标称码率上限（仅受 `max_bitrate_kbps` 封顶，不按 `min_bitrate_kbps` 抬升）。
+    ///
+    /// 设计原因：Relay/Connecting 在高码率画质档位（如 4K/游戏档 `min_bitrate_kbps = 8~10 Mbps`）下
+    /// 仍必须遵守中继 4 Mbps / 2.5 Mbps 的标称上限；真正的码率下限由 `effective_path_bitrate_bounds`
+    /// 结合路径与 RTT 统一给出，避免两个方法各自钳位造成下限反向抬高上限。
     pub fn path_bitrate_cap(&self, path: TransportPathKind) -> u32 {
         let raw_cap = match path {
             TransportPathKind::DirectLan => self.lan_cap_bitrate_kbps,
@@ -105,68 +109,92 @@ impl AbrConfig {
             TransportPathKind::Relay => self.relay_cap_bitrate_kbps,
             TransportPathKind::Connecting => self.relay_cap_bitrate_kbps.min(2_500),
         };
-        raw_cap.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
+        raw_cap.min(self.max_bitrate_kbps)
+    }
+
+    /// 统一计算指定路径与 RTT 下的有效码率边界 `(floor_kbps, cap_kbps)`。
+    ///
+    /// 设计取舍：
+    /// - Relay / Connecting 全 RTT 区间统一使用 350 kbps 紧急保活下限，使 4K/游戏档也能在慢速中继上
+    ///   突破 `min_bitrate_kbps` 排空缓冲；上限严格按标称 RTT 阶梯封顶并按 `[floor, max]` 钳位，
+    ///   绝不被 `min_bitrate_kbps` 反向抬高（修复高画质档位中继上限被抬到 8~10 Mbps 的根因）；
+    /// - DirectLan / DirectWan 保留 `min_bitrate_kbps` 下限与既有上限策略（DirectWan >= 250ms 封顶 8 Mbps）。
+    /// - 始终保证 `floor <= cap <= max_bitrate_kbps`，调用方可直接用于初始码率、ABR 输出与热重配钳位。
+    pub fn effective_path_bitrate_bounds(
+        &self,
+        path: TransportPathKind,
+        rtt_ms: u32,
+    ) -> (u32, u32) {
+        let max_kbps = self.max_bitrate_kbps;
+        match path {
+            TransportPathKind::Relay | TransportPathKind::Connecting => {
+                let floor_kbps = self
+                    .min_bitrate_kbps
+                    .min(RELAY_EMERGENCY_MIN_BITRATE_KBPS)
+                    .min(max_kbps);
+                let nominal = self.relay_cap_bitrate_kbps.min(max_kbps);
+                let raw_cap = match path {
+                    TransportPathKind::Relay => {
+                        if rtt_ms >= 1_000 {
+                            nominal.min(500)
+                        } else if rtt_ms >= 500 {
+                            nominal.min(1_000)
+                        } else if rtt_ms >= 250 {
+                            nominal.min(2_000)
+                        } else if rtt_ms >= 150 {
+                            nominal.min(3_000)
+                        } else {
+                            nominal
+                        }
+                    }
+                    TransportPathKind::Connecting => {
+                        let connecting_nominal = nominal.min(2_500);
+                        if rtt_ms >= 1_000 {
+                            connecting_nominal.min(500)
+                        } else if rtt_ms >= 500 {
+                            connecting_nominal.min(1_000)
+                        } else if rtt_ms >= 250 {
+                            connecting_nominal.min(2_000)
+                        } else {
+                            connecting_nominal
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                (floor_kbps, raw_cap.max(floor_kbps).min(max_kbps))
+            }
+            TransportPathKind::DirectWan => {
+                let floor_kbps = self.min_bitrate_kbps.min(max_kbps);
+                let base = self.path_bitrate_cap(TransportPathKind::DirectWan);
+                let raw_cap = if rtt_ms >= 250 { base.min(8_000) } else { base };
+                (floor_kbps, raw_cap.clamp(floor_kbps, max_kbps))
+            }
+            TransportPathKind::DirectLan => {
+                let floor_kbps = self.min_bitrate_kbps.min(max_kbps);
+                let base = self.path_bitrate_cap(TransportPathKind::DirectLan);
+                (floor_kbps, base.clamp(floor_kbps, max_kbps))
+            }
+        }
     }
 
     /// 结合传输路径与绝对 RTT 计算有效码率上限：解决 Relay 稳态高 RTT 时 `queue_delay == 0` 盲目拉高码率，
     /// 以及海外慢速中继 RTT >= 500ms/1000ms 时被 `min_bitrate_kbps = 2000` 锁死引发数秒缓冲膨胀的问题。
     pub fn effective_path_bitrate_cap(&self, path: TransportPathKind, rtt_ms: u32) -> u32 {
-        let base = self.path_bitrate_cap(path);
-        let emergency_floor = self
-            .min_bitrate_kbps
-            .min(RELAY_EMERGENCY_MIN_BITRATE_KBPS)
-            .min(self.max_bitrate_kbps);
-        match path {
-            TransportPathKind::Relay => {
-                if rtt_ms >= 1_000 {
-                    base.min(500).clamp(emergency_floor, self.max_bitrate_kbps)
-                } else if rtt_ms >= 500 {
-                    base.min(1_000)
-                        .clamp(emergency_floor, self.max_bitrate_kbps)
-                } else if rtt_ms >= 250 {
-                    base.min(2_000)
-                        .clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
-                } else if rtt_ms >= 150 {
-                    base.min(3_000)
-                        .clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
-                } else {
-                    base.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
-                }
-            }
-            TransportPathKind::Connecting => {
-                if rtt_ms >= 1_000 {
-                    base.min(500).clamp(emergency_floor, self.max_bitrate_kbps)
-                } else if rtt_ms >= 500 {
-                    base.min(1_000)
-                        .clamp(emergency_floor, self.max_bitrate_kbps)
-                } else if rtt_ms >= 250 {
-                    base.min(2_000)
-                        .clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
-                } else {
-                    base.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
-                }
-            }
-            TransportPathKind::DirectWan => {
-                let rtt_adjusted = if rtt_ms >= 250 { base.min(8_000) } else { base };
-                rtt_adjusted.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
-            }
-            TransportPathKind::DirectLan => {
-                base.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
-            }
-        }
+        self.effective_path_bitrate_bounds(path, rtt_ms).1
     }
 
     /// 计算长时间静止后恢复运动时的 QUIC BBRv3 安全软启动上限（kbps），
     /// 防止画面静置导致拥塞窗口空闲衰减（Idle Restart）后首拍 45~120 Mbps 洪峰冲爆发送队列。
     pub(crate) fn idle_wakeup_safe_cap(&self, path: TransportPathKind, rtt_ms: u32) -> f32 {
-        let path_cap = self.effective_path_bitrate_cap(path, rtt_ms) as f32;
+        let (floor_kbps, cap_kbps) = self.effective_path_bitrate_bounds(path, rtt_ms);
+        let path_cap = cap_kbps as f32;
         let baseline = match path {
             TransportPathKind::DirectLan => self.initial_bitrate_kbps.clamp(12_000, 24_000) as f32,
             TransportPathKind::DirectWan => self.initial_bitrate_kbps.min(12_000) as f32,
             TransportPathKind::Relay | TransportPathKind::Connecting => path_cap,
         };
         baseline
-            .clamp(self.min_bitrate_kbps as f32, self.max_bitrate_kbps as f32)
+            .clamp(floor_kbps as f32, self.max_bitrate_kbps as f32)
             .min(path_cap)
     }
 }
@@ -181,7 +209,7 @@ pub fn initial_bitrate_for_path(
     rtt_ms: u32,
 ) -> u32 {
     let config = AbrConfig::from_profile(profile);
-    let cap = config.effective_path_bitrate_cap(path, rtt_ms);
+    let (floor, cap) = config.effective_path_bitrate_bounds(path, rtt_ms);
     let preferred = match path {
         TransportPathKind::Relay => {
             if rtt_ms >= 150 {
@@ -193,19 +221,7 @@ pub fn initial_bitrate_for_path(
         TransportPathKind::Connecting => 2_500,
         TransportPathKind::DirectLan | TransportPathKind::DirectWan => config.initial_bitrate_kbps,
     };
-    let floor = if matches!(
-        path,
-        TransportPathKind::Relay | TransportPathKind::Connecting
-    ) && rtt_ms >= 500
-    {
-        config
-            .min_bitrate_kbps
-            .min(RELAY_EMERGENCY_MIN_BITRATE_KBPS)
-            .min(config.max_bitrate_kbps)
-    } else {
-        config.min_bitrate_kbps
-    };
-    preferred.min(cap).clamp(floor, config.max_bitrate_kbps)
+    preferred.clamp(floor, cap)
 }
 
 /// 映射传输路径带宽等级，用于区分路径升级（如 Connecting/Relay -> DirectLan）与路径降级。

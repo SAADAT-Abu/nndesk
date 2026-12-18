@@ -13,6 +13,7 @@
 //! @author kongweiguang
 
 use std::{
+    cell::Cell,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU32, AtomicUsize},
@@ -21,72 +22,22 @@ use std::{
 };
 
 use iroh::endpoint::{SendStream, VarInt};
-use nndesk_domain::TransportPathKind;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+pub use crate::video_idr_demand::{
+    DeltaAdmission, GopBudgetStep, GopPacingSample, estimate_gop_drain_rate_bps,
+    evaluate_delta_admission, evaluate_gop_budget_step,
+};
 use crate::{
-    video_display_hub::DisplaySlotBackpressureHandle, video_idr_demand::VideoWriteOutcome,
+    video_display_hub::DisplaySlotBackpressureHandle,
+    video_idr_demand::{BACKPRESSURE_POLL_STEP, VideoWriteOutcome},
     video_queue::VideoFrameBacklog,
 };
 
-/// 单条视频 GoP 流的硬保底排空速率（64 KiB/s ≈ 512 kbps），保证任何极端拥塞下估算水位仍严格随时间单调排空而不死锁。
-pub const MIN_GOP_DRAIN_RATE_BYTES_PER_SEC: u64 = 64 * 1024;
-
-const LAN_MIN_DRAIN_BPS: u64 = 4 * 1024 * 1024;
-const LAN_MAX_DRAIN_BPS: u64 = 256 * 1024 * 1024;
-const WAN_MIN_DRAIN_BPS: u64 = 512 * 1024;
-const WAN_MAX_DRAIN_BPS: u64 = 32 * 1024 * 1024;
-const RELAY_FAST_MIN_DRAIN_BPS: u64 = 256 * 1024;
-const RELAY_FAST_MAX_DRAIN_BPS: u64 = 2 * 1024 * 1024;
-const RELAY_MID_MIN_DRAIN_BPS: u64 = 128 * 1024;
-const RELAY_MID_MAX_DRAIN_BPS: u64 = 768 * 1024;
-const RELAY_SLOW_MIN_DRAIN_BPS: u64 = MIN_GOP_DRAIN_RATE_BYTES_PER_SEC;
-const RELAY_SLOW_MAX_DRAIN_BPS: u64 = 384 * 1024;
-const BACKPRESSURE_POLL_STEP: Duration = Duration::from_millis(5);
-
-/// 根据当前活跃路径类型、微秒精度 RTT、QUIC `cwnd` 与并发活跃屏幕数计算单条视频 GoP 流的有效排空速率（字节/秒）。
-///
-/// 设计原因与约束：
-/// - 仅依赖严格正值的 `cwnd / srtt` 与路径档位边界，彻底消除 `lost_bytes` 减法造成的负增量倒退锁死；
-/// - 多屏幕并发发送时按 `active_display_slots` 均分链路排空预算，消除多屏互抢发送窗口导致的跨屏串扰。
-pub fn estimate_gop_drain_rate_bps(
-    path: TransportPathKind,
-    rtt: Duration,
-    cwnd_bytes: Option<u64>,
-    active_display_slots: usize,
-) -> u64 {
-    let rtt_ms = rtt.as_millis();
-    let (floor_bps, ceiling_bps) = match path {
-        TransportPathKind::DirectLan => (LAN_MIN_DRAIN_BPS, LAN_MAX_DRAIN_BPS),
-        TransportPathKind::DirectWan => (WAN_MIN_DRAIN_BPS, WAN_MAX_DRAIN_BPS),
-        TransportPathKind::Relay | TransportPathKind::Connecting => {
-            if rtt_ms >= 400 {
-                (RELAY_SLOW_MIN_DRAIN_BPS, RELAY_SLOW_MAX_DRAIN_BPS)
-            } else if rtt_ms >= 150 {
-                (RELAY_MID_MIN_DRAIN_BPS, RELAY_MID_MAX_DRAIN_BPS)
-            } else {
-                (RELAY_FAST_MIN_DRAIN_BPS, RELAY_FAST_MAX_DRAIN_BPS)
-            }
-        }
-    };
-
-    let raw_link_bps = match cwnd_bytes {
-        Some(cwnd) if cwnd > 0 && !rtt.is_zero() => {
-            let srtt_secs = rtt.as_secs_f64().max(0.000_5);
-            let bdp_bps = (cwnd as f64) / srtt_secs;
-            if bdp_bps >= ceiling_bps as f64 {
-                ceiling_bps
-            } else {
-                (bdp_bps as u64).clamp(floor_bps, ceiling_bps)
-            }
-        }
-        _ => floor_bps.saturating_mul(2).min(ceiling_bps),
-    };
-
-    let divisor = u64::try_from(active_display_slots.max(1)).unwrap_or(1);
-    (raw_link_bps / divisor).max(MIN_GOP_DRAIN_RATE_BYTES_PER_SEC)
-}
+/// 排空估算允许的最小正速率（1 B/s）：仅用于防止 0 速率或除零死锁，
+/// 不再以旧 64 KiB/s 地板高估 350 kbps 慢速 Relay 的真实单槽速率。
+pub const MIN_GOP_DRAIN_RATE_BYTES_PER_SEC: u64 = 1;
 
 /// 旧 GoP 流被裁决结束时的动作分类（供单测与指标精确区分优雅 `FIN` 与 `RESET_STREAM(0x1002)`）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,8 +64,9 @@ pub const fn decide_gop_termination(
 #[derive(Clone, Debug)]
 pub struct GopStreamEstimator {
     total_written_bytes: u64,
-    backlog_bytes_f64: f64,
-    last_accounted_at: Instant,
+    backlog_bytes_f64: Cell<f64>,
+    last_accounted_at: Cell<Instant>,
+    last_rate_bps: Cell<u64>,
     frames_written: u64,
     has_complete_keyframe: bool,
 }
@@ -124,8 +76,9 @@ impl GopStreamEstimator {
     pub fn new(now: Instant) -> Self {
         Self {
             total_written_bytes: 0,
-            backlog_bytes_f64: 0.0,
-            last_accounted_at: now,
+            backlog_bytes_f64: Cell::new(0.0),
+            last_accounted_at: Cell::new(now),
+            last_rate_bps: Cell::new(0),
             frames_written: 0,
             has_complete_keyframe: false,
         }
@@ -146,26 +99,44 @@ impl GopStreamEstimator {
         self.has_complete_keyframe
     }
 
-    /// 将内部连续漏桶推进至 `now`，保留亚毫秒浮点精度避免高频轮询截断归零。
-    pub fn advance_to(&mut self, now: Instant, drain_rate_bps: u64) {
+    /// 内部连续漏桶推进实现：因查询 API 保持 `&self` 兼容，使用 `Cell` 保存时间/速率游标。
+    /// 已流逝区间严格按上一时刻速率结算，随后再切换到新速率，防止码率上调时把过去低速率时段
+    /// 追溯按高速率抵扣而少计在途字节；速率下限仅保留 1 B/s 防 0/除零。
+    fn advance_internal(&self, now: Instant, drain_rate_bps: u64) {
+        let last_accounted_at = self.last_accounted_at.get();
+        if now < last_accounted_at {
+            // 乱序/倒退时间戳必须被完全忽略，不得改写 last_rate_bps 或时间游标。
+            return;
+        }
+        let new_rate = drain_rate_bps.max(MIN_GOP_DRAIN_RATE_BYTES_PER_SEC);
         let elapsed_secs = now
-            .saturating_duration_since(self.last_accounted_at)
+            .saturating_duration_since(last_accounted_at)
             .as_secs_f64();
         if elapsed_secs > 0.0 {
-            let rate = drain_rate_bps.max(MIN_GOP_DRAIN_RATE_BYTES_PER_SEC) as f64;
-            self.backlog_bytes_f64 = (self.backlog_bytes_f64 - elapsed_secs * rate).max(0.0);
-            self.last_accounted_at = now;
+            let last_rate = self.last_rate_bps.get();
+            let prev_rate = if last_rate > 0 { last_rate } else { new_rate } as f64;
+            let backlog = self.backlog_bytes_f64.get();
+            self.backlog_bytes_f64
+                .set((backlog - elapsed_secs * prev_rate).max(0.0));
+            self.last_accounted_at.set(now);
         }
+        self.last_rate_bps.set(new_rate);
     }
 
-    /// 只读估算在 `now` 时刻本条流尚未排空出网的字节数（随时间严格单调递减至 `0`）。
+    /// 将内部连续漏桶推进至 `now`：保留原有 `&mut self` 公开签名供确定性测试驱动。
+    pub fn advance_to(&mut self, now: Instant, drain_rate_bps: u64) {
+        self.advance_internal(now, drain_rate_bps);
+    }
+
+    /// 推进至 `now` 后估算本条流尚未排空出网的字节数（随时间严格单调递减至 `0`）。
     pub fn estimated_unsent_bytes(&self, now: Instant, drain_rate_bps: u64) -> u64 {
-        let elapsed_secs = now
-            .saturating_duration_since(self.last_accounted_at)
-            .as_secs_f64();
-        let rate = drain_rate_bps.max(MIN_GOP_DRAIN_RATE_BYTES_PER_SEC) as f64;
-        let rem = (self.backlog_bytes_f64 - elapsed_secs * rate).max(0.0);
-        if rem < 0.5 { 0 } else { rem.ceil() as u64 }
+        self.advance_internal(now, drain_rate_bps);
+        let backlog = self.backlog_bytes_f64.get();
+        if backlog < 0.5 {
+            0
+        } else {
+            backlog.ceil() as u64
+        }
     }
 
     /// 判断本条流已写入的完整帧是否已按当前速率全部排空。
@@ -175,16 +146,20 @@ impl GopStreamEstimator {
 
     /// 估算本条流完全排空至 `0` 还需等待的剩余时长（已排空时返回 `None`）。
     pub fn remaining_drain_delay(&self, now: Instant, drain_rate_bps: u64) -> Option<Duration> {
-        let unsent = self.estimated_unsent_bytes(now, drain_rate_bps);
-        if unsent == 0 {
+        self.advance_internal(now, drain_rate_bps);
+        let backlog = self.backlog_bytes_f64.get();
+        if backlog < 0.5 {
             return None;
         }
-        let rate = drain_rate_bps.max(MIN_GOP_DRAIN_RATE_BYTES_PER_SEC) as f64;
-        let secs = ((unsent as f64) / rate).clamp(0.001, 10.0);
+        let rate = self
+            .last_rate_bps
+            .get()
+            .max(MIN_GOP_DRAIN_RATE_BYTES_PER_SEC) as f64;
+        let secs = (backlog / rate).clamp(0.001, 10.0);
         Some(Duration::from_secs_f64(secs))
     }
 
-    /// 在单帧 `[28B 帧头 + 载荷]` 完整写入 `SendStream` 后累加单流水位。
+    /// 在单帧 `[帧头 + 可选 epoch 前缀 + 载荷]` 完整写入 `SendStream` 后累加单流水位。
     pub fn record_written(
         &mut self,
         bytes: usize,
@@ -192,9 +167,10 @@ impl GopStreamEstimator {
         now: Instant,
         drain_rate_bps: u64,
     ) {
-        self.advance_to(now, drain_rate_bps);
+        self.advance_internal(now, drain_rate_bps);
         self.total_written_bytes = self.total_written_bytes.saturating_add(bytes as u64);
-        self.backlog_bytes_f64 += bytes as f64;
+        self.backlog_bytes_f64
+            .set(self.backlog_bytes_f64.get() + bytes as f64);
         self.frames_written = self.frames_written.saturating_add(1);
         if is_keyframe {
             self.has_complete_keyframe = true;
@@ -217,9 +193,13 @@ impl ActiveGopStream {
         }
     }
 
-    /// 估算当前单流尚未排空出网的字节数。
-    pub(crate) fn estimated_unsent_bytes(&self, now: Instant, drain_rate_bps: u64) -> u64 {
-        self.estimator.estimated_unsent_bytes(now, drain_rate_bps)
+    /// 估算当前单流完全排空还需等待的时长（已排空返回 `None`）。
+    pub(crate) fn remaining_drain_delay(
+        &mut self,
+        now: Instant,
+        drain_rate_bps: u64,
+    ) -> Option<Duration> {
+        self.estimator.remaining_drain_delay(now, drain_rate_bps)
     }
 
     /// 记录一帧完整写入当前 GoP 流。
@@ -241,7 +221,7 @@ impl ActiveGopStream {
         drain_rate_bps: u64,
         code: VarInt,
     ) -> DrainingGopAdjudication {
-        let unsent = self.estimated_unsent_bytes(now, drain_rate_bps);
+        let unsent = self.estimator.estimated_unsent_bytes(now, drain_rate_bps);
         match decide_gop_termination(false, unsent) {
             DrainingGopAdjudication::FinishGracefully => {
                 let _ = self.send.finish();
@@ -283,35 +263,44 @@ impl DrainingGopSlot {
         now: Instant,
         drain_rate_bps: u64,
         code: VarInt,
-    ) -> Option<DrainingGopAdjudication> {
+    ) -> (Option<DrainingGopAdjudication>, bool) {
         let prev_verdict = self.adjudicate_for_new_keyframe(now, drain_rate_bps, code);
         if active.estimator.frames_written() == 0 {
             active.reset_corrupted(code);
-            return prev_verdict;
+            return (prev_verdict, false);
         }
+        let had_complete_keyframe = active.estimator.has_complete_keyframe();
         if active.estimator.is_drained(now, drain_rate_bps) {
             let _ = active.send.finish();
-            return prev_verdict;
+            return (prev_verdict, had_complete_keyframe);
         }
         self.inner = Some(active);
-        prev_verdict
+        (prev_verdict, false)
     }
 
-    /// 轮询检查槽内保活的 GoP 流是否已自然排空：一旦排空立即 `finish()` 发送 `FIN`，避免空闲期长期占用接收端流槽。
-    pub(crate) fn poll_finish_if_drained(&mut self, now: Instant, drain_rate_bps: u64) {
+    /// 轮询检查槽内保活的 GoP 流是否已自然排空：一旦排空立即 `finish()` 发送 `FIN`；
+    /// 返回值表示本次收尾的完整流是否曾写出完整 IDR 关键帧（供首帧交付对账）。
+    pub(crate) fn poll_finish_if_drained(&mut self, now: Instant, drain_rate_bps: u64) -> bool {
         let should_finish = self
             .inner
-            .as_ref()
+            .as_mut()
             .is_some_and(|gop| gop.estimator.is_drained(now, drain_rate_bps));
         if should_finish && let Some(mut gop) = self.inner.take() {
+            let had_complete_keyframe = gop.estimator.has_complete_keyframe();
             let _ = gop.send.finish();
+            return had_complete_keyframe;
         }
+        false
     }
 
     /// 返回当前保活流距离自然排空完成还需等待的时长（供空队列 `select!` 定时收尾）。
-    pub(crate) fn next_drain_delay(&self, now: Instant, drain_rate_bps: u64) -> Option<Duration> {
+    pub(crate) fn next_drain_delay(
+        &mut self,
+        now: Instant,
+        drain_rate_bps: u64,
+    ) -> Option<Duration> {
         self.inner
-            .as_ref()
+            .as_mut()
             .and_then(|gop| gop.estimator.remaining_drain_delay(now, drain_rate_bps))
     }
 
@@ -344,21 +333,66 @@ pub(crate) struct SenderSlotHooks {
 }
 
 /// 将帧边界完整的 `active_gop` 迁入单槽 `draining_gop`（绝不直接 `reset` 误杀在途 IDR）。
+/// 返回 `true` 表示迁入瞬间该完整流已排空并被 `finish()`，可供首帧 IDR 交付对账。
 pub(crate) fn park_intact_active_gop(
     active_gop: &mut Option<ActiveGopStream>,
     draining_gop: &mut DrainingGopSlot,
     backlog: &Arc<StdMutex<VideoFrameBacklog>>,
+    now: Instant,
     drain_rate_bps: u64,
     reset_code: VarInt,
-) {
-    if let Some(intact) = active_gop.take()
-        && let Some(DrainingGopAdjudication::ResetImmediate) =
-            draining_gop.park_intact(intact, Instant::now(), drain_rate_bps, reset_code)
-    {
+) -> bool {
+    let Some(intact) = active_gop.take() else {
+        return false;
+    };
+    let (verdict, completed_complete_keyframe) =
+        draining_gop.park_intact(intact, now, drain_rate_bps, reset_code);
+    if let Some(DrainingGopAdjudication::ResetImmediate) = verdict {
         backlog
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .record_in_flight_reset();
+    }
+    completed_complete_keyframe
+}
+
+/// 将完好的 `active_gop` 迁入 `draining_gop` 保活；若迁入瞬间首帧完整 IDR 流刚好排空，则同步确认首帧交付。
+pub(crate) fn park_active_gop(
+    active_gop: &mut Option<ActiveGopStream>,
+    draining_gop: &mut DrainingGopSlot,
+    backlog: &Arc<StdMutex<VideoFrameBacklog>>,
+    now: Instant,
+    drain_rate_bps: u64,
+    reset_code: VarInt,
+) {
+    let completed_first_keyframe = park_intact_active_gop(
+        active_gop,
+        draining_gop,
+        backlog,
+        now,
+        drain_rate_bps,
+        reset_code,
+    );
+    if completed_first_keyframe {
+        backlog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .mark_first_idr_stream_drained();
+    }
+}
+
+/// 读取当前待发队列队首最旧滞留时长并上报至屏幕槽位背压句柄，驱动多订阅者背压令牌即时刷新。
+pub(crate) fn report_backlog_lag(
+    backlog: &Arc<StdMutex<VideoFrameBacklog>>,
+    bp_handle: Option<&Arc<DisplaySlotBackpressureHandle>>,
+    now: Instant,
+) {
+    if let Some(bp) = bp_handle {
+        let lag = backlog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .oldest_pending_lag(now);
+        bp.report_lag(lag);
     }
 }
 
@@ -404,61 +438,115 @@ pub(crate) fn mark_mid_write_reset_in_backlog(
     has_newer_kf
 }
 
-/// 写前等待单条 GoP 流排空窗口所需的上下文。
-pub(crate) struct GopBudgetWaitCtx<'a> {
-    pub(crate) gop: &'a ActiveGopStream,
-    pub(crate) drain_rate_bps: u64,
-    pub(crate) max_unsent_bytes: u64,
-    pub(crate) enqueued_at: Instant,
-    pub(crate) budget: Duration,
-    pub(crate) backlog: &'a Arc<StdMutex<VideoFrameBacklog>>,
-    pub(crate) bp_handle: Option<&'a DisplaySlotBackpressureHandle>,
-    pub(crate) preempt_notify: &'a Arc<Notify>,
-    pub(crate) shutdown: &'a CancellationToken,
+/// 写前预算等待结果：同时携带最新重采样的 `slot_bps`，确保后续落盘记录与疏散保活不使用旧速率。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GopBudgetWaitResult {
+    pub outcome: VideoWriteOutcome,
+    pub slot_bps: u64,
 }
 
-/// 在将下一帧增量 P 帧写入 `active_gop` 前等待本流估算未发水位降至 `max_unsent_bytes` 以下；
-/// 等待期间实时刷新跨层编码背压滞留水位，若预算耗尽或队列满溢/新 IDR 抢占则返回 `VideoWriteOutcome::Reset`
-///（注意此时尚未向流内写入任何字节，上层应将完好的 `active_gop` 迁入 `draining_gop` 而非直接 `reset`）。
-pub(crate) async fn wait_for_gop_send_budget(ctx: GopBudgetWaitCtx<'_>) -> VideoWriteOutcome {
+/// 写前等待单条 GoP 流排空窗口所需的上下文。
+pub struct GopBudgetWaitCtx<'a> {
+    pub estimator: &'a mut GopStreamEstimator,
+    pub frame_bytes: u64,
+    pub enqueued_at: Instant,
+    pub budget: Duration,
+    pub backlog: &'a Arc<StdMutex<VideoFrameBacklog>>,
+    pub bp_handle: Option<&'a DisplaySlotBackpressureHandle>,
+    pub preempt_notify: &'a Arc<Notify>,
+    pub shutdown: &'a CancellationToken,
+    pub sample_pacing: &'a mut (dyn FnMut() -> GopPacingSample + Send),
+}
+
+/// 在将下一帧增量 P 帧写入 `active_gop` 前执行准入等待：每个轮询周期重采样当前速率/预算/路径，
+/// 直接返回最新 `slot_bps` 供成功落盘或超时疏散复用；等待期间刷新背压滞留，
+/// 可被取消令牌、抢占通知、路径换代或剩余截止时间即时中断。
+pub async fn wait_for_gop_send_budget(ctx: GopBudgetWaitCtx<'_>) -> GopBudgetWaitResult {
     loop {
         let now = Instant::now();
-        if ctx.gop.estimated_unsent_bytes(now, ctx.drain_rate_bps) < ctx.max_unsent_bytes {
-            return VideoWriteOutcome::Sent;
-        }
-        if let Some(bp) = ctx.bp_handle {
-            let queue_lag = ctx
-                .backlog
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .oldest_pending_lag(now);
-            let current_frame_lag = now.saturating_duration_since(ctx.enqueued_at);
-            bp.report_lag(queue_lag.max(current_frame_lag));
-        }
-
-        let preempted = ctx.preempt_notify.notified();
-        tokio::pin!(preempted);
-        preempted.as_mut().enable();
-
-        let should_preempt = ctx
-            .backlog
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .should_preempt_in_flight(false);
-        if should_preempt {
-            return VideoWriteOutcome::Reset;
-        }
-
-        let remaining = ctx.budget.saturating_sub(ctx.enqueued_at.elapsed());
-        if remaining.is_zero() {
-            return VideoWriteOutcome::Reset;
-        }
-
-        tokio::select! {
-            biased;
-            _ = ctx.shutdown.cancelled() => return VideoWriteOutcome::ConnectionClosed,
-            _ = preempted => {}
-            _ = tokio::time::sleep(remaining.min(BACKPRESSURE_POLL_STEP)) => {}
+        let pacing = (ctx.sample_pacing)();
+        let slot_bps = pacing.slot_bps;
+        let remaining = ctx
+            .budget
+            .saturating_sub(now.saturating_duration_since(ctx.enqueued_at));
+        let unsent = ctx.estimator.estimated_unsent_bytes(now, slot_bps);
+        match evaluate_gop_budget_step(&pacing, unsent, ctx.frame_bytes, remaining) {
+            GopBudgetStep::Ready => {
+                return GopBudgetWaitResult {
+                    outcome: VideoWriteOutcome::Sent,
+                    slot_bps,
+                };
+            }
+            GopBudgetStep::Drop => {
+                return GopBudgetWaitResult {
+                    outcome: VideoWriteOutcome::Reset,
+                    slot_bps,
+                };
+            }
+            GopBudgetStep::Wait(wait) => {
+                if let Some(bp) = ctx.bp_handle {
+                    let queue_lag = ctx
+                        .backlog
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .oldest_pending_lag(now);
+                    let current_frame_lag = now.saturating_duration_since(ctx.enqueued_at);
+                    bp.report_lag(queue_lag.max(current_frame_lag));
+                }
+                if remaining.is_zero() {
+                    return GopBudgetWaitResult {
+                        outcome: VideoWriteOutcome::Reset,
+                        slot_bps,
+                    };
+                }
+                let preempted = ctx.preempt_notify.notified();
+                tokio::pin!(preempted);
+                preempted.as_mut().enable();
+                let should_preempt = ctx
+                    .backlog
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .should_preempt_in_flight(false);
+                if should_preempt {
+                    return GopBudgetWaitResult {
+                        outcome: VideoWriteOutcome::Reset,
+                        slot_bps,
+                    };
+                }
+                let sleep_for = wait.min(remaining).min(BACKPRESSURE_POLL_STEP);
+                tokio::select! {
+                    biased;
+                    _ = ctx.shutdown.cancelled() => {
+                        return GopBudgetWaitResult {
+                            outcome: VideoWriteOutcome::ConnectionClosed,
+                            slot_bps,
+                        };
+                    }
+                    _ = preempted => {}
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+            }
         }
     }
+}
+
+/// 使用真实估算器判定首个完整 IDR 流是否排空；排空时驱动队列确认首帧交付。
+/// 生产发送循环的活跃流与确定性整形回归测试共用这一状态转换。
+pub fn confirm_first_idr_drain_if_complete(
+    backlog: &Arc<StdMutex<VideoFrameBacklog>>,
+    estimator: &GopStreamEstimator,
+    now: Instant,
+    slot_bps: u64,
+) -> bool {
+    if !estimator.has_complete_keyframe() {
+        return false;
+    }
+    let mut guard = backlog
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !guard.is_first_idr_stream_draining() || !estimator.is_drained(now, slot_bps) {
+        return false;
+    }
+    guard.mark_first_idr_stream_drained();
+    true
 }

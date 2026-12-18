@@ -285,17 +285,19 @@ impl AbrController {
                             .min_bitrate_kbps
                             .saturating_add(self.config.max_bitrate_kbps)
                             / 2;
-                        let healthy_baseline = self
+                        let (path_floor, path_cap) = self
                             .config
-                            .initial_bitrate_kbps
-                            .max(profile_midpoint)
-                            .clamp(self.config.min_bitrate_kbps, self.config.max_bitrate_kbps)
-                            as f32;
+                            .effective_path_bitrate_bounds(self.last_path, effective_rtt_u32);
+                        let healthy_baseline =
+                            self.config
+                                .initial_bitrate_kbps
+                                .max(profile_midpoint)
+                                .clamp(path_floor, path_cap) as f32;
                         let boost_target = match self.last_path {
                             TransportPathKind::DirectLan => healthy_baseline.min(cap_kbps),
                             TransportPathKind::DirectWan => healthy_baseline
                                 .min(16_000.0)
-                                .max(self.config.min_bitrate_kbps as f32)
+                                .max(path_floor as f32)
                                 .min(cap_kbps),
                             _ => self.current_bitrate_kbps.min(cap_kbps),
                         };
