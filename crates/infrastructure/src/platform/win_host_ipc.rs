@@ -329,6 +329,7 @@ pub enum HostServiceRequest {
     KickAllSessions,
     RefreshDriversAndBroadcast,
     ReprobeHardwareCodecs,
+    AwaitHardwareCodecProbe,
     ClearCloudSession,
 }
 

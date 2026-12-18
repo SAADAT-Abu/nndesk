@@ -2,7 +2,7 @@
 //!
 //! @author kongweiguang
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 use nndesk_application::ports::{
     storage::{SecretVault, SettingsStore},
@@ -143,14 +143,15 @@ impl AccountSyncManager {
                 tokio::select! {
                     _ = next_cancel.cancelled() => break,
                     _ = interval.tick() => {
-                        let maybe_sess = mgr
-                            .state
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .session
-                            .clone();
-                        let Some(sess) = maybe_sess else {
-                            break;
+                        let (sess, expected_gen) = {
+                            let guard = mgr
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let Some(sess) = guard.session.clone() else {
+                                break;
+                            };
+                            (sess, mgr.session_generation.load(Ordering::Acquire))
                         };
                         let local_id = mgr.endpoint.local_endpoint_id();
                         let local_addr = mgr.endpoint.local_peer_address().ok();
@@ -171,7 +172,7 @@ impl AccountSyncManager {
                         {
                             if err.contains("unauthorized") {
                                 warn!("30s 心跳检测到账号会话令牌已失效，自动切回未登录态：{err}");
-                                let _ = mgr.clear_local_session().await;
+                                let _ = mgr.clear_local_session_if_generation(expected_gen).await;
                                 break;
                             }
                             if err.contains("not_found") {
@@ -199,6 +200,26 @@ impl AccountSyncManager {
 
     /// 清理本地内存态、加密 Vault 会话、后台心跳与同账号信任白名单。
     pub(super) async fn clear_local_session(&self) -> Result<(), String> {
+        self.clear_local_session_impl(None).await.map(|_| ())
+    }
+
+    /// 仅当当前登录会话代次仍等于 `expected_gen` 时执行本地清理，防止延迟 401 误杀新会话。
+    pub(super) async fn clear_local_session_if_generation(
+        &self,
+        expected_gen: u64,
+    ) -> Result<bool, String> {
+        self.clear_local_session_impl(Some(expected_gen)).await
+    }
+
+    /// 在 `session_op_lock` 串行保护下原子核验代次、推进代次并清理所有会话状态。
+    async fn clear_local_session_impl(&self, expected_gen: Option<u64>) -> Result<bool, String> {
+        let _op_guard = self.session_op_lock.lock().await;
+        if let Some(expected) = expected_gen
+            && self.session_generation.load(Ordering::Acquire) != expected
+        {
+            return Ok(false);
+        }
+        self.session_generation.fetch_add(1, Ordering::AcqRel);
         // 在任何 await 前同步清除服务 desired，防止 401/登出期间轮询重新推送旧 Bearer。
         if let Some(ref svc) = self.service_host {
             svc.push_account_session_async(None);
@@ -215,7 +236,8 @@ impl AccountSyncManager {
             guard.synced_endpoints.clear();
             guard.controller_endpoints.clear();
         }
-        self.apply_effective_access_policy()
+        self.apply_effective_access_policy()?;
+        Ok(true)
     }
 
     /// 登录/注册成功后的公共落盘、中继发现与自动切换、设备同步与心跳启动流程。
@@ -249,16 +271,19 @@ impl AccountSyncManager {
         };
         let encoded =
             serde_json::to_vec(&stored).map_err(|err| format!("编码账号会话失败：{err}"))?;
-        self.vault
-            .store_secret(ACCOUNT_SESSION_VAULT_KEY, &encoded)
-            .await
-            .map_err(|err| format!("写入加密 Vault 账号会话失败：{err}"))?;
-
         {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.session = Some(stored);
+            let _op_guard = self.session_op_lock.lock().await;
+            self.vault
+                .store_secret(ACCOUNT_SESSION_VAULT_KEY, &encoded)
+                .await
+                .map_err(|err| format!("写入加密 Vault 账号会话失败：{err}"))?;
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.session = Some(stored);
+                self.session_generation.fetch_add(1, Ordering::AcqRel);
+            }
+            self.push_current_session_to_service_host();
         }
-        self.push_current_session_to_service_host();
 
         if let Some(url) = &relay_url {
             self.auto_apply_advertised_relay(url).await;

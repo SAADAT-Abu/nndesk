@@ -115,15 +115,33 @@ pub fn extract_startup_custom_relay_hint(
 }
 
 impl AccountSyncManager {
-    /// 优先取在线发现的中继信息，尚未完成发现时才使用保存的会话。
+    /// 优先取在线发现的中继信息，尚未完成发现时才使用保存的会话（固定按自定义中继策略解析）。
     pub fn custom_relay_hint_for(&self, urls: &[String]) -> CustomRelayHint {
-        let policy = RelayPolicy::Custom(urls.to_vec());
+        self.hint_for_policy(urls, &RelayPolicy::Custom(urls.to_vec()))
+    }
+
+    /// 按当前策略返回 NAT 发现提示：即使服务器没有通告中继 URL，
+    /// 自建 STUN 站点也必须进入端点（纯 STUN 服务器部署，审计 P0-02）；
+    /// 当策略为 `RelayPolicy::Disabled`（纯局域网）时严格返回空提示，不泄漏自建 STUN。
+    pub fn nat_discovery_hint_for(&self, policy: &RelayPolicy) -> CustomRelayHint {
+        if matches!(policy, RelayPolicy::Disabled) {
+            return CustomRelayHint::default();
+        }
+        let urls = match policy {
+            RelayPolicy::Custom(urls) => urls.as_slice(),
+            RelayPolicy::DefaultN0 | RelayPolicy::Disabled => &[],
+        };
+        self.hint_for_policy(urls, policy)
+    }
+
+    /// 使用调用方真实 `RelayPolicy` 组装发现提示，避免 `Disabled` / `DefaultN0` 被误伪装为 `Custom([])`。
+    fn hint_for_policy(&self, urls: &[String], policy: &RelayPolicy) -> CustomRelayHint {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let discovered = &guard.discovered_relay;
         if discovered.relay_url.is_some() || discovered.nat_discovery.is_some() {
             discovery_hint(
                 urls,
-                &policy,
+                policy,
                 discovered.relay_url.as_deref(),
                 discovered.relay_quic_port,
                 discovered.relay_stun_ports,
@@ -133,7 +151,7 @@ impl AccountSyncManager {
         } else if let Some(session) = &guard.session {
             discovery_hint(
                 urls,
-                &policy,
+                policy,
                 session.relay_url.as_deref(),
                 session.relay_quic_port,
                 session.relay_stun_ports,
@@ -143,15 +161,5 @@ impl AccountSyncManager {
         } else {
             CustomRelayHint::default()
         }
-    }
-
-    /// 按当前策略返回 NAT 发现提示：即使服务器没有通告中继 URL，
-    /// 自建 STUN 站点也必须进入端点（纯 STUN 服务器部署，审计 P0-02）。
-    pub fn nat_discovery_hint_for(&self, policy: &RelayPolicy) -> CustomRelayHint {
-        let urls = match policy {
-            RelayPolicy::Custom(urls) => urls.clone(),
-            RelayPolicy::DefaultN0 | RelayPolicy::Disabled => Vec::new(),
-        };
-        self.custom_relay_hint_for(&urls)
     }
 }

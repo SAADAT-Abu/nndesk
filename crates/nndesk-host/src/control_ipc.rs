@@ -183,11 +183,38 @@ pub async fn execute_control_request(
                 Err(message) => (HostServiceResponse::Error { message }, false),
             }
         }
+        HostServiceRequest::AwaitHardwareCodecProbe => {
+            loop {
+                let notified = host.codec_probe_settled.notified();
+                if host.codec_probe_inflight.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+            let _codec_guard = host.codec_mutation_lock.lock().await;
+            (HostServiceResponse::Ok, false)
+        }
         HostServiceRequest::ClearCloudSession => {
             let _tx_guard = host.config_tx_lock.lock().await;
             if let Some(ref mgr) = host.cloud_sync {
+                let had_session = mgr.has_session()
+                    || host
+                        .vault
+                        .load_secret(HOST_ACCOUNT_SESSION_VAULT_KEY)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
                 if let Err(message) = mgr.clear_session().await {
                     return (HostServiceResponse::Error { message }, false);
+                }
+                // 登出后立即剥离旧账号自建中继/STUN/QAD 提示与额外根证书，避免残留到服务重启。
+                if had_session && !host.loopback_only {
+                    mgr.schedule_relay_rebind_and_sync(
+                        Some(host.endpoint.relay_policy()),
+                        false,
+                        false,
+                    );
                 }
             } else if let Err(err) = host
                 .vault
@@ -329,7 +356,29 @@ async fn handle_adopt_and_sync(
     let fp = seed_fingerprint(&target_seed);
 
     if existing_seed.as_deref() == Some(&target_seed) {
-        let _ = std::fs::write(&marker_path, fp.as_bytes());
+        let target_endpoint =
+            match nndesk_infrastructure::endpoint_id_from_ed25519_seed(&target_seed) {
+                Ok(ep) => ep,
+                Err(err) => {
+                    return (
+                        HostServiceResponse::Error {
+                            message: err.to_string(),
+                        },
+                        false,
+                    );
+                }
+            };
+        if let Err(err) = std::fs::write(&marker_path, fp.as_bytes()) {
+            return (
+                HostServiceResponse::Error {
+                    message: format!("写入身份移交状态标记失败：{err}"),
+                },
+                false,
+            );
+        }
+        if host.endpoint.local_endpoint_id() != target_endpoint {
+            return (HostServiceResponse::AdoptedRestarting, true);
+        }
         return (
             HostServiceResponse::Snapshot(Box::new(build_snapshot(host))),
             false,

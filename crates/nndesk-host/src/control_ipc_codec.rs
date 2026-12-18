@@ -259,8 +259,19 @@ pub(crate) fn apply_hardware_codec_preference(
     if transitioning_from_disabled {
         converge_software_runtime(host);
     }
+    struct CodecProbeInflightGuard(Arc<HeadlessHostRuntime>);
+    impl Drop for CodecProbeInflightGuard {
+        fn drop(&mut self) {
+            if self.0.codec_probe_inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.0.codec_probe_settled.notify_waiters();
+            }
+        }
+    }
+
+    host.codec_probe_inflight.fetch_add(1, Ordering::AcqRel);
     let host_bg = Arc::clone(host);
     tokio::spawn(async move {
+        let _inflight_guard = CodecProbeInflightGuard(Arc::clone(&host_bg));
         let _codec_guard = host_bg.codec_mutation_lock.lock().await;
         if let Err(err) = reprobe_hardware_codecs_and_refresh(&host_bg, false).await {
             tracing::warn!("后台硬编探测失败：{err}");

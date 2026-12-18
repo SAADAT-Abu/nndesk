@@ -105,6 +105,9 @@ pub struct HeadlessHostRuntime {
     pub(crate) config_tx_lock: Arc<AsyncMutex<()>>,
     /// 串行化全部配置/运行时偏好写入与硬件编解码重测，避免并发修改互相覆盖状态、偏好快照或临时文件。
     pub(crate) codec_mutation_lock: Arc<AsyncMutex<()>>,
+    /// 记录当前已派发但尚未释放 `codec_mutation_lock` 的后台硬编探测数量，配合条件唤醒消除控制面微竞态。
+    pub(crate) codec_probe_inflight: AtomicU64,
+    pub(crate) codec_probe_settled: tokio::sync::Notify,
     pub(crate) codec_probe_override: Option<CodecProbeOverride>,
     pub(crate) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
     pub(crate) runtime_prefs: std::sync::Mutex<HostRuntimePrefs>,
@@ -188,7 +191,6 @@ impl HeadlessHostRuntime {
                 let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_state_file(
                     nndesk_infrastructure::virtual_display_state_path(config.layout.root()),
                 ));
-                sys_vdisp.set_preferred_driver(persisted_prefs.preferred_virtual_display.clone());
                 if !config.loopback_only
                     && let Err(err) = sys_vdisp.startup_self_heal()
                 {
@@ -198,6 +200,9 @@ impl HeadlessHostRuntime {
                 (trait_vdisp, Some(sys_vdisp))
             }
         };
+        if let Some(ref sys_vdisp) = system_virtual_display {
+            sys_vdisp.set_preferred_driver(persisted_prefs.preferred_virtual_display.clone());
+        }
         if !config.loopback_only {
             nndesk_infrastructure::configure_global_state_watchdog_dir(
                 config.layout.root().to_path_buf(),
@@ -535,6 +540,8 @@ impl HeadlessHostRuntime {
             hardware_codec_status: Arc::new(StdRwLock::new(initial_hardware_codec)),
             config_tx_lock: Arc::new(AsyncMutex::new(())),
             codec_mutation_lock: Arc::new(AsyncMutex::new(())),
+            codec_probe_inflight: AtomicU64::new(0),
+            codec_probe_settled: tokio::sync::Notify::new(),
             codec_probe_override: config.codec_probe_override.clone(),
             preferred_virtual_mic,
             runtime_prefs: std::sync::Mutex::new(persisted_prefs),

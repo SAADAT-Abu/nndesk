@@ -297,6 +297,9 @@ impl DesktopPrefsManager {
     }
 
     /// 在专用变更锁内原子执行「读当前快照 → 局部修改 → 保留既有硬编/规范化 → 落盘」，避免并发保存丢弃彼此更新。
+    ///
+    /// 设计约束：仅当回调实际修改了 `assist_auth_mode` 时才置位显式鉴权标记，
+    /// 避免在仅调整其他字段（或只改无关偏好）时把冷启动推导模式固化为显式选择。
     pub fn update_ui_preferences_with(
         &self,
         mutator: impl FnOnce(&mut UiExtraPreferences),
@@ -305,7 +308,8 @@ impl DesktopPrefsManager {
             .prefs_mutation
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let mut next = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let prev = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut next = prev.clone();
         let authoritative_hardware_codec = next.hardware_codec_enabled;
         mutator(&mut next);
         next.hardware_codec_enabled = authoritative_hardware_codec;
@@ -313,7 +317,8 @@ impl DesktopPrefsManager {
             normalize_driver_pref(next.preferred_virtual_display_driver.as_deref());
         next.preferred_virtual_audio_driver =
             normalize_driver_pref(next.preferred_virtual_audio_driver.as_deref());
-        self.persist_ui_preferences_locked(&next, true)?;
+        let mark_explicit_auth_mode = prev.assist_auth_mode != next.assist_auth_mode;
+        self.persist_ui_preferences_locked(&next, mark_explicit_auth_mode)?;
         Ok(next)
     }
 
@@ -328,7 +333,8 @@ impl DesktopPrefsManager {
     /// 保存普通界面偏好但强制保留磁盘上的权威 `hardware_codec_enabled` 字段。
     ///
     /// 设计原因：硬件编解码开关由 `set_hardware_codec_enabled` 独立协调持久化，
-    /// 普通偏好（如防休眠）保存时即使持有旧 UI 快照，也绝不能把在途硬件开关回退覆盖。
+    /// 普通偏好（如防休眠）保存时即使持有旧 UI 快照，也绝不能把在途硬件开关回退覆盖；
+    /// 同时仅在 `assist_auth_mode` 确实较当前生效值变化时才置位显式鉴权标记。
     pub fn update_ui_preferences_preserving_hardware_codec(
         &self,
         next: UiExtraPreferences,
@@ -337,17 +343,15 @@ impl DesktopPrefsManager {
             .prefs_mutation
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let prev = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let mut merged = next;
-        merged.hardware_codec_enabled = self
-            .prefs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .hardware_codec_enabled;
+        merged.hardware_codec_enabled = prev.hardware_codec_enabled;
         merged.preferred_virtual_display_driver =
             normalize_driver_pref(merged.preferred_virtual_display_driver.as_deref());
         merged.preferred_virtual_audio_driver =
             normalize_driver_pref(merged.preferred_virtual_audio_driver.as_deref());
-        self.persist_ui_preferences_locked(&merged, true)?;
+        let mark_explicit_auth_mode = prev.assist_auth_mode != merged.assist_auth_mode;
+        self.persist_ui_preferences_locked(&merged, mark_explicit_auth_mode)?;
         Ok(merged)
     }
 

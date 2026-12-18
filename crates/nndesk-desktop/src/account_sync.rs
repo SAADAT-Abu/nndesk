@@ -15,7 +15,10 @@ pub(crate) use trust::strip_dynamic_same_account_trusted_peers;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -106,6 +109,11 @@ pub struct AccountSyncManager {
     pub(crate) settings_save_lock: OnceLock<Arc<AsyncMutex<()>>>,
     pub(crate) runtime_weak: OnceLock<Weak<crate::runtime::DesktopRuntime>>,
     pub(crate) heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
+    /// 单调递增的登录会话代次；仅在 `session_op_lock` 保护下切换会话或清理时推进，
+    /// 防止旧登录/心跳/预检任务收到的延迟 `401 unauthorized` 误清空更新的登录态。
+    pub(crate) session_generation: AtomicU64,
+    /// 串行化账号会话 Vault 读写、状态切换与本地清理，与 `sync_lock` 保持零交叉加锁。
+    pub(crate) session_op_lock: AsyncMutex<()>,
 }
 
 /// 构造 `AccountSyncManager` 的结构化初始化参数，保持装配清晰无位置歧义。
@@ -147,6 +155,8 @@ impl AccountSyncManager {
             settings_save_lock: OnceLock::new(),
             runtime_weak: OnceLock::new(),
             heartbeat_cancel: AsyncMutex::new(None),
+            session_generation: AtomicU64::new(0),
+            session_op_lock: AsyncMutex::new(()),
         }))
     }
 
@@ -161,16 +171,23 @@ impl AccountSyncManager {
     }
 
     /// 启动时从 `EncryptedSecretVault` 静默恢复已保存的账号会话，刷新健康检查 QAD 提示并启动 30s 心跳。
+    ///
+    /// 设计约束：加载与写入内存会话在 `session_op_lock` 下推进 `session_generation`；
+    /// 在等待 `api.me` 后若发现代次已因显式登录或注销变化，立即放弃后续覆盖与清盘操作。
     pub async fn restore_saved_session(self: &Arc<Self>) {
-        let Ok(Some(raw)) = self.vault.load_secret(ACCOUNT_SESSION_VAULT_KEY).await else {
-            return;
-        };
-        let Ok(stored) = serde_json::from_slice::<StoredAccountSession>(&raw) else {
-            warn!("加密 Vault 中的账号会话 JSON 已损坏，已忽略并保持离线模式");
-            return;
-        };
-        {
+        let (stored, expected_gen) = {
+            let _op_guard = self.session_op_lock.lock().await;
+            let Ok(Some(raw)) = self.vault.load_secret(ACCOUNT_SESSION_VAULT_KEY).await else {
+                return;
+            };
+            let Ok(stored) = serde_json::from_slice::<StoredAccountSession>(&raw) else {
+                warn!("加密 Vault 中的账号会话 JSON 已损坏，已忽略并保持离线模式");
+                return;
+            };
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.session.is_some() {
+                return;
+            }
             guard.discovered_relay = DiscoveredRelayInfo {
                 relay_url: stored.relay_url.clone(),
                 relay_quic_port: stored.relay_quic_port,
@@ -179,11 +196,20 @@ impl AccountSyncManager {
                 nat_discovery: stored.nat_discovery.clone(),
             };
             guard.session = Some(stored.clone());
-        }
+            let next_gen = self.session_generation.fetch_add(1, Ordering::AcqRel) + 1;
+            (stored, next_gen)
+        };
         match self.api.me(&stored.server_url, &stored.token).await {
             Ok(me) => {
+                if self.session_generation.load(Ordering::Acquire) != expected_gen {
+                    debug!("账号会话在启动恢复期间已被新登录或注销替代，忽略过期的恢复响应");
+                    return;
+                }
                 info!(username = %me.username, "已自动恢复自建服务器账号登录态");
                 if let Ok((health, _)) = self.api.health(&stored.server_url).await {
+                    if self.session_generation.load(Ordering::Acquire) != expected_gen {
+                        return;
+                    }
                     self.record_discovered_health(&health);
                     self.update_session_relay_metadata_and_persist(&health)
                         .await;
@@ -193,16 +219,23 @@ impl AccountSyncManager {
                 self.push_current_session_to_service_host();
                 self.reapply_matching_custom_relay_hint().await;
                 let _ = self.register_local_and_sync().await;
-                self.restart_heartbeat_task().await;
+                if self.session_generation.load(Ordering::Acquire) == expected_gen {
+                    self.restart_heartbeat_task().await;
+                }
             }
             Err(err) if err.contains("unauthorized") => {
                 warn!("已保存的账号令牌已失效，自动切回未登录状态：{err}");
-                let _ = self.clear_local_session().await;
+                let _ = self.clear_local_session_if_generation(expected_gen).await;
             }
             Err(err) => {
+                if self.session_generation.load(Ordering::Acquire) != expected_gen {
+                    return;
+                }
                 warn!("恢复账号态时暂未连通服务器，保留会话并在后台按心跳重试：{err}");
                 self.reapply_matching_custom_relay_hint().await;
-                self.restart_heartbeat_task().await;
+                if self.session_generation.load(Ordering::Acquire) == expected_gen {
+                    self.restart_heartbeat_task().await;
+                }
             }
         }
     }

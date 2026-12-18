@@ -252,7 +252,7 @@ fn open_console_window(
 
     let quit_flag = Rc::clone(quitting);
     match gpui_kit::open_window(window_options, cx, move |window, cx| {
-        window.on_window_should_close(cx, move |window, _cx| {
+        nndesk_ui::register_window_should_close(window, cx, move |window, _cx| {
             if quit_flag.get() || !tray_active {
                 true
             } else {
@@ -436,6 +436,16 @@ fn handle_window_command(
                 let _ = handle.update(cx, |_, _, cx| {
                     let _ = weak_console.update(cx, |view, cx| {
                         view.apply_config_sync_result(revision, result, cx);
+                    });
+                });
+            }
+        }
+        WindowCommand::SettingsSaveFailed(error) => {
+            let entry = registry.borrow().console.clone();
+            if let Some((handle, weak_console)) = entry {
+                let _ = handle.update(cx, |_, _, cx| {
+                    let _ = weak_console.update(cx, |view, cx| {
+                        view.apply_settings_save_rollback_error(error, cx);
                     });
                 });
             }

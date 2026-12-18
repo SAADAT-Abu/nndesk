@@ -370,3 +370,32 @@ async fn versioned_partial_patch_cannot_claim_or_advance_config_revision() {
     assert_eq!(after_legacy.host_name, "Legacy-Incremental");
     shutdown(&host).await;
 }
+
+/// 回归：外部注入 `system_virtual_display`（如测试隔离或服务容器装配）时，
+/// 冷启动从 `host_runtime_prefs.json` 读出的 `preferred_virtual_display` 也必须同步写入其中。
+#[tokio::test]
+async fn headless_host_runtime_applies_persisted_preferred_virtual_display_when_injected() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    HostRuntimePrefs {
+        preferred_virtual_display: Some("parsec-vdd".to_owned()),
+        ..HostRuntimePrefs::default()
+    }
+    .save_atomic(dir.path())
+    .expect("seed host_runtime_prefs");
+
+    let sys_vdisp = Arc::new(SystemVirtualDisplayPort::new());
+    let mut config = test_config(&layout);
+    config.system_virtual_display = Some(Arc::clone(&sys_vdisp));
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), config)
+        .await
+        .expect("start host");
+
+    assert_eq!(sys_vdisp.preferred_driver().as_deref(), Some("parsec-vdd"));
+    assert_eq!(
+        host.preferred_virtual_display().as_deref(),
+        Some("parsec-vdd")
+    );
+    shutdown(&host).await;
+}

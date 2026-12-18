@@ -302,7 +302,7 @@ impl DesktopUiBridge {
                         let restore = restore_local_checkpoint(&rt, &checkpoint).await;
                         if let Some(ref svc) = rt.service_host {
                             let rollback_patch = nndesk_infrastructure::HostServiceConfigPatch {
-                                unattended_secret_b64: rollback_secret.clone(),
+                                unattended_secret_b64: rollback_secret,
                                 assist_auth_mode: Some(
                                     crate::service_host_client::map_ui_auth_mode_to_dto(
                                         prev_auth_mode,
@@ -312,10 +312,7 @@ impl DesktopUiBridge {
                             };
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(3),
-                                svc.update_unattended_config_strong_with_rollback(
-                                    rollback_patch,
-                                    Some(rollback_secret),
-                                ),
+                                svc.update_config(rollback_patch),
                             )
                             .await;
                         }

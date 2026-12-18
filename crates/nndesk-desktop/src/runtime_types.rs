@@ -13,11 +13,10 @@ use nndesk_application::{
     ports::{
         media::{DisplayInfo, VirtualDisplaySpec},
         storage::{AppSettings, DeviceRepository, SettingsStore, ThemePreference},
-        transport::{LanDiscovery, RelayPolicy, TransportEndpoint},
+        transport::{LanDiscovery, TransportEndpoint},
     },
 };
 use nndesk_domain::{Device, DeviceId, DeviceOs, EndpointIdentity, SessionId};
-use nndesk_transport::CustomRelayHint;
 use nndesk_ui::{AssistAuthMode as UiAssistAuthMode, UiAppBridge};
 use tracing::warn;
 
@@ -69,6 +68,8 @@ pub enum WindowCommand {
         result: Result<(), String>,
     },
     AppEditFailed(String),
+    /// 后台异步保存核心设置落盘失败后，向主控制台报告回滚与真实失败原因。
+    SettingsSaveFailed(String),
     RefreshTransferSnapshots,
     OpenFileTransferWindow {
         device_id: DeviceId,
@@ -306,10 +307,9 @@ impl DesktopRuntime {
                 Ok(saved) => {
                     self.update_cached_settings_if_not_stale(&saved);
                     self.host_orchestrator.update_host_name(&saved.device_name);
-                    let relay_hint = match &saved.relay_policy {
-                        RelayPolicy::Custom(urls) => self.account_sync.custom_relay_hint_for(urls),
-                        _ => CustomRelayHint::default(),
-                    };
+                    let relay_hint = self
+                        .account_sync
+                        .nat_discovery_hint_for(&saved.relay_policy);
                     if let Err(err) = self
                         .endpoint
                         .apply_relay_policy_with_hint(saved.relay_policy.clone(), relay_hint)
@@ -339,6 +339,7 @@ impl DesktopRuntime {
                 }
                 Err(err) => {
                     warn!("后台异步落盘设置失败：{err}");
+                    let user_err = err.clone();
                     self.settings_save_queue
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -379,6 +380,9 @@ impl DesktopRuntime {
                     let _ = self
                         .window_cmd_tx
                         .send(WindowCommand::RefreshConsoleSnapshots);
+                    let _ = self
+                        .window_cmd_tx
+                        .send(WindowCommand::SettingsSaveFailed(user_err));
                 }
             }
         }

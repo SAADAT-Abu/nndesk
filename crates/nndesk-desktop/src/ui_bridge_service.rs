@@ -420,9 +420,21 @@ impl DesktopUiBridge {
                 &self.runtime.runtime_handle,
                 HARDWARE_CODEC_COORDINATION_TIMEOUT,
                 async move {
-                    svc.converge_hardware_codec_preference_await()
-                        .await
-                        .map(|_| ())
+                    let snap = svc.converge_hardware_codec_preference_await().await?;
+                    if enabled
+                        && snap.hardware_codec.as_ref().is_some_and(|dto| {
+                            dto.user_enabled
+                                && dto.mode
+                                    == nndesk_infrastructure::HostHardwareCodecModeDto::SoftwareOnlyNoHardware
+                                && !dto.hw_encoder
+                        })
+                        && let Err(err) = svc.await_hardware_codec_probe_await().await
+                    {
+                        tracing::warn!(
+                            "等待后台系统服务在途硬件编解码探测收敛未完成（保持已收敛偏好）：{err}"
+                        );
+                    }
+                    Ok(())
                 },
             )
             .map_err(|err| (revision, err))

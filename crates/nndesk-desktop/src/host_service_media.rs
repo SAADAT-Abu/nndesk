@@ -83,18 +83,14 @@ pub(crate) async fn start_host_media_runner_with_request(
         &enc_cfg,
         &h264_profile_hint,
     );
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (
-        &prefer_vram,
-        &prefer_hw,
-        &codec,
-        &enc_cfg,
-        &h264_profile_hint,
-    );
     let capturer_builder = Arc::clone(&deps.capturer_builder);
     tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
-        if prefer_vram && prefer_hw && !nndesk_media::is_windows_remote_session() {
+        if prefer_vram
+            && prefer_hw
+            && nndesk_media::is_hardware_codec_allowed()
+            && !nndesk_media::is_windows_remote_session()
+        {
             let mut skip_mf_vram = false;
             // 原生 NVENC 必须经统一延迟门控先校验护盾与编码标准准入，再惰性探测 DLL 并构造，
             // 被拒时零驱动加载并保持后续 MF 零拷贝独立回退路径可用。
@@ -199,7 +195,7 @@ pub(crate) async fn start_host_media_runner_with_request(
         }
 
         #[cfg(target_os = "macos")]
-        if prefer_vram && prefer_hw {
+        if prefer_vram && prefer_hw && nndesk_media::is_hardware_codec_allowed() {
             let bp_probe: Option<nndesk_media::MacEncodeBackpressureProbe> =
                 media_config.backpressure_hook.clone().map(|hook| {
                     Arc::new(move || hook.is_backpressured())

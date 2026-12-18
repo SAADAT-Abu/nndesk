@@ -11,6 +11,7 @@
 
 use std::{
     collections::HashMap,
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -284,7 +285,7 @@ impl AccountSyncManager {
             return;
         };
 
-        let maybe_sess = {
+        let (maybe_sess, expected_gen) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let Some(sess) = guard.session.clone() else {
                 return;
@@ -302,7 +303,7 @@ impl AccountSyncManager {
             {
                 return;
             }
-            sess
+            (sess, self.session_generation.load(Ordering::Acquire))
         };
 
         match tokio::time::timeout(
@@ -320,7 +321,7 @@ impl AccountSyncManager {
             Ok(Err(err)) if err.contains("unauthorized") => {
                 warn!("入站预检发现桌面端账号令牌已失效，清理过期会话：{err}");
                 drop(_sync_guard);
-                let _ = self.clear_local_session().await;
+                let _ = self.clear_local_session_if_generation(expected_gen).await;
             }
             Ok(Err(err)) => {
                 debug!("入站预检刷新云端白名单暂不可用，沿用最近缓存：{err}");

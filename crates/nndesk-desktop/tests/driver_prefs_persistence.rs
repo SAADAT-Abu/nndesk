@@ -305,3 +305,46 @@ async fn legacy_ui_preferences_without_assist_auth_mode_preserves_explicit_flag_
         .await
         .expect("shutdown desktop runtime");
 }
+
+/// 回归：通过 `update_ui_preferences_preserving_hardware_codec` 与 `update_ui_preferences_with`
+/// 保存防休眠等无关偏好时，绝不能将未修改的推导 `assist_auth_mode` 误标记为显式用户选择。
+#[test]
+fn unrelated_ui_prefs_updates_preserve_non_explicit_assist_auth_mode_flag() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let legacy_json = r#"{
+        "prevent_sleep": false,
+        "allow_same_account_control": true
+    }"#;
+    std::fs::write(dir.path().join("ui_preferences.json"), legacy_json).expect("write legacy");
+
+    let mgr = DesktopPrefsManager::load_with_isolation(dir.path(), true);
+    mgr.set_startup_derived_auth_mode(AssistAuthMode::Both);
+    assert!(!mgr.has_explicit_assist_auth_mode());
+
+    let mut unrelated = mgr.ui_preferences();
+    unrelated.prevent_sleep = true;
+    mgr.update_ui_preferences_preserving_hardware_codec(unrelated)
+        .expect("preserving hw codec update");
+    assert!(
+        !mgr.has_explicit_assist_auth_mode(),
+        "只改防休眠时不得伪造显式 assist_auth_mode 标记"
+    );
+
+    mgr.update_ui_preferences_with(|prefs| {
+        prefs.allow_same_account_control = false;
+    })
+    .expect("with unrelated update");
+    assert!(
+        !mgr.has_explicit_assist_auth_mode(),
+        "未改动 assist_auth_mode 的 update_ui_preferences_with 仍应保留非显式标记"
+    );
+
+    mgr.update_ui_preferences_with(|prefs| {
+        prefs.assist_auth_mode = AssistAuthMode::PinOnly;
+    })
+    .expect("with explicit mode change");
+    assert!(
+        mgr.has_explicit_assist_auth_mode(),
+        "真实修改 assist_auth_mode 后才应置位显式标记"
+    );
+}

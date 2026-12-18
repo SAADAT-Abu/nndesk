@@ -53,10 +53,10 @@ fn hardware_probe_report() -> CodecProbeReport {
 }
 
 /// 每个并发用例结束时恢复进程级护盾，失败 panic 也不会污染后续测试。
-struct CodecGuardReset;
+pub(super) struct CodecGuardReset;
 
 impl CodecGuardReset {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::reset();
         Self
     }
@@ -208,4 +208,102 @@ async fn stale_active_probe_cannot_override_disable_and_ordinary_update_stays_un
     assert_eq!(final_hw.fault_stage, None);
     assert_eq!(final_hw.fault_reason, None);
     shutdown(&host).await;
+}
+
+/// 回归：开启硬编非阻塞返回 transitional `SoftwareOnlyNoHardware` 后，
+/// `AwaitHardwareCodecProbe` 必须等待在途后台探测落定并使紧随其后的 `GetSnapshot` 返回权威 `Active`。
+#[tokio::test]
+async fn await_hardware_codec_probe_waits_for_inflight_probe_and_exposes_settled_snapshot() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    let _guard_reset = CodecGuardReset::new();
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let mut config = test_config(&layout);
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let probe_entered = Arc::clone(&entered);
+    let probe_release = Arc::clone(&release);
+    config.codec_probe_override = Some(Arc::new(move |_| {
+        probe_entered.wait();
+        probe_release.wait();
+        let report = hardware_probe_report();
+        let guard_state = HardwareCodecGuardState::Active {
+            hw_encoder: report.has_hardware_encoder(),
+            hw_decoder: report.has_hardware_decoder(),
+        };
+        IsolatedCodecProbeOutcome {
+            report,
+            guard_state,
+            freshly_tripped_fault: false,
+        }
+    }));
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), config)
+        .await
+        .expect("start host");
+
+    let (initial_disable, _) = execute_wire(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            hardware_codec_enabled: Some(false),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(initial_disable, HostServiceResponse::Ok);
+
+    let (enabling, _) = execute_wire(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            hardware_codec_enabled: Some(true),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(enabling, HostServiceResponse::Ok);
+
+    let wait_entered = Arc::clone(&entered);
+    tokio::task::spawn_blocking(move || wait_entered.wait())
+        .await
+        .expect("wait probe entered");
+
+    let host_for_await = Arc::clone(&host);
+    let await_task = tokio::spawn(async move {
+        execute_wire(&host_for_await, HostServiceRequest::AwaitHardwareCodecProbe).await
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !await_task.is_finished(),
+        "在途硬件探测尚未完成前 AwaitHardwareCodecProbe 不得提前返回"
+    );
+
+    let release_probe = Arc::clone(&release);
+    tokio::task::spawn_blocking(move || release_probe.wait())
+        .await
+        .expect("release probe");
+
+    let (await_resp, _) = tokio::time::timeout(Duration::from_secs(3), await_task)
+        .await
+        .expect("AwaitHardwareCodecProbe completes")
+        .expect("await_task join");
+    assert_eq!(await_resp, HostServiceResponse::Ok);
+
+    let (final_resp, _) = execute_wire(&host, HostServiceRequest::GetSnapshot).await;
+    let HostServiceResponse::Snapshot(final_snap) = final_resp else {
+        panic!("expected snapshot");
+    };
+    let final_hw = final_snap.hardware_codec.expect("final codec DTO");
+    assert_eq!(final_hw.mode, HostHardwareCodecModeDto::Active);
+    assert!(final_hw.hw_encoder);
+    shutdown(&host).await;
+}
+
+/// 回归：零拷贝 VRAM 通路门卫依赖 `is_hardware_codec_allowed()`，用户或策略禁用硬编后必须立即拒入。
+#[tokio::test]
+async fn hardware_codec_allowed_guard_blocks_when_user_disabled() {
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    let _guard_reset = CodecGuardReset::new();
+    nndesk_media::set_hardware_codec_user_enabled(true);
+    assert!(nndesk_media::is_hardware_codec_allowed());
+    nndesk_media::set_hardware_codec_user_enabled(false);
+    assert!(!nndesk_media::is_hardware_codec_allowed());
 }

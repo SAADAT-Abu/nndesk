@@ -671,3 +671,86 @@ async fn partial_access_policy_patch_keeps_settings_toml_and_orchestrator_allow_
     );
     shutdown(&restarted).await;
 }
+
+/// 回归：控制面收到 `ClearCloudSession` 后不仅清空服务 Vault 与内存会话，
+/// 还必须在非回环模式下触发一次 `relay_rebind` 剥离旧账号残留的自定义 QAD/STUN 发现提示。
+#[tokio::test]
+async fn wire_clear_cloud_session_strips_stale_custom_relay_hint_via_relay_rebind() {
+    use nndesk_application::ports::transport::RelayPolicy;
+    use nndesk_host::HeadlessHostConfig;
+    use nndesk_infrastructure::LocalSealedKeyFileProvider;
+    use nndesk_transport::QadState;
+
+    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
+    let _guard_reset = super::codec_generation::CodecGuardReset::new();
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let mut cfg = HeadlessHostConfig::production(layout.clone(), false);
+    cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+        layout.local_vault_key_path(),
+    )));
+    cfg.displays_override = Some(Vec::new());
+    cfg.enable_audio_capture = false;
+
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start non-loopback host");
+
+    let relay_url = "https://127.0.0.1:19443/relay";
+    let session_json = serde_json::json!({
+        "server_url": "http://127.0.0.1:9",
+        "username": "clear-relay-user",
+        "token": "tok-1",
+        "relay_url": relay_url,
+        "relay_quic_port": 17842
+    })
+    .to_string();
+
+    let (set_resp, _) = execute_wire(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            relay_policy: Some(RelayPolicy::Custom(vec![relay_url.to_owned()])),
+            enable_lan_discovery: Some(false),
+            account_session_json: PatchValue::Set(session_json),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(set_resp, HostServiceResponse::Ok);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let state = host.endpoint().custom_relay_hint().qad_state(relay_url);
+        if matches!(state, QadState::Configured { port: 17842, .. }) {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("等待应用带 QAD 提示的自建中继超时，当前：{state:?}");
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let (clear_resp, _) = execute_wire(&host, HostServiceRequest::ClearCloudSession).await;
+    assert_eq!(clear_resp, HostServiceResponse::Ok);
+    assert!(
+        host.vault()
+            .load_secret(HOST_ACCOUNT_SESSION_VAULT_KEY)
+            .await
+            .expect("load vault after ClearCloudSession")
+            .is_none()
+    );
+
+    let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let state = host.endpoint().custom_relay_hint().qad_state(relay_url);
+        if state == QadState::Unknown {
+            break;
+        }
+        if tokio::time::Instant::now() >= clear_deadline {
+            panic!("ClearCloudSession 后未剥离旧账号 QAD 提示，当前：{state:?}");
+        }
+        tokio::task::yield_now().await;
+    }
+
+    shutdown(&host).await;
+}

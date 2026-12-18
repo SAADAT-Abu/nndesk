@@ -38,7 +38,7 @@ pub(super) fn try_spawn_zero_copy_host_runner(
     media_config: &HostMediaConfig,
     pool: &FrameBufferPool,
 ) -> Option<StartedHostMedia> {
-    if !prefer_vram || !prefer_hw {
+    if !prefer_vram || !prefer_hw || !nndesk_media::is_hardware_codec_allowed() {
         return None;
     }
 

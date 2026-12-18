@@ -115,8 +115,9 @@ async fn control_ipc_handles_snapshot_rotate_pin_update_config_and_adopt_restart
         .expect("seed present");
     assert_eq!(*stored, adopted_seed);
 
-    // 幂等重复 AdoptAndSync 同一把种子不再触发重启
-    let (adopt_again, should_restart_again) = execute_control_request(
+    // 未冷重启的旧 Worker 尽管已在 Vault 保存目标种子，其运行期 Endpoint 仍未切换，
+    // 此时重复 AdoptAndSync 不得假冒 Snapshot（否则桌面端会在 validate_endpoint 直接被拒）。
+    let (adopt_before_restart, should_restart_before_reboot) = execute_control_request(
         &host,
         HostServiceRequest::AdoptAndSync(HostServiceAdoptPayload {
             node_seed_b64: encode_host_secret_b64(&adopted_seed),
@@ -124,12 +125,47 @@ async fn control_ipc_handles_snapshot_rotate_pin_update_config_and_adopt_restart
         }),
     )
     .await;
-    assert!(!should_restart_again);
-    assert!(matches!(adopt_again, HostServiceResponse::Snapshot(_)));
+    assert_eq!(adopt_before_restart, HostServiceResponse::AdoptedRestarting);
+    assert!(should_restart_before_reboot);
 
     host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
         .await
-        .expect("shutdown host");
+        .expect("shutdown host before adopt restart");
+
+    // 模拟 Session0Supervisor 用已落盘种子冷重启 Worker 后，幂等重复 AdoptAndSync 不再触发重启。
+    let expected_ep =
+        nndesk_infrastructure::endpoint_id_from_ed25519_seed(&adopted_seed).expect("expected ep");
+    let mut restarted_cfg = HeadlessHostConfig::production(layout.clone(), true);
+    restarted_cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+        layout.local_vault_key_path(),
+    )));
+    restarted_cfg.displays_override = Some(Vec::new());
+    let restarted = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), restarted_cfg)
+        .await
+        .expect("start restarted headless host");
+    assert_eq!(restarted.local_endpoint_id(), expected_ep);
+
+    let (adopt_again, should_restart_again) = execute_control_request(
+        &restarted,
+        HostServiceRequest::AdoptAndSync(HostServiceAdoptPayload {
+            node_seed_b64: encode_host_secret_b64(&adopted_seed),
+            config: HostServiceConfigPatch::default(),
+        }),
+    )
+    .await;
+    assert!(!should_restart_again);
+    match adopt_again {
+        HostServiceResponse::Snapshot(snap) => {
+            assert_eq!(snap.endpoint_id, expected_ep);
+            assert!(snap.identity_adopted);
+        }
+        other => panic!("expected Snapshot, got {other:?}"),
+    }
+
+    restarted
+        .shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown restarted host");
 }
 
 #[tokio::test]

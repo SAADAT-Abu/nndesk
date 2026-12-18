@@ -422,9 +422,16 @@ impl ServiceHostClient {
     }
 
     /// 服务出现更新revision时抬高本地单调目标，避免旧完整快照覆盖新配置。
+    ///
+    /// 设计约束：仅当连接仍处于在线且未进入 `restart_pending` / `endpoint_rejected` 时推进，
+    /// 防止断线重连竞态下在已断开或已拒绝状态上误推进期望修订或恢复连通态。
     fn bump_desired_revision_floor(&self, floor: u64) {
         let mut connection = lock_unpoison(&self.connected_online);
-        if connection.desired.desired_config_revision < floor {
+        if connection.state != ConvergenceState::Disconnected
+            && !connection.restart_pending
+            && !connection.endpoint_rejected
+            && connection.desired.desired_config_revision < floor
+        {
             connection.desired.desired_config_revision = floor;
             connection.state = ConvergenceState::IdentityVerified;
             connection.retry = Default::default();
@@ -495,3 +502,7 @@ fn transition_connection(connection: &mut ConnectionState, online: bool) -> Conn
         changed: before != connection.state,
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/units/service_convergence_floor.rs"]
+mod floor_tests;

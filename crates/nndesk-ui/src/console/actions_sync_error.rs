@@ -84,4 +84,13 @@ impl MainConsoleView {
             }
         }
     }
+
+    /// 处理后台异步保存核心设置失败：先同步刷新已回滚的权威快照，再保留可见错误横幅与提示，避免静默回弹。
+    pub fn apply_settings_save_rollback_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.refresh_snapshots(cx);
+        self.settings_status_note = None;
+        self.settings_save_error = Some(error.clone());
+        self.show_notice(NoticeKind::Error, error, cx);
+        cx.notify();
+    }
 }

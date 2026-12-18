@@ -8,7 +8,7 @@ use nndesk_application::ports::{
     storage::{AppSettings, SettingsStore},
     transport::{LanDiscovery, RelayPolicy},
 };
-use nndesk_transport::{CustomRelayHint, validate_relay_policy};
+use nndesk_transport::validate_relay_policy;
 use tracing::warn;
 
 use super::{DesktopUiBridge, await_off_gui};
@@ -156,10 +156,7 @@ impl DesktopUiBridge {
                 };
                 rt.update_cached_settings_if_not_stale(&saved);
                 rt.host_orchestrator.update_host_name(&saved.device_name);
-                let relay_hint = match &saved.relay_policy {
-                    RelayPolicy::Custom(urls) => rt.account_sync.custom_relay_hint_for(urls),
-                    _ => CustomRelayHint::default(),
-                };
+                let relay_hint = rt.account_sync.nat_discovery_hint_for(&saved.relay_policy);
                 rt.endpoint
                     .apply_relay_policy_with_hint(saved.relay_policy.clone(), relay_hint)
                     .await

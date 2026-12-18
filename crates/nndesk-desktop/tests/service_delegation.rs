@@ -1239,3 +1239,154 @@ async fn overlapping_retry_and_adopt_are_serialized_and_carry_latest_hardware_pr
     );
     stop_pipe_responder(cancel, join).await;
 }
+
+/// 回归：`await_hardware_codec_probe_await` 发出 `AwaitHardwareCodecProbe` 后刷新最新权威快照，
+/// 且兼容旧版服务返回错误响应而不使开启操作失败。
+#[cfg(windows)]
+#[tokio::test]
+async fn await_hardware_codec_probe_await_refreshes_snapshot_and_tolerates_legacy_error() {
+    use nndesk_infrastructure::{
+        HostHardwareCodecModeDto, HostServiceRequest, HostServiceResponse,
+    };
+
+    let pipe_name = format!(r"\\.\pipe\nndesk-test-await-probe-{}", uuid::Uuid::new_v4());
+    let initial = test_codec_snapshot(
+        HostHardwareCodecModeDto::SoftwareOnlyNoHardware,
+        true,
+        false,
+    );
+    let updated = test_codec_snapshot(HostHardwareCodecModeDto::Active, true, true);
+    let (tx, _rx) = unbounded();
+    let client = ServiceHostClient::from_test_snapshot(
+        pipe_name.clone(),
+        tokio::runtime::Handle::current(),
+        initial,
+        tx,
+    );
+
+    let updated_for_srv = updated.clone();
+    let await_calls = Arc::new(AtomicUsize::new(0));
+    let await_calls_srv = Arc::clone(&await_calls);
+    let (cancel, join) = spawn_pipe_responder(pipe_name, move |req| {
+        let updated = updated_for_srv.clone();
+        let await_calls = Arc::clone(&await_calls_srv);
+        async move {
+            match req {
+                HostServiceRequest::AwaitHardwareCodecProbe => {
+                    if await_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Some(HostServiceResponse::Ok)
+                    } else {
+                        Some(HostServiceResponse::Error {
+                            message: "legacy unsupported op".to_owned(),
+                        })
+                    }
+                }
+                HostServiceRequest::GetSnapshot => {
+                    Some(HostServiceResponse::Snapshot(Box::new(updated)))
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    });
+
+    let snap = client
+        .await_hardware_codec_probe_await()
+        .await
+        .expect("modern daemon await probe ok");
+    assert_eq!(snap.hardware_codec, updated.hardware_codec);
+    assert_eq!(client.snapshot().hardware_codec, updated.hardware_codec);
+
+    let snap_legacy = client
+        .await_hardware_codec_probe_await()
+        .await
+        .expect("legacy error must still fall back to snapshot refresh");
+    assert_eq!(snap_legacy.hardware_codec, updated.hardware_codec);
+    stop_pipe_responder(cancel, join).await;
+}
+
+/// 回归：`clear_cloud_session` 必须串行获取 `mutation_lock`，不与在途重测或收敛并发交错写管道。
+#[cfg(windows)]
+#[tokio::test]
+async fn clear_cloud_session_acquires_mutation_lock_before_ipc() {
+    use nndesk_infrastructure::{
+        HostHardwareCodecModeDto, HostServiceRequest, HostServiceResponse,
+    };
+    use tokio::sync::Notify;
+
+    let pipe_name = format!(
+        r"\\.\pipe\nndesk-test-clear-cloud-lock-{}",
+        uuid::Uuid::new_v4()
+    );
+    let snap = test_codec_snapshot(HostHardwareCodecModeDto::Active, true, true);
+    let (tx, _rx) = unbounded();
+    let client = ServiceHostClient::from_test_snapshot(
+        pipe_name.clone(),
+        tokio::runtime::Handle::current(),
+        snap.clone(),
+        tx,
+    );
+
+    let reprobe_entered = Arc::new(Notify::new());
+    let release_reprobe = Arc::new(Notify::new());
+    let seen_order = Arc::new(Mutex::new(Vec::new()));
+    let reprobe_entered_srv = Arc::clone(&reprobe_entered);
+    let release_reprobe_srv = Arc::clone(&release_reprobe);
+    let seen_order_srv = Arc::clone(&seen_order);
+    let snap_srv = snap;
+    let (cancel, join) = spawn_pipe_responder(pipe_name, move |req| {
+        let reprobe_entered = Arc::clone(&reprobe_entered_srv);
+        let release_reprobe = Arc::clone(&release_reprobe_srv);
+        let seen_order = Arc::clone(&seen_order_srv);
+        let snap = snap_srv.clone();
+        async move {
+            match req {
+                HostServiceRequest::ReprobeHardwareCodecs => {
+                    seen_order.lock().expect("order").push("reprobe");
+                    reprobe_entered.notify_one();
+                    release_reprobe.notified().await;
+                    Some(HostServiceResponse::Ok)
+                }
+                HostServiceRequest::GetSnapshot => {
+                    Some(HostServiceResponse::Snapshot(Box::new(snap)))
+                }
+                HostServiceRequest::UpdateConfig(_) => Some(HostServiceResponse::Ok),
+                HostServiceRequest::ClearCloudSession => {
+                    seen_order
+                        .lock()
+                        .expect("order")
+                        .push("clear_cloud_session");
+                    Some(HostServiceResponse::Ok)
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    });
+
+    let reprobe_client = Arc::clone(&client);
+    let reprobe_task =
+        tokio::spawn(async move { reprobe_client.reprobe_hardware_codecs_await().await });
+    tokio::time::timeout(Duration::from_secs(3), reprobe_entered.notified())
+        .await
+        .expect("reprobe reaches server");
+
+    let clear_client = Arc::clone(&client);
+    let clear_task = tokio::spawn(async move { clear_client.clear_cloud_session().await });
+    tokio::task::yield_now().await;
+    assert_eq!(
+        *seen_order.lock().expect("order"),
+        vec!["reprobe"],
+        "mutation_lock 持有期间 clear_cloud_session 不得越过锁并发发送 IPC"
+    );
+
+    release_reprobe.notify_one();
+    reprobe_task
+        .await
+        .expect("reprobe join")
+        .expect("reprobe ok");
+    clear_task.await.expect("clear join").expect("clear ok");
+    assert_eq!(
+        *seen_order.lock().expect("order"),
+        vec!["reprobe", "clear_cloud_session"]
+    );
+    stop_pipe_responder(cancel, join).await;
+}

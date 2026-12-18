@@ -231,6 +231,7 @@ impl ServiceHostClient {
             account_session_json: nndesk_infrastructure::PatchValue::Clear,
             ..HostServiceConfigPatch::default()
         });
+        let _guard = self.mutation_lock.lock().await;
         let start_stamp = self.capture_snapshot_stamp();
         match ipc::send_request(
             &self.pipe_name,
@@ -314,6 +315,39 @@ impl ServiceHostClient {
         &self,
     ) -> Result<HostServiceSnapshot, String> {
         self.converge_entry(None, true, ipc::CODEC_PROBE_IPC_TIMEOUT, false)
+            .await
+    }
+
+    /// 等待系统服务侧在途异步硬件编解码探测落定并拉取权威快照。
+    ///
+    /// 设计约束：
+    /// - `UpdateConfig(hardware_codec_enabled: Some(true))` 在服务侧非阻塞后台探测时可能先返回
+    ///   `SoftwareOnlyNoHardware`，因此交互开启流程需在收敛后额外等待探测收敛并拉取最新快照；
+    /// - 若连接的是尚不认识 `AwaitHardwareCodecProbe` 的旧版系统服务，忽略未知请求响应并继续通过
+    ///   `fetch_snapshot_and_apply_authoritative` 刷新，只有服务端真正失联时才向上返回错误。
+    pub async fn await_hardware_codec_probe_await(&self) -> Result<HostServiceSnapshot, String> {
+        let _guard = self.mutation_lock.lock().await;
+        match ipc::send_request(
+            &self.pipe_name,
+            &HostServiceRequest::AwaitHardwareCodecProbe,
+            ipc::CODEC_PROBE_IPC_TIMEOUT,
+        )
+        .await
+        {
+            Ok(HostServiceResponse::Ok) => {
+                self.mark_mutation_roundtrip_online();
+            }
+            Ok(HostServiceResponse::Error { message }) => {
+                debug!("等待系统服务在途硬件探测返回可降级错误（兼容旧版服务）：{message}");
+            }
+            Ok(other) => {
+                debug!("等待系统服务在途硬件探测返回非预期响应（继续刷新快照）：{other:?}");
+            }
+            Err(err) => {
+                debug!("等待系统服务在途硬件探测传输返回可降级错误（继续刷新快照）：{err}");
+            }
+        }
+        self.fetch_snapshot_and_apply_authoritative(ipc::IPC_CALL_TIMEOUT)
             .await
     }
 
