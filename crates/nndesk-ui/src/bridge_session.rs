@@ -9,10 +9,13 @@ use nndesk_application::{
     DisplayModeDescriptor, IdrReason, LinkDiagReport, MacKeyMapping, ModifierMappingPolicy,
     PeerNetEnvSnapshot, ReliableInputEvent, RemotePowerAction, ports::media::VirtualDisplaySpec,
 };
+use std::sync::{Arc, Mutex};
+
 use nndesk_domain::{PrivacyScreenMode, StreamProfile};
 use uuid::Uuid;
 
 use super::{OfferedRemoteFilesSummary, PortForwardRuleView, SystemControlAck};
+use crate::{AckOutcome, SystemControlAckTracker, TrackedSystemControlAck};
 
 /// 控制中心「声音 / 外设」子菜单展示的音频输出（扬声器）或输入（麦克风）设备摘要。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -289,6 +292,44 @@ pub trait SessionCommandBridge: Send + Sync {
     /// 拉取自上次刷新以来收到的 `ControlMessage::SystemControlAck` 队列。
     fn poll_system_control_acks(&self) -> Vec<SystemControlAck> {
         Vec::new()
+    }
+
+    /// 拉取自上次刷新以来收到的带序号系统控制回执（新端专用，旧桥默认无）。
+    fn poll_tracked_system_control_acks(&self) -> Vec<TrackedSystemControlAck> {
+        Vec::new()
+    }
+
+    /// 拉取会话唯一消费安全回执后产生的不可变反馈结果，供各窗口独立展示不重复提交状态。
+    fn poll_security_control_feedback(&self) -> Vec<AckOutcome> {
+        Vec::new()
+    }
+
+    /// 返回会话级共享安全确认状态机；旧桥或测试桩返回 `None` 由视图自建本地状态。
+    fn shared_control_ack_tracker(&self) -> Option<Arc<Mutex<SystemControlAckTracker>>> {
+        None
+    }
+
+    /// 对端是否支持带序号系统控制请求与真实生效模式回执。
+    fn supports_tracked_system_control(&self) -> bool {
+        false
+    }
+
+    /// 发送带请求序号的防窥模式请求；默认回退旧协议方法以兼容测试桩与旧实现。
+    fn set_privacy_mode_request(
+        &self,
+        mode: PrivacyScreenMode,
+        _request_seq: Option<u64>,
+    ) -> Result<(), String> {
+        self.set_privacy_mode(mode)
+    }
+
+    /// 发送带请求序号的物理键鼠锁定请求；默认回退旧协议方法以兼容测试桩与旧实现。
+    fn set_lock_remote_input_request(
+        &self,
+        locked: bool,
+        _request_seq: Option<u64>,
+    ) -> Result<(), String> {
+        self.set_lock_remote_input(locked)
     }
 
     /// 精细切换被控端防窥模式（关闭 / 防捕获黑幕 / 关闭物理显示器）。

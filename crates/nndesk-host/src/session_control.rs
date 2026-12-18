@@ -6,6 +6,8 @@
 mod dispatch;
 #[path = "session_control_guard.rs"]
 mod guard_ops;
+#[path = "session_proactive_push.rs"]
+mod proactive_push;
 
 use dispatch::dispatch_authorized_control_side_effects;
 pub(crate) use guard_ops::{
@@ -149,6 +151,10 @@ pub(crate) struct ControlContext {
     pub(crate) reclaim_notify: CancellationToken,
     pub(crate) display_op_lock: AsyncMutex<()>,
     pub(crate) runner_op_lock: AsyncMutex<()>,
+    /// 每会话发射互斥锁：串行化正常 Tracked ACK 发送与主动安全状态推送的采样/入队。
+    pub(crate) security_ack_tx_lock: Arc<AsyncMutex<()>>,
+    /// 会话级主动安全状态推送邮箱；正常 ACK 成功清理陈旧脏标记后由此发布。
+    pub(crate) proactive_push_mailbox: proactive_push::ProactiveSecurityMailbox,
     /// 主屏运行器单调代次，防止旧运行器故障降级新运行器。
     pub(crate) primary_runner_generation: Arc<std::sync::atomic::AtomicU64>,
     /// 恢复候选耗尽后可观测终态。
@@ -209,6 +215,8 @@ impl From<ControlRxArgs> for ControlContext {
             reclaim_notify: args.reclaim_notify,
             display_op_lock: new_async_op_lock(),
             runner_op_lock: new_async_op_lock(),
+            security_ack_tx_lock: Arc::new(AsyncMutex::new(())),
+            proactive_push_mailbox: proactive_push::ProactiveSecurityMailbox::default(),
             primary_runner_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             primary_recovery_exhausted: Arc::new(AtomicBool::new(false)),
             voice_op_lock: args.voice_op_lock,
@@ -245,6 +253,16 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
     let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
     let primary_recovery_rx = args.primary_recovery_rx.take();
     let ctx = Arc::new(ControlContext::from(args));
+    let push_mailbox = ctx.proactive_push_mailbox.clone();
+    let push_worker = proactive_push::spawn_proactive_security_push_worker(
+        Arc::clone(&ctx),
+        push_mailbox.clone(),
+    );
+    let push_mailbox_cb = push_mailbox.clone();
+    let push_guard =
+        nndesk_infrastructure::platform::PrivacyStatePushRegistration::new(Arc::new(move || {
+            push_mailbox_cb.request_sample()
+        }));
     let recovery_task = primary_recovery_rx.map(|rx| {
         spawn_primary_encoder_recovery_watcher(
             Arc::clone(&ctx),
@@ -254,6 +272,8 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
         )
     });
     tokio::spawn(async move {
+        let _push_guard = push_guard;
+        let _push_worker = push_worker;
         let mut clip_writer = if ctx.app.is_none() {
             ctx.clipboard.clone().map(|clip| {
                 let token = ctx.cancel.child_token();
@@ -382,6 +402,31 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                             detail: Some(err.to_string()),
                         },
                     );
+                } else if let Some((action, request_seq)) = match &msg {
+                    ControlMessage::TrackedSetPrivacyMode { request_seq, .. } => {
+                        Some((SystemControlKind::PrivacyScreen, *request_seq))
+                    }
+                    ControlMessage::TrackedLockRemoteInput { request_seq, .. } => {
+                        Some((SystemControlKind::LockRemoteInput, *request_seq))
+                    }
+                    _ => None,
+                } {
+                    let owner = format!("host-session:{}", ctx.session_id.0);
+                    send_system_control_ack_tracked(
+                        &ctx.peer,
+                        &ctx.webrtc_slot,
+                        &ctx.system_control,
+                        &ctx.proactive_push_mailbox,
+                        &ctx.security_ack_tx_lock,
+                        TrackedSystemAckRequest {
+                            action,
+                            owner: Some(&owner),
+                            request_seq,
+                            accepted: false,
+                            detail: Some(err.to_string()),
+                        },
+                    )
+                    .await;
                 } else if let Some(kind) = system_control_kind_for(&msg) {
                     enqueue_system_control_ack(
                         &ctx.peer,
@@ -509,10 +554,12 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
 /// 将需要回执的 `ControlMessage` 映射到对应的 `SystemControlKind`。
 fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemControlKind> {
     match msg {
-        ControlMessage::PrivacyScreen { .. } | ControlMessage::SetPrivacyMode { .. } => {
-            Some(SystemControlKind::PrivacyScreen)
+        ControlMessage::PrivacyScreen { .. }
+        | ControlMessage::SetPrivacyMode { .. }
+        | ControlMessage::TrackedSetPrivacyMode { .. } => Some(SystemControlKind::PrivacyScreen),
+        ControlMessage::LockRemoteInput { .. } | ControlMessage::TrackedLockRemoteInput { .. } => {
+            Some(SystemControlKind::LockRemoteInput)
         }
-        ControlMessage::LockRemoteInput { .. } => Some(SystemControlKind::LockRemoteInput),
         ControlMessage::MuteHostAudio { .. } => Some(SystemControlKind::MuteHostAudio),
         ControlMessage::RequestVirtualDisplay { .. }
         | ControlMessage::AttachVirtualDisplay { .. } => Some(SystemControlKind::VirtualDisplay),
@@ -531,6 +578,56 @@ fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemControlKind> {
         ControlMessage::SetHardwareCodec { .. } => Some(SystemControlKind::HardwareCodec),
         ControlMessage::RequestInputElevation => Some(SystemControlKind::EnableHostService),
         _ => None,
+    }
+}
+
+/// 带请求序号的权威系统控制回执请求参数（合并 action/owner/序号/结果）。
+pub(crate) struct TrackedSystemAckRequest<'a> {
+    pub(crate) action: SystemControlKind,
+    pub(crate) owner: Option<&'a str>,
+    pub(crate) request_seq: u64,
+    pub(crate) accepted: bool,
+    pub(crate) detail: Option<String>,
+}
+
+/// 发送带请求序号的权威系统控制回执，携带被控端账本中的真实生效模式与恢复责任。
+pub(crate) async fn send_system_control_ack_tracked(
+    peer: &IrohPeerTransport,
+    webrtc_slot: &WebRtcSessionSlot,
+    system_control: &Arc<dyn HostPowerControlPort>,
+    mailbox: &proactive_push::ProactiveSecurityMailbox,
+    ack_tx_lock: &Arc<AsyncMutex<()>>,
+    reply: TrackedSystemAckRequest<'_>,
+) {
+    // 与主动推送重试任务共享每会话发射锁：采样快照、发送正常 ACK、清理陈旧脏标记原子串行，
+    // 防止序号 0 主动推送插队重发早于正常 ACK 的旧快照。
+    let _tx_guard = ack_tx_lock.lock().await;
+    let action = reply.action;
+    let observed_generation = mailbox.sample_generation_for(action);
+    let live_snapshot = proactive_push::snapshot_from_port(system_control.as_ref());
+    let recovery_pending = match action {
+        SystemControlKind::PrivacyScreen => live_snapshot.privacy_recovery_pending,
+        SystemControlKind::LockRemoteInput => match reply.owner {
+            Some(owner) => system_control.input_lock_recovery_pending_for_owner(owner),
+            None => live_snapshot.input_lock_recovery_pending,
+        },
+        _ => false,
+    };
+    let message = ControlMessage::SystemControlAckTracked {
+        action,
+        request_seq: reply.request_seq,
+        accepted: reply.accepted,
+        effective_privacy_mode: live_snapshot.effective_privacy_mode,
+        input_locked: live_snapshot.input_locked,
+        recovery_pending,
+        detail: reply.detail,
+    };
+    let sent = webrtc_slot
+        .send_control_prefer_p2p(peer, &message)
+        .await
+        .is_ok();
+    if sent {
+        mailbox.acknowledge_tracked_ack(action, live_snapshot, observed_generation);
     }
 }
 

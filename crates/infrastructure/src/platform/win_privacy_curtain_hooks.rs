@@ -12,6 +12,7 @@ use std::{
 };
 
 use nndesk_domain::PrivacyScreenMode;
+use tracing::warn;
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
     UI::{
@@ -23,13 +24,14 @@ use windows::Win32::{
 use crate::{
     error::InfraError,
     platform::{
+        physical_input_lock::force_unlock_all,
+        privacy_lifecycle::{PrivacyLifecyclePhase, PrivacyResource},
         state_watchdog::{WatchdogGuardReason, disarm_global_state_watchdog},
         win_privacy_curtain::*,
         win_privacy_curtain_gui::{
             ACTIVE_MODE_TAG, HOOK_CMD_HWND, TOPMOST_PATROL_INTERVAL_MS, WM_APP_CURTAIN_EMERGENCY,
-            active_mode,
+            active_mode, publish_active_mode, with_lifecycle,
         },
-        win_privacy_curtain_render::clear_curtain_artwork_cache,
         win_privacy_curtain_wnd::*,
     },
 };
@@ -44,7 +46,6 @@ thread_local! {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn LockWorkStation() -> i32;
-    fn BlockInput(f_block_it: i32) -> i32;
 }
 
 /// GUI 线程已安装的低级键盘钩子、`WinEvent` 抢层监听钩子与巡检定时器集合。
@@ -75,62 +76,180 @@ impl GuiHooks {
         Self { kb, win_ev, timer }
     }
 
-    /// 退出防窥 GUI 线程时安全卸载所有钩子与定时器，释放真熄屏/光标并销毁幕布与命令窗。
-    pub(super) fn teardown(&mut self, cmd_hwnd: Option<HWND>, curtain_hwnds: &mut Vec<HWND>) {
+    /// 退出防窥 GUI 线程时安全卸载所有钩子、定时器与隐藏命令窗口。
+    /// 资源释放由调用方在退出前通过统一生命周期账本逐项确认。
+    pub(super) fn teardown(&mut self, cmd_hwnd: Option<HWND>) {
         HOOK_CMD_HWND.store(0, Ordering::Release);
-        if self.timer != 0 {
-            let _ = unsafe { KillTimer(None, self.timer) };
+        if self.timer != 0 && unsafe { KillTimer(None, self.timer) }.is_err() {
+            warn!("防窥 GUI 退出时关闭巡检定时器失败");
         }
-        if !self.win_ev.is_invalid() {
-            let _ = unsafe { UnhookWinEvent(self.win_ev) };
+        if !self.win_ev.is_invalid() && !unsafe { UnhookWinEvent(self.win_ev) }.as_bool() {
+            warn!("防窥 GUI 退出时卸载 WinEvent 钩子失败");
         }
-        if let Some(hook) = self.kb.take() {
-            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        if let Some(hook) = self.kb.take()
+            && unsafe { UnhookWindowsHookEx(hook) }.is_err()
+        {
+            warn!("防窥 GUI 退出时卸载低级键盘钩子失败");
         }
-        let _ = release_true_power_off_and_cursor();
-        let _ = destroy_curtain_windows(curtain_hwnds);
-        clear_curtain_artwork_cache();
         sync_tls_curtains(&[]);
-        if let Some(ch) = cmd_hwnd {
-            let _ = unsafe { DestroyWindow(ch) };
+        if let Some(ch) = cmd_hwnd
+            && unsafe { DestroyWindow(ch) }.is_err()
+        {
+            warn!("防窥 GUI 退出时销毁隐藏命令窗口失败");
         }
     }
 }
 
 /// 响应物理 `Ctrl+Alt+P`：严格先同步恢复并确认物理屏点亮在线，再执行 `LockWorkStation()`，最后撤掉黑幕窗口。
-pub(super) fn handle_physical_emergency_exit(curtain_hwnds: &mut Vec<HWND>) {
-    if active_mode() == PrivacyScreenMode::Off {
+///
+/// 设计约束：解除输入锁与所有资源恢复均投递到专用 OS 线程/账本；任一资源恢复失败都保持
+/// `RecoveryPending`，由巡检定时器与看门狗继续兜底，绝不提前清零状态或吞错。
+pub(super) fn handle_physical_emergency_exit(
+    curtain_hwnds: &mut Vec<HWND>,
+    pending_reclaim: &mut Vec<HWND>,
+) {
+    if active_mode() == PrivacyScreenMode::Off && !with_lifecycle(|c| c.needs_cleanup_on_exit()) {
         return;
     }
-    let _ = execute_emergency_privacy_exit_sequence(
-        || unsafe {
-            let _ = BlockInput(0);
-        },
-        relight_and_confirm_physical_display_online,
+    let now = Instant::now();
+    let emergency_notes = std::cell::RefCell::new(Vec::<String>::new());
+    let input_obligation_registered = with_lifecycle(|c| {
+        let needed = crate::platform::physical_input_lock::global_physical_input_lock_ledger()
+            .needs_cleanup_on_exit();
+        if needed {
+            c.activate_resource(PrivacyResource::InputLockReference);
+            c.begin_resource_recovery(PrivacyResource::InputLockReference);
+        }
+        needed
+    });
+    let mut teardown_result: Option<Result<(), InfraError>> = None;
+    let relight_failed = std::cell::RefCell::new(None::<String>);
+    let relight_confirmed = std::cell::Cell::new(false);
+
+    let sequence_result = execute_emergency_privacy_exit_sequence(
         || {
-            force_show_windows_system_cursor();
-            let _ = disarm_global_state_watchdog(WatchdogGuardReason::WindowsSystemCursorHidden);
+            let unlock_res = force_unlock_all();
+            match &unlock_res {
+                Ok(()) => {
+                    if input_obligation_registered {
+                        with_lifecycle(|c| {
+                            c.confirm_resource_recovered(PrivacyResource::InputLockReference)
+                        });
+                    }
+                }
+                Err(err) => emergency_notes
+                    .borrow_mut()
+                    .push(format!("解除物理输入锁失败：{err}")),
+            }
         },
         || {
-            (unsafe { LockWorkStation() } != 0)
-                .then_some(())
-                .ok_or_else(|| InfraError::SystemControl {
+            let recovery = relight_and_confirm_physical_display_online();
+            match &recovery {
+                crate::platform::win_privacy_curtain::PhysicalDisplayRecovery::ConfirmedOnline => {
+                    relight_confirmed.set(true);
+                    Ok(true)
+                }
+                crate::platform::win_privacy_curtain::PhysicalDisplayRecovery::PendingConfirmation(
+                    reason,
+                )
+                | crate::platform::win_privacy_curtain::PhysicalDisplayRecovery::Failed(reason) => {
+                    *relight_failed.borrow_mut() = Some(reason.clone());
+                    Ok(false)
+                }
+            }
+        },
+        || {
+            if set_windows_system_cursor_hidden(false) {
+                match disarm_global_state_watchdog(WatchdogGuardReason::WindowsSystemCursorHidden) {
+                    Ok(()) => with_lifecycle(|c| {
+                        c.confirm_resource_recovered(PrivacyResource::CursorHidden);
+                        c.confirm_resource_recovered(PrivacyResource::CursorWatchdog);
+                    }),
+                    Err(err) => emergency_notes
+                        .borrow_mut()
+                        .push(format!("解除光标看门狗失败：{err}")),
+                }
+            } else {
+                emergency_notes
+                    .borrow_mut()
+                    .push("紧急退出恢复物理光标失败".to_owned());
+            }
+        },
+        || {
+            if unsafe { LockWorkStation() } != 0 {
+                Ok(())
+            } else {
+                emergency_notes
+                    .borrow_mut()
+                    .push("紧急退出时 LockWorkStation 返回失败".to_owned());
+                Err(InfraError::SystemControl {
                     action: "lock_screen",
                     reason: "紧急退出时 LockWorkStation 返回失败".to_owned(),
                 })
-        },
-        || {
-            ACTIVE_MODE_TAG.store(0, Ordering::Release);
-            reset_hotkey_tracker();
-            let _ = destroy_curtain_windows(curtain_hwnds);
-            clear_curtain_artwork_cache();
-            sync_tls_curtains(&[]);
-            let _ = disarm_global_state_watchdog(WatchdogGuardReason::WindowsCcdDisplayOff);
-            if let Some(cb) = current_emergency_callback() {
-                cb();
             }
         },
+        || {
+            reset_hotkey_tracker();
+            let token = with_lifecycle(|c| {
+                c.force_target_off("物理紧急退出防窥", now);
+                crate::platform::privacy_lifecycle::PrivacyTransitionToken {
+                    generation: c.generation(),
+                    requested: PrivacyScreenMode::Off,
+                }
+            });
+            let result = super::teardown_and_confirm_on_gui_thread(
+                curtain_hwnds,
+                pending_reclaim,
+                token,
+                now,
+            );
+            teardown_result = Some(result);
+        },
     );
+
+    let now = Instant::now();
+    let mut merged_errors = Vec::new();
+    if let Some(reason) = relight_failed.borrow().clone() {
+        merged_errors.push(reason);
+    }
+    if !relight_confirmed.get() && relight_failed.borrow().is_none() {
+        merged_errors.push("物理屏尚未确认点亮".to_owned());
+    }
+    merged_errors.extend(emergency_notes.borrow().iter().cloned());
+    if let Err(err) = &sequence_result {
+        merged_errors.push(err.to_string());
+    }
+    if let Some(Err(err)) = &teardown_result {
+        merged_errors.push(err.to_string());
+    }
+    if let Some(Ok(())) = teardown_result
+        && !with_lifecycle(|c| c.ledger().needs_cleanup_on_exit())
+        && relight_confirmed.get()
+        && merged_errors.is_empty()
+    {
+        with_lifecycle(|c| {
+            let phase = c.note_emergency_exit(Ok(()), now);
+            publish_active_mode(c);
+            if phase == PrivacyLifecyclePhase::Off
+                && let Some(cb) = current_emergency_callback()
+            {
+                cb();
+            }
+        });
+        crate::platform::privacy_lifecycle::notify_privacy_state_push_callbacks();
+        return;
+    }
+    let merged = if merged_errors.is_empty() {
+        "物理紧急退出仍有未确认恢复资源".to_owned()
+    } else {
+        merged_errors.join("；")
+    };
+    warn!("物理紧急退出后仍有隐私资源未确认恢复：{merged}");
+    with_lifecycle(|c| {
+        c.note_emergency_exit(Err(merged), now);
+        publish_active_mode(c);
+    });
+    crate::platform::privacy_lifecycle::notify_privacy_state_push_callbacks();
 }
 
 /// `SetWinEventHook` 抢层回调：外部顶层 `WS_EX_TOPMOST` 窗口压过防窥幕时，以 30 次/秒限频重夺置顶。

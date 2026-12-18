@@ -13,7 +13,7 @@ use nndesk_application::{
     AppError, ControlMessage, ShutdownDeadline,
     ports::transport::{LanDiscovery, PeerTransport, TransportEndpoint},
 };
-use nndesk_domain::{PrivacyScreenMode, SessionId};
+use nndesk_domain::SessionId;
 use nndesk_media::{
     CaptureFactory, has_audio_capture_endpoint, has_audio_playback_endpoint,
     has_paired_virtual_mic_endpoint,
@@ -402,9 +402,10 @@ impl HeadlessHostRuntime {
             let _ = audio_ep.restore_original_default_mic();
         }
         let vdisp_res = self.virtual_display.restore_all();
+        let sec_res = self.system_control.reconcile_security_resources();
         self.shutdown_completed.store(true, Ordering::SeqCst);
 
-        orch_res.and(ep_res).and(vdisp_res)
+        orch_res.and(ep_res).and(vdisp_res).and(sec_res)
     }
 }
 
@@ -418,8 +419,12 @@ impl Drop for HeadlessHostRuntime {
                 let _ = audio_ep.restore_original_default_mic();
             }
             let _ = self.virtual_display.restore_all();
-            let _ = self.system_control.set_input_locked(false);
-            let _ = self.system_control.set_privacy_mode(PrivacyScreenMode::Off);
+            if let Err(err) = self.system_control.force_release_input_lock() {
+                tracing::warn!("无头宿主退出强制解除物理输入锁失败，保留恢复责任：{err}");
+            }
+            if let Err(err) = self.system_control.reconcile_security_resources() {
+                tracing::warn!("无头宿主退出兜底恢复安全资源失败，保留恢复责任：{err}");
+            }
             let _ = self.system_control.restore_display_settings();
         }
     }

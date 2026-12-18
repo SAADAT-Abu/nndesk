@@ -20,6 +20,7 @@ use crate::{
 
 pub use crate::session::ack_tracker::{
     AckOutcome, BannerTone, PendingControlOp, SYSTEM_CONTROL_ACK_TIMEOUT, SystemControlAckTracker,
+    TrackedSystemControlAck,
 };
 
 /// 控制中心与安全快捷卡片受远端平台能力矩阵门控的功能分类。

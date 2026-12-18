@@ -10,10 +10,49 @@ use nndesk_domain::PrivacyScreenMode;
 
 use crate::{
     bridge::SystemControlAck,
-    session::ack_tracker::{AckOutcome, BannerTone, SystemControlAckTracker},
+    session::ack_tracker::{
+        AckOutcome, BannerTone, SystemControlAckTracker, TrackedSystemControlAck,
+    },
 };
 
+/// 将实际生效防窥模式转换为面向用户的中文标签，用于诚实展示被控端降级后的状态。
+fn privacy_mode_label(mode: PrivacyScreenMode) -> &'static str {
+    match mode {
+        PrivacyScreenMode::Off => "防窥模式已关闭",
+        PrivacyScreenMode::BlackoutCurtain => "隐私黑屏",
+        PrivacyScreenMode::MonitorPowerOff => "关闭远端物理屏",
+    }
+}
+
 impl SystemControlAckTracker {
+    /// 本地发送失败：在同一状态机锁内按原请求序号撤销 pending 并生成错误反馈，
+    /// 绝不改动上次权威已提交状态，也不覆盖更新请求的挂起槽。
+    pub fn apply_local_tracked_send_failure(
+        &mut self,
+        action: SystemControlKind,
+        request_seq: u64,
+        detail: &str,
+    ) -> AckOutcome {
+        let withdrawn = match action {
+            SystemControlKind::PrivacyScreen => {
+                self.withdraw_pending_privacy_request(Some(request_seq))
+            }
+            SystemControlKind::LockRemoteInput => {
+                self.withdraw_pending_input_lock_request(Some(request_seq))
+            }
+            _ => false,
+        };
+        if !withdrawn {
+            return AckOutcome::simple(BannerTone::Info, "");
+        }
+        let label = match action {
+            SystemControlKind::PrivacyScreen => "防窥模式",
+            SystemControlKind::LockRemoteInput => "远端键鼠锁定",
+            _ => "系统控制",
+        };
+        AckOutcome::simple(BannerTone::Error, format!("{label}指令发送失败：{detail}"))
+    }
+
     /// 挂载和独占屏共用回执类型。挂载确认后只等拓扑，重复回执或迟到的拔除结果不再改变本次等待。
     pub fn apply_ack(&mut self, ack: &SystemControlAck) -> AckOutcome {
         let custom_detail = ack
@@ -24,16 +63,29 @@ impl SystemControlAckTracker {
 
         match ack.action {
             SystemControlKind::PrivacyScreen => {
-                let target = self.pending_privacy_screen.take().map(|op| op.target);
-                let Some(committed) = target else {
+                let Some(op) = self.pending_privacy_screen else {
                     // 无挂起请求的重复/迟到回执（无论成功或拒绝）一律静默忽略：
                     // 绝不靠当前状态反推目标而翻转已提交模式，也不重复刷错误横幅。
                     return AckOutcome::simple(BannerTone::Info, "");
                 };
+                if op.tracked {
+                    // 已按新协议发出带序号请求，必须等 `SystemControlAckTracked` 匹配序号，
+                    // 不能把旧端无序号 ACK 当作本次结果提交。
+                    return AckOutcome::simple(BannerTone::Info, "");
+                }
+                self.pending_privacy_screen = None;
+                self.privacy_outcome_unknown = false;
+                self.privacy_reconcile_seq = None;
+                if op.legacy_uncertain_retry {
+                    return AckOutcome::simple(
+                        BannerTone::Error,
+                        "旧版被控端上一防窥请求已超时，实际状态不确定；已忽略迟到回执，请重新连接对账",
+                    );
+                }
                 if ack.accepted {
-                    self.commit_privacy_mode(committed);
+                    self.commit_privacy_mode(op.target);
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
-                        match committed {
+                        match op.target {
                             PrivacyScreenMode::Off => "防窥模式已关闭",
                             PrivacyScreenMode::BlackoutCurtain => "隐私黑屏已开启",
                             PrivacyScreenMode::MonitorPowerOff => "已关闭远端物理屏",
@@ -49,15 +101,26 @@ impl SystemControlAckTracker {
                 }
             }
             SystemControlKind::LockRemoteInput => {
-                let target = self.pending_remote_input_lock.take().map(|op| op.target);
-                let Some(committed) = target else {
+                let Some(op) = self.pending_remote_input_lock else {
                     // 无挂起请求的重复/迟到回执不得按当前态取反，静默忽略。
                     return AckOutcome::simple(BannerTone::Info, "");
                 };
+                if op.tracked {
+                    return AckOutcome::simple(BannerTone::Info, "");
+                }
+                self.pending_remote_input_lock = None;
+                self.input_lock_outcome_unknown = false;
+                self.input_lock_reconcile_seq = None;
+                if op.legacy_uncertain_retry {
+                    return AckOutcome::simple(
+                        BannerTone::Error,
+                        "旧版被控端上一键鼠锁定请求已超时，实际状态不确定；已忽略迟到回执，请重新连接对账",
+                    );
+                }
                 if ack.accepted {
-                    self.remote_input_locked = committed;
+                    self.remote_input_locked = op.target;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
-                        if committed {
+                        if op.target {
                             "已锁定远端键鼠".to_owned()
                         } else {
                             "已解锁远端键鼠".to_owned()
@@ -400,6 +463,150 @@ impl SystemControlAckTracker {
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
+        }
+    }
+
+    /// 处理带请求序号的新协议系统控制回执：仅接受与当前挂起请求序号一致的隐私/输入锁结果，
+    /// 并按被控端回传的实际生效模式与恢复责任对账，避免把目标态当成已生效态展示。
+    pub fn apply_tracked_ack(&mut self, ack: &TrackedSystemControlAck) -> AckOutcome {
+        let custom_detail = ack
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match ack.action {
+            SystemControlKind::PrivacyScreen => {
+                // `request_seq == 0` 约定为被控端主动权威状态推送（紧急退出/资源恢复完成）。
+                if ack.request_seq == 0 {
+                    self.commit_privacy_mode(ack.effective_privacy_mode);
+                    self.privacy_recovery_pending = ack.recovery_pending;
+                    self.legacy_privacy_uncertain = false;
+                    self.privacy_outcome_unknown = false;
+                    self.privacy_reconcile_seq = None;
+                    let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                        format!(
+                            "被控端状态已同步：{}",
+                            privacy_mode_label(ack.effective_privacy_mode)
+                        )
+                    });
+                    return AckOutcome::simple(BannerTone::Info, msg);
+                }
+                let Some(op) = self.pending_privacy_screen else {
+                    if self.privacy_reconcile_seq == Some(ack.request_seq) {
+                        self.commit_privacy_mode(ack.effective_privacy_mode);
+                        self.privacy_recovery_pending = ack.recovery_pending;
+                        self.legacy_privacy_uncertain = false;
+                        self.privacy_outcome_unknown = false;
+                        self.privacy_reconcile_seq = None;
+                        let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                            format!(
+                                "防窥状态已重新对账：{}",
+                                privacy_mode_label(ack.effective_privacy_mode)
+                            )
+                        });
+                        return AckOutcome::simple(BannerTone::Info, msg);
+                    }
+                    return AckOutcome::simple(BannerTone::Info, "");
+                };
+                if !op.tracked || op.request_seq != ack.request_seq {
+                    return AckOutcome::simple(BannerTone::Info, "");
+                }
+                self.pending_privacy_screen = None;
+                self.legacy_privacy_uncertain = false;
+                self.privacy_outcome_unknown = false;
+                self.privacy_reconcile_seq = None;
+                // 无论受理与否，都以被控端账本回传的实际模式为准，绝不展示请求目标造成假成功。
+                self.commit_privacy_mode(ack.effective_privacy_mode);
+                self.privacy_recovery_pending = ack.recovery_pending;
+                if !ack.accepted {
+                    let msg = custom_detail
+                        .map(|d| format!("被控端防窥模式操作失败：{d}"))
+                        .unwrap_or_else(|| "被控端拒绝切换防窥模式".to_owned());
+                    return AckOutcome::simple(BannerTone::Error, msg);
+                }
+                if ack.recovery_pending {
+                    let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                        format!(
+                            "被控端已切换为{}，但仍有未完成的恢复责任，请确认资源已回收",
+                            privacy_mode_label(ack.effective_privacy_mode)
+                        )
+                    });
+                    return AckOutcome::simple(BannerTone::Error, msg);
+                }
+                let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                    format!(
+                        "被控端已生效：{}",
+                        privacy_mode_label(ack.effective_privacy_mode)
+                    )
+                });
+                AckOutcome::simple(BannerTone::Success, msg)
+            }
+            SystemControlKind::LockRemoteInput => {
+                // `request_seq == 0` 主动权威状态推送，不消费任何在途请求。
+                if ack.request_seq == 0 {
+                    self.remote_input_locked = ack.input_locked;
+                    self.input_lock_recovery_pending = ack.recovery_pending;
+                    self.legacy_input_lock_uncertain = false;
+                    self.input_lock_outcome_unknown = false;
+                    self.input_lock_reconcile_seq = None;
+                    let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                        if ack.input_locked {
+                            "被控端键鼠锁定状态已同步：已锁定".to_owned()
+                        } else {
+                            "被控端键鼠锁定状态已同步：已解锁".to_owned()
+                        }
+                    });
+                    return AckOutcome::simple(BannerTone::Info, msg);
+                }
+                let Some(op) = self.pending_remote_input_lock else {
+                    if self.input_lock_reconcile_seq == Some(ack.request_seq) {
+                        self.remote_input_locked = ack.input_locked;
+                        self.input_lock_recovery_pending = ack.recovery_pending;
+                        self.legacy_input_lock_uncertain = false;
+                        self.input_lock_outcome_unknown = false;
+                        self.input_lock_reconcile_seq = None;
+                        let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                            if ack.input_locked {
+                                "键鼠锁定状态已重新对账：已锁定".to_owned()
+                            } else {
+                                "键鼠锁定状态已重新对账：已解锁".to_owned()
+                            }
+                        });
+                        return AckOutcome::simple(BannerTone::Info, msg);
+                    }
+                    return AckOutcome::simple(BannerTone::Info, "");
+                };
+                if !op.tracked || op.request_seq != ack.request_seq {
+                    return AckOutcome::simple(BannerTone::Info, "");
+                }
+                self.pending_remote_input_lock = None;
+                self.legacy_input_lock_uncertain = false;
+                self.input_lock_outcome_unknown = false;
+                self.input_lock_reconcile_seq = None;
+                self.remote_input_locked = ack.input_locked;
+                self.input_lock_recovery_pending = ack.recovery_pending;
+                if !ack.accepted {
+                    let msg = custom_detail
+                        .map(|d| format!("锁定远端键鼠失败：{d}"))
+                        .unwrap_or_else(|| "被控端拒绝切换键鼠锁定".to_owned());
+                    return AckOutcome::simple(BannerTone::Error, msg);
+                }
+                if ack.recovery_pending {
+                    let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                        "被控端已受理键鼠锁定请求，但物理输入锁仍存在未释放的恢复责任".to_owned()
+                    });
+                    return AckOutcome::simple(BannerTone::Error, msg);
+                }
+                let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                    if ack.input_locked {
+                        "已锁定远端键鼠".to_owned()
+                    } else {
+                        "已解锁远端键鼠".to_owned()
+                    }
+                });
+                AckOutcome::simple(BannerTone::Success, msg)
+            }
+            _ => AckOutcome::simple(BannerTone::Info, ""),
         }
     }
 

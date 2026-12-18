@@ -9,6 +9,7 @@ pub mod error;
 pub mod executor;
 pub mod host;
 pub mod ports;
+pub mod security_command;
 pub mod tools;
 pub mod viewer;
 pub mod window_foreground;
@@ -64,6 +65,16 @@ pub use ports::{
     terminal::{PersistentTerminalPort, TerminalOutputChunk},
     update::{UpdatePhase, UpdateStatusSnapshot, normalize_version_tag},
     window_capture::*,
+};
+pub use security_command::{
+    SECURITY_RESOURCE_INPUT_LOCK, SECURITY_RESOURCE_PRIVACY_SCREEN, SecurityCommandCredential,
+    SecurityCommandOutcome, SecurityCommandTicket, SecurityCompensationCallback,
+    SecurityCompensationOutcome, active_security_command_count, clear_security_resource_ownership,
+    compensate_privacy_mode_to_prior_mode, compensate_security_command_if_revoked,
+    compensate_security_command_if_revoked_with_ticket, ensure_platform_security_effect_allowed,
+    record_platform_security_effect_outcome, register_security_command,
+    revoke_security_commands_for_owner, run_security_command, security_resource_has_owner,
+    security_resource_owned_by, security_resource_recovery_pending_for_owner,
 };
 pub use tools::{
     ClipboardDelivery, DEFAULT_SCROLLBACK_LINES, FileTransferService, PortForwardService,

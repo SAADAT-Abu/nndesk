@@ -41,7 +41,7 @@ use nndesk_infrastructure::{SystemClipboardPort, VirtualFileDragHandle};
 use nndesk_media::{AtomicLatestFrameSlot, audio::AudioRenderReferenceTap};
 use nndesk_protocol::OfferedRemoteFile;
 use nndesk_transport::{DiagProbeRouter, IrohPeerTransport};
-use nndesk_ui::{MacKeyMapping, SystemControlAck};
+use nndesk_ui::{AckOutcome, MacKeyMapping, SystemControlAck, SystemControlAckTracker};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, oneshot},
     task::JoinHandle,
@@ -149,6 +149,11 @@ pub struct LiveViewerSession {
     pub(crate) pending_cursor_shape: Mutex<Option<CursorShapeUpdate>>,
     pub(crate) ack_next_seq: AtomicU64,
     pub(crate) system_control_acks: Mutex<VecDeque<(u64, SystemControlAck)>>,
+    /// 会话级安全确认状态机：由主窗与全部拆出副屏窗共享，避免多窗口各自提交相反乐观态。
+    pub(crate) control_ack_tracker: Arc<Mutex<SystemControlAckTracker>>,
+    /// 会话级安全回执一次性消费反馈队列：权威 ACK 仅消费一次并发布不可变结果，避免各窗重复提交。
+    pub(crate) security_feedback: Mutex<VecDeque<(u64, AckOutcome)>>,
+    pub(crate) security_feedback_seq: AtomicU64,
     pub(crate) synced_negotiated_profile: Mutex<Option<StreamNegotiation>>,
     pub(crate) optimistic_profile: Mutex<Option<(Instant, StreamProfile)>>,
     pub(crate) display_modes: Mutex<HashMap<u16, Vec<DisplayModeDescriptor>>>,
@@ -286,6 +291,9 @@ impl LiveViewerSession {
             pending_cursor_shape: Mutex::new(None),
             ack_next_seq: AtomicU64::new(0),
             system_control_acks: Mutex::new(VecDeque::new()),
+            control_ack_tracker: Arc::new(Mutex::new(SystemControlAckTracker::default())),
+            security_feedback: Mutex::new(VecDeque::new()),
+            security_feedback_seq: AtomicU64::new(0),
             synced_negotiated_profile: Mutex::new(None),
             optimistic_profile: Mutex::new(None),
             display_modes: Mutex::new(HashMap::new()),

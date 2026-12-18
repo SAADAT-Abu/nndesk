@@ -575,7 +575,9 @@ impl InputInjectorFactory {
     pub fn create(displays: Vec<DisplayInfo>) -> Result<Box<dyn InputInjector>, AppError> {
         #[cfg(windows)]
         {
-            Ok(Box::new(win_sendinput::WinSendInputInjector::new(displays)))
+            Ok(Box::new(
+                win_sendinput::WinSendInputInjector::with_shared_worker(displays),
+            ))
         }
         #[cfg(target_os = "macos")]
         {
@@ -616,6 +618,17 @@ impl InputInjectorFactory {
                 "当前平台尚未实现原生键鼠输入注入器",
             )))
         }
+    }
+
+    /// 生产 Windows 路径的具体注入器构造入口：固定绑定进程共享 WinSendInputWorker，
+    /// 供组合根与回归测试验证 SendInput 与 BlockInput 同线程。
+    #[cfg(windows)]
+    pub fn create_windows_sendinput_injector(
+        displays: Vec<DisplayInfo>,
+    ) -> Result<win_sendinput::WinSendInputInjector, AppError> {
+        Ok(win_sendinput::WinSendInputInjector::with_shared_worker(
+            displays,
+        ))
     }
 
     /// 绑定已建立的 Wayland Portal 联合会话构造输入注入器：

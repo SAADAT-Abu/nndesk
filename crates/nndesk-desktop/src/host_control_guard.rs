@@ -11,12 +11,13 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError, ControlMessage, StreamNegotiation, SystemControlKind,
-    ports::system::HostPowerControlPort,
+    AppError, ControlMessage, SECURITY_RESOURCE_INPUT_LOCK, SECURITY_RESOURCE_PRIVACY_SCREEN,
+    StreamNegotiation, SystemControlKind, clear_security_resource_ownership,
+    ports::system::HostPowerControlPort, revoke_security_commands_for_owner,
+    security_resource_has_owner, security_resource_owned_by,
+    security_resource_recovery_pending_for_owner,
 };
-use nndesk_domain::{
-    AccessMode, ChromaSubsampling, ColorDepth, PrivacyScreenMode, StreamProfile, VideoCodecKind,
-};
+use nndesk_domain::{AccessMode, ChromaSubsampling, ColorDepth, StreamProfile, VideoCodecKind};
 use tracing::warn;
 
 use super::{ControlRxContext, enqueue_system_control_ack};
@@ -40,6 +41,7 @@ pub struct HostPowerSessionGuard {
     display_mode_modified: Arc<AtomicBool>,
     input_locked_active: Arc<AtomicBool>,
     viewport_fit_touched: Arc<AtomicBool>,
+    input_lock_owner: String,
 }
 
 impl HostPowerSessionGuard {
@@ -55,7 +57,14 @@ impl HostPowerSessionGuard {
             display_mode_modified: Arc::new(AtomicBool::new(false)),
             input_locked_active: Arc::new(AtomicBool::new(false)),
             viewport_fit_touched: Arc::new(AtomicBool::new(false)),
+            input_lock_owner: "host-desktop-session".to_owned(),
         }
+    }
+
+    /// 绑定会话唯一标识，使物理输入锁释放仅撤销本会话持有引用而非影响其它会话。
+    pub fn with_input_lock_owner(mut self, owner: impl Into<String>) -> Self {
+        self.input_lock_owner = owner.into();
+        self
     }
 
     /// 绑定跨进程共享 `HostViewportFitController`，以支持闪断 120s 宽限期与系统服务平滑托管移交。
@@ -132,27 +141,111 @@ impl HostPowerSessionGuard {
         res
     }
 
-    /// 检查当前守卫是否存在需要执行 OS 清理的脏状态。
+    /// 检查当前守卫是否存在需要执行 OS 清理的脏状态（含全局真实资源账本，不依赖局部布尔）。
     pub fn has_pending_restore(&self) -> bool {
-        self.input_locked_active.load(Ordering::SeqCst)
-            || self.privacy_screen_active.load(Ordering::SeqCst)
+        let owner = &self.input_lock_owner;
+        let privacy_owned_by_self =
+            security_resource_owned_by(owner, SECURITY_RESOURCE_PRIVACY_SCREEN);
+        let privacy_owned_by_other =
+            security_resource_has_owner(SECURITY_RESOURCE_PRIVACY_SCREEN) && !privacy_owned_by_self;
+        let input_owned_by_self = security_resource_owned_by(owner, SECURITY_RESOURCE_INPUT_LOCK);
+        let input_owned_by_other =
+            security_resource_has_owner(SECURITY_RESOURCE_INPUT_LOCK) && !input_owned_by_self;
+        let input_owner_work = self.power.input_lock_held_for_owner(owner)
+            || self.power.input_lock_recovery_pending_for_owner(owner)
+            || security_resource_recovery_pending_for_owner(owner, SECURITY_RESOURCE_INPUT_LOCK);
+        (self.input_locked_active.load(Ordering::SeqCst)
+            && (!input_owned_by_other || input_owner_work))
+            || (self.privacy_screen_active.load(Ordering::SeqCst)
+                && !privacy_owned_by_other
+                && !security_resource_has_owner(SECURITY_RESOURCE_PRIVACY_SCREEN)
+                || privacy_owned_by_self)
+            || security_resource_recovery_pending_for_owner(owner, SECURITY_RESOURCE_PRIVACY_SCREEN)
             || (self.host_muted_touched.load(Ordering::SeqCst)
                 && self.restore_host_audio_on_disconnect.load(Ordering::SeqCst))
             || self.display_mode_modified.load(Ordering::SeqCst)
             || self.viewport_fit_touched.load(Ordering::SeqCst)
+            || input_owned_by_self
+            || input_owner_work
     }
 
     /// 按断开语义恢复由本会话修改过的系统状态：
     /// - `active_client_exit == true`（主动挂断或宿主退出）：立即还原活动窗口视口账本；
     /// - `active_client_exit == false`（网络闪断）：交由 `HostViewportFitController` 启动 120s 宽限期防抖。
     pub fn restore_for_disconnect(&self, active_client_exit: bool) {
-        if self.input_locked_active.swap(false, Ordering::SeqCst) {
-            let _ = self.power.set_input_locked(false);
+        // 断线恢复必须先撤销本会话 owner 下所有待决安全命令，阻止排队/迟到任务继续生效。
+        let revoked = revoke_security_commands_for_owner(&self.input_lock_owner);
+        if revoked > 0 {
+            warn!(
+                owner = %self.input_lock_owner,
+                revoked,
+                "会话断线已撤销待决隐私屏/物理输入锁命令凭证"
+            );
         }
-        if self.privacy_screen_active.load(Ordering::SeqCst) {
-            match self.power.set_privacy_mode(PrivacyScreenMode::Off) {
-                Ok(()) => self.privacy_screen_active.store(false, Ordering::SeqCst),
-                Err(err) => warn!("会话退出恢复防窥模式失败，保留待重试标记：{err}"),
+        let owner = &self.input_lock_owner;
+        let input_owned_by_self = security_resource_owned_by(owner, SECURITY_RESOURCE_INPUT_LOCK);
+        let input_owned_by_other =
+            security_resource_has_owner(SECURITY_RESOURCE_INPUT_LOCK) && !input_owned_by_self;
+        let still_owner_in_service = self.power.input_lock_held_for_owner(owner);
+        let input_recovery_self =
+            security_resource_recovery_pending_for_owner(owner, SECURITY_RESOURCE_INPUT_LOCK)
+                || self.power.input_lock_recovery_pending_for_owner(owner);
+        let unlock_needed =
+            if input_owned_by_other && !still_owner_in_service && !input_recovery_self {
+                self.input_locked_active.store(false, Ordering::SeqCst);
+                false
+            } else {
+                self.input_locked_active.load(Ordering::SeqCst)
+                    || input_owned_by_self
+                    || input_recovery_self
+                    || still_owner_in_service
+            };
+        if unlock_needed {
+            let previous = self.input_locked_active.swap(false, Ordering::SeqCst);
+            if let Err(err) = self
+                .power
+                .set_input_locked_for_owner(false, &self.input_lock_owner)
+            {
+                if previous
+                    || security_resource_recovery_pending_for_owner(
+                        owner,
+                        SECURITY_RESOURCE_INPUT_LOCK,
+                    )
+                    || self.power.input_lock_recovery_pending_for_owner(owner)
+                {
+                    self.input_locked_active.store(true, Ordering::SeqCst);
+                }
+                warn!("会话退出释放物理输入锁失败，保留待重试标记：{err}");
+            } else if !self.power.input_lock_recovery_pending_for_owner(owner) {
+                clear_security_resource_ownership(owner, SECURITY_RESOURCE_INPUT_LOCK);
+            }
+        }
+        let privacy_owned_by_self =
+            security_resource_owned_by(owner, SECURITY_RESOURCE_PRIVACY_SCREEN);
+        let privacy_owned_by_other =
+            security_resource_has_owner(SECURITY_RESOURCE_PRIVACY_SCREEN) && !privacy_owned_by_self;
+        if privacy_owned_by_other {
+            // 进程级隐私屏已被新会话接管：仅清理本会话陈旧标记/恢复责任，绝不发送 Off 覆盖新状态。
+            self.privacy_screen_active.store(false, Ordering::SeqCst);
+            clear_security_resource_ownership(owner, SECURITY_RESOURCE_PRIVACY_SCREEN);
+        }
+        let restore_privacy = !privacy_owned_by_other
+            && (self.privacy_screen_active.load(Ordering::SeqCst)
+                || privacy_owned_by_self
+                || security_resource_recovery_pending_for_owner(
+                    owner,
+                    SECURITY_RESOURCE_PRIVACY_SCREEN,
+                ));
+        if restore_privacy {
+            match self.power.release_privacy_for_owner(owner) {
+                Ok(()) => {
+                    self.privacy_screen_active.store(false, Ordering::SeqCst);
+                    clear_security_resource_ownership(owner, SECURITY_RESOURCE_PRIVACY_SCREEN);
+                }
+                Err(err) => {
+                    self.privacy_screen_active.store(true, Ordering::SeqCst);
+                    warn!("会话退出恢复防窥模式失败，保留待重试标记：{err}");
+                }
             }
         }
         if self.host_muted_touched.swap(false, Ordering::SeqCst)
@@ -185,13 +278,11 @@ impl HostPowerSessionGuard {
 }
 
 /// 在阻塞线程池中有界执行 `HostPowerSessionGuard::restore_for_disconnect`。
+/// 不再因局部布尔 `has_pending_restore()==false` 提前返回，必须结合全局真实资源账本兜底恢复。
 pub(crate) async fn restore_power_guard_bounded(
     guard: HostPowerSessionGuard,
     active_client_exit: bool,
 ) {
-    if !guard.has_pending_restore() {
-        return;
-    }
     let task =
         tokio::task::spawn_blocking(move || guard.restore_for_disconnect(active_client_exit));
     match tokio::time::timeout(CONTROL_CLEANUP_TIMEOUT, task).await {

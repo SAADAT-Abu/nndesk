@@ -52,7 +52,7 @@ pub use session::{
     RemoteSessionView,
     capabilities::{
         AckOutcome, BannerTone, ControlCapabilityDecision, SessionFeature, SystemControlAckTracker,
-        evaluate_feature_capability, resolve_local_display_spec,
+        TrackedSystemControlAck, evaluate_feature_capability, resolve_local_display_spec,
     },
     fullscreen_hud::{FULLSCREEN_INITIAL_REVEAL_DURATION, FullscreenHudState},
     input_bridge::{

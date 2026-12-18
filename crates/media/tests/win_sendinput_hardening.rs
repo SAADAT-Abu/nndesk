@@ -314,7 +314,10 @@ mod windows_hardening_tests {
     #[test]
     fn dedicated_zero_window_worker_spawns_lazily_and_joins_cleanly_on_drop() {
         let caller_tid = std::thread::current().id();
-        let injector = WinSendInputInjector::new(Vec::new());
+        let injector = WinSendInputInjector::with_worker(
+            Vec::new(),
+            std::sync::Arc::new(WinSendInputWorker::new()),
+        );
         assert!(!injector.worker().is_spawned());
 
         injector

@@ -31,10 +31,13 @@ use nndesk_desktop::{
 use nndesk_domain::{AccessMode, AccessPolicy, DeviceOs, PrivacyScreenMode, StreamProfile};
 use nndesk_infrastructure::{InfraError, SystemControlAdapter, SystemControlBackend};
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint};
-use nndesk_ui::{BannerTone, SessionCommandBridge, SystemControlAck, SystemControlAckTracker};
+use nndesk_ui::{BannerTone, SessionCommandBridge, SystemControlAck};
 use tempfile::TempDir;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// 隐私屏资源为进程级全局单例，两个端到端会话测试共享真实进程，串行化避免测试夹具互相接管代次。
+static PRIVACY_GLOBAL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const TEST_WIDTH: u32 = 640;
 const TEST_HEIGHT: u32 = 360;
@@ -342,67 +345,95 @@ fn poll_like_window_pump_and_render(bridge: &DesktopSessionBridge) -> Vec<System
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn privacy_screen_ack_roundtrip_keeps_enabled_then_sends_off_before_disconnect() -> TestResult
 {
+    let _serial = PRIVACY_GLOBAL_TEST_LOCK.lock().await;
     let temp = TempDir::new()?;
     let harness = ModeHostHarness::start(temp.path().join("downloads")).await?;
     let viewer = connect_viewer(&harness).await?;
     let bridge = DesktopSessionBridge::new(Arc::clone(&viewer));
-    let mut tracker = SystemControlAckTracker::default();
+    let shared = bridge
+        .shared_control_ack_tracker()
+        .expect("桌面桥必须暴露会话级共享安全状态机");
 
-    // 1. 发送 ON 并等待唯一权威 ACK；每轮都同时模拟窗口泵与渲染轮询。
-    let _ = tracker.begin_privacy_mode(PrivacyScreenMode::BlackoutCurtain);
+    // 1. 发送 ON 并等待会话唯一消费后发布的权威反馈；窗口队列不得再承载安全回执。
+    {
+        let mut tracker = shared.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = tracker.begin_privacy_mode(PrivacyScreenMode::BlackoutCurtain);
+    }
     bridge.set_privacy_mode(PrivacyScreenMode::BlackoutCurtain)?;
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut privacy_ack_count = 0usize;
+    let mut on_feedback = 0usize;
     while Instant::now() < deadline {
-        for ack in poll_like_window_pump_and_render(&bridge) {
-            if ack.action == SystemControlKind::PrivacyScreen {
-                privacy_ack_count += 1;
-                let outcome = tracker.apply_ack(&ack);
-                assert_eq!(outcome.tone, BannerTone::Success);
-            }
+        for outcome in bridge.poll_security_control_feedback() {
+            assert_eq!(outcome.tone, BannerTone::Success);
+            on_feedback += 1;
         }
-        if tracker.privacy_screen_enabled
-            && tracker.privacy_mode == PrivacyScreenMode::BlackoutCurtain
-        {
+        let done = {
+            let tracker = shared.lock().unwrap_or_else(|p| p.into_inner());
+            tracker.privacy_mode == PrivacyScreenMode::BlackoutCurtain
+                && tracker.pending_privacy_screen.is_none()
+        };
+        if done && on_feedback > 0 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
     }
-    assert_eq!(
-        privacy_ack_count, 1,
-        "窗口泵与渲染轮询合计必须只消费到一条权威 ON ACK"
+    assert_eq!(on_feedback, 1, "会话级安全反馈必须只消费一次");
+    assert!(
+        poll_like_window_pump_and_render(&bridge).is_empty(),
+        "旧版安全回执不得混入窗口共享队列"
     );
-    assert!(tracker.privacy_screen_enabled);
-    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+    {
+        let tracker = shared.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(tracker.privacy_screen_enabled);
+        assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+    }
 
     // 即使同一成功回执再次到达（防御性重复投递）也不得把状态翻回 Off。
-    let duplicate_outcome = tracker.apply_ack(&SystemControlAck {
-        action: SystemControlKind::PrivacyScreen,
-        accepted: true,
-        detail: None,
-    });
+    let duplicate_outcome =
+        shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .apply_ack(&SystemControlAck {
+                action: SystemControlKind::PrivacyScreen,
+                accepted: true,
+                detail: None,
+            });
     assert!(duplicate_outcome.message.is_empty());
-    assert!(tracker.privacy_screen_enabled);
-    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+    {
+        let tracker = shared.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(tracker.privacy_screen_enabled);
+        assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+    }
 
     // 2. 发送 OFF 并在断线前等待被控端真实收到 Off 与 UI 确认。
-    let _ = tracker.begin_privacy_mode(PrivacyScreenMode::Off);
+    {
+        let mut tracker = shared.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = tracker.begin_privacy_mode(PrivacyScreenMode::Off);
+    }
     bridge.set_privacy_mode(PrivacyScreenMode::Off)?;
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut off_feedback = 0usize;
     while Instant::now() < deadline {
-        for ack in poll_like_window_pump_and_render(&bridge) {
-            if ack.action == SystemControlKind::PrivacyScreen {
-                let outcome = tracker.apply_ack(&ack);
-                assert_eq!(outcome.tone, BannerTone::Success);
-            }
+        for outcome in bridge.poll_security_control_feedback() {
+            assert_eq!(outcome.tone, BannerTone::Success);
+            off_feedback += 1;
         }
-        if !tracker.privacy_screen_enabled && tracker.privacy_mode == PrivacyScreenMode::Off {
+        let done = {
+            let tracker = shared.lock().unwrap_or_else(|p| p.into_inner());
+            tracker.privacy_mode == PrivacyScreenMode::Off
+                && tracker.pending_privacy_screen.is_none()
+        };
+        if done && off_feedback > 0 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
     }
-    assert!(!tracker.privacy_screen_enabled);
-    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+    assert_eq!(off_feedback, 1, "OFF 权威反馈必须只消费一次");
+    {
+        let tracker = shared.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!tracker.privacy_screen_enabled);
+        assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+    }
 
     // 3. 必须在断线前被控端恰好收到 [BlackoutCurtain, Off]，且无重复/遗漏。
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -411,7 +442,7 @@ async fn privacy_screen_ack_roundtrip_keeps_enabled_then_sends_off_before_discon
         if modes.len() >= 2 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
     let modes = harness.backend.snapshot();
     assert_eq!(
@@ -420,8 +451,8 @@ async fn privacy_screen_ack_roundtrip_keeps_enabled_then_sends_off_before_discon
         "断线前被控端必须恰好收到一次开启与一次关闭"
     );
 
-    // 短暂等待确认没有迟到 ACK/清理逻辑额外发送第三条模式指令。
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // 让宿主控制任务完成本轮 ACK 收尾后，按真实回执链路确认没有清理逻辑额外发送第三条模式指令。
+    tokio::task::yield_now().await;
     assert_eq!(
         harness.backend.snapshot(),
         vec![PrivacyScreenMode::BlackoutCurtain, PrivacyScreenMode::Off]
@@ -430,6 +461,192 @@ async fn privacy_screen_ack_roundtrip_keeps_enabled_then_sends_off_before_discon
     let _ = viewer
         .disconnect_and_stop(
             "privacy roundtrip done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+        )
+        .await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// 新协议闭环：带序号请求与真实生效模式回执、同会话多窗口共享确认状态且各自独立消费。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracked_requests_report_actual_state_and_share_session_tracker_across_windows()
+-> TestResult {
+    let _serial = PRIVACY_GLOBAL_TEST_LOCK.lock().await;
+    let temp = TempDir::new()?;
+    let harness = ModeHostHarness::start(temp.path().join("downloads")).await?;
+    let viewer = connect_viewer(&harness).await?;
+    let bridge_main = DesktopSessionBridge::new(Arc::clone(&viewer));
+    let bridge_secondary = DesktopSessionBridge::new(Arc::clone(&viewer));
+    let shared_main = bridge_main
+        .shared_control_ack_tracker()
+        .expect("桌面桥必须暴露会话级共享安全状态机");
+    let shared_secondary = bridge_secondary
+        .shared_control_ack_tracker()
+        .expect("副屏桥必须共享同一安全状态机");
+    assert!(
+        Arc::ptr_eq(&shared_main, &shared_secondary),
+        "同一 LiveViewerSession 拆出的多窗口必须共享同一份权威安全状态"
+    );
+
+    let cap_deadline = Instant::now() + Duration::from_secs(3);
+    while !bridge_main.supports_tracked_system_control() {
+        assert!(
+            Instant::now() < cap_deadline,
+            "被控端握手必须声明 FEAT_SYSTEM_CONTROL_TRACKED_ACK"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let privacy_seq = {
+        let mut tracker = shared_main.lock().unwrap_or_else(|p| p.into_inner());
+        tracker.set_tracked_protocol(true);
+        let _ = tracker.begin_privacy_mode(PrivacyScreenMode::MonitorPowerOff);
+        tracker
+            .pending_privacy_request_seq()
+            .expect("隐私请求必须分配序号")
+    };
+    bridge_main.set_privacy_mode_request(PrivacyScreenMode::MonitorPowerOff, Some(privacy_seq))?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut privacy_feedback = 0usize;
+    while Instant::now() < deadline {
+        for outcome in bridge_main.poll_security_control_feedback() {
+            assert_eq!(outcome.tone, BannerTone::Success);
+            privacy_feedback += 1;
+        }
+        let done = {
+            let tracker = shared_main.lock().unwrap_or_else(|p| p.into_inner());
+            tracker.privacy_mode == PrivacyScreenMode::MonitorPowerOff
+                && tracker.pending_privacy_screen.is_none()
+                && !tracker.privacy_recovery_pending
+                && !tracker.remote_input_locked
+        };
+        if done && privacy_feedback > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(privacy_feedback, 1, "带序号隐私回执只能被会话消费一次");
+    {
+        let tracker = shared_main.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(tracker.privacy_mode, PrivacyScreenMode::MonitorPowerOff);
+        assert!(tracker.pending_privacy_screen.is_none());
+        assert!(!tracker.privacy_recovery_pending);
+        assert!(!tracker.remote_input_locked);
+    }
+    assert!(
+        bridge_main.poll_tracked_system_control_acks().is_empty()
+            && bridge_main.poll_system_control_acks().is_empty(),
+        "权威带序号安全回执不得落入多窗游标队列被二次提交"
+    );
+    // 副屏窗口独立读取同一不可变反馈结果，但共享状态机只提交一次。
+    let secondary_outcomes = bridge_secondary.poll_security_control_feedback();
+    assert_eq!(secondary_outcomes.len(), 1);
+    assert_eq!(secondary_outcomes[0].tone, BannerTone::Success);
+    assert!(bridge_secondary.poll_security_control_feedback().is_empty());
+
+    let lock_seq = {
+        let mut tracker = shared_main.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = tracker.begin_lock_remote_input(true);
+        tracker
+            .pending_input_lock_request_seq()
+            .expect("锁定请求必须分配序号")
+    };
+    bridge_main.set_lock_remote_input_request(true, Some(lock_seq))?;
+    let lock_deadline = Instant::now() + Duration::from_secs(5);
+    let mut lock_feedback = 0usize;
+    while Instant::now() < lock_deadline {
+        for outcome in bridge_main.poll_security_control_feedback() {
+            assert_eq!(outcome.tone, BannerTone::Success);
+            lock_feedback += 1;
+        }
+        let done = {
+            let tracker = shared_main.lock().unwrap_or_else(|p| p.into_inner());
+            tracker.remote_input_locked
+                && tracker.pending_remote_input_lock.is_none()
+                && !tracker.input_lock_recovery_pending
+        };
+        if done && lock_feedback > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(lock_feedback, 1, "带序号输入锁回执只能被会话消费一次");
+    {
+        let tracker = shared_main.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            tracker.remote_input_locked,
+            "必须提交账本真实持有的输入锁状态"
+        );
+        assert!(tracker.pending_remote_input_lock.is_none());
+        assert!(!tracker.input_lock_recovery_pending);
+    }
+    assert_eq!(
+        harness.backend.snapshot(),
+        vec![PrivacyScreenMode::MonitorPowerOff]
+    );
+
+    let off_seq = {
+        let mut tracker = shared_main.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = tracker.begin_privacy_mode(PrivacyScreenMode::Off);
+        tracker
+            .pending_privacy_request_seq()
+            .expect("Off 请求必须分配序号")
+    };
+    bridge_main.set_privacy_mode_request(PrivacyScreenMode::Off, Some(off_seq))?;
+    let off_deadline = Instant::now() + Duration::from_secs(5);
+    let mut off_feedback = 0usize;
+    while Instant::now() < off_deadline {
+        for outcome in bridge_main.poll_security_control_feedback() {
+            assert_eq!(outcome.tone, BannerTone::Success);
+            off_feedback += 1;
+        }
+        let done = {
+            let tracker = shared_main.lock().unwrap_or_else(|p| p.into_inner());
+            tracker.privacy_mode == PrivacyScreenMode::Off
+                && tracker.pending_privacy_screen.is_none()
+        };
+        if done && off_feedback > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(off_feedback, 1);
+    {
+        let tracker = shared_main.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+        assert!(tracker.pending_privacy_screen.is_none());
+    }
+
+    // 本地发送失败必须按原 request_seq 立即撤销挂起，不等 8 秒超时。
+    let fail_seq = {
+        let mut tracker = shared_main.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = tracker.begin_privacy_mode(PrivacyScreenMode::BlackoutCurtain);
+        tracker
+            .pending_privacy_request_seq()
+            .expect("失败路径请求必须分配序号")
+    };
+    viewer.push_local_tracked_send_failure(
+        SystemControlKind::PrivacyScreen,
+        fail_seq,
+        "模拟指令发送失败",
+    );
+    let fail_outcomes = bridge_main.poll_security_control_feedback();
+    assert!(
+        fail_outcomes
+            .iter()
+            .any(|o| o.tone == BannerTone::Error && o.message.contains("模拟指令发送失败")),
+        "发送失败必须立即产生可读错误反馈"
+    );
+    {
+        let tracker = shared_main.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(tracker.pending_privacy_screen.is_none());
+        assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+    }
+    let _ = viewer
+        .disconnect_and_stop(
+            "tracked privacy roundtrip done",
             ShutdownDeadline::from_timeout(Duration::from_secs(3)),
         )
         .await;
@@ -475,7 +692,7 @@ async fn concurrent_ack_producers_publish_contiguous_sequences_without_skips() -
             barrier.wait();
             for index in 0..PER_PRODUCER {
                 session.push_system_control_ack(SystemControlAck {
-                    action: SystemControlKind::PrivacyScreen,
+                    action: SystemControlKind::MuteHostAudio,
                     accepted: true,
                     detail: Some(format!("{producer}-{index}")),
                 });

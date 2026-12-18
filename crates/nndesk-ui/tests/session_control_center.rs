@@ -4,7 +4,10 @@
 //!
 //! @author kongweiguang
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, Barrier, Mutex},
+    time::{Duration, Instant},
+};
 
 use nndesk_application::{HostPlatformCapabilities, SystemControlKind};
 use nndesk_domain::{
@@ -12,7 +15,7 @@ use nndesk_domain::{
 };
 use nndesk_ui::{
     BannerTone, InputBridge, SessionFeature, SystemControlAck, SystemControlAckTracker,
-    evaluate_feature_capability,
+    TrackedSystemControlAck, evaluate_feature_capability,
     session::{
         BitrateChoice,
         capabilities::{SYSTEM_CONTROL_ACK_TIMEOUT, compute_adaptive_resolution_target},
@@ -681,4 +684,373 @@ fn macos_blackout_hint_never_promises_workstation_locking() {
         !hint.contains("锁屏"),
         "macOS ⌃⌥P 不锁定远端桌面，文案不得虚假承诺锁屏"
     );
+}
+
+/// 新协议带序号回执：只接受匹配序号的请求，并按被控端真实生效模式和恢复责任提交 UI。
+#[test]
+fn tracked_ack_matches_request_sequence_and_commits_actual_effective_mode() {
+    let mut tracker = SystemControlAckTracker::default();
+    tracker.set_tracked_protocol(true);
+    let t0 = Instant::now();
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::MonitorPowerOff, t0);
+    let seq = tracker
+        .pending_privacy_request_seq()
+        .expect("必须分配请求序号");
+    assert!(tracker.pending_privacy_screen.is_some_and(|op| op.tracked));
+
+    // 旧版无序号 ACK 不得提交已按新协议发出的请求。
+    let legacy = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        accepted: true,
+        detail: Some("旧端迟到回执".to_owned()),
+    });
+    assert_eq!(legacy.tone, BannerTone::Info);
+    assert!(legacy.message.is_empty());
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+    assert!(tracker.pending_privacy_screen.is_some());
+
+    // 序号不匹配的迟到回执不得清除或提交当前请求。
+    let wrong = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        request_seq: seq + 99,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::MonitorPowerOff,
+        input_locked: false,
+        recovery_pending: false,
+        detail: None,
+    });
+    assert!(wrong.message.is_empty());
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+    assert!(tracker.pending_privacy_screen.is_some());
+
+    // 请求目标为关物理屏，但被控端降级为黑幕：必须展示实际生效模式而非请求目标。
+    let applied = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        request_seq: seq,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::BlackoutCurtain,
+        input_locked: false,
+        recovery_pending: false,
+        detail: None,
+    });
+    assert_eq!(applied.tone, BannerTone::Success);
+    assert!(
+        applied.message.contains("隐私黑屏"),
+        "成功文案必须写明真实生效模式：{}",
+        applied.message
+    );
+    assert!(!applied.message.contains("关闭远端物理屏"));
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+    assert!(tracker.privacy_screen_enabled);
+    assert!(!tracker.privacy_recovery_pending);
+
+    // 被控端回传仍持恢复责任时，UI 必须保留恢复告警而不能显示假成功。
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::Off, t0);
+    let off_seq = tracker
+        .pending_privacy_request_seq()
+        .expect("Off 必须分配序号");
+    let pending_recovery = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        request_seq: off_seq,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::BlackoutCurtain,
+        input_locked: false,
+        recovery_pending: true,
+        detail: None,
+    });
+    assert_eq!(pending_recovery.tone, BannerTone::Error);
+    assert!(pending_recovery.message.contains("恢复责任"));
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+    assert!(tracker.privacy_recovery_pending);
+}
+
+/// 新协议物理输入锁回执按真实锁定状态与恢复责任提交，绝不用请求目标伪造成功。
+#[test]
+fn tracked_input_lock_ack_reports_actual_lock_and_recovery_state() {
+    let mut tracker = SystemControlAckTracker::default();
+    tracker.set_tracked_protocol(true);
+    let t0 = Instant::now();
+    let _ = tracker.begin_lock_remote_input_at(true, t0);
+    let seq = tracker
+        .pending_input_lock_request_seq()
+        .expect("必须分配序号");
+
+    let mismatch = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::LockRemoteInput,
+        request_seq: seq + 1,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::Off,
+        input_locked: true,
+        recovery_pending: false,
+        detail: None,
+    });
+    assert!(mismatch.message.is_empty());
+    assert!(!tracker.remote_input_locked);
+    assert!(tracker.pending_remote_input_lock.is_some());
+
+    let ack = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::LockRemoteInput,
+        request_seq: seq,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::Off,
+        input_locked: false,
+        recovery_pending: true,
+        detail: Some("解锁失败已保留责任".to_owned()),
+    });
+    assert_eq!(ack.tone, BannerTone::Error);
+    assert!(!tracker.remote_input_locked, "必须提交回传的真实锁定状态");
+    assert!(tracker.input_lock_recovery_pending);
+    assert!(tracker.pending_remote_input_lock.is_none());
+}
+
+/// 旧版对端无序号回执超时后进入不确定状态，迟到旧 ACK 绝不能误提交后续新请求。
+#[test]
+fn legacy_peer_timeout_marks_uncertain_and_late_ack_never_commits_new_request() {
+    let mut tracker = SystemControlAckTracker::default();
+    let t0 = Instant::now();
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::BlackoutCurtain, t0);
+    let expired = tracker.expire_stale_pending(t0 + Duration::from_secs(8));
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].tone, BannerTone::Error);
+    assert!(tracker.legacy_privacy_uncertain);
+    assert!(tracker.privacy_reconcile_required());
+    assert!(tracker.pending_privacy_screen.is_none());
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::BlackoutCurtain, t0);
+    let late = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        accepted: true,
+        detail: Some("迟到旧回执".to_owned()),
+    });
+    assert_eq!(late.tone, BannerTone::Error);
+    assert!(
+        late.message.contains("不确定"),
+        "迟到旧 ACK 必须提示需要对账，而不是提交新请求"
+    );
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+    assert!(!tracker.privacy_screen_enabled);
+
+    // 清理后重新建连可恢复可操作状态。
+    tracker.reset_for_new_session();
+    assert!(!tracker.legacy_privacy_uncertain);
+    assert!(!tracker.privacy_reconcile_required());
+}
+
+/// R6 回归：带序号请求超时进入待对账后，仍允许显式 Off/false 安全恢复，迟到权威回执可精确清除未知态。
+#[test]
+fn tracked_timeout_allows_explicit_safe_recovery_and_late_ack_reconciles() {
+    let mut tracker = SystemControlAckTracker::default();
+    tracker.set_tracked_protocol(true);
+    let t0 = Instant::now();
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::MonitorPowerOff, t0);
+    let stale_seq = tracker
+        .pending_privacy_request_seq()
+        .expect("应分配防窥请求序号");
+    let expired = tracker.expire_stale_pending(t0 + Duration::from_secs(8));
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].tone, BannerTone::Error);
+    assert!(tracker.privacy_outcome_unknown);
+    assert!(tracker.privacy_reconcile_required());
+    assert!(tracker.pending_privacy_screen.is_none());
+    assert!(tracker.should_send_privacy_mode(PrivacyScreenMode::Off));
+
+    // 迟到但匹配超时序号的权威回执可完成对账并清除未知态。
+    let late = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        request_seq: stale_seq,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::MonitorPowerOff,
+        input_locked: false,
+        recovery_pending: false,
+        detail: None,
+    });
+    assert_eq!(late.tone, BannerTone::Info);
+    assert!(late.message.contains("对账"));
+    assert!(!tracker.privacy_outcome_unknown);
+    assert!(!tracker.privacy_reconcile_required());
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::MonitorPowerOff);
+
+    // 输入锁超时后显式解锁 false 仍可发送，回执清除未知态。
+    let _ = tracker.begin_lock_remote_input_at(true, t0);
+    let lock_seq = tracker
+        .pending_input_lock_request_seq()
+        .expect("应分配输入锁序号");
+    let expired_lock = tracker.expire_stale_pending(t0 + Duration::from_secs(16));
+    assert_eq!(expired_lock.len(), 1);
+    assert!(tracker.input_lock_outcome_unknown);
+    assert!(tracker.input_lock_reconcile_required());
+    let _ = tracker.begin_lock_remote_input_at(false, t0 + Duration::from_secs(17));
+    let unlock_seq = tracker
+        .pending_input_lock_request_seq()
+        .expect("显式解锁必须分配新序号");
+    assert_ne!(unlock_seq, lock_seq);
+    let unlock = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::LockRemoteInput,
+        request_seq: unlock_seq,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::MonitorPowerOff,
+        input_locked: false,
+        recovery_pending: false,
+        detail: None,
+    });
+    assert_eq!(unlock.tone, BannerTone::Success);
+    assert!(!tracker.input_lock_outcome_unknown);
+    assert!(!tracker.input_lock_reconcile_required());
+    assert!(!tracker.remote_input_locked);
+}
+
+/// R6 回归：被控端主动推送 `request_seq: 0` 权威状态，绝不消费在途请求或伪造其完成。
+#[test]
+fn proactive_authoritative_status_does_not_consume_pending_requests() {
+    let mut tracker = SystemControlAckTracker::default();
+    tracker.set_tracked_protocol(true);
+    let t0 = Instant::now();
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::BlackoutCurtain, t0);
+    let privacy_seq = tracker.pending_privacy_request_seq().expect("防窥请求序号");
+    let _ = tracker.begin_lock_remote_input_at(true, t0);
+    let lock_seq = tracker
+        .pending_input_lock_request_seq()
+        .expect("输入锁请求序号");
+
+    let proactive = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        request_seq: 0,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::Off,
+        input_locked: false,
+        recovery_pending: true,
+        detail: Some("被控端紧急退出防窥".to_owned()),
+    });
+    assert_eq!(proactive.tone, BannerTone::Info);
+    assert!(proactive.message.contains("紧急退出"));
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
+    assert!(tracker.privacy_recovery_pending);
+    assert_eq!(
+        tracker.pending_privacy_request_seq(),
+        Some(privacy_seq),
+        "主动状态推送不得清掉在途防窥请求"
+    );
+    assert_eq!(tracker.pending_input_lock_request_seq(), Some(lock_seq));
+
+    let proactive_lock = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::LockRemoteInput,
+        request_seq: 0,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::Off,
+        input_locked: false,
+        recovery_pending: false,
+        detail: Some("被控端键鼠锁已恢复".to_owned()),
+    });
+    assert_eq!(proactive_lock.tone, BannerTone::Info);
+    assert!(!tracker.remote_input_locked);
+    assert!(!tracker.input_lock_recovery_pending);
+    assert_eq!(tracker.pending_input_lock_request_seq(), Some(lock_seq));
+
+    // 原序号回执仍可正常完成并覆盖主动推送的临时状态。
+    let confirmed = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        request_seq: privacy_seq,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::BlackoutCurtain,
+        input_locked: false,
+        recovery_pending: false,
+        detail: None,
+    });
+    assert_eq!(confirmed.tone, BannerTone::Success);
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+    assert!(tracker.pending_privacy_screen.is_none());
+}
+
+/// R6 回归：本地发送失败按原序号立即撤销 pending，保留上次权威状态并产生错误反馈。
+#[test]
+fn tracked_send_failure_clears_pending_immediately_without_fake_state_change() {
+    let mut tracker = SystemControlAckTracker::default();
+    tracker.set_tracked_protocol(true);
+    let t0 = Instant::now();
+    tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        request_seq: 0,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::BlackoutCurtain,
+        input_locked: false,
+        recovery_pending: false,
+        detail: Some("初始权威态".to_owned()),
+    });
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::MonitorPowerOff, t0);
+    let seq = tracker.pending_privacy_request_seq().expect("请求序号");
+    let failed = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        request_seq: seq,
+        accepted: false,
+        effective_privacy_mode: tracker.privacy_mode,
+        input_locked: false,
+        recovery_pending: false,
+        detail: Some("指令发送失败：模拟断开".to_owned()),
+    });
+    assert_eq!(failed.tone, BannerTone::Error);
+    assert!(failed.message.contains("模拟断开"));
+    assert!(tracker.pending_privacy_screen.is_none());
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+}
+
+/// 后台 ACK 与 UI 虚拟屏刷新交错时必须同锁局部更新，不能以旧快照整份写回覆盖安全状态。
+#[test]
+fn concurrent_background_ack_and_ui_virtual_refresh_preserve_both_fields() {
+    let shared = Arc::new(Mutex::new(SystemControlAckTracker::default()));
+    let privacy_seq = {
+        let mut tracker = shared.lock().unwrap_or_else(|p| p.into_inner());
+        tracker.set_tracked_protocol(true);
+        let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::BlackoutCurtain, Instant::now());
+        tracker.pending_privacy_request_seq().expect("请求序号")
+    };
+    let barrier = Arc::new(Barrier::new(2));
+    let ack_shared = Arc::clone(&shared);
+    let ack_barrier = Arc::clone(&barrier);
+    let background = std::thread::spawn(move || {
+        ack_barrier.wait();
+        let mut tracker = ack_shared.lock().unwrap_or_else(|p| p.into_inner());
+        tracker.apply_tracked_ack(&TrackedSystemControlAck {
+            action: SystemControlKind::PrivacyScreen,
+            request_seq: privacy_seq,
+            accepted: true,
+            effective_privacy_mode: PrivacyScreenMode::BlackoutCurtain,
+            input_locked: false,
+            recovery_pending: false,
+            detail: None,
+        });
+    });
+    let ui_shared = Arc::clone(&shared);
+    let ui_barrier = Arc::clone(&barrier);
+    let ui = std::thread::spawn(move || {
+        ui_barrier.wait();
+        let now = Instant::now();
+        let mut tracker = ui_shared.lock().unwrap_or_else(|p| p.into_inner());
+        tracker.begin_virtual_display_at(now);
+        tracker.begin_display_mode_at(now);
+    });
+    background.join().expect("后台 ACK 线程");
+    ui.join().expect("UI 刷新线程");
+    let tracker = shared.lock().unwrap_or_else(|p| p.into_inner());
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
+    assert!(tracker.pending_privacy_screen.is_none());
+    assert!(tracker.pending_virtual_display.is_some());
+    assert!(tracker.pending_display_mode.is_some());
+}
+
+/// 本地发送失败必须按原序号撤销 pending；迟到/错配序号不得误清新请求。
+#[test]
+fn local_send_failure_withdraws_only_matching_request_sequence() {
+    let mut tracker = SystemControlAckTracker::default();
+    tracker.set_tracked_protocol(true);
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::BlackoutCurtain, Instant::now());
+    let seq = tracker.pending_privacy_request_seq().expect("请求序号");
+    assert!(!tracker.withdraw_pending_privacy_request(Some(seq.saturating_add(1))));
+    assert_eq!(tracker.pending_privacy_request_seq(), Some(seq));
+    let failed =
+        tracker.apply_local_tracked_send_failure(SystemControlKind::PrivacyScreen, seq, "模拟断开");
+    assert_eq!(failed.tone, BannerTone::Error);
+    assert!(failed.message.contains("模拟断开"));
+    assert!(tracker.pending_privacy_screen.is_none());
+    assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
 }

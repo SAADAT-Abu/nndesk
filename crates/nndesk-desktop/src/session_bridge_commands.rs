@@ -4,7 +4,7 @@
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
@@ -14,7 +14,7 @@ use nndesk_application::{
 };
 use nndesk_domain::{LinkDiagReport, PeerNetEnvSnapshot, PrivacyScreenMode, StreamProfile};
 use nndesk_ui::{
-    AudioDeviceItem, MacKeyMapping, OfferedRemoteFilesSummary, PortForwardRuleView,
+    AckOutcome, AudioDeviceItem, MacKeyMapping, OfferedRemoteFilesSummary, PortForwardRuleView,
     SessionCommandBridge, SystemControlAck,
 };
 use tokio::sync::mpsc;
@@ -406,6 +406,69 @@ impl SessionCommandBridge for DesktopSessionBridge {
         }
         acks
     }
+
+    fn poll_tracked_system_control_acks(&self) -> Vec<nndesk_ui::TrackedSystemControlAck> {
+        // 带序号安全回执已由会话级状态机唯一消费，窗口桥不再重复返回并二次提交。
+        let _ = &self.last_seen_tracked_ack_seq;
+        Vec::new()
+    }
+
+    fn poll_security_control_feedback(&self) -> Vec<AckOutcome> {
+        let after = self.last_seen_security_feedback_seq.load(Ordering::Acquire);
+        let (newest, outcomes) = self.session.security_feedback_since(after);
+        if newest > after {
+            self.last_seen_security_feedback_seq
+                .store(newest, Ordering::Release);
+        }
+        outcomes
+    }
+
+    fn shared_control_ack_tracker(&self) -> Option<Arc<Mutex<nndesk_ui::SystemControlAckTracker>>> {
+        Some(Arc::clone(&self.session.control_ack_tracker))
+    }
+
+    fn supports_tracked_system_control(&self) -> bool {
+        self.session
+            .orchestrator
+            .remote_capabilities_ext()
+            .is_some_and(|ext| ext.supports(nndesk_protocol::FEAT_SYSTEM_CONTROL_TRACKED_ACK))
+    }
+
+    fn set_privacy_mode_request(
+        &self,
+        mode: PrivacyScreenMode,
+        request_seq: Option<u64>,
+    ) -> Result<(), String> {
+        if let Some(request_seq) = request_seq
+            && self.supports_tracked_system_control()
+        {
+            return self.spawn_control(
+                ControlMessage::TrackedSetPrivacyMode { mode, request_seq },
+                "set_privacy_mode",
+            );
+        }
+        self.set_privacy_mode(mode)
+    }
+
+    fn set_lock_remote_input_request(
+        &self,
+        locked: bool,
+        request_seq: Option<u64>,
+    ) -> Result<(), String> {
+        if let Some(request_seq) = request_seq
+            && self.supports_tracked_system_control()
+        {
+            return self.spawn_control(
+                ControlMessage::TrackedLockRemoteInput {
+                    locked,
+                    request_seq,
+                },
+                "set_lock_remote_input",
+            );
+        }
+        self.set_lock_remote_input(locked)
+    }
+
     fn set_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), String> {
         self.spawn_control(ControlMessage::SetPrivacyMode { mode }, "set_privacy_mode")
     }

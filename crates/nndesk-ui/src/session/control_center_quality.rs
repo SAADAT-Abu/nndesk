@@ -191,8 +191,9 @@ pub(crate) fn render_quality_tab(
                 )),
         );
 
-    let hw_enabled = view.control_ack.hardware_codec_enabled;
-    let hw_pending = view.control_ack.pending_hardware_codec.is_some();
+    let control_ack = view.control_ack_snapshot();
+    let hw_enabled = control_ack.hardware_codec_enabled;
+    let hw_pending = control_ack.pending_hardware_codec.is_some();
     let eff_chroma = if hw_enabled {
         profile.chroma
     } else {
@@ -233,7 +234,7 @@ pub(crate) fn render_quality_tab(
                     theme,
                     cx.listener(|view, _, _, cx| {
                         if let Some(reason) = guard_software_codec_profile_change(
-                            view.control_ack.hardware_codec_enabled,
+                            view.control_ack_snapshot().hardware_codec_enabled,
                             None,
                             Some(ChromaSubsampling::Yuv444),
                             None,
@@ -284,7 +285,7 @@ pub(crate) fn render_quality_tab(
             theme,
             cx.listener(|view, checked: &bool, _, cx| {
                 if let Some(reason) = guard_software_codec_profile_change(
-                    view.control_ack.hardware_codec_enabled,
+                    view.control_ack_snapshot().hardware_codec_enabled,
                     None,
                     None,
                     Some(*checked),
@@ -423,7 +424,7 @@ fn codec_pill(
         theme,
         cx.listener(move |view, _, _, cx| {
             if let Some(reason) = guard_software_codec_profile_change(
-                view.control_ack.hardware_codec_enabled,
+                view.control_ack_snapshot().hardware_codec_enabled,
                 Some(codec),
                 None,
                 None,

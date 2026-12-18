@@ -17,7 +17,9 @@ use crate::{
     },
     session_control_os::{
         spawn_bounded_system_ack_op, spawn_list_display_modes_op, spawn_list_installed_apps_op,
-        spawn_privacy_mode_op, spawn_set_display_mode_op, spawn_set_display_scale_op,
+        spawn_lock_remote_input_op, spawn_privacy_mode_op, spawn_privacy_screen_op,
+        spawn_set_display_mode_op, spawn_set_display_scale_op, spawn_tracked_lock_remote_input_op,
+        spawn_tracked_privacy_mode_op,
     },
     session_media_reconfig::{
         spawn_hardware_codec_toggle_op, spawn_hot_profile_update_op, spawn_mic_passthrough_op,
@@ -210,30 +212,28 @@ pub(super) fn dispatch_authorized_control_side_effects(
         ControlMessage::LockRemoteInput { locked }
             if ctx.granted_mode == AccessMode::FullControl =>
         {
-            let control = Arc::clone(&ctx.system_control);
-            spawn_bounded_system_ack_op(
-                Arc::clone(ctx),
-                SystemControlKind::LockRemoteInput,
-                "切换远端物理键鼠锁定状态",
-                move |state| state.input_locked_active.store(locked, Ordering::SeqCst),
-                move || control.set_input_locked(locked),
-            );
+            spawn_lock_remote_input_op(Arc::clone(ctx), locked);
         }
         ControlMessage::PrivacyScreen { enabled }
             if ctx.granted_mode == AccessMode::FullControl =>
         {
-            let control = Arc::clone(&ctx.system_control);
-            spawn_bounded_system_ack_op(
-                Arc::clone(ctx),
-                SystemControlKind::PrivacyScreen,
-                "切换远端隐私黑屏",
-                move |state| state.privacy_screen_active.store(enabled, Ordering::SeqCst),
-                move || control.set_privacy_screen(enabled),
-            );
+            spawn_privacy_screen_op(Arc::clone(ctx), enabled);
         }
         ControlMessage::SetPrivacyMode { mode } if ctx.granted_mode == AccessMode::FullControl => {
             spawn_privacy_mode_op(Arc::clone(ctx), mode);
         }
+        ControlMessage::TrackedSetPrivacyMode { mode, request_seq }
+            if ctx.granted_mode == AccessMode::FullControl =>
+        {
+            spawn_tracked_privacy_mode_op(Arc::clone(ctx), mode, request_seq);
+        }
+        ControlMessage::TrackedLockRemoteInput {
+            locked,
+            request_seq,
+        } if ctx.granted_mode == AccessMode::FullControl => {
+            spawn_tracked_lock_remote_input_op(Arc::clone(ctx), locked, request_seq);
+        }
+        ControlMessage::SystemControlAckTracked { .. } => {}
         ControlMessage::MuteHostAudio { muted } if ctx.granted_mode == AccessMode::FullControl => {
             let control = Arc::clone(&ctx.system_control);
             spawn_bounded_system_ack_op(

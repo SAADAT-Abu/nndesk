@@ -545,6 +545,27 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                             detail,
                         });
                 }
+                ControlMessage::SystemControlAckTracked {
+                    action,
+                    request_seq,
+                    accepted,
+                    effective_privacy_mode,
+                    input_locked,
+                    recovery_pending,
+                    detail,
+                } => {
+                    args.session.push_tracked_system_control_ack(
+                        nndesk_ui::TrackedSystemControlAck {
+                            action,
+                            request_seq,
+                            accepted,
+                            effective_privacy_mode,
+                            input_locked,
+                            recovery_pending,
+                            detail,
+                        },
+                    );
+                }
                 ControlMessage::NegotiateStream(next_neg) => {
                     handle_hot_stream_renegotiation(&args, next_neg).await;
                 }

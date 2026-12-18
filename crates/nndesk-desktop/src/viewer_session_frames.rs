@@ -11,7 +11,7 @@ use nndesk_application::{
     ports::media::{DecodedFrame, PixelFormat},
 };
 use nndesk_media::AtomicLatestFrameSlot;
-use nndesk_ui::SystemControlAck;
+use nndesk_ui::{AckOutcome, SystemControlAck, TrackedSystemControlAck};
 use tokio::sync::{Notify, oneshot};
 
 use super::{LiveViewerSession, MAX_PENDING_CONTROL_ACKS};
@@ -272,12 +272,115 @@ impl LiveViewerSession {
         }
     }
 
-    /// 将被控端返回的真实 `SystemControlAck` 附带单调序号写入有界环形队列并唤醒全部会话窗口。
-    ///
-    /// 设计约束：序号分配与入队必须在同一把 `system_control_acks` 锁内完成，
-    /// 入队完成后再以 `Release` 发布 `ack_next_seq`，确保读者一旦观察到新序号，
-    /// 对应回执必然已经在队列中，杜绝并发生产者乱序入队导致的序号跳过。
+    /// 安全动作由会话级状态机统一单次消费，不再进入多窗口共享的无序号回执队列。
+    const fn is_security_control_action(action: nndesk_application::SystemControlKind) -> bool {
+        matches!(
+            action,
+            nndesk_application::SystemControlKind::PrivacyScreen
+                | nndesk_application::SystemControlKind::LockRemoteInput
+        )
+    }
+
+    /// 发布一条已由会话唯一消费的安全回执结果：空文案表示重复或过期回执，不污染反馈队列。
+    fn publish_security_feedback(&self, outcome: AckOutcome) {
+        if outcome.message.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .security_feedback
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let seq = self.security_feedback_seq.load(Ordering::Relaxed) + 1;
+        if guard.len() >= MAX_PENDING_CONTROL_ACKS {
+            guard.pop_front();
+        }
+        guard.push_back((seq, outcome));
+        self.security_feedback_seq.store(seq, Ordering::Release);
+    }
+
+    /// 处理被控端旧版无序号回执：安全动作在会话级单次消费，其余动作继续进入有界窗口队列。
     pub fn push_system_control_ack(&self, ack: SystemControlAck) {
+        if Self::is_security_control_action(ack.action) {
+            let outcome = self
+                .control_ack_tracker
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .apply_ack(&ack);
+            self.publish_security_feedback(outcome);
+            self.notify_all_session_windows();
+            return;
+        }
+        self.push_system_control_ack_entry(ack);
+    }
+
+    /// 处理带序号回执：由会话共享状态机按序号单次提交权威状态与恢复责任，再发布不可变反馈。
+    pub fn push_tracked_system_control_ack(&self, ack: TrackedSystemControlAck) {
+        let outcome = self
+            .control_ack_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .apply_tracked_ack(&ack);
+        self.publish_security_feedback(outcome);
+        self.notify_all_session_windows();
+    }
+
+    /// 本地发送失败立即按原 `request_seq` 走权威失败回执，撤销在途挂起而不等待 8 秒超时。
+    pub fn push_local_tracked_send_failure(
+        &self,
+        action: nndesk_application::SystemControlKind,
+        request_seq: u64,
+        detail: &str,
+    ) {
+        let outcome = self
+            .control_ack_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .apply_local_tracked_send_failure(action, request_seq, detail);
+        self.publish_security_feedback(outcome);
+        self.notify_all_session_windows();
+    }
+
+    /// 新会话代次/重连时在会话级统一重置安全状态机与回执队列，避免各窗口各自重置造成竞态。
+    pub fn reset_security_control_session(&self) {
+        self.control_ack_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reset_for_new_session();
+        self.security_feedback
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.system_control_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.notify_all_session_windows();
+    }
+
+    /// 无损读取 `after_seq` 之后会话唯一消费的安全回执反馈，供任意窗口展示同一不可变结果。
+    pub fn security_feedback_since(&self, after_seq: u64) -> (u64, Vec<AckOutcome>) {
+        let guard = self
+            .security_feedback
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut newest = after_seq;
+        let mut out = Vec::new();
+        for (seq, outcome) in guard.iter() {
+            if *seq > after_seq {
+                newest = newest.max(*seq);
+                out.push(outcome.clone());
+            }
+        }
+        (newest, out)
+    }
+
+    /// 返回会话级安全反馈最新序号，供桥接窗口初始化本地游标。
+    pub fn latest_security_feedback_seq(&self) -> u64 {
+        self.security_feedback_seq.load(Ordering::Acquire)
+    }
+
+    /// 序列化非安全旧版回执入队，保持序号分配与队列发布原子性。
+    fn push_system_control_ack_entry(&self, ack: SystemControlAck) {
         let mut guard = self
             .system_control_acks
             .lock()
@@ -314,6 +417,14 @@ impl LiveViewerSession {
         (newest, out)
     }
 
+    /// 兼容旧接口：带序号回执已由会话级状态机单次消费并从窗口队列剥离，窗口侧不再二次消费。
+    pub fn tracked_system_control_acks_since(
+        &self,
+        after_seq: u64,
+    ) -> (u64, Vec<TrackedSystemControlAck>) {
+        (after_seq, Vec::new())
+    }
+
     /// 原子排空自上次轮询以来收到的全部 `SystemControlAck` 回执（单窗口兼容与测试入口）。
     pub fn drain_system_control_acks(&self) -> Vec<SystemControlAck> {
         self.system_control_acks
@@ -324,6 +435,11 @@ impl LiveViewerSession {
             .collect()
     }
 
+    /// 兼容旧接口：带序号回执不落入多窗共享队列，返回空集防止调用方绕过单次消费语义。
+    pub fn drain_tracked_system_control_acks(&self) -> Vec<TrackedSystemControlAck> {
+        Vec::new()
+    }
+
     /// 检查当前是否存在尚未被 UI 消费的 `SystemControlAck` 回执。
     pub fn has_pending_system_control_acks(&self) -> bool {
         !self
@@ -331,6 +447,11 @@ impl LiveViewerSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_empty()
+            || !self
+                .security_feedback
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
     }
 
     /// 写入被控端返回的指定显示器可选分辨率档位缓存。

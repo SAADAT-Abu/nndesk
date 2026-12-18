@@ -58,12 +58,62 @@ pub trait SystemControlBackend: Send + Sync {
     /// 锁定或解除锁定本机物理键鼠输入（Win32 `BlockInput`）。
     fn set_remote_input_locked(&self, locked: bool) -> Result<(), InfraError>;
 
+    /// 关联指定会话的物理键鼠锁申请/释放；默认回退到无归属接口以兼容注入桩。
+    fn set_remote_input_locked_for_owner(
+        &self,
+        locked: bool,
+        _owner: &str,
+    ) -> Result<(), InfraError> {
+        self.set_remote_input_locked(locked)
+    }
+
+    /// 带显式代次票据的归属物理输入锁切换，默认校验后在平台副作用前委托。
+    fn set_remote_input_locked_for_owner_with_ticket(
+        &self,
+        locked: bool,
+        owner: &str,
+        ticket: &nndesk_application::SecurityCommandTicket,
+    ) -> Result<(), InfraError> {
+        ticket.check().map_err(ticket_generation_error)?;
+        self.set_remote_input_locked_for_owner(locked, owner)
+    }
+
+    /// 无条件解除全部物理键鼠锁定责任（紧急退出与进程兜底）。
+    fn force_release_remote_input_lock(&self) -> Result<(), InfraError> {
+        self.set_remote_input_locked(false)
+    }
+
     /// 开启或关闭隐私防窥黑屏。
     fn set_privacy_screen(&self, enabled: bool) -> Result<(), InfraError>;
 
     /// 精细切换被控端防窥模式（`Off` / `BlackoutCurtain` / `MonitorPowerOff`）。
     fn set_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), InfraError> {
         self.set_privacy_screen(mode != PrivacyScreenMode::Off)
+    }
+
+    /// 带显式代次票据的隐私屏切换，默认校验后委托兼容实现。
+    fn set_privacy_mode_with_ticket(
+        &self,
+        mode: PrivacyScreenMode,
+        ticket: &nndesk_application::SecurityCommandTicket,
+    ) -> Result<(), InfraError> {
+        ticket.check().map_err(ticket_generation_error)?;
+        self.set_privacy_mode(mode)
+    }
+
+    /// 带显式代次票据的旧式隐私屏开关兼容入口。
+    fn set_privacy_screen_with_ticket(
+        &self,
+        enabled: bool,
+        ticket: &nndesk_application::SecurityCommandTicket,
+    ) -> Result<(), InfraError> {
+        ticket.check().map_err(ticket_generation_error)?;
+        self.set_privacy_screen(enabled)
+    }
+
+    /// 返回后端视角下实际生效模式；测试注入桩默认回传适配器记录态，真实平台后端覆盖为 OS 权威值。
+    fn effective_privacy_mode(&self, state_mode: PrivacyScreenMode) -> PrivacyScreenMode {
+        state_mode
     }
 
     /// 开启或关闭宿主机默认音频输出设备的系统级静音，并返回变更前的原始静音状态。
@@ -125,7 +175,31 @@ impl SystemControlBackend for WindowsSystemControlBackend {
     }
 
     fn set_remote_input_locked(&self, locked: bool) -> Result<(), InfraError> {
-        crate::platform::win_power_win32::set_block_input(locked)
+        crate::platform::physical_input_lock::set_locked(locked)
+    }
+
+    fn set_remote_input_locked_for_owner(
+        &self,
+        locked: bool,
+        owner: &str,
+    ) -> Result<(), InfraError> {
+        crate::platform::physical_input_lock::set_locked_for_owner(locked, owner)
+    }
+
+    fn set_remote_input_locked_for_owner_with_ticket(
+        &self,
+        locked: bool,
+        owner: &str,
+        ticket: &nndesk_application::SecurityCommandTicket,
+    ) -> Result<(), InfraError> {
+        ticket.check().map_err(ticket_generation_error)?;
+        crate::platform::physical_input_lock::set_locked_for_owner_with_ticket(
+            locked, owner, ticket,
+        )
+    }
+
+    fn force_release_remote_input_lock(&self) -> Result<(), InfraError> {
+        crate::platform::physical_input_lock::force_unlock_all()
     }
 
     fn set_privacy_screen(&self, enabled: bool) -> Result<(), InfraError> {
@@ -138,6 +212,19 @@ impl SystemControlBackend for WindowsSystemControlBackend {
 
     fn set_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), InfraError> {
         crate::platform::win_privacy_curtain::set_windows_privacy_mode(mode)
+    }
+
+    fn set_privacy_mode_with_ticket(
+        &self,
+        mode: PrivacyScreenMode,
+        ticket: &nndesk_application::SecurityCommandTicket,
+    ) -> Result<(), InfraError> {
+        ticket.check().map_err(ticket_generation_error)?;
+        crate::platform::win_privacy_curtain::set_windows_privacy_mode_with_ticket(mode, ticket)
+    }
+
+    fn effective_privacy_mode(&self, _state_mode: PrivacyScreenMode) -> PrivacyScreenMode {
+        crate::platform::win_privacy_curtain::current_windows_privacy_mode()
     }
 
     fn set_host_audio_muted(&self, muted: bool) -> Result<bool, InfraError> {
@@ -171,8 +258,28 @@ impl SystemControlBackend for WindowsSystemControlBackend {
         Err(unsupported_platform_error("lock_remote_input"))
     }
 
+    fn set_remote_input_locked_for_owner(
+        &self,
+        _locked: bool,
+        _owner: &str,
+    ) -> Result<(), InfraError> {
+        Err(unsupported_platform_error("lock_remote_input"))
+    }
+
+    fn force_release_remote_input_lock(&self) -> Result<(), InfraError> {
+        Err(unsupported_platform_error("lock_remote_input"))
+    }
+
     fn set_privacy_screen(&self, _enabled: bool) -> Result<(), InfraError> {
         Err(unsupported_platform_error("privacy_screen"))
+    }
+}
+
+/// 把显式票据校验失败统一映射为基础设施代次过期错误，禁止平台忽略后继续执行。
+fn ticket_generation_error(err: nndesk_application::AppError) -> InfraError {
+    InfraError::InvalidInput {
+        field: "security_command_generation",
+        reason: err.to_string(),
     }
 }
 

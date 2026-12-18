@@ -18,8 +18,10 @@
 #include <stdint.h>
 #include <unistd.h>
 
-typedef void (*NNDeskMacEmergencyHotkeyFn)(void);
-typedef void (*NNDeskMacLayoutChangedFn)(const uint32_t *window_ids, size_t count);
+typedef void (*NNDeskMacEmergencyHotkeyFn)(int32_t cleanup_status);
+typedef void (*NNDeskMacLayoutChangedFn)(uint64_t layout_epoch, const uint32_t *window_ids, size_t count);
+typedef void (*NNDeskMacGammaDowngradedFn)(void);
+typedef bool (*NNDeskMacPrivacyShouldProceedFn)(void *ctx);
 typedef int32_t (*CGSDefaultConnectionFn)(void);
 typedef int32_t (*CGSSetConnectionPropertyFn)(int32_t, int32_t, CFStringRef, CFTypeRef);
 
@@ -31,11 +33,19 @@ static CFMachPortRef g_key_tap = NULL;
 static CFRunLoopSourceRef g_key_tap_source = NULL;
 static bool g_pointer_hidden = false;
 static bool g_gamma_dark = false;
+// 独立记录 Gamma 真实副作用：只要曾成功改写任一物理屏 LUT，就必须在降级/退出时显式恢复 ColorSync。
+static bool g_gamma_applied = false;
+static uint32_t g_gamma_eligible = 0;
+static uint32_t g_gamma_darkened = 0;
+static uint64_t g_layout_epoch = 0;
+static uint64_t g_pending_layout_epoch = 0;
+static bool g_layout_pending = false;
 static bool g_eaten_p = false;
 static bool g_show_notice = true;
 static uint32_t g_our_virtual_vendor = 0x4E4E;
 static NNDeskMacEmergencyHotkeyFn g_on_hotkey_cb = NULL;
 static NNDeskMacLayoutChangedFn g_on_layout_cb = NULL;
+static NNDeskMacGammaDowngradedFn g_on_gamma_downgraded_cb = NULL;
 static NSImage *g_artwork_image = nil;
 static NSImage *g_brand_image = nil;
 
@@ -66,10 +76,12 @@ bool nndesk_mac_privacy_is_supported(void) {
 // 注册物理紧急退出热键回调与显示器插拔透明窗口重建回调。
 void nndesk_mac_privacy_set_callbacks(
     NNDeskMacEmergencyHotkeyFn on_hotkey,
-    NNDeskMacLayoutChangedFn on_layout
+    NNDeskMacLayoutChangedFn on_layout,
+    NNDeskMacGammaDowngradedFn on_gamma_downgraded
 ) {
     g_on_hotkey_cb = on_hotkey;
     g_on_layout_cb = on_layout;
+    g_on_gamma_downgraded_cb = on_gamma_downgraded;
 }
 
 // 动态开启后台进程连接级光标显隐权限（`SetsCursorInBackground`）。
@@ -93,26 +105,68 @@ static bool enable_background_cursor_control(void) {
     return s_ok;
 }
 
-static uint32_t apply_zero_gamma_on_real_displays(void) {
+static void apply_zero_gamma_on_real_displays(uint32_t *out_eligible, uint32_t *out_darkened) {
     const CGGammaValue zero[2] = {0.0f, 0.0f};
     CGDirectDisplayID ids[32];
     uint32_t count = 0;
-    if (CGGetActiveDisplayList(32, ids, &count) != kCGErrorSuccess) {
-        return 0;
-    }
-    uint32_t applied = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t vendor = CGDisplayVendorNumber(ids[i]);
-        uint32_t model = CGDisplayModelNumber(ids[i]);
-        if (vendor == g_our_virtual_vendor ||
-            (vendor == kPlaceholderVendor && model == kPlaceholderModel)) {
-            continue;
+    uint32_t eligible = 0;
+    uint32_t darkened = 0;
+    if (CGGetActiveDisplayList(32, ids, &count) == kCGErrorSuccess) {
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t vendor = CGDisplayVendorNumber(ids[i]);
+            uint32_t model = CGDisplayModelNumber(ids[i]);
+            if (vendor == g_our_virtual_vendor ||
+                (vendor == kPlaceholderVendor && model == kPlaceholderModel)) {
+                continue;
+            }
+            eligible++;
+            if (CGSetDisplayTransferByTable(ids[i], 2, zero, zero, zero) == kCGErrorSuccess) {
+                darkened++;
+                // 只要任一物理屏实际写入全黑 LUT 就立即登记 Gamma 副作用，
+                // 双屏部分成功时也必须能触发 ColorSync 恢复，避免已压黑屏幕永久残留。
+                g_gamma_applied = true;
+            }
         }
-        if (CGSetDisplayTransferByTable(ids[i], 2, zero, zero, zero) == kCGErrorSuccess) {
-            applied++;
-        }
     }
-    return applied;
+    g_gamma_eligible = eligible;
+    g_gamma_darkened = darkened;
+    if (out_eligible) {
+        *out_eligible = eligible;
+    }
+    if (out_darkened) {
+        *out_darkened = darkened;
+    }
+}
+
+static void restore_colorsync_if_gamma_applied(void) {
+    if (g_gamma_applied || g_gamma_dark) {
+        CGDisplayRestoreColorSyncSettings();
+    }
+    g_gamma_applied = false;
+    g_gamma_dark = false;
+}
+
+static void notify_gamma_downgraded(void) {
+    if (g_on_gamma_downgraded_cb) {
+        g_on_gamma_downgraded_cb();
+    }
+}
+
+// 屏幕参数变化/定时刷新时重新尝试置黑：仅全屏成功保留 Gamma；部分失败立即恢复 ColorSync 并通知 Rust 降级。
+static void reapply_gamma_for_current_layout(bool notify_on_downgrade) {
+    bool was_dark = g_gamma_dark;
+    uint32_t eligible = 0;
+    uint32_t darkened = 0;
+    apply_zero_gamma_on_real_displays(&eligible, &darkened);
+    if (eligible > 0 && darkened == eligible) {
+        g_gamma_dark = true;
+        g_gamma_applied = true;
+        return;
+    }
+    restore_colorsync_if_gamma_applied();
+    if (notify_on_downgrade && was_dark) {
+        notify_gamma_downgraded();
+    }
 }
 
 static void stop_gamma_timer_and_restore_colorsync(void) {
@@ -120,16 +174,19 @@ static void stop_gamma_timer_and_restore_colorsync(void) {
         dispatch_source_cancel(g_gamma_timer);
         g_gamma_timer = nil;
     }
-    if (g_gamma_dark) {
-        CGDisplayRestoreColorSyncSettings();
-        g_gamma_dark = false;
-    }
+    restore_colorsync_if_gamma_applied();
 }
 
 // 供看门狗与冷启动在任意线程无锁幂等恢复系统鼠标光标与物理屏 ColorSync Gamma LUT。
 void nndesk_mac_restore_gamma_and_cursor(void) {
     CGDisplayRestoreColorSyncSettings();
-    CGDisplayShowCursor(CGMainDisplayID());
+    g_gamma_applied = false;
+    g_gamma_dark = false;
+    if (CGDisplayShowCursor(CGMainDisplayID()) != kCGErrorSuccess) {
+        // 恢复失败时保留持有标记，交给上层看门狗继续重试。
+        return;
+    }
+    g_pointer_hidden = false;
 }
 
 static NSColor *srgb_color_a(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
@@ -491,9 +548,16 @@ static NSMutableArray<NSWindow *> *build_curtain_windows_for_screens(void) {
     return fresh;
 }
 
-// 提交换代事务：先校验新一代完整覆盖当前全部屏幕，再显影新一代并回收旧一代。
-// 返回 0 表示成功；-4 表示新一代未覆盖全部屏幕，调用方必须回滚而不是撤防。
-static int32_t commit_layout_on_main(void) {
+// 提交换代事务：必须携带当前 layout_epoch，先校验新一代完整覆盖当前全部屏幕，再显影并回收旧一代。
+// 返回 0 表示成功；-3 表示过期代次；-4 表示新一代未覆盖全部屏幕，调用方必须回滚。
+static int32_t commit_layout_on_main(uint64_t layout_epoch) {
+    if (layout_epoch == 0 || layout_epoch != __atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE)) {
+        return -3;
+    }
+    if (!g_layout_pending) {
+        return 0;
+    }
+    g_layout_pending = false;
     if (!g_retiring_windows || g_retiring_windows.count == 0) {
         return 0;
     }
@@ -512,8 +576,16 @@ static int32_t commit_layout_on_main(void) {
     return 0;
 }
 
-// 回滚换代事务：保留旧一代幕布继续遮挡，移除未显影的新一代透明窗，绝无声撤防。
-static void rollback_layout_on_main(void) {
+// 回滚换代事务：只有匹配当前 layout_epoch 且保留旧一代时生效；移除未显影新窗并恢复旧幕布不透明。
+static void rollback_layout_on_main(uint64_t layout_epoch) {
+    if (layout_epoch == 0 || layout_epoch != __atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    if (g_layout_pending) {
+        g_layout_pending = false;
+    }
+    // 无论是否存在旧幕布，回滚都必须推进代次，使同一 layout_epoch 的迟到显影/提交全部失效。
+    __atomic_add_fetch(&g_layout_epoch, 1, __ATOMIC_ACQ_REL);
     if (!g_retiring_windows || g_retiring_windows.count == 0) {
         return;
     }
@@ -528,15 +600,15 @@ static void rollback_layout_on_main(void) {
     }
 }
 
-// 显示参数变化时换代重建：旧一代不透明幕布保持可见，先在其上方预备新一代透明窗；
-// 上层对「旧+新」窗口 ID 并集完成采集排除后显影新一代并回收旧一代，彻底消除黑屏闪烁。
-static void rebuild_transparent_windows_on_main(void) {
+// 显示参数变化时换代重建：先把上一代未确认事务回滚到旧幕布，再预备新一代透明窗；
+// 新代次必须等待 Rust 完成 SCK 排除并集同步后凭新 epoch 提交，禁止自动显影绕过确认。
+static uint64_t rebuild_transparent_windows_on_main(void) {
     if (g_retiring_windows && g_retiring_windows.count > 0) {
-        int32_t committed = commit_layout_on_main();
-        if (committed != 0) {
-            rollback_layout_on_main();
-        }
+        rollback_layout_on_main(__atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE));
     }
+    uint64_t next_epoch = __atomic_add_fetch(&g_layout_epoch, 1, __ATOMIC_ACQ_REL);
+    g_pending_layout_epoch = next_epoch;
+    g_layout_pending = true;
     NSMutableArray<NSWindow *> *previous = g_privacy_windows;
     NSMutableArray<NSWindow *> *fresh = build_curtain_windows_for_screens();
     g_privacy_windows = fresh;
@@ -545,27 +617,32 @@ static void rebuild_transparent_windows_on_main(void) {
     } else {
         g_retiring_windows = nil;
     }
+    return next_epoch;
 }
 
-// 提交换代窗口可见性（Rust 侧确认 SCK 排除并集同步成功后调用）。
-int32_t nndesk_mac_privacy_commit_layout(void) {
+// 提交换代窗口可见性（Rust 侧确认 SCK 排除并集同步成功后携带 epoch 调用）。
+int32_t nndesk_mac_privacy_commit_layout(uint64_t layout_epoch) {
     __block int32_t status = 0;
     if (!run_on_appkit_main_sync(^{
-            status = commit_layout_on_main();
+            status = commit_layout_on_main(layout_epoch);
         })) {
         return -2;
     }
     return status;
 }
 
-// 回滚换代窗口：保留旧幕布，移除未显影新窗（Rust 侧过滤/遮挡失败时调用）。
-void nndesk_mac_privacy_rollback_layout(void) {
+// 回滚换代窗口：保留旧幕布，移除未显影新窗（仅接受当前 layout_epoch）。
+void nndesk_mac_privacy_rollback_layout(uint64_t layout_epoch) {
     (void)run_on_appkit_main_sync(^{
-        rollback_layout_on_main();
+        rollback_layout_on_main(layout_epoch);
     });
 }
 
-static void hide_all_on_main(void);
+uint64_t nndesk_mac_privacy_layout_epoch(void) {
+    return __atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE);
+}
+
+static int32_t hide_all_on_main(void);
 
 static CGEventRef privacy_event_tap_cb(
     CGEventTapProxy proxy,
@@ -599,9 +676,9 @@ static CGEventRef privacy_event_tap_cb(
     if (type == kCGEventKeyDown && ctrl && alt && !cmd) {
         if (!g_eaten_p && CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) == 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                hide_all_on_main();
+                int32_t cleanup_status = hide_all_on_main();
                 if (g_on_hotkey_cb) {
-                    g_on_hotkey_cb();
+                    g_on_hotkey_cb(cleanup_status);
                 }
             });
         }
@@ -622,18 +699,18 @@ static void install_hotkey_and_screen_observer_on_main(void) {
                         if (g_privacy_windows.count == 0) {
                             return;
                         }
-                        rebuild_transparent_windows_on_main();
+                        uint64_t layout_epoch = rebuild_transparent_windows_on_main();
                         if (g_gamma_dark) {
-                            apply_zero_gamma_on_real_displays();
+                            reapply_gamma_for_current_layout(true);
                         }
                         NSUInteger total = g_privacy_windows.count +
                             (g_retiring_windows ? g_retiring_windows.count : 0);
                         if (!g_on_layout_cb) {
-                            rollback_layout_on_main();
+                            rollback_layout_on_main(layout_epoch);
                             return;
                         }
                         if (total > 0) {
-                            // 传入「新一代 + 待退役旧一代」并集窗口 ID，确保采集排除同步覆盖换代窗口。
+                            // 传入「新一代 + 待退役旧一代」并集窗口 ID 与本次 epoch，确保采集排除同步覆盖换代窗口。
                             NSMutableData *buf = [NSMutableData dataWithLength:total * sizeof(uint32_t)];
                             uint32_t *ids = (uint32_t *)buf.mutableBytes;
                             size_t n = 0;
@@ -646,7 +723,7 @@ static void install_hotkey_and_screen_observer_on_main(void) {
                             NNDeskMacLayoutChangedFn cb = g_on_layout_cb;
                             // 异步派发到交互优先级后台队列：避免阻塞 AppKit 主线程导致 SCShareableContent 与 reveal dispatch_sync 互锁。
                             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-                                cb((const uint32_t *)buf.bytes, n);
+                                cb(layout_epoch, (const uint32_t *)buf.bytes, n);
                             });
                         }
                     }];
@@ -666,12 +743,16 @@ static void install_hotkey_and_screen_observer_on_main(void) {
     }
 }
 
-static void hide_all_on_main(void) {
+static int32_t hide_all_on_main(void) {
     stop_gamma_timer_and_restore_colorsync();
     g_eaten_p = false;
+    int32_t cursor_status = 0;
     if (g_pointer_hidden) {
-        CGDisplayShowCursor(CGMainDisplayID());
-        g_pointer_hidden = false;
+        if (CGDisplayShowCursor(CGMainDisplayID()) == kCGErrorSuccess) {
+            g_pointer_hidden = false;
+        } else {
+            cursor_status = -6;
+        }
     }
     if (g_key_tap) {
         CGEventTapEnable(g_key_tap, false);
@@ -699,9 +780,10 @@ static void hide_all_on_main(void) {
     g_retiring_windows = nil;
     g_artwork_image = nil;
     g_brand_image = nil;
+    return cursor_status;
 }
 
-// 第一阶段：创建 `alphaValue = 0.0` 的 `CGShieldingWindowLevel` 遮罩窗并写出 `CGWindowID` 列表。
+// 第一阶段：创建 `alphaValue = 0.0` 的 `CGShieldingWindowLevel` 遮罩窗并写出 `CGWindowID` 列表与 layout_epoch。
 int32_t nndesk_mac_privacy_prepare_hidden(
     bool show_notice,
     uint32_t our_virtual_vendor,
@@ -711,7 +793,8 @@ int32_t nndesk_mac_privacy_prepare_hidden(
     size_t brand_len,
     uint32_t *out_window_ids,
     size_t max_window_ids,
-    size_t *out_count
+    size_t *out_count,
+    uint64_t *out_layout_epoch
 ) {
     if (!out_window_ids || !out_count || max_window_ids == 0) {
         return -1;
@@ -732,12 +815,19 @@ int32_t nndesk_mac_privacy_prepare_hidden(
         } else {
             g_brand_image = nil;
         }
+        uint64_t epoch = 0;
         if (g_privacy_windows.count == 0) {
-            rebuild_transparent_windows_on_main();
+            epoch = rebuild_transparent_windows_on_main();
         } else {
+            if (g_retiring_windows && g_retiring_windows.count > 0) {
+                rollback_layout_on_main(__atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE));
+            }
             for (NSWindow *w in g_privacy_windows) {
                 w.contentView = build_curtain_view(w.frame.size, g_show_notice);
             }
+            epoch = __atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE);
+            g_pending_layout_epoch = epoch;
+            g_layout_pending = true;
         }
         install_hotkey_and_screen_observer_on_main();
         size_t n = g_privacy_windows.count;
@@ -748,6 +838,9 @@ int32_t nndesk_mac_privacy_prepare_hidden(
             out_window_ids[i] = (uint32_t)g_privacy_windows[i].windowNumber;
         }
         written = n;
+        if (out_layout_epoch) {
+            *out_layout_epoch = epoch;
+        }
     });
     if (!ran) {
         return -2;
@@ -756,16 +849,36 @@ int32_t nndesk_mac_privacy_prepare_hidden(
     return 0;
 }
 
-// 第二阶段：确认采集器已排除上述 `CGWindowID` 后，将遮罩窗显影为 `alpha = 1.0`、隐藏本地光标并按需开启全黑 Gamma LUT。
-int32_t nndesk_mac_privacy_reveal(bool hide_cursor, bool enable_black_gamma) {
+// 第二阶段：确认采集器已排除上述 `CGWindowID` 后，凭匹配 layout_epoch 显影并回传真实 gamma_dark / cursor_hidden。
+int32_t nndesk_mac_privacy_reveal(
+    uint64_t layout_epoch,
+    bool hide_cursor,
+    bool enable_black_gamma,
+    NNDeskMacPrivacyShouldProceedFn should_proceed,
+    void *should_proceed_ctx,
+    bool *out_gamma_dark,
+    bool *out_cursor_hidden
+) {
     __block int32_t status = 0;
     bool ran = run_on_appkit_main_sync(^{
+        if (layout_epoch == 0 ||
+            layout_epoch != __atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE)) {
+            status = -3;
+            return;
+        }
         if (g_privacy_windows.count == 0) {
             status = -3;
             return;
         }
-        if (commit_layout_on_main() != 0) {
-            status = -4;
+        // AppKit 主线程在提交显影/改光标/Gamma 前最后一次原子复核凭证或条件归属；
+        // 取消时返回专用码且不产生任何 OS 副作用。
+        if (should_proceed && !should_proceed(should_proceed_ctx)) {
+            status = -5;
+            return;
+        }
+        int32_t committed = commit_layout_on_main(layout_epoch);
+        if (committed != 0) {
+            status = committed;
             return;
         }
         if (g_privacy_windows.count < [NSScreen screens].count) {
@@ -781,13 +894,23 @@ int32_t nndesk_mac_privacy_reveal(bool hide_cursor, bool enable_black_gamma) {
                 g_pointer_hidden = true;
             }
         } else if (!hide_cursor && g_pointer_hidden) {
-            CGDisplayShowCursor(CGMainDisplayID());
-            g_pointer_hidden = false;
+            if (CGDisplayShowCursor(CGMainDisplayID()) == kCGErrorSuccess) {
+                g_pointer_hidden = false;
+            }
         }
 
         if (enable_black_gamma) {
-            uint32_t darkened = apply_zero_gamma_on_real_displays();
-            g_gamma_dark = (darkened > 0);
+            uint32_t eligible = 0;
+            uint32_t darkened = 0;
+            apply_zero_gamma_on_real_displays(&eligible, &darkened);
+            // 只有全部合格物理屏均置黑才允许报告真熄屏；部分成功如实回退黑幕并立即恢复 ColorSync。
+            if (eligible > 0 && darkened == eligible) {
+                g_gamma_dark = true;
+                g_gamma_applied = true;
+            } else {
+                // 部分/全部失败：apply_zero 已在任一成功时登记 applied，此处必定恢复 ColorSync 并同步降级。
+                restore_colorsync_if_gamma_applied();
+            }
             if (!g_gamma_timer && g_gamma_dark) {
                 g_gamma_timer = dispatch_source_create(
                     DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue()
@@ -800,7 +923,7 @@ int32_t nndesk_mac_privacy_reveal(bool hide_cursor, bool enable_black_gamma) {
                 );
                 dispatch_source_set_event_handler(g_gamma_timer, ^{
                     if (g_gamma_dark) {
-                        apply_zero_gamma_on_real_displays();
+                        reapply_gamma_for_current_layout(true);
                     }
                 });
                 dispatch_resume(g_gamma_timer);
@@ -808,24 +931,26 @@ int32_t nndesk_mac_privacy_reveal(bool hide_cursor, bool enable_black_gamma) {
         } else {
             stop_gamma_timer_and_restore_colorsync();
         }
+        if (out_gamma_dark) {
+            *out_gamma_dark = g_gamma_dark;
+        }
+        if (out_cursor_hidden) {
+            *out_cursor_hidden = g_pointer_hidden;
+        }
     });
     return ran ? status : -2;
 }
 
-// 查询当前全黑 Gamma 是否真实在至少一块物理屏上生效（零真实显示器时不得伪报真熄屏）。
-bool nndesk_mac_privacy_effective_gamma_dark(void) {
-    return g_gamma_dark;
-}
-
-// 关闭 macOS 防窥保护幕并同步还原全黑 Gamma LUT 与系统光标，返回是否在 AppKit 主线程执行成功。
+// 关闭 macOS 防窥保护幕并同步还原全黑 Gamma LUT 与系统光标，返回真实执行结果。
 int32_t nndesk_mac_privacy_hide_checked(void) {
+    __block int32_t status = 0;
     if (!run_on_appkit_main_sync(^{
-            hide_all_on_main();
+            status = hide_all_on_main();
         })) {
         nndesk_mac_restore_gamma_and_cursor();
         return -2;
     }
-    return 0;
+    return status;
 }
 
 void nndesk_mac_privacy_hide(void) {

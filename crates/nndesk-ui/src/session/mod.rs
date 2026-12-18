@@ -3,7 +3,11 @@
 //!
 //! @author kongweiguang
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use gpui_kit::{
     AnyWindowHandle, Bounds, Context, Entity, FocusHandle, Pixels, Subscription, Task, Window,
@@ -208,7 +212,8 @@ pub struct RemoteSessionView {
     pub(crate) active_topbar_popover: Option<TopbarPopover>,
     pub(crate) fullscreen_hud: FullscreenHudState,
     pub(crate) hud_visible: bool,
-    pub(crate) control_ack: SystemControlAckTracker,
+    /// 会话级共享安全确认状态机：同一 LiveViewerSession 的主窗与全部副屏窗共享同一份权威状态。
+    pub(crate) control_ack: Arc<Mutex<SystemControlAckTracker>>,
     pub(crate) lock_on_disconnect: bool,
     pub(crate) pending_power_confirm: Option<RemotePowerAction>,
     pub(crate) port_forward_modal_open: bool,
@@ -252,6 +257,23 @@ pub struct RemoteSessionView {
 }
 
 impl RemoteSessionView {
+    /// 拷贝当前会话级安全状态快照，供绘制与弹层逻辑读取，避免持有互斥锁跨 UI 回调。
+    pub(crate) fn control_ack_snapshot(&self) -> SystemControlAckTracker {
+        self.control_ack
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// 在互斥保护下修改共享确认状态机，确保多显示器窗口对同一安全操作只能提交一次。
+    pub(crate) fn with_control_ack<R>(
+        &self,
+        f: impl FnOnce(&mut SystemControlAckTracker) -> R,
+    ) -> R {
+        let mut guard = self.control_ack.lock().unwrap_or_else(|p| p.into_inner());
+        f(&mut guard)
+    }
+
     /// 创建会话时只在视图保留已确认槽位，在途挂载随控制回执统一初始化和回收。
     pub fn new(
         device_name: impl Into<String>,
@@ -265,6 +287,9 @@ impl RemoteSessionView {
         let owner_window = window.window_handle();
         let window_scale_factor = window.scale_factor();
         let local_display_spec = resolve_window_local_display_spec(bridge.as_ref(), window, cx);
+        let control_ack = bridge
+            .shared_control_ack_tracker()
+            .unwrap_or_else(|| Arc::new(Mutex::new(SystemControlAckTracker::default())));
         let initial_volume = bridge.audio_volume().clamp(0.0, 1.0);
         let last_nonzero_volume = if initial_volume > 0.0 {
             initial_volume
@@ -472,7 +497,7 @@ impl RemoteSessionView {
             active_topbar_popover: None,
             fullscreen_hud: FullscreenHudState::default(),
             hud_visible: true,
-            control_ack: SystemControlAckTracker::default(),
+            control_ack,
             lock_on_disconnect: false,
             pending_power_confirm: None,
             port_forward_modal_open: false,

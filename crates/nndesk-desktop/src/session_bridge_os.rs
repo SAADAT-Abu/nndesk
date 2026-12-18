@@ -78,7 +78,10 @@ pub(super) fn control_message_to_system_kind(
         ControlMessage::PrivacyScreen { .. } | ControlMessage::SetPrivacyMode { .. } => {
             Some(SystemControlKind::PrivacyScreen)
         }
-        ControlMessage::LockRemoteInput { .. } => Some(SystemControlKind::LockRemoteInput),
+        ControlMessage::LockRemoteInput { .. } | ControlMessage::TrackedLockRemoteInput { .. } => {
+            Some(SystemControlKind::LockRemoteInput)
+        }
+        ControlMessage::TrackedSetPrivacyMode { .. } => Some(SystemControlKind::PrivacyScreen),
         ControlMessage::MuteHostAudio { .. } => Some(SystemControlKind::MuteHostAudio),
         ControlMessage::RequestVirtualDisplay { .. }
         | ControlMessage::AttachVirtualDisplay { .. } => Some(SystemControlKind::VirtualDisplay),

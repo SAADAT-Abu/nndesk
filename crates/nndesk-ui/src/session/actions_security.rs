@@ -53,7 +53,7 @@ impl RemoteSessionView {
     pub(crate) fn set_restore_host_audio(&mut self, enabled: bool, cx: &mut Context<Self>) {
         match self.bridge.set_restore_host_audio(enabled) {
             Ok(()) => {
-                self.control_ack.restore_host_audio = enabled;
+                self.with_control_ack(|ack| ack.restore_host_audio = enabled);
                 self.show_banner_note(
                     if enabled {
                         "远程结束后将自动恢复被控端声音设置"
@@ -69,7 +69,8 @@ impl RemoteSessionView {
 
     /// 开关被控端外放静音。
     pub(crate) fn toggle_host_muted(&mut self, cx: &mut Context<Self>) {
-        if self.control_ack.pending_host_mute.is_some() {
+        let control_ack = self.control_ack_snapshot();
+        if control_ack.pending_host_mute.is_some() {
             return;
         }
         let decision = self.feature_capability(SessionFeature::HostMute);
@@ -82,10 +83,10 @@ impl RemoteSessionView {
             );
             return;
         }
-        let next = !self.control_ack.host_muted;
+        let next = !control_ack.host_muted;
         match self.bridge.set_host_muted(next) {
             Ok(()) => {
-                let note = self.control_ack.begin_host_mute(next);
+                let note = self.with_control_ack(|ack| ack.begin_host_mute(next));
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(BannerTone::Info, note, cx);
             }
@@ -95,7 +96,8 @@ impl RemoteSessionView {
 
     /// 精细切换被控端防窥模式（关闭 / 隐私黑屏 / 关闭物理屏）。
     pub(crate) fn set_privacy_mode(&mut self, mode: PrivacyScreenMode, cx: &mut Context<Self>) {
-        if self.control_ack.pending_privacy_screen.is_some() {
+        let control_ack = self.control_ack_snapshot();
+        if control_ack.pending_privacy_screen.is_some() {
             return;
         }
         let decision = self.feature_capability(SessionFeature::PrivacyScreen);
@@ -108,24 +110,44 @@ impl RemoteSessionView {
             );
             return;
         }
-        // 显式 `Off` 始终放行作为远端状态漂移/超时后的安全恢复路径，
-        // 仅抑制与已确认模式重复的非 `Off` 请求。
-        if !self.control_ack.should_send_privacy_mode(mode) {
+        // 回执超时后进入待对账态：仅放行显式 `Off` 作为安全恢复路径，阻断新的开启/切屏盲发。
+        if control_ack.privacy_reconcile_required() && mode != PrivacyScreenMode::Off {
+            self.show_error_banner(
+                "被控端上一防窥请求状态待对账，仅允许显式关闭隐私屏（Off）恢复".to_owned(),
+                cx,
+            );
             return;
         }
-        match self.bridge.set_privacy_mode(mode) {
+        // 显式 `Off` 始终放行作为远端状态漂移/超时后的安全恢复路径，
+        // 仅抑制与已确认模式重复的非 `Off` 请求。
+        if !control_ack.should_send_privacy_mode(mode) {
+            return;
+        }
+        let tracked = self.bridge.supports_tracked_system_control();
+        let (note, request_seq) = self.with_control_ack(|ack| {
+            ack.set_tracked_protocol(tracked);
+            let note = ack.begin_privacy_mode(mode);
+            (note, ack.pending_privacy_request_seq())
+        });
+        let seq = tracked.then_some(request_seq).flatten();
+        match self.bridge.set_privacy_mode_request(mode, seq) {
             Ok(()) => {
-                let note = self.control_ack.begin_privacy_mode(mode);
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(BannerTone::Info, note, cx);
             }
-            Err(err) => self.show_error_banner(err, cx),
+            Err(err) => {
+                self.with_control_ack(|ack| {
+                    ack.withdraw_pending_privacy_request(seq);
+                });
+                self.show_error_banner(err, cx);
+            }
         }
     }
 
     /// 开关锁定被控端本地物理键鼠。
     pub(crate) fn toggle_lock_remote_input(&mut self, cx: &mut Context<Self>) {
-        if self.control_ack.pending_remote_input_lock.is_some() {
+        let control_ack = self.control_ack_snapshot();
+        if control_ack.pending_remote_input_lock.is_some() {
             return;
         }
         let decision = self.feature_capability(SessionFeature::LockRemoteInput);
@@ -138,14 +160,31 @@ impl RemoteSessionView {
             );
             return;
         }
-        let next = !self.control_ack.remote_input_locked;
-        match self.bridge.set_lock_remote_input(next) {
+        // 回执超时后进入待对账态：禁止继续盲发锁定，自动收敛为显式解锁（false）安全恢复。
+        let reconcile = control_ack.input_lock_reconcile_required();
+        let next = if reconcile {
+            false
+        } else {
+            !control_ack.remote_input_locked
+        };
+        let tracked = self.bridge.supports_tracked_system_control();
+        let (note, request_seq) = self.with_control_ack(|ack| {
+            ack.set_tracked_protocol(tracked);
+            let note = ack.begin_lock_remote_input(next);
+            (note, ack.pending_input_lock_request_seq())
+        });
+        let seq = tracked.then_some(request_seq).flatten();
+        match self.bridge.set_lock_remote_input_request(next, seq) {
             Ok(()) => {
-                let note = self.control_ack.begin_lock_remote_input(next);
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(BannerTone::Info, note, cx);
             }
-            Err(err) => self.show_error_banner(err, cx),
+            Err(err) => {
+                self.with_control_ack(|ack| {
+                    ack.withdraw_pending_input_lock_request(seq);
+                });
+                self.show_error_banner(err, cx);
+            }
         }
     }
 

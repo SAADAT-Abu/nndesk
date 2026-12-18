@@ -4,18 +4,20 @@
 
 use nndesk_domain::{
     AccessMode, AudioDeviceBrief, ChromaSubsampling, ColorDepth, DeviceOs, PortProtocol,
-    StreamProfile, TerminalSessionInfo, TransferId, VideoCodecKind, VirtualDisplayMode,
+    PrivacyScreenMode, StreamProfile, TerminalSessionInfo, TransferId, VideoCodecKind,
+    VirtualDisplayMode,
 };
 use nndesk_protocol::{
     AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload, CodecCapabilities,
-    ControlMessage, CursorShapeUpdate, DatagramPacket, DisplayDescriptor, FileTransferFrame,
-    FrameFlags, HandshakeHello, HostPlatformCapabilities, IdrReason, KeyState,
-    MAX_CONTROL_FRAME_BYTES, MAX_VIDEO_PAYLOAD_BYTES, ModifierFlags, MouseButton, NormalizedCoord,
-    PROTOCOL_ALPN, PROTOCOL_VERSION, PortForwardFrame, ProtocolError, ReliableInputEvent,
-    RemotePowerAction, RemoteTerminalFrame, StreamNegotiation, SystemControlKind,
-    VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, WireVideoCodec, bulk::compute_blake3,
-    compute_frame_delay_ms, decode_bulk_frame, decode_control_frame, encode_bulk_frame,
-    encode_control_frame, try_decode_control_frame,
+    ControlMessage, CursorShapeUpdate, DatagramPacket, DisplayDescriptor,
+    FEAT_SYSTEM_CONTROL_TRACKED_ACK, FileTransferFrame, FrameFlags, HandshakeHello,
+    HostPlatformCapabilities, IdrReason, KeyState, MAX_CONTROL_FRAME_BYTES,
+    MAX_VIDEO_PAYLOAD_BYTES, ModifierFlags, MouseButton, NormalizedCoord, PROTOCOL_ALPN,
+    PROTOCOL_VERSION, PortForwardFrame, ProtocolError, ReliableInputEvent, RemotePowerAction,
+    RemoteTerminalFrame, StreamNegotiation, SystemControlKind, VIDEO_FRAME_HEADER_SIZE,
+    VideoFrameHeader, WireVideoCodec, bulk::compute_blake3, compute_frame_delay_ms,
+    decode_bulk_frame, decode_control_frame, encode_bulk_frame, encode_control_frame,
+    try_decode_control_frame,
 };
 use uuid::Uuid;
 
@@ -609,4 +611,55 @@ fn voice_intercom_wire_roundtrip_and_capabilities_missing_field_compat() {
     );
     assert!(!decoded_caps.supports_display_mode_switch);
     assert_eq!(decoded_caps.missing_permissions, vec!["Audio".to_owned()]);
+}
+
+/// 系统控制请求关联扩展只能追加在末尾并通过专用特性位门控，旧端基础消息布局与特性位保持不变。
+#[test]
+fn tracked_system_control_messages_are_feature_gated_and_roundtrip() {
+    let messages = [
+        ControlMessage::TrackedSetPrivacyMode {
+            mode: PrivacyScreenMode::MonitorPowerOff,
+            request_seq: 42,
+        },
+        ControlMessage::TrackedLockRemoteInput {
+            locked: true,
+            request_seq: 43,
+        },
+        ControlMessage::SystemControlAckTracked {
+            action: SystemControlKind::PrivacyScreen,
+            request_seq: 44,
+            accepted: true,
+            effective_privacy_mode: PrivacyScreenMode::BlackoutCurtain,
+            input_locked: false,
+            recovery_pending: true,
+            detail: Some("已降级为黑幕并保留恢复责任".to_owned()),
+        },
+    ];
+    for message in &messages {
+        assert_eq!(
+            message.required_feature_bit(),
+            FEAT_SYSTEM_CONTROL_TRACKED_ACK,
+            "新协议系统控制消息必须声明专用特性位"
+        );
+        let encoded = encode_control_frame(message).expect("encode tracked control");
+        let decoded = decode_control_frame(&encoded).expect("decode tracked control");
+        assert_eq!(&decoded, message);
+    }
+    for legacy in [
+        ControlMessage::SetPrivacyMode {
+            mode: PrivacyScreenMode::Off,
+        },
+        ControlMessage::LockRemoteInput { locked: false },
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::PrivacyScreen,
+            accepted: true,
+            detail: None,
+        },
+    ] {
+        assert_eq!(
+            legacy.required_feature_bit(),
+            0,
+            "既有旧版消息不得被追加特性位门控破坏兼容"
+        );
+    }
 }

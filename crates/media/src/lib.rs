@@ -165,6 +165,8 @@ pub use frame_pool::{
     AtomicLatestFrameSlot, DEFAULT_FRAME_POOL_MAX_BYTES, FrameBufferPool, FramePoolStats,
     FrameSurface, GpuSurfaceBackend, LatestSlotStats, PooledBuffer,
 };
+#[cfg(all(feature = "desktop", windows))]
+pub use input::win_sendinput_worker::{WinSendInputWorker, shared_win_sendinput_worker};
 #[cfg(feature = "desktop")]
 pub use input::{
     CursorStateTracker, DesktopRect, HardwareScancode, InputInjectorFactory, VirtualDesktopBounds,

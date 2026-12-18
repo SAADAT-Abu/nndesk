@@ -203,12 +203,13 @@ fn render_voice_card(
 ) -> AnyElement {
     let mic_cap = view.feature_capability(SessionFeature::MicPassthrough);
     let intercom_cap = view.feature_capability(SessionFeature::VoiceIntercom);
-    let mic_pending = view.control_ack.pending_mic_passthrough.is_some();
-    let intercom_pending = view.control_ack.pending_voice_intercom.is_some();
+    let control_ack = view.control_ack_snapshot();
+    let mic_pending = control_ack.pending_mic_passthrough.is_some();
+    let intercom_pending = control_ack.pending_voice_intercom.is_some();
     let voice_busy = mic_pending || intercom_pending;
 
-    let mic_allowed = mic_cap.enabled || view.control_ack.mic_passthrough_enabled;
-    let intercom_allowed = intercom_cap.enabled || view.control_ack.voice_intercom_enabled;
+    let mic_allowed = mic_cap.enabled || control_ack.mic_passthrough_enabled;
+    let intercom_allowed = intercom_cap.enabled || control_ack.voice_intercom_enabled;
     let mic_reason = mic_cap
         .disabled_reason
         .clone()
@@ -240,7 +241,7 @@ fn render_voice_card(
                 } else {
                     "供远端会议与语音软件直接收音"
                 })),
-                checked: view.control_ack.mic_passthrough_enabled,
+                checked: control_ack.mic_passthrough_enabled,
                 disabled: !mic_allowed || voice_busy,
                 disabled_badge: (!mic_allowed).then(|| mic_cap.badge_or_default()),
             },
@@ -261,7 +262,7 @@ fn render_voice_card(
                 } else {
                     "通过远端扬声器实时通话"
                 })),
-                checked: view.control_ack.voice_intercom_enabled,
+                checked: control_ack.voice_intercom_enabled,
                 disabled: !intercom_allowed || voice_busy,
                 disabled_badge: (!intercom_allowed).then(|| intercom_cap.badge_or_default()),
             },

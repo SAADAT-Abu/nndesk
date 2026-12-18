@@ -6,6 +6,7 @@ use super::{
     win_sendinput::*,
     win_sendinput_worker::{
         build_unicode_input_batch, encode_mouse_button_flags, query_virtual_desktop_bounds,
+        shared_win_sendinput_worker,
     },
 };
 use crate::capture::win_wgc_popup::native::{bounds, hwnd};
@@ -388,13 +389,37 @@ impl InputOwner {
     }
 }
 
-#[derive(Default)]
 pub struct WindowInputEngine {
-    worker: WinSendInputWorker,
+    worker: Arc<WinSendInputWorker>,
     keys: HashSet<ResolvedWinKey>,
     buttons: HashSet<MouseButton>,
     held: Option<HeldInput>,
     retry: bool,
+}
+
+impl Default for WindowInputEngine {
+    /// 单应用窗口输入引擎默认绑定进程共享输入线程，与桌面注入及物理输入锁保持同线程契约。
+    fn default() -> Self {
+        Self::with_worker(shared_win_sendinput_worker())
+    }
+}
+
+impl WindowInputEngine {
+    /// 返回绑定的共享输入线程工作器引用（供契约测试核对与桌面注入/BlockInput 同线程）。
+    pub fn worker(&self) -> &WinSendInputWorker {
+        self.worker.as_ref()
+    }
+
+    /// 显式绑定输入线程工作器，供隔离测试验证持键释放逻辑而不触发真实系统输入。
+    pub fn with_worker(worker: Arc<WinSendInputWorker>) -> Self {
+        Self {
+            worker,
+            keys: HashSet::new(),
+            buttons: HashSet::new(),
+            held: None,
+            retry: false,
+        }
+    }
 }
 
 /// 全局串行输入归属与注入协调器；锁只跨越单次同步状态转换/注入，绝不跨 `.await` 或会话寿命持有。

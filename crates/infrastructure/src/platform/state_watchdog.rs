@@ -228,6 +228,19 @@ pub fn disarm_global_state_watchdog(reason: WatchdogGuardReason) -> Result<(), I
     with_global_watchdog(|ctrl| ctrl.disarm_reason(reason))
 }
 
+/// 查询全局看门狗指定保护原因当前是否已布防，供显影取消时保留既有光标/Gamma 保护责任。
+pub fn is_global_state_watchdog_armed(reason: WatchdogGuardReason) -> bool {
+    GLOBAL_WATCHDOG
+        .get()
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|controller| controller.active_reasons().contains(&reason))
+        })
+        .unwrap_or(false)
+}
+
 /// 冷启动二次幂等自愈入口：先原子摘除残留 `state_watchdog.json`，再防重入恢复系统光标、物理屏拓扑与 macOS Gamma。
 pub fn recover_lingering_global_state_on_startup(state_dir: &Path) -> Result<bool, InfraError> {
     recover_lingering_global_state_with_custom_healer(state_dir, None)

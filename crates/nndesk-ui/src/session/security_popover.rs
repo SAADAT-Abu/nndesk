@@ -86,10 +86,11 @@ pub fn current_security_status(view: &RemoteSessionView) -> SecurityStatusSummar
     let privacy_supported = view
         .feature_capability(SessionFeature::PrivacyScreen)
         .enabled;
+    let control_ack = view.control_ack_snapshot();
     resolve_security_status(
-        view.control_ack.privacy_screen_enabled,
+        control_ack.privacy_screen_enabled,
         view.lock_on_disconnect,
-        view.control_ack.remote_input_locked,
+        control_ack.remote_input_locked,
         privacy_supported,
     )
 }
@@ -237,13 +238,14 @@ pub fn render_security_popover(
 ) -> AnyElement {
     let status = current_security_status(view);
     let (status_color, pill_bg, pill_border) = security_badge_colors(status.level, theme);
-    let privacy_enabled = view.control_ack.privacy_screen_enabled;
-    let privacy_mode = view.control_ack.privacy_mode;
-    let privacy_pending = view.control_ack.pending_privacy_screen.is_some();
-    let host_muted = view.control_ack.host_muted;
-    let mute_pending = view.control_ack.pending_host_mute.is_some();
-    let remote_input_locked = view.control_ack.remote_input_locked;
-    let lock_input_pending = view.control_ack.pending_remote_input_lock.is_some();
+    let control_ack = view.control_ack_snapshot();
+    let privacy_enabled = control_ack.privacy_screen_enabled;
+    let privacy_mode = control_ack.privacy_mode;
+    let privacy_pending = control_ack.pending_privacy_screen.is_some();
+    let host_muted = control_ack.host_muted;
+    let mute_pending = control_ack.pending_host_mute.is_some();
+    let remote_input_locked = control_ack.remote_input_locked;
+    let lock_input_pending = control_ack.pending_remote_input_lock.is_some();
     let privacy_cap = view.feature_capability(SessionFeature::PrivacyScreen);
     let vd_cap = view.feature_capability(SessionFeature::VirtualDisplay);
     let mute_cap = view.feature_capability(SessionFeature::HostMute);

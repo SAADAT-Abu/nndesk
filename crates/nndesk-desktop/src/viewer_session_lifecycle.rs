@@ -100,6 +100,8 @@ impl LiveViewerSession {
             }
             res = self.connect_or_reconnect_with_fallback(false, "", deadline) => res?,
         };
+        // 新连接代次在启动接收泵前由会话唯一重置安全状态机，防止各窗口重置竞态与旧回执串代。
+        self.reset_security_control_session();
         if let Some(neg) = &snapshot.negotiated {
             self.sync_profile_from_negotiated(neg);
         }
@@ -142,6 +144,7 @@ impl LiveViewerSession {
             }
             res = self.connect_or_reconnect_with_fallback(true, reason, deadline) => res?,
         };
+        self.reset_security_control_session();
         if let Some(neg) = &snapshot.negotiated {
             self.sync_profile_from_negotiated(neg);
         }
@@ -254,10 +257,7 @@ impl LiveViewerSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
-        self.system_control_acks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        self.reset_security_control_session();
         *self
             .offered_remote_files
             .lock()

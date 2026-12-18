@@ -295,6 +295,7 @@ pub async fn spawn_session_pumps(
     }
     let control_state = Arc::new(
         SessionControlState::new(deps.prefer_hardware_encoder)
+            .with_input_lock_owner(format!("host-session:{}", record.session_id.0))
             .with_viewport_fit(deps.viewport_fit.clone()),
     );
     if inherit_viewport_fit {

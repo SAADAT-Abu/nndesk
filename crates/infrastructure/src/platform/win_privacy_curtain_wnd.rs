@@ -14,14 +14,16 @@ mod mag;
 
 use std::mem::size_of;
 
+use tracing::warn;
+
 pub(crate) use mag::{force_show_windows_system_cursor, set_windows_system_cursor_hidden};
 
 use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect, MONITORINFO,
-            UpdateWindow,
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect,
+            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, UpdateWindow,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
@@ -104,15 +106,27 @@ pub(crate) fn init_window_classes_and_cmd_hwnd() -> Result<(HINSTANCE, HWND), In
 }
 
 /// 为当前所有活跃监视器逐一创建带 `WDA_EXCLUDEFROMCAPTURE` 亲和性的全屏置顶防窥幕窗口。
+/// 创建中途失败时回收已创建窗口，回收失败的句柄追加到 `pending_reclaim` 保留重试。
 pub(crate) fn spawn_curtain_windows_for_all_monitors(
     hinstance: HINSTANCE,
+    pending_reclaim: &mut Vec<HWND>,
 ) -> Result<Vec<HWND>, InfraError> {
-    let rects = enumerate_active_monitor_rects();
+    let rects = enumerate_active_monitor_rects()?;
     let class_name = to_wide_null("NNDeskPrivacyCurtainWnd");
     let title = to_wide_null("NNDesk Privacy Curtain");
     let mut created = Vec::with_capacity(rects.len());
     let ex_style =
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+
+    let cleanup = |created: &mut Vec<HWND>, pending: &mut Vec<HWND>, reason: &str| {
+        if destroy_curtain_windows(created).is_err() {
+            pending.append(created);
+        }
+        InfraError::SystemControl {
+            action: "privacy_screen",
+            reason: reason.to_owned(),
+        }
+    };
 
     for rect in rects {
         let width = rect.right.saturating_sub(rect.left).max(1);
@@ -136,29 +150,29 @@ pub(crate) fn spawn_curtain_windows_for_all_monitors(
         } {
             Ok(h) => h,
             Err(err) => {
-                let _ = destroy_curtain_windows(&mut created);
-                return Err(InfraError::SystemControl {
-                    action: "privacy_screen",
-                    reason: format!("创建全屏防窥窗口失败：{err}"),
-                });
+                return Err(cleanup(
+                    &mut created,
+                    pending_reclaim,
+                    &format!("创建全屏防窥窗口失败：{err}"),
+                ));
             }
         };
         created.push(hwnd);
 
         // SAFETY: 设置不透明分层属性并严格校验 `WDA_EXCLUDEFROMCAPTURE`。
         if let Err(err) = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) } {
-            let _ = destroy_curtain_windows(&mut created);
-            return Err(InfraError::SystemControl {
-                action: "privacy_screen",
-                reason: format!("设置防窥窗口不透明度失败：{err}"),
-            });
+            return Err(cleanup(
+                &mut created,
+                pending_reclaim,
+                &format!("设置防窥窗口不透明度失败：{err}"),
+            ));
         }
         if let Err(err) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDE_FROM_CAPTURE) } {
-            let _ = destroy_curtain_windows(&mut created);
-            return Err(InfraError::SystemControl {
-                action: "privacy_screen",
-                reason: format!("启用 WDA_EXCLUDEFROMCAPTURE 失败（需 Win10 2004+）：{err}"),
-            });
+            return Err(cleanup(
+                &mut created,
+                pending_reclaim,
+                &format!("启用 WDA_EXCLUDEFROMCAPTURE 失败（需 Win10 2004+）：{err}"),
+            ));
         }
         // SAFETY: 置顶无焦点呈现并立即同步绘制。
         unsafe {
@@ -246,20 +260,36 @@ pub(crate) fn destroy_curtain_windows(curtain_hwnds: &mut Vec<HWND>) -> Result<(
     }
 }
 
-/// 枚举当前桌面所有活跃监视器的像素矩形（枚举为空时回退至虚拟屏幕总边界）。
-fn enumerate_active_monitor_rects() -> Vec<RECT> {
-    let mut rects: Vec<RECT> = Vec::new();
-    let ptr = (&mut rects as *mut Vec<RECT>) as isize;
-    // SAFETY: 同步枚举当前所有监视器矩形。
-    let _ = unsafe { EnumDisplayMonitors(None, None, Some(monitor_enum_proc), LPARAM(ptr)) };
-    if rects.is_empty() {
-        // SAFETY: 回退查询虚拟屏幕总矩形。
+struct MonitorEnumState {
+    rects: Vec<RECT>,
+    incomplete: bool,
+}
+
+/// 枚举当前桌面所有活跃监视器的像素矩形；任一监视器信息读取失败均标记不完整并报错，
+/// 绝不静默跳过退化成单屏成功覆盖。
+fn enumerate_active_monitor_rects() -> Result<Vec<RECT>, InfraError> {
+    let mut state = MonitorEnumState {
+        rects: Vec::new(),
+        incomplete: false,
+    };
+    let ptr = (&mut state as *mut MonitorEnumState) as isize;
+    // SAFETY: 同步枚举当前所有监视器矩形，状态对象在调用期间存活。
+    let enumerated =
+        unsafe { EnumDisplayMonitors(None, None, Some(monitor_enum_proc), LPARAM(ptr)).as_bool() };
+    if !enumerated || state.incomplete {
+        return Err(InfraError::SystemControl {
+            action: "privacy_screen",
+            reason: "枚举显示监视器不完整，已拒绝只覆盖部分屏幕".to_owned(),
+        });
+    }
+    if state.rects.is_empty() {
+        // SAFETY: 无监视器枚举结果时退回完整虚拟桌面边界覆盖。
         unsafe {
             let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let width = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
             let height = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-            rects.push(RECT {
+            state.rects.push(RECT {
                 left,
                 top,
                 right: left.saturating_add(width),
@@ -267,18 +297,19 @@ fn enumerate_active_monitor_rects() -> Vec<RECT> {
             });
         }
     }
-    rects
+    Ok(state.rects)
 }
 
-/// `EnumDisplayMonitors` 系统回调：收集每块在线监视器的 `rcMonitor` 屏幕矩形。
+/// `EnumDisplayMonitors` 系统回调：收集每块在线监视器的 `rcMonitor` 屏幕矩形；
+/// 任一 `GetMonitorInfoW` 失败都标记枚举不完整，不能静默跳过变成少屏成功。
 unsafe extern "system" fn monitor_enum_proc(
     hmonitor: HMONITOR,
     _hdc: HDC,
     _clip: *mut RECT,
     lparam: LPARAM,
 ) -> windows::core::BOOL {
-    let rects_ptr = lparam.0 as *mut Vec<RECT>;
-    if rects_ptr.is_null() {
+    let state_ptr = lparam.0 as *mut MonitorEnumState;
+    if state_ptr.is_null() {
         return windows::core::BOOL(0);
     }
     let mut info = MONITORINFO {
@@ -286,7 +317,9 @@ unsafe extern "system" fn monitor_enum_proc(
         ..Default::default()
     };
     if unsafe { GetMonitorInfoW(hmonitor, &mut info).as_bool() } {
-        unsafe { (*rects_ptr).push(info.rcMonitor) };
+        unsafe { (*state_ptr).rects.push(info.rcMonitor) };
+    } else {
+        unsafe { (*state_ptr).incomplete = true };
     }
     windows::core::BOOL(1)
 }
@@ -327,11 +360,50 @@ unsafe extern "system" fn curtain_wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            if let Err(err) = sync_curtain_rect_to_monitor(hwnd) {
+                warn!("防窥幕布响应 DPI 变化同步几何失败，已请求重建：{err}");
+                crate::platform::win_privacy_curtain_gui::request_curtain_rebuild_from_window();
+            }
             invalidate_curtain_for_dpi_change(hwnd);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+/// `WM_DPICHANGED` 后重新查询所属监视器物理矩形并同步全屏覆盖几何；失败必须返回错误供重建。
+fn sync_curtain_rect_to_monitor(hwnd: HWND) -> Result<(), InfraError> {
+    // SAFETY: 查询最近显示器信息。
+    let hmonitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(hmonitor, &mut info).as_bool() } {
+        return Err(InfraError::SystemControl {
+            action: "privacy_screen",
+            reason: "DPI 变化后读取监视器信息失败".to_owned(),
+        });
+    }
+    let rect = info.rcMonitor;
+    let width = rect.right.saturating_sub(rect.left).max(1);
+    let height = rect.bottom.saturating_sub(rect.top).max(1);
+    // SAFETY: 使用同一线程创建的幕布窗口同步新物理矩形，不激活抢占焦点。
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            rect.left,
+            rect.top,
+            width,
+            height,
+            SWP_NOACTIVATE,
+        )
+    }
+    .map_err(|err| InfraError::SystemControl {
+        action: "privacy_screen",
+        reason: format!("DPI 变化后同步幕布窗口几何失败：{err}"),
+    })
 }
 
 /// 将 UTF-8 字符串编码为以 NUL 结尾的宽字符数组供 Win32 W 系列 API 使用。

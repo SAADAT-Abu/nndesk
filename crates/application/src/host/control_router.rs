@@ -100,9 +100,11 @@ impl HostSessionOrchestrator {
                     message,
                     ControlMessage::InputReliable(_)
                         | ControlMessage::LockRemoteInput { .. }
+                        | ControlMessage::TrackedLockRemoteInput { .. }
                         | ControlMessage::RequestInputElevation
                         | ControlMessage::PrivacyScreen { .. }
                         | ControlMessage::SetPrivacyMode { .. }
+                        | ControlMessage::TrackedSetPrivacyMode { .. }
                         | ControlMessage::SwitchDisplay { .. }
                         | ControlMessage::SubscribeDisplay { .. }
                         | ControlMessage::UnsubscribeDisplay { .. }
@@ -447,12 +449,16 @@ impl HostSessionOrchestrator {
                 entry.record.selected_audio_input_device = device_id.clone();
                 Ok(())
             }
-            ControlMessage::PrivacyScreen { .. } | ControlMessage::SetPrivacyMode { .. } => {
+            ControlMessage::PrivacyScreen { .. }
+            | ControlMessage::SetPrivacyMode { .. }
+            | ControlMessage::TrackedSetPrivacyMode { .. } => {
                 require_full_control(entry.record.granted_mode, "切换隐私黑屏")
             }
-            ControlMessage::LockRemoteInput { .. } => {
+            ControlMessage::LockRemoteInput { .. }
+            | ControlMessage::TrackedLockRemoteInput { .. } => {
                 require_full_control(entry.record.granted_mode, "锁定远端键鼠")
             }
+            ControlMessage::SystemControlAckTracked { .. } => Ok(()),
             ControlMessage::MuteHostAudio { .. } | ControlMessage::SetRestoreHostAudio { .. } => {
                 require_full_control(entry.record.granted_mode, "切换被控端物理扬声器静音")
             }

@@ -14,6 +14,7 @@ use std::{
 };
 
 use nndesk_application::{AppError, RemotePowerAction, ports::system::HostPowerControlPort};
+use nndesk_domain::PrivacyScreenMode;
 use nndesk_infrastructure::{
     InfraError, SystemControlAdapter, SystemControlBackend, build_windows_autostart_command,
     evaluate_windows_permissions, windows_host_capabilities,
@@ -31,6 +32,7 @@ struct RecordingSystemControlBackend {
     fail_send_sas: bool,
     fail_shutdown: bool,
     fail_host_audio_mute: bool,
+    reported_effective_mode: Option<PrivacyScreenMode>,
 }
 
 impl RecordingSystemControlBackend {
@@ -102,6 +104,10 @@ impl SystemControlBackend for RecordingSystemControlBackend {
         self.record(format!("privacy_screen:{enabled}"))
     }
 
+    fn effective_privacy_mode(&self, state_mode: PrivacyScreenMode) -> PrivacyScreenMode {
+        self.reported_effective_mode.unwrap_or(state_mode)
+    }
+
     fn set_host_audio_muted(&self, muted: bool) -> Result<bool, InfraError> {
         if self.fail_host_audio_mute {
             return Err(InfraError::Unsupported {
@@ -162,6 +168,28 @@ fn system_control_dispatches_all_power_actions_and_propagates_errors() -> TestRe
         AppError::from(shutdown_err),
         AppError::PermissionDenied(_)
     ));
+    Ok(())
+}
+
+/// 真熄屏回退必须如实上报后端实际生效模式，绝不把请求目标伪报为已关物理屏。
+#[test]
+fn fallback_privacy_mode_reports_actual_effective_mode_not_requested_target() -> TestResult {
+    let backend = Arc::new(RecordingSystemControlBackend {
+        reported_effective_mode: Some(PrivacyScreenMode::BlackoutCurtain),
+        ..Default::default()
+    });
+    let adapter = SystemControlAdapter::with_backend(backend);
+    adapter.set_privacy_mode(PrivacyScreenMode::MonitorPowerOff)?;
+    assert_eq!(
+        adapter.privacy_screen_mode(),
+        PrivacyScreenMode::BlackoutCurtain,
+        "请求关物理屏但实际降级黑幕时必须上报真实生效模式"
+    );
+    assert!(adapter.is_privacy_screen_enabled());
+    assert_eq!(
+        adapter.effective_privacy_mode(),
+        PrivacyScreenMode::BlackoutCurtain
+    );
     Ok(())
 }
 

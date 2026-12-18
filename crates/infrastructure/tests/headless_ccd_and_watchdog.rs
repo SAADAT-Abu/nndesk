@@ -363,6 +363,28 @@ fn test_macos_hidpi_and_privacy_state_sync() -> TestResult {
     assert_eq!(ext_cb_hits.load(Ordering::SeqCst), 1);
     assert_eq!(mp.privacy_screen_mode(), PrivacyScreenMode::Off);
     assert_eq!(current_mac_privacy_mode(), PrivacyScreenMode::Off);
+
+    // 异步 Gamma 部分失败恢复 ColorSync 后必须同步通知 Rust 降级为黑幕，不能继续伪报真熄屏。
+    mp.set_simulated_privacy_mode_for_test(PrivacyScreenMode::MonitorPowerOff);
+    handle_mac_gamma_downgraded();
+    assert_eq!(mp.privacy_screen_mode(), PrivacyScreenMode::BlackoutCurtain);
+    assert_eq!(
+        current_mac_privacy_mode(),
+        PrivacyScreenMode::BlackoutCurtain
+    );
+
+    // 物理紧急退出回调透传真实清理结果：光标恢复失败不得撤 watchdog/伪报成功，必须保留恢复责任。
+    mp.set_simulated_privacy_mode_for_test(PrivacyScreenMode::MonitorPowerOff);
+    handle_mac_emergency_hotkey_reset_with_cleanup_status(-6);
+    assert_eq!(mp.privacy_screen_mode(), PrivacyScreenMode::Off);
+    assert_eq!(ext_cb_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        mp.privacy_recovery_pending(),
+        "紧急退出清理失败必须保留 CursorHidden 恢复责任"
+    );
+    handle_mac_emergency_hotkey_reset_with_cleanup_status(0);
+    assert_eq!(ext_cb_hits.load(Ordering::SeqCst), 2);
+    assert!(!mp.privacy_recovery_pending());
     register_mac_privacy_emergency_exit_callback(None);
     register_mac_privacy_layout_change_callback(None);
 

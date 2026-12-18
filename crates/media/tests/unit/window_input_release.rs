@@ -5,7 +5,7 @@ use super::*;
 /// 模拟失焦与安全桌面切换，失败重试不丢键也不触碰真实桌面。
 #[test]
 fn lost_focus_and_uac_release_all_edges() {
-    let mut engine = WindowInputEngine::default();
+    let mut engine = WindowInputEngine::with_worker(std::sync::Arc::new(WinSendInputWorker::new()));
     engine.keys.insert(resolve_win_key(30, None).unwrap());
     engine.buttons.insert(MouseButton::Left);
     engine.held = Some(HeldInput {

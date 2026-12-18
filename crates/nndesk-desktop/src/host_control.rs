@@ -8,9 +8,14 @@ mod dispatch;
 mod guard_ops;
 #[path = "host_control_media.rs"]
 pub(crate) mod media_ops;
+#[path = "host_proactive_push.rs"]
+mod proactive_push;
 
+pub(crate) use dispatch::{
+    TrackedSystemAckRequest, enqueue_system_control_ack, send_system_control_ack,
+    send_system_control_ack_tracked,
+};
 use dispatch::{dispatch_authorized_side_effects, system_control_kind_for};
-pub(crate) use dispatch::{enqueue_system_control_ack, send_system_control_ack};
 
 pub use guard_ops::HostPowerSessionGuard;
 use guard_ops::try_intercept_blocking_display_msg;
@@ -164,6 +169,10 @@ pub(crate) struct ControlRxContext {
     pub reclaim_notify: CancellationToken,
     pub display_op_lock: AsyncMutex<()>,
     pub runner_op_lock: AsyncMutex<()>,
+    /// 每会话发射互斥锁：串行化正常 Tracked ACK 发送与主动安全状态推送的采样/入队。
+    pub(crate) security_ack_tx_lock: Arc<AsyncMutex<()>>,
+    /// 会话级主动安全状态推送邮箱；正常 ACK 成功清理陈旧脏标记后由此发布。
+    pub(crate) proactive_push_mailbox: proactive_push::ProactiveSecurityMailbox,
     /// 主屏运行器单调代次，防止旧运行器故障降级新运行器。
     pub primary_runner_generation: Arc<std::sync::atomic::AtomicU64>,
     /// 恢复候选耗尽后可观测终态。
@@ -229,6 +238,8 @@ impl From<ControlRxArgs> for ControlRxContext {
             reclaim_notify: args.reclaim_notify,
             display_op_lock: AsyncMutex::new(()),
             runner_op_lock: AsyncMutex::new(()),
+            security_ack_tx_lock: Arc::new(AsyncMutex::new(())),
+            proactive_push_mailbox: proactive_push::ProactiveSecurityMailbox::default(),
             primary_runner_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             primary_recovery_exhausted: Arc::new(AtomicBool::new(false)),
             voice_op_lock: args.voice_op_lock,
@@ -268,6 +279,16 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
     let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
     let primary_recovery_rx = args.primary_recovery_rx.take();
     let ctx = Arc::new(ControlRxContext::from(args));
+    let push_mailbox = ctx.proactive_push_mailbox.clone();
+    let push_worker = proactive_push::spawn_proactive_security_push_worker(
+        Arc::clone(&ctx),
+        push_mailbox.clone(),
+    );
+    let push_mailbox_cb = push_mailbox.clone();
+    let push_guard =
+        nndesk_infrastructure::platform::PrivacyStatePushRegistration::new(Arc::new(move || {
+            push_mailbox_cb.request_sample()
+        }));
     let recovery_task = primary_recovery_rx.map(|rx| {
         spawn_primary_encoder_recovery_watcher(
             Arc::clone(&ctx),
@@ -277,6 +298,8 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
         )
     });
     tokio::spawn(async move {
+        let _push_guard = push_guard;
+        let _push_worker = push_worker;
         let mut clip_writer = if ctx.app.is_none() {
             ctx.clipboard.clone().map(|clip| {
                 let token = ctx.cancel_ctrl.child_token();
@@ -446,6 +469,31 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                                 detail: Some(err.to_string()),
                             },
                         );
+                    } else if let Some((action, request_seq)) = match &msg {
+                        ControlMessage::TrackedSetPrivacyMode { request_seq, .. } => {
+                            Some((SystemControlKind::PrivacyScreen, *request_seq))
+                        }
+                        ControlMessage::TrackedLockRemoteInput { request_seq, .. } => {
+                            Some((SystemControlKind::LockRemoteInput, *request_seq))
+                        }
+                        _ => None,
+                    } {
+                        let owner = format!("host-session:{}", ctx.session_id.0);
+                        send_system_control_ack_tracked(
+                            &ctx.peer_ctrl,
+                            &ctx.webrtc_slot,
+                            &ctx.system_control,
+                            &ctx.proactive_push_mailbox,
+                            &ctx.security_ack_tx_lock,
+                            TrackedSystemAckRequest {
+                                action,
+                                owner: Some(&owner),
+                                request_seq,
+                                accepted: false,
+                                detail: Some(err.to_string()),
+                            },
+                        )
+                        .await;
                     } else if let Some(action) = system_control_kind_for(&msg) {
                         enqueue_system_control_ack(
                             &ctx.peer_ctrl,

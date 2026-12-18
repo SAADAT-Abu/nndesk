@@ -107,12 +107,25 @@ pub struct HeadlessHostRuntime {
     pub(super) shutdown_completed: AtomicBool,
 }
 
+/// 在无头宿主组合根启动前安装共享 `WinSendInputWorker` 作为物理输入锁执行器。
+#[cfg(windows)]
+pub(crate) fn ensure_physical_input_executor_installed() -> Result<(), AppError> {
+    let worker = nndesk_media::shared_win_sendinput_worker();
+    nndesk_infrastructure::install_global_physical_input_executor(worker).map_err(AppError::from)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn ensure_physical_input_executor_installed() -> Result<(), AppError> {
+    Ok(())
+}
+
 impl HeadlessHostRuntime {
     /// 完整初始化并启动无头被控端服务。
     pub async fn start(
         runtime: &tokio::runtime::Handle,
         config: HeadlessHostConfig,
     ) -> Result<Arc<Self>, AppError> {
+        ensure_physical_input_executor_installed()?;
         let device_repo = Arc::new(SqliteDeviceRepository::open(
             config.layout.devices_db_path(),
         )?);

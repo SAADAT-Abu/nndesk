@@ -259,6 +259,19 @@ impl SystemVirtualDisplayPort {
         Ok(self.lock_state()?.privacy_takeover_refs)
     }
 
+    /// 判断是否仍存在任何防窥接管残留（专属句柄、借用屏或待恢复标记），
+    /// 供外层在申请/释放部分失败时登记真实恢复责任而非误以为无副作用。
+    pub fn privacy_takeover_residue(&self) -> Result<bool, AppError> {
+        let state = self.lock_state()?;
+        Ok(state.privacy_takeover_refs > 0
+            || state.privacy_reused_slot.is_some()
+            || !state.privacy_reused_devices.is_empty()
+            || state.privacy_recovery_pending
+            || state
+                .find_handle_by_owner(VirtualDisplayOwnerKind::PrivacyTakeover)
+                .is_some())
+    }
+
     /// 进程冷启动自检入口：防重入幂等还原强杀遗留看门狗状态、虚拟屏槽位、物理屏 DPI 缩放及活动窗口账本。
     pub fn startup_self_heal(&self) -> Result<(), AppError> {
         // 跨进程占用锁必须在任何拆屏/XML/PnP 操作之前检查：其它进程仍持有 MttVDD 活跃屏时

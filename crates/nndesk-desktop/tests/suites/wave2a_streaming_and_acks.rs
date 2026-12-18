@@ -136,19 +136,28 @@ async fn streaming_large_file_transfer_and_system_control_ack_roundtrip() {
 
     // 1. 验证 SystemControlAck 成功与拒绝回执
     let bridge = DesktopSessionBridge::new(Arc::clone(&viewer));
+    let shared = bridge
+        .shared_control_ack_tracker()
+        .expect("桌面桥必须暴露会话级共享安全状态机");
+    {
+        let mut tracker = shared.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = tracker.begin_privacy_screen(true);
+    }
     bridge.set_host_muted(true).expect("send mute");
     bridge.set_privacy_screen(true).expect("send privacy");
 
     let mut received_acks = Vec::new();
+    let mut privacy_feedback = Vec::new();
     let ack_deadline = Instant::now() + Duration::from_secs(5);
-    while received_acks.len() < 2 {
+    while received_acks.is_empty() || privacy_feedback.is_empty() {
         received_acks.extend(bridge.poll_system_control_acks());
-        if received_acks.len() >= 2 {
+        privacy_feedback.extend(bridge.poll_security_control_feedback());
+        if !received_acks.is_empty() && !privacy_feedback.is_empty() {
             break;
         }
         assert!(
             Instant::now() < ack_deadline,
-            "未收到完整 SystemControlAck 回执：{received_acks:?}"
+            "未收到完整 SystemControlAck 与安全反馈：{received_acks:?} {privacy_feedback:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -161,13 +170,18 @@ async fn streaming_large_file_transfer_and_system_control_ack_roundtrip() {
         viewer.is_host_muted(),
         "静音请求被接受后本地状态应保持 true"
     );
-    let privacy_ack = received_acks
-        .iter()
-        .find(|a| a.action == SystemControlKind::PrivacyScreen)
-        .expect("privacy ack");
     assert!(
-        !privacy_ack.accepted && privacy_ack.detail.is_some(),
-        "不支持隐私屏时必须收到 accepted=false 及可读原因，零假成功"
+        privacy_feedback
+            .iter()
+            .any(|outcome| outcome.tone == nndesk_ui::BannerTone::Error
+                && !outcome.message.trim().is_empty()),
+        "不支持隐私屏时必须由会话唯一消费并发布不可变失败反馈，零假成功：{privacy_feedback:?}"
+    );
+    assert!(
+        !received_acks
+            .iter()
+            .any(|a| a.action == SystemControlKind::PrivacyScreen),
+        "安全回执不得混入窗口共享队列"
     );
 
     // 1.1 取消静音被远端拒绝时，必须回滚至上次已确认态 true（严禁硬编码回滚为 false）

@@ -359,15 +359,33 @@ pub(crate) fn initiate_power_transition(reboot: bool) -> Result<(), InfraError> 
     })
 }
 
-/// 调用 Win32 `BlockInput` 锁定或解锁宿主机物理键鼠。
-pub(crate) fn set_block_input(locked: bool) -> Result<(), InfraError> {
+thread_local! {
+    static CURRENT_THREAD_BLOCK_INPUT_HELD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// 在当前 OS 线程上调用 Win32 `BlockInput`（仅供物理输入锁专用线程调用）。
+///
+/// `BlockInput(FALSE)` 返回 0 且 `GetLastError()==0` 时不能盲目当作成功：必须结合本线程
+/// 是否确实持有锁定核验；仅当本线程未持有锁定（目标态已为解除）时才视为成功。
+pub(crate) fn call_block_input_on_current_thread(locked: bool) -> Result<(), InfraError> {
     unsafe { SetLastError(0) };
     if unsafe { BlockInput(i32::from(locked)) } != 0 {
+        CURRENT_THREAD_BLOCK_INPUT_HELD.with(|held| held.set(locked));
         return Ok(());
     }
     let code = unsafe { GetLastError().0 };
     if !locked && code == ERROR_SUCCESS.0 {
-        return Ok(());
+        let was_held = CURRENT_THREAD_BLOCK_INPUT_HELD.with(|held| held.get());
+        if !was_held {
+            CURRENT_THREAD_BLOCK_INPUT_HELD.with(|held| held.set(false));
+            return Ok(());
+        }
+        return Err(InfraError::SystemControl {
+            action: "lock_remote_input",
+            reason: "Win32 BlockInput(FALSE) 返回失败且 GetLastError=0，线程仍持有锁定，保留恢复责任重试"
+                .to_owned(),
+        });
     }
     if code == ERROR_ACCESS_DENIED.0 {
         return Err(InfraError::PermissionDenied {

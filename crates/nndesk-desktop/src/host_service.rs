@@ -179,9 +179,25 @@ pub struct HostRuntimeService {
     pub(super) service_adopt_patch_builder: StdMutex<Option<ServiceAdoptPatchBuilder>>,
 }
 
+/// 在所有被控端/桌面组合根首次使用系统安全控制前安装共享 `WinSendInputWorker` 执行器。
+/// 同一进程内重复调用幂等；若已安装不同执行器则明确提出冲突错误而不静默替换。
+#[cfg(windows)]
+pub(crate) fn ensure_physical_input_executor_installed() -> Result<(), AppError> {
+    let worker = nndesk_media::shared_win_sendinput_worker();
+    nndesk_infrastructure::install_global_physical_input_executor(worker).map_err(AppError::from)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn ensure_physical_input_executor_installed() -> Result<(), AppError> {
+    Ok(())
+}
+
 impl HostRuntimeService {
     /// 在指定 Tokio 运行时上启动 Iroh 入站监听循环，探测真实音频/虚拟麦能力并自动接管与回收每个通过鉴权的远控会话。
     pub fn start(runtime: &tokio::runtime::Handle, deps: HostRuntimeDeps) -> Arc<Self> {
+        if let Err(err) = ensure_physical_input_executor_installed() {
+            tracing::warn!("初始化物理输入锁执行器失败：{err}");
+        }
         if deps.enable_audio_capture || deps.audio_endpoint.is_some() {
             let mut caps = deps.orchestrator.platform_capabilities();
             caps.supports_mic_passthrough |= has_paired_virtual_mic_endpoint();
@@ -224,6 +240,9 @@ impl HostRuntimeService {
 
     /// 构造仅占位、不启动入站监听循环的静默 `HostRuntimeService`（当本机被控职责已委派给 Windows 系统服务时使用，杜绝双监听分裂）。
     pub fn start_inactive(deps: HostRuntimeDeps) -> Arc<Self> {
+        if let Err(err) = ensure_physical_input_executor_installed() {
+            tracing::warn!("初始化物理输入锁执行器失败：{err}");
+        }
         Arc::new(Self {
             deps,
             video_backpressure_hub: VideoDisplayBackpressureHub::new(),
@@ -519,6 +538,8 @@ impl HostRuntimeService {
         if let Some(ref audio_ep) = self.deps.audio_endpoint {
             let _ = audio_ep.restore_original_default_mic();
         }
-        self.deps.orchestrator.shutdown_all(deadline).await
+        let orch_res = self.deps.orchestrator.shutdown_all(deadline).await;
+        let security_res = self.deps.system_control.reconcile_security_resources();
+        orch_res.and(security_res)
     }
 }

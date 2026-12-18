@@ -148,6 +148,10 @@ pub struct DesktopSessionBridge {
     pub(super) local_cursor_hidden: AtomicBool,
     pub(super) local_display_probed: AtomicBool,
     pub(super) last_seen_ack_seq: AtomicU64,
+    /// 带序号系统控制回执独立游标，避免与旧版回执共用游标时跳号或重复提交。
+    pub(super) last_seen_tracked_ack_seq: AtomicU64,
+    /// 会话级安全反馈游标：每个窗口独立读取不可变结果，不会抢占其它窗口反馈。
+    pub(super) last_seen_security_feedback_seq: AtomicU64,
     /// 手动重连异步任务早期失败的一次性错误槽，由 UI 通过 `take_reconnect_error` 消费。
     pub(super) reconnect_error: Arc<Mutex<Option<String>>>,
 }
@@ -399,6 +403,7 @@ impl DesktopSessionBridge {
         }));
 
         let initial_ack_seq = session.latest_system_control_ack_seq();
+        let initial_security_feedback_seq = session.latest_security_feedback_seq();
         let bridge = Arc::new(Self {
             session,
             secondary_display_id,
@@ -419,6 +424,8 @@ impl DesktopSessionBridge {
             local_cursor_hidden: AtomicBool::new(false),
             local_display_probed: AtomicBool::new(false),
             last_seen_ack_seq: AtomicU64::new(initial_ack_seq),
+            last_seen_tracked_ack_seq: AtomicU64::new(initial_ack_seq),
+            last_seen_security_feedback_seq: AtomicU64::new(initial_security_feedback_seq),
             reconnect_error: Arc::new(Mutex::new(None)),
         });
         let _ = bridge_slot.set(Arc::downgrade(&bridge));
@@ -495,11 +502,24 @@ impl DesktopSessionBridge {
             .active_transport()
             .ok_or_else(|| "当前会话尚未建立连接".to_owned())?;
         let ack_kind = control_message_to_system_kind(&message);
+        let tracked_failure = match &message {
+            ControlMessage::TrackedSetPrivacyMode { request_seq, .. } => Some((
+                nndesk_application::SystemControlKind::PrivacyScreen,
+                *request_seq,
+            )),
+            ControlMessage::TrackedLockRemoteInput { request_seq, .. } => Some((
+                nndesk_application::SystemControlKind::LockRemoteInput,
+                *request_seq,
+            )),
+            _ => None,
+        };
         let session = Arc::clone(&self.session);
         self.session.runtime.spawn(async move {
             if let Err(err) = transport.send_control(&message).await {
                 warn!(action = label, "发送会话控制消息失败：{err}");
-                if let Some(action) = ack_kind {
+                if let Some((action, request_seq)) = tracked_failure {
+                    session.push_local_tracked_send_failure(action, request_seq, &err.to_string());
+                } else if let Some(action) = ack_kind {
                     session.push_system_control_ack(SystemControlAck {
                         action,
                         accepted: false,

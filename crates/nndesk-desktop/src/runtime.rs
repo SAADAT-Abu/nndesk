@@ -180,6 +180,7 @@ impl DesktopRuntime {
         loopback_only: bool,
         isolated_env: bool,
     ) -> Result<Arc<Self>, AppError> {
+        crate::host_service::ensure_physical_input_executor_installed()?;
         let executor = Arc::new(TokioTaskExecutor::new(runtime_handle.clone()));
         let device_repo = Arc::new(SqliteDeviceRepository::open(layout.devices_db_path())?);
         let settings_store = Arc::new(TomlSettingsStore::from_layout(&layout));

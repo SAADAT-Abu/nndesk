@@ -56,6 +56,24 @@ impl AckOutcome {
 pub struct PendingControlOp<T: Copy = bool> {
     pub target: T,
     pub sent_at: Instant,
+    /// 本次请求的单调序号；旧版协议回执不带序号时仅作为本地串行依据。
+    pub request_seq: u64,
+    /// 发送时对端是否支持带序号回执；为真时拒绝用无序号旧 ACK 提交该请求。
+    pub tracked: bool,
+    /// 旧版对端上一请求已超时后发出的新请求：任何迟到无序号 ACK 都不可信。
+    pub legacy_uncertain_retry: bool,
+}
+
+/// 带序号系统控制回执的已校验载荷，供 UI 状态机与桥接层解耦并避免多参数散落。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrackedSystemControlAck {
+    pub action: nndesk_application::SystemControlKind,
+    pub request_seq: u64,
+    pub accepted: bool,
+    pub effective_privacy_mode: PrivacyScreenMode,
+    pub input_locked: bool,
+    pub recovery_pending: bool,
+    pub detail: Option<String>,
 }
 
 /// 挂载复用虚拟屏操作的发送时间，回执和拓扑只共同完成一次请求，不能各自续期。
@@ -74,8 +92,26 @@ pub struct SystemControlAckTracker {
     pub privacy_screen_enabled: bool,
     pub privacy_mode: PrivacyScreenMode,
     pub pending_privacy_screen: Option<PendingControlOp<PrivacyScreenMode>>,
+    /// 对端已声明 `FEAT_SYSTEM_CONTROL_TRACKED_ACK`，请求与回执按序号严格关联。
+    pub tracked_protocol: bool,
+    /// 旧版对端防窥回执超时未到：实际模式未知，新操作未对账前不得盲信迟到 ACK。
+    pub legacy_privacy_uncertain: bool,
+    /// 任意协议防窥请求超时后进入待对账态（允许显式 Off，阻断新的开启盲发）。
+    pub privacy_outcome_unknown: bool,
+    /// 超时请求的序号，供迟到带序号权威回执精确对账清除未知态。
+    pub privacy_reconcile_seq: Option<u64>,
+    /// 被控端在最近一次防窥回执中声明仍有未完成的恢复责任。
+    pub privacy_recovery_pending: bool,
     pub remote_input_locked: bool,
     pub pending_remote_input_lock: Option<PendingControlOp<bool>>,
+    /// 旧版对端锁键鼠回执超时未到：实际锁定状态未知，需对账或重连。
+    pub legacy_input_lock_uncertain: bool,
+    /// 任意协议键鼠锁定请求超时后进入待对账态（允许显式解锁 false，阻断新的锁定盲发）。
+    pub input_lock_outcome_unknown: bool,
+    /// 超时键鼠锁定请求序号，供迟到权威回执对账清除未知态。
+    pub input_lock_reconcile_seq: Option<u64>,
+    /// 被控端在最近一次锁键鼠回执中声明仍有未释放的物理输入锁。
+    pub input_lock_recovery_pending: bool,
     pub host_muted: bool,
     pub pending_host_mute: Option<PendingControlOp<bool>>,
     pub mic_passthrough_enabled: bool,
@@ -90,6 +126,8 @@ pub struct SystemControlAckTracker {
     pub pending_restore_displays: Option<Instant>,
     pub pending_display_mode: Option<Instant>,
     pub pending_display_scale: Option<Instant>,
+    /// 本地请求序号计数器，跨重连也保持单调，便于识别非常古老的迟到回执。
+    pub next_request_seq: u64,
 }
 
 impl Default for SystemControlAckTracker {
@@ -99,8 +137,17 @@ impl Default for SystemControlAckTracker {
             privacy_screen_enabled: false,
             privacy_mode: PrivacyScreenMode::Off,
             pending_privacy_screen: None,
+            tracked_protocol: false,
+            legacy_privacy_uncertain: false,
+            privacy_outcome_unknown: false,
+            privacy_reconcile_seq: None,
+            privacy_recovery_pending: false,
             remote_input_locked: false,
             pending_remote_input_lock: None,
+            legacy_input_lock_uncertain: false,
+            input_lock_outcome_unknown: false,
+            input_lock_reconcile_seq: None,
+            input_lock_recovery_pending: false,
             host_muted: false,
             pending_host_mute: None,
             mic_passthrough_enabled: false,
@@ -115,6 +162,7 @@ impl Default for SystemControlAckTracker {
             pending_restore_displays: None,
             pending_display_mode: None,
             pending_display_scale: None,
+            next_request_seq: 0,
         }
     }
 }
@@ -141,9 +189,15 @@ impl SystemControlAckTracker {
         target: PrivacyScreenMode,
         now: Instant,
     ) -> &'static str {
+        let request_seq = self.allocate_request_seq();
+        let tracked = self.tracked_protocol;
+        let legacy_uncertain_retry = !tracked && self.legacy_privacy_uncertain;
         self.pending_privacy_screen = Some(PendingControlOp {
             target,
             sent_at: now,
+            request_seq,
+            tracked,
+            legacy_uncertain_retry,
         });
         match target {
             PrivacyScreenMode::Off => "正在请求关闭防窥模式…",
@@ -159,9 +213,15 @@ impl SystemControlAckTracker {
 
     /// 在指定时间戳登记锁定远端键鼠目标态。
     pub fn begin_lock_remote_input_at(&mut self, target: bool, now: Instant) -> &'static str {
+        let request_seq = self.allocate_request_seq();
+        let tracked = self.tracked_protocol;
+        let legacy_uncertain_retry = !tracked && self.legacy_input_lock_uncertain;
         self.pending_remote_input_lock = Some(PendingControlOp {
             target,
             sent_at: now,
+            request_seq,
+            tracked,
+            legacy_uncertain_retry,
         });
         if target {
             "正在请求锁定远端键鼠…"
@@ -180,6 +240,9 @@ impl SystemControlAckTracker {
         self.pending_host_mute = Some(PendingControlOp {
             target,
             sent_at: now,
+            request_seq: 0,
+            tracked: false,
+            legacy_uncertain_retry: false,
         });
         if target {
             "正在请求静音被控端外放…"
@@ -201,6 +264,9 @@ impl SystemControlAckTracker {
         self.pending_mic_passthrough = Some(PendingControlOp {
             target,
             sent_at: now,
+            request_seq: 0,
+            tracked: false,
+            legacy_uncertain_retry: false,
         });
         if target {
             "正在请求开启虚拟麦克风…"
@@ -222,6 +288,9 @@ impl SystemControlAckTracker {
         self.pending_voice_intercom = Some(PendingControlOp {
             target,
             sent_at: now,
+            request_seq: 0,
+            tracked: false,
+            legacy_uncertain_retry: false,
         });
         if target {
             "正在请求开启语音对讲…"
@@ -240,12 +309,76 @@ impl SystemControlAckTracker {
         self.pending_hardware_codec = Some(PendingControlOp {
             target,
             sent_at: now,
+            request_seq: 0,
+            tracked: false,
+            legacy_uncertain_retry: false,
         });
         if target {
             "正在请求启用硬件编解码…"
         } else {
             "正在请求切换为软件编解码…"
         }
+    }
+
+    /// 分配全局单调请求序号，供新协议带序号请求与回执关联，防止旧 ACK 跨请求误提交。
+    fn allocate_request_seq(&mut self) -> u64 {
+        self.next_request_seq = self.next_request_seq.saturating_add(1);
+        self.next_request_seq
+    }
+
+    /// 同步对端是否支持带序号系统控制回执；切回旧端时保留旧版串行与超时不确定语义。
+    pub fn set_tracked_protocol(&mut self, tracked: bool) {
+        self.tracked_protocol = tracked;
+    }
+
+    /// 本地发送失败时按原请求序号原子撤销防窥 pending；序号不匹配（已有新请求/回执）时绝不误清。
+    pub fn withdraw_pending_privacy_request(&mut self, request_seq: Option<u64>) -> bool {
+        let matches = self
+            .pending_privacy_screen
+            .as_ref()
+            .is_some_and(|op| match request_seq {
+                Some(seq) => op.tracked && op.request_seq == seq,
+                None => !op.tracked,
+            });
+        if matches {
+            self.pending_privacy_screen = None;
+        }
+        matches
+    }
+
+    /// 本地发送失败时按原请求序号原子撤销物理输入锁 pending。
+    pub fn withdraw_pending_input_lock_request(&mut self, request_seq: Option<u64>) -> bool {
+        let matches = self
+            .pending_remote_input_lock
+            .as_ref()
+            .is_some_and(|op| match request_seq {
+                Some(seq) => op.tracked && op.request_seq == seq,
+                None => !op.tracked,
+            });
+        if matches {
+            self.pending_remote_input_lock = None;
+        }
+        matches
+    }
+
+    /// 返回当前挂起的防窥请求序号，供桥接层发送带序号请求消息。
+    pub fn pending_privacy_request_seq(&self) -> Option<u64> {
+        self.pending_privacy_screen.map(|op| op.request_seq)
+    }
+
+    /// 返回当前挂起的锁键鼠请求序号，供桥接层发送带序号请求消息。
+    pub fn pending_input_lock_request_seq(&self) -> Option<u64> {
+        self.pending_remote_input_lock.map(|op| op.request_seq)
+    }
+
+    /// 防窥状态是否因超时而未知；此时仅允许显式 Off 恢复，阻断新的开启盲发。
+    pub const fn privacy_reconcile_required(&self) -> bool {
+        self.legacy_privacy_uncertain || self.privacy_outcome_unknown
+    }
+
+    /// 键鼠锁定状态是否因超时而未知；此时仅允许显式解锁 false，阻断新的锁定盲发。
+    pub const fn input_lock_reconcile_required(&self) -> bool {
+        self.legacy_input_lock_uncertain || self.input_lock_outcome_unknown
     }
 
     /// 登记虚拟显示器请求进入等待回执状态。
@@ -353,19 +486,39 @@ impl SystemControlAckTracker {
             && is_expired(op.sent_at)
         {
             self.pending_privacy_screen = None;
-            outcomes.push(AckOutcome::simple(
-                BannerTone::Error,
-                "被控端防窥模式确认超时（超过 8 秒未响应），请重试",
-            ));
+            self.privacy_outcome_unknown = true;
+            self.privacy_reconcile_seq = op.tracked.then_some(op.request_seq);
+            if op.tracked {
+                outcomes.push(AckOutcome::simple(
+                    BannerTone::Error,
+                    "被控端防窥模式确认超时，状态待对账；仍允许显式关闭（Off）恢复",
+                ));
+            } else {
+                self.legacy_privacy_uncertain = true;
+                outcomes.push(AckOutcome::simple(
+                    BannerTone::Error,
+                    "被控端防窥模式确认超时且旧端无序号回执，实际状态不确定，仍允许显式关闭（Off）或重连对账",
+                ));
+            }
         }
         if let Some(op) = self.pending_remote_input_lock
             && is_expired(op.sent_at)
         {
             self.pending_remote_input_lock = None;
-            outcomes.push(AckOutcome::simple(
-                BannerTone::Error,
-                "锁定远端键鼠确认超时（超过 8 秒未响应），请重试",
-            ));
+            self.input_lock_outcome_unknown = true;
+            self.input_lock_reconcile_seq = op.tracked.then_some(op.request_seq);
+            if op.tracked {
+                outcomes.push(AckOutcome::simple(
+                    BannerTone::Error,
+                    "锁定远端键鼠确认超时，状态待对账；仍允许显式解锁（false）恢复",
+                ));
+            } else {
+                self.legacy_input_lock_uncertain = true;
+                outcomes.push(AckOutcome::simple(
+                    BannerTone::Error,
+                    "锁定远端键鼠确认超时且旧端无序号回执，实际状态不确定，仍允许显式解锁（false）或重连对账",
+                ));
+            }
         }
         if let Some(op) = self.pending_host_mute
             && is_expired(op.sent_at)
@@ -484,8 +637,16 @@ impl SystemControlAckTracker {
     /// 彻底杜绝旧会话的防窥/静音/锁键鼠/麦克风/硬解状态残留到新会话。
     pub fn reset_for_new_session(&mut self) {
         self.commit_privacy_mode(PrivacyScreenMode::Off);
+        self.legacy_privacy_uncertain = false;
+        self.privacy_outcome_unknown = false;
+        self.privacy_reconcile_seq = None;
+        self.privacy_recovery_pending = false;
         self.host_muted = false;
         self.remote_input_locked = false;
+        self.legacy_input_lock_uncertain = false;
+        self.input_lock_outcome_unknown = false;
+        self.input_lock_reconcile_seq = None;
+        self.input_lock_recovery_pending = false;
         self.mic_passthrough_enabled = false;
         self.voice_intercom_enabled = false;
         self.hardware_codec_enabled = true;

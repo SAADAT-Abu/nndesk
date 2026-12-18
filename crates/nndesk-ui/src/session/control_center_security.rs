@@ -96,10 +96,11 @@ pub(crate) fn render_security_tab(
     let lock_cap = view.feature_capability(SessionFeature::LockRemoteInput);
     let cad_cap = view.feature_capability(SessionFeature::CtrlAltDel);
 
-    let privacy_pending = view.control_ack.pending_privacy_screen.is_some();
-    let mute_pending = view.control_ack.pending_host_mute.is_some();
-    let lock_pending = view.control_ack.pending_remote_input_lock.is_some();
-    let privacy_mode = view.control_ack.privacy_mode;
+    let control_ack = view.control_ack_snapshot();
+    let privacy_pending = control_ack.pending_privacy_screen.is_some();
+    let mute_pending = control_ack.pending_host_mute.is_some();
+    let lock_pending = control_ack.pending_remote_input_lock.is_some();
+    let privacy_mode = control_ack.privacy_mode;
 
     let privacy_disabled = !privacy_cap.enabled || privacy_pending;
     let privacy_reason = if privacy_pending {
@@ -206,7 +207,7 @@ pub(crate) fn render_security_tab(
                 } else {
                     "屏蔽远端本地物理键鼠输入"
                 })),
-                checked: view.control_ack.remote_input_locked,
+                checked: control_ack.remote_input_locked,
                 disabled: !lock_cap.enabled || lock_pending,
                 disabled_badge: (!lock_cap.enabled).then(|| lock_cap.badge_or_default()),
             },
@@ -227,7 +228,7 @@ pub(crate) fn render_security_tab(
                 } else {
                     "静默远端本机外放，不影响主控端收听声音"
                 })),
-                checked: view.control_ack.host_muted,
+                checked: control_ack.host_muted,
                 disabled: !mute_cap.enabled || mute_pending,
                 disabled_badge: (!mute_cap.enabled).then(|| mute_cap.badge_or_default()),
             },
@@ -259,7 +260,7 @@ pub(crate) fn render_security_tab(
                 id: "cc-sec-restore-audio",
                 label: SharedString::from("断开后恢复远端音量"),
                 subtitle: None,
-                checked: view.control_ack.restore_host_audio,
+                checked: control_ack.restore_host_audio,
                 disabled: false,
                 disabled_badge: None,
             },

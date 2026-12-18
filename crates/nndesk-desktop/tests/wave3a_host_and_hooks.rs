@@ -12,11 +12,15 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use nndesk_application::{
-    AppError,
+    AppError, SECURITY_RESOURCE_PRIVACY_SCREEN, SecurityCommandTicket,
+    clear_security_resource_ownership,
     ports::system::{HostPlatformCapabilities, HostPowerControlPort, RemotePowerAction},
+    register_security_command, security_resource_has_owner, security_resource_owned_by,
+    security_resource_recovery_pending_for_owner,
 };
 use nndesk_desktop::{
     host_control::HostPowerSessionGuard,
@@ -36,6 +40,9 @@ use nndesk_protocol::{
 use tempfile::TempDir;
 
 /// 记录全部系统控制恢复调用次数的测试替身，用于精确验证 `HostPowerSessionGuard` 脏标记逻辑。
+/// 同一测试二进制内隐私屏为进程级全局单例，串行化相关守卫回归。
+static PRIVACY_GUARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Default)]
 struct RecordingPowerPort {
     unlock_input_calls: AtomicUsize,
@@ -247,6 +254,9 @@ fn host_fs_browser_rejects_traversal_and_lists_sorted_entries() {
 /// 验证 `HostPowerSessionGuard` 严格按脏标记选择性恢复、尊重会前静音恢复及 `SetRestoreHostAudio` 开关。
 #[test]
 fn host_power_session_guard_restores_only_dirty_flags_and_respects_audio_policy() {
+    let _serial = PRIVACY_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     // 1. 干净会话断开时严禁调用任何 OS 恢复接口。
     let port_clean = Arc::new(RecordingPowerPort::default());
     let guard_clean =
@@ -384,6 +394,97 @@ fn resolve_upload_target_path_respects_explicit_dir_and_blocks_traversal() {
         resolve_upload_target_path("../escape/report.pdf", "report.pdf", &default_dir).is_err(),
         "含 .. 的上传路径必须被拒绝"
     );
+}
+
+/// A→B 隐私屏接管回归：旧会话断线守卫不得用 Off 覆盖已由新会话持有的全局单例隐私屏。
+#[test]
+fn stale_owner_disconnect_guard_does_not_release_new_owner_privacy_screen() {
+    let _serial = PRIVACY_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let owner_a = "wave3a-guard-takeover-a";
+    let owner_b = "wave3a-guard-takeover-b";
+    let credential_b = register_security_command(
+        owner_b,
+        SECURITY_RESOURCE_PRIVACY_SCREEN,
+        Duration::from_secs(5),
+    );
+    let ticket_b = SecurityCommandTicket::effect(&credential_b);
+    ticket_b.check().expect("新 owner 凭证票据应有效");
+    ticket_b.record_outcome(true);
+    credential_b.mark_finished();
+    assert!(security_resource_owned_by(
+        owner_b,
+        SECURITY_RESOURCE_PRIVACY_SCREEN
+    ));
+
+    let port = Arc::new(RecordingPowerPort::default());
+    let guard_a = HostPowerSessionGuard::new(Arc::clone(&port) as Arc<dyn HostPowerControlPort>)
+        .with_input_lock_owner(owner_a);
+    guard_a.mark_privacy_screen(true);
+    guard_a.restore_for_disconnect(true);
+    assert!(
+        port.privacy_mode_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty(),
+        "旧 owner 断线不得向已被新会话接管的隐私屏发送 Off"
+    );
+    assert!(security_resource_owned_by(
+        owner_b,
+        SECURITY_RESOURCE_PRIVACY_SCREEN
+    ));
+    clear_security_resource_ownership(owner_b, SECURITY_RESOURCE_PRIVACY_SCREEN);
+}
+
+/// A 已开启 → B 仅注册未提交 → A 断线释放 → B 撤销：幕布必须已释放且无残留归属/恢复责任。
+#[test]
+fn uncommitted_new_owner_does_not_block_stale_owner_disconnect_privacy_release() {
+    let _serial = PRIVACY_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let owner_a = "wave3a-guard-uncommitted-a";
+    let owner_b = "wave3a-guard-uncommitted-b";
+    let credential_a = register_security_command(
+        owner_a,
+        SECURITY_RESOURCE_PRIVACY_SCREEN,
+        Duration::from_secs(5),
+    );
+    let ticket_a = SecurityCommandTicket::effect(&credential_a);
+    ticket_a.record_outcome(true);
+    credential_a.mark_finished();
+
+    let credential_b = register_security_command(
+        owner_b,
+        SECURITY_RESOURCE_PRIVACY_SCREEN,
+        Duration::from_secs(5),
+    );
+    let port = Arc::new(RecordingPowerPort::default());
+    let guard_a = HostPowerSessionGuard::new(Arc::clone(&port) as Arc<dyn HostPowerControlPort>)
+        .with_input_lock_owner(owner_a);
+    guard_a.mark_privacy_screen(true);
+    guard_a.restore_for_disconnect(true);
+    assert_eq!(
+        *port
+            .privacy_mode_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
+        vec![PrivacyScreenMode::Off],
+        "未提交的新 owner 不得阻断旧 owner 断线发送 Off 释放幕布"
+    );
+    let _ = credential_b.cancel("B 仅注册未提交后撤销");
+    credential_b.mark_finished();
+    assert!(!security_resource_has_owner(
+        SECURITY_RESOURCE_PRIVACY_SCREEN
+    ));
+    assert!(!security_resource_recovery_pending_for_owner(
+        owner_a,
+        SECURITY_RESOURCE_PRIVACY_SCREEN
+    ));
+    assert!(!security_resource_recovery_pending_for_owner(
+        owner_b,
+        SECURITY_RESOURCE_PRIVACY_SCREEN
+    ));
 }
 
 #[path = "suites/wave3a_key_hook_cases.rs"]

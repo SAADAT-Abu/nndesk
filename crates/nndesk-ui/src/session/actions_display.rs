@@ -106,7 +106,7 @@ impl RemoteSessionView {
 
     /// 恢复会重置整份槽位映射，须等它结束才允许新建。重复操作时提示当前实际等待阶段。
     fn virtual_display_busy(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(message) = self.control_ack.virtual_display_wait_message() else {
+        let Some(message) = self.control_ack_snapshot().virtual_display_wait_message() else {
             return false;
         };
         self.show_banner_with_tone(BannerTone::Info, message, cx);
@@ -159,8 +159,9 @@ impl RemoteSessionView {
             u32::from(spec.refresh_hz),
         ) {
             Ok(()) => {
-                self.control_ack
-                    .begin_virtual_attach_at(slot, displays, Instant::now());
+                self.with_control_ack(|ack| {
+                    ack.begin_virtual_attach_at(slot, displays, Instant::now());
+                });
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
@@ -194,7 +195,7 @@ impl RemoteSessionView {
         }
         match self.bridge.detach_virtual_display(display_id) {
             Ok(()) => {
-                self.control_ack.begin_virtual_display();
+                self.with_control_ack(|ack| ack.begin_virtual_display());
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
@@ -327,14 +328,18 @@ impl RemoteSessionView {
 
     /// 两个还原入口都在发送前拦截重复请求，允许还原打断挂载，但不能让重复回执跨越下次创建。
     fn send_display_restore(&mut self, message: &'static str, cx: &mut Context<Self>) {
-        if self.control_ack.pending_restore_displays.is_some() {
+        if self
+            .control_ack_snapshot()
+            .pending_restore_displays
+            .is_some()
+        {
             self.virtual_display_busy(cx);
             return;
         }
         match self.bridge.restore_physical_displays() {
             Ok(()) => {
                 self.pending_virtual_display_preset = None;
-                self.control_ack.begin_restore_displays();
+                self.with_control_ack(|ack| ack.begin_restore_displays());
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(BannerTone::Info, message, cx);
             }
@@ -376,7 +381,7 @@ impl RemoteSessionView {
             .set_display_mode(display_id, width, height, refresh_hz)
         {
             Ok(()) => {
-                self.control_ack.begin_display_mode();
+                self.with_control_ack(|ack| ack.begin_display_mode());
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
@@ -408,7 +413,7 @@ impl RemoteSessionView {
         }
         match self.bridge.set_display_scale(display_id, scale_percent) {
             Ok(()) => {
-                self.control_ack.begin_display_scale();
+                self.with_control_ack(|ack| ack.begin_display_scale());
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
@@ -452,7 +457,7 @@ impl RemoteSessionView {
                     }
                 };
                 self.record_pending_resolution_mode(active_id, target_mode, cx);
-                self.control_ack.begin_virtual_display();
+                self.with_control_ack(|ack| ack.begin_virtual_display());
                 self.pending_virtual_display_preset = pending_preset;
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(

@@ -177,7 +177,7 @@ pub fn render_network_stats_popover(
             negotiated: view.snapshot.negotiated.as_ref(),
             effective_res: view.effective_resolution(),
             remote_os: view.snapshot.remote_os,
-            hardware_codec_enabled: view.control_ack.hardware_codec_enabled,
+            hardware_codec_enabled: view.control_ack_snapshot().hardware_codec_enabled,
             local_os: current_local_os(),
             local_arch: std::env::consts::ARCH,
             client_version: env!("CARGO_PKG_VERSION"),
@@ -205,7 +205,7 @@ pub fn render_network_stats_popover(
     } else {
         theme.foreground
     };
-    let codec_accel_color = if view.control_ack.hardware_codec_enabled
+    let codec_accel_color = if view.control_ack_snapshot().hardware_codec_enabled
         && (model.codec_accel_label.contains("软编") || model.codec_accel_label.contains("软解"))
     {
         theme.warning

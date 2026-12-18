@@ -97,6 +97,9 @@ impl Drop for MagSession {
 }
 
 /// 进程全局串行调用 `Magnification.dll` 隐藏或恢复物理屏幕系统鼠标光标（`GetCursorInfo` 仍可供远端采屏读取）。
+///
+/// 设计约束：恢复时只有在 `MagShowSystemCursor(TRUE)` 真正成功后才释放 `MagSession` 句柄；
+/// 失败必须保留会话句柄供下一次重试，绝不可提前 `take()` 导致重试入口丢失。
 pub(crate) fn set_windows_system_cursor_hidden(hide: bool) -> bool {
     let mut slot = MAG_CURSOR_SESSION
         .get_or_init(|| Mutex::new(None))
@@ -115,8 +118,13 @@ pub(crate) fn set_windows_system_cursor_hidden(hide: bool) -> bool {
         } else {
             false
         }
-    } else if let Some(session) = slot.take() {
-        session.show_cursor(true)
+    } else if let Some(session) = slot.as_ref() {
+        if session.show_cursor(true) {
+            slot.take();
+            true
+        } else {
+            false
+        }
     } else {
         true
     }
@@ -129,8 +137,10 @@ pub(crate) fn force_show_windows_system_cursor() {
             .get_or_init(|| Mutex::new(None))
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(session) = slot.take() {
-            let _ = session.show_cursor(true);
+        if let Some(session) = slot.as_ref() {
+            if session.show_cursor(true) {
+                slot.take();
+            }
         } else if let Some(session) = MagSession::open() {
             let _ = session.show_cursor(true);
         }

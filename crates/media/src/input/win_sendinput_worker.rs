@@ -14,14 +14,14 @@
 use std::{
     mem::size_of,
     sync::{
-        Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle, ThreadId},
     time::{Duration, Instant},
 };
 
-use nndesk_application::AppError;
+use nndesk_application::{AppError, ports::system::PlatformInputLockExecutor};
 use nndesk_protocol::{AppWindowPauseReason as Pause, MouseButton};
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
@@ -337,6 +337,10 @@ enum WorkerCommand {
     Probe {
         reply_tx: SyncSender<WorkerThreadProbe>,
     },
+    Execute {
+        task: Box<dyn FnOnce() -> Result<(), AppError> + Send>,
+        reply_tx: SyncSender<Result<(), AppError>>,
+    },
 }
 
 struct RunningWorker {
@@ -349,6 +353,13 @@ struct RunningWorker {
 #[derive(Default)]
 pub struct WinSendInputWorker {
     state: Mutex<Option<RunningWorker>>,
+}
+
+/// 进程级共享 WinSendInputWorker 单例：组合根物理输入锁执行器、桌面/单应用 SendInput 注入器
+/// 统一绑定同一零窗口 OS 线程，确保 BlockInput 与 SendInput 的线程亲和契约闭合。
+pub fn shared_win_sendinput_worker() -> Arc<WinSendInputWorker> {
+    static SHARED: OnceLock<Arc<WinSendInputWorker>> = OnceLock::new();
+    Arc::clone(SHARED.get_or_init(|| Arc::new(WinSendInputWorker::new())))
 }
 
 impl WinSendInputWorker {
@@ -392,6 +403,20 @@ impl WinSendInputWorker {
         let tx = self.ensure_worker_sender()?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         tx.send(WorkerCommand::Dispatch { inputs, reply_tx })
+            .map_err(|_| AppError::Media("Windows 专用输入注入线程通道已关闭".to_owned()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| AppError::Media("Windows 专用输入注入线程未返回执行结果".to_owned()))?
+    }
+
+    /// 将任意同步任务投递到同一零窗口输入线程执行并等待结果（供物理 `BlockInput` 与 `SendInput` 同线程契约使用）。
+    pub fn execute_on_worker(
+        &self,
+        task: Box<dyn FnOnce() -> Result<(), AppError> + Send>,
+    ) -> Result<(), AppError> {
+        let tx = self.ensure_worker_sender()?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerCommand::Execute { task, reply_tx })
             .map_err(|_| AppError::Media("Windows 专用输入注入线程通道已关闭".to_owned()))?;
         reply_rx
             .recv()
@@ -503,6 +528,19 @@ fn win_input_worker_loop(rx: Receiver<WorkerCommand>) {
                     desktop_sync_attempted_ok: sync_ok,
                 });
             }
+            WorkerCommand::Execute { task, reply_tx } => {
+                let _ = reply_tx.send(task());
+            }
         }
+    }
+}
+
+impl PlatformInputLockExecutor for WinSendInputWorker {
+    /// 将物理输入锁调用直接执行在本专用 OS 线程，保证与 `SendInput` 线程亲和一致。
+    fn execute_on_input_thread(
+        &self,
+        task: Box<dyn FnOnce() -> Result<(), AppError> + Send>,
+    ) -> Result<(), AppError> {
+        self.execute_on_worker(task)
     }
 }

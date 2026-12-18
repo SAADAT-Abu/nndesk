@@ -171,10 +171,11 @@ pub fn render(
     let active_pf_count = view.bridge.active_port_forward_count();
     let audio_enabled = view.snapshot.profile.audio_enabled && view.audio_volume > 0.0;
     let audio_cap = view.feature_capability(SessionFeature::SystemAudio);
-    let mic_enabled = view.control_ack.mic_passthrough_enabled;
-    let voice_intercom_enabled = view.control_ack.voice_intercom_enabled;
-    let mic_pending = view.control_ack.pending_mic_passthrough.is_some()
-        || view.control_ack.pending_voice_intercom.is_some();
+    let control_ack = view.control_ack_snapshot();
+    let mic_enabled = control_ack.mic_passthrough_enabled;
+    let voice_intercom_enabled = control_ack.voice_intercom_enabled;
+    let mic_pending = control_ack.pending_mic_passthrough.is_some()
+        || control_ack.pending_voice_intercom.is_some();
     let mic_cap = view.feature_capability(SessionFeature::MicPassthrough);
     let intercom_cap = view.feature_capability(SessionFeature::VoiceIntercom);
     let mic_button_state = resolve_topbar_mic_button_state(

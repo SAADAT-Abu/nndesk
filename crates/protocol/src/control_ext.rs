@@ -31,6 +31,8 @@ pub const FEAT_STANDALONE_APP_CATALOG: u64 = 1 << 9;
 pub const FEAT_TRAVERSAL_V2: u64 = 1 << 10;
 /// 特性位：独立应用支持软暂停保活与实时画幅预览，暂停软提示不销毁视频流。
 pub const FEAT_STANDALONE_LIVE_PREVIEW: u64 = 1 << 11;
+/// 特性位：系统控制支持请求序号关联、实际生效模式与恢复责任回传。
+pub const FEAT_SYSTEM_CONTROL_TRACKED_ACK: u64 = 1 << 12;
 /// 当前版本已定义的全部特性位（未来新增位只许追加更高位）。
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER
@@ -43,7 +45,8 @@ pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_APP_ICONS
     | FEAT_STANDALONE_APP_CATALOG
     | FEAT_TRAVERSAL_V2
-    | FEAT_STANDALONE_LIVE_PREVIEW;
+    | FEAT_STANDALONE_LIVE_PREVIEW
+    | FEAT_SYSTEM_CONTROL_TRACKED_ACK;
 
 pub const MAX_APP_ICONS: usize = 32;
 pub const MAX_APP_ICON_BYTES: usize = 64 * 1024;

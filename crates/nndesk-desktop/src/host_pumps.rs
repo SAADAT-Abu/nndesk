@@ -284,6 +284,7 @@ pub async fn spawn_session_pumps(
         inherit_viewport_fit = vf.active_record_count() > 0;
     }
     let power_guard = HostPowerSessionGuard::new(Arc::clone(&deps.system_control))
+        .with_input_lock_owner(format!("host-session:{}", record.session_id.0))
         .with_viewport_fit(viewport_fit.clone());
     if inherit_viewport_fit {
         power_guard.mark_viewport_fit_touched();

@@ -11,11 +11,14 @@ use std::{
 };
 
 use nndesk_application::{
-    ControlMessage, StreamNegotiation,
+    ControlMessage, SECURITY_RESOURCE_INPUT_LOCK, SECURITY_RESOURCE_PRIVACY_SCREEN,
+    StreamNegotiation, clear_security_resource_ownership,
     ports::system::{ClipboardPort, HostPowerControlPort},
+    revoke_security_commands_for_owner, security_resource_has_owner, security_resource_owned_by,
+    security_resource_recovery_pending_for_owner,
     tools::VirtualClipboardShelf,
 };
-use nndesk_domain::{AccessMode, ChromaSubsampling, ColorDepth, PrivacyScreenMode, VideoCodecKind};
+use nndesk_domain::{AccessMode, ChromaSubsampling, ColorDepth, VideoCodecKind};
 use nndesk_infrastructure::SystemClipboardPort;
 use nndesk_protocol::{ClipboardPayload, SystemControlKind};
 use nndesk_transport::IrohPeerTransport;
@@ -48,6 +51,8 @@ pub(crate) struct SessionControlState {
     pub(crate) viewport_fit_touched: Arc<AtomicBool>,
     pub(crate) prefer_hardware_codec: Arc<AtomicBool>,
     pub(crate) saved_hw_format: Mutex<Option<(VideoCodecKind, ChromaSubsampling, ColorDepth)>>,
+    /// 本会话在物理输入锁账本中的唯一持有者标识。
+    pub(crate) input_lock_owner: String,
 }
 
 impl SessionControlState {
@@ -63,7 +68,14 @@ impl SessionControlState {
             viewport_fit_touched: Arc::new(AtomicBool::new(false)),
             prefer_hardware_codec: Arc::new(AtomicBool::new(prefer_hardware_encoder)),
             saved_hw_format: Mutex::new(None),
+            input_lock_owner: "host-session".to_owned(),
         }
+    }
+
+    /// 绑定会话唯一标识，使退出时只释放本会话持有的物理输入锁引用。
+    pub(crate) fn with_input_lock_owner(mut self, owner: impl Into<String>) -> Self {
+        self.input_lock_owner = owner.into();
+        self
     }
 
     pub(crate) fn with_viewport_fit(
@@ -534,7 +546,31 @@ pub(crate) async fn restore_system_control_bounded(
     state: Arc<SessionControlState>,
     active_client_exit: bool,
 ) {
-    let restore_privacy = state.privacy_screen_active.load(Ordering::SeqCst);
+    let revoked = revoke_security_commands_for_owner(&state.input_lock_owner);
+    if revoked > 0 {
+        warn!(
+            owner = %state.input_lock_owner,
+            revoked,
+            "会话断线已撤销待决隐私屏/物理输入锁命令凭证"
+        );
+    }
+    let owner = state.input_lock_owner.clone();
+    let privacy_owned_by_self =
+        security_resource_owned_by(&owner, SECURITY_RESOURCE_PRIVACY_SCREEN);
+    let privacy_owned_by_other =
+        security_resource_has_owner(SECURITY_RESOURCE_PRIVACY_SCREEN) && !privacy_owned_by_self;
+    if privacy_owned_by_other {
+        // 隐私屏为进程级单例，已被新会话接管时旧会话释放不得发送 Off 覆盖新状态。
+        state.privacy_screen_active.store(false, Ordering::SeqCst);
+        clear_security_resource_ownership(&owner, SECURITY_RESOURCE_PRIVACY_SCREEN);
+    }
+    let restore_privacy = !privacy_owned_by_other
+        && (state.privacy_screen_active.load(Ordering::SeqCst)
+            || privacy_owned_by_self
+            || security_resource_recovery_pending_for_owner(
+                &owner,
+                SECURITY_RESOURCE_PRIVACY_SCREEN,
+            ));
     let restore_audio = state.host_muted_touched.swap(false, Ordering::SeqCst)
         && state
             .restore_host_audio_on_disconnect
@@ -542,7 +578,23 @@ pub(crate) async fn restore_system_control_bounded(
     if restore_audio {
         state.host_audio_muted.store(false, Ordering::SeqCst);
     }
-    let unlock_input = state.input_locked_active.swap(false, Ordering::SeqCst);
+    let input_owned_by_self = security_resource_owned_by(&owner, SECURITY_RESOURCE_INPUT_LOCK);
+    let input_owned_by_other =
+        security_resource_has_owner(SECURITY_RESOURCE_INPUT_LOCK) && !input_owned_by_self;
+    let still_owner_in_service = control.input_lock_held_for_owner(&owner);
+    let input_recovery_self =
+        security_resource_recovery_pending_for_owner(&owner, SECURITY_RESOURCE_INPUT_LOCK)
+            || control.input_lock_recovery_pending_for_owner(&owner);
+    let unlock_input = if input_owned_by_other && !still_owner_in_service && !input_recovery_self {
+        // 物理锁归属也已由新会话接管：旧会话不再发送解锁，避免误触新会话责任。
+        state.input_locked_active.store(false, Ordering::SeqCst);
+        false
+    } else {
+        state.input_locked_active.load(Ordering::SeqCst)
+            || input_owned_by_self
+            || input_recovery_self
+            || still_owner_in_service
+    };
     let restore_display = state.display_mode_modified.swap(false, Ordering::SeqCst);
     let restore_viewport = state.viewport_fit_touched.swap(false, Ordering::SeqCst);
 
@@ -553,12 +605,29 @@ pub(crate) async fn restore_system_control_bounded(
 
     let task = tokio::task::spawn_blocking(move || {
         if unlock_input {
-            let _ = control.set_input_locked(false);
+            match control.set_input_locked_for_owner(false, &owner) {
+                Ok(()) => {
+                    if !control.input_lock_recovery_pending_for_owner(&owner) {
+                        state.input_locked_active.store(false, Ordering::SeqCst);
+                        clear_security_resource_ownership(&owner, SECURITY_RESOURCE_INPUT_LOCK);
+                    }
+                }
+                Err(err) => {
+                    state.input_locked_active.store(true, Ordering::SeqCst);
+                    warn!("会话退出释放物理输入锁失败，保留待重试标记：{err}");
+                }
+            }
         }
         if restore_privacy {
-            match control.set_privacy_mode(PrivacyScreenMode::Off) {
-                Ok(()) => state.privacy_screen_active.store(false, Ordering::SeqCst),
-                Err(err) => warn!("会话退出恢复防窥模式失败，保留待重试标记：{err}"),
+            match control.release_privacy_for_owner(&owner) {
+                Ok(()) => {
+                    state.privacy_screen_active.store(false, Ordering::SeqCst);
+                    clear_security_resource_ownership(&owner, SECURITY_RESOURCE_PRIVACY_SCREEN);
+                }
+                Err(err) => {
+                    state.privacy_screen_active.store(true, Ordering::SeqCst);
+                    warn!("会话退出恢复防窥模式失败，保留待重试标记：{err}");
+                }
             }
         }
         if restore_audio {

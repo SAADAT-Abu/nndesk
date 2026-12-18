@@ -130,9 +130,10 @@ impl RemoteSessionView {
     /// - `DisplayMode` 与 `VirtualDisplay` 回执成功时提交目标模式至最新活跃屏，拒绝时立即精确回滚至切换前模式；
     /// - 收到 `displays_restored` 时重置分辨率模式至 `FollowRemote` 并标记待下一帧物理拓扑到达时刷新基线分辨率。
     pub fn apply_system_control_ack(&mut self, ack: SystemControlAck, cx: &mut Context<Self>) {
+        let before = self.control_ack_snapshot();
         let exclusive_ack = matches!(ack.action, SystemControlKind::VirtualDisplay)
-            && self.control_ack.pending_virtual_display.is_some()
-            && self.control_ack.pending_attach.is_none();
+            && before.pending_virtual_display.is_some()
+            && before.pending_attach.is_none();
         let outcome = if matches!(
             ack.action,
             SystemControlKind::InputElevationRequired
@@ -147,7 +148,7 @@ impl RemoteSessionView {
             }
             self.uipi_elevation.consume_ack(&ack)
         } else {
-            self.control_ack.apply_ack(&ack)
+            self.with_control_ack(|state| state.apply_ack(&ack))
         };
         if exclusive_ack || matches!(ack.action, SystemControlKind::DisplayMode) {
             if ack.accepted {
@@ -167,11 +168,17 @@ impl RemoteSessionView {
             }
         }
         if outcome.virtual_display_accepted {
-            if reconcile_session_slots(
-                &self.snapshot.displays,
-                &mut self.virtual_display_slots,
-                &mut self.control_ack,
-            ) {
+            // 与后台 ACK 生产者共用同一 tracker 互斥锁，仅原子更新虚拟屏槽位相关字段，
+            // 绝不再用旧快照整份写回而覆盖并发的安全模式/输入锁权威状态。
+            let attached = {
+                let mut state = self.control_ack.lock().unwrap_or_else(|p| p.into_inner());
+                reconcile_session_slots(
+                    &self.snapshot.displays,
+                    &mut self.virtual_display_slots,
+                    &mut state,
+                )
+            };
+            if attached {
                 self.show_banner_note("虚拟屏已创建", cx);
                 return;
             }
@@ -205,9 +212,17 @@ impl RemoteSessionView {
 
     /// 批量拉取并应用桥接队列中待处理的 `SystemControlAck` 回执，巡检 8 秒分辨率回滚与 30 秒提权超时。
     pub fn drain_and_apply_system_control_acks(&mut self, cx: &mut Context<Self>) {
+        let tracked_protocol = self.bridge.supports_tracked_system_control();
+        self.with_control_ack(|state| state.set_tracked_protocol(tracked_protocol));
         let polled_acks = self.bridge.poll_system_control_acks();
         for ack in polled_acks {
             self.apply_system_control_ack(ack, cx);
+        }
+        // 安全回执已由会话级状态机唯一提交；窗口仅读取不可变反馈结果，不再二次 apply。
+        for outcome in self.bridge.poll_security_control_feedback() {
+            if !outcome.message.trim().is_empty() {
+                self.show_banner_with_tone(outcome.tone, outcome.message, cx);
+            }
         }
         self.expire_stale_pending_acks(cx);
         let now = Instant::now();
@@ -273,8 +288,10 @@ impl RemoteSessionView {
             || left_streaming
             || (next.phase.is_terminal() && !self.snapshot.phase.is_terminal())
         {
-            self.control_ack.clear_virtual_display();
-            self.control_ack.pending_restore_displays = None;
+            self.with_control_ack(|ack| {
+                ack.clear_virtual_display();
+                ack.pending_restore_displays = None;
+            });
             self.pending_virtual_display_preset = None;
             self.fullscreen_hud.reset_interaction();
             if self.fullscreen_hud.is_active() && self.control_center.open {
@@ -298,7 +315,7 @@ impl RemoteSessionView {
             self.last_notified_elapsed_secs = None;
             // 新代次重置等待计时；画面缓存由 `should_clear_frame_store_for_snapshot` 决定是否保留（重连态保留最后一帧）。
             self.clear_waiting_frame_overlay_state();
-            self.control_ack.reset_for_new_session();
+            // 安全状态机由会话在启动接收泵前唯一重置，窗口层不再各自 reset 造成竞态。
             self.bitrate_choice = BitrateChoice::Auto;
             self.custom_bitrate_enabled = false;
             self.custom_bitrate_preview_mbps = 30;
@@ -413,12 +430,15 @@ impl RemoteSessionView {
         if !viewer_snapshot_visibly_equal(&self.snapshot, &effective_next) {
             ui_changed = true;
         }
-        let attached = reconcile_snapshot_slots(
-            &self.snapshot.displays,
-            &effective_next.displays,
-            &mut self.virtual_display_slots,
-            &mut self.control_ack,
-        );
+        let attached = {
+            let mut state = self.control_ack.lock().unwrap_or_else(|p| p.into_inner());
+            reconcile_snapshot_slots(
+                &self.snapshot.displays,
+                &effective_next.displays,
+                &mut self.virtual_display_slots,
+                &mut state,
+            )
+        };
         self.snapshot = effective_next;
         let next_active_id = self.snapshot.active_display_id.unwrap_or(0);
         // 仅当确实存在在途分辨率切换（例如超物理上限自动回退独占虚拟屏产生新 `display_id`）时才迁移旧屏模式，

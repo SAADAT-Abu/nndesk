@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashSet,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -45,7 +46,7 @@ pub use crate::input::win_sendinput_worker::{
     INPUT_DESKTOP_SYNC_INTERVAL, WIN_INPUT_WORKER_THREAD_NAME, WinSendInputWorker,
     WorkerThreadProbe, build_keyboard_input, build_mouse_input,
     run_input_batch_with_desktop_follow, run_input_slice_with_desktop_follow,
-    scancode_to_virtual_key, sync_current_thread_to_input_desktop,
+    scancode_to_virtual_key, shared_win_sendinput_worker, sync_current_thread_to_input_desktop,
 };
 pub use uipi::{
     SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_LOW_RID, SECURITY_MANDATORY_MEDIUM_RID,
@@ -279,7 +280,7 @@ pub struct WinSendInputInjector {
     pressed_keys: HashSet<ResolvedWinKey>,
     pressed_mouse_buttons: HashSet<MouseButton>,
     uipi_probe: UipiTargetProbe,
-    worker: WinSendInputWorker,
+    worker: Arc<WinSendInputWorker>,
     owner: super::win_window_input::InputOwner,
 }
 
@@ -310,15 +311,26 @@ pub(super) fn desktop_event_claims_ownership(event: &ReliableInputEvent) -> bool
 }
 
 impl WinSendInputInjector {
-    /// 会话独立持有编号历史，重连后从新握手拓扑重新建立绑定，不继承旧会话的冲突。
+    /// 会话独立持有编号历史，重连后从新握手拓扑重新建立绑定，不继承旧会话的冲突；
+    /// 默认绑定进程级共享输入线程，确保 SendInput 与 BlockInput 同线程。
     pub fn new(displays: Vec<DisplayInfo>) -> Self {
+        Self::with_shared_worker(displays)
+    }
+
+    /// 使用进程级共享 WinSendInputWorker 构造生产注入器。
+    pub fn with_shared_worker(displays: Vec<DisplayInfo>) -> Self {
+        Self::with_worker(displays, shared_win_sendinput_worker())
+    }
+
+    /// 显式注入指定输入线程工作器（供组合根与隔离测试共享同一 OS 线程）。
+    pub fn with_worker(displays: Vec<DisplayInfo>, worker: Arc<WinSendInputWorker>) -> Self {
         let mut injector = Self {
             topology: super::DisplayInputTopologyCache::default(),
             last_probe: None,
             pressed_keys: HashSet::new(),
             pressed_mouse_buttons: HashSet::new(),
             uipi_probe: UipiTargetProbe::new(),
-            worker: WinSendInputWorker::new(),
+            worker,
             owner: super::win_window_input::desktop_input_owner(),
         };
         injector.apply_display_topology(displays);
@@ -369,7 +381,7 @@ impl WinSendInputInjector {
 
     /// 返回关联的专用零窗口工作线程控制器引用（供外置测试探测线程隔离与生命周期）。
     pub fn worker(&self) -> &WinSendInputWorker {
-        &self.worker
+        self.worker.as_ref()
     }
 
     /// 热更新显示器拓扑（切屏、DPI 变更或虚拟屏增删后即时生效）。

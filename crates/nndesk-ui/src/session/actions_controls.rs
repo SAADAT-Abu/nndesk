@@ -46,23 +46,26 @@ impl RemoteSessionView {
     /// 由回执状态机按各自期限清理挂起请求，其他控制超时不能取消正在等待拓扑的挂载。
     /// 若虚拟麦克风或语音对讲超时，同步通知底层重置 `mic_requested` / `voice_intercom_requested`。
     pub(crate) fn expire_stale_pending_acks(&mut self, cx: &mut Context<Self>) {
-        if !self.control_ack.has_any_pending() {
+        let before = self.control_ack_snapshot();
+        if !before.has_any_pending() {
             return;
         }
-        let had_pending_mic = self.control_ack.pending_mic_passthrough.is_some();
-        let had_pending_intercom = self.control_ack.pending_voice_intercom.is_some();
-        let had_pending_virtual = self.control_ack.pending_virtual_display.is_some();
-        let expired = self.control_ack.expire_stale_pending(Instant::now());
+        let had_pending_mic = before.pending_mic_passthrough.is_some();
+        let had_pending_intercom = before.pending_voice_intercom.is_some();
+        let had_pending_virtual = before.pending_virtual_display.is_some();
+        let (expired, after) = self.with_control_ack(|ack| {
+            let expired = ack.expire_stale_pending(Instant::now());
+            (expired, ack.clone())
+        });
         if expired.is_empty() {
             return;
         }
-        let voice_timed_out = (had_pending_mic
-            && self.control_ack.pending_mic_passthrough.is_none())
-            || (had_pending_intercom && self.control_ack.pending_voice_intercom.is_none());
+        let voice_timed_out = (had_pending_mic && after.pending_mic_passthrough.is_none())
+            || (had_pending_intercom && after.pending_voice_intercom.is_none());
         if voice_timed_out {
             self.bridge.clear_pending_voice_requests();
         }
-        if had_pending_virtual && self.control_ack.pending_virtual_display.is_none() {
+        if had_pending_virtual && after.pending_virtual_display.is_none() {
             self.pending_virtual_display_preset = None;
         }
         for outcome in expired {
@@ -180,7 +183,7 @@ impl RemoteSessionView {
         if !self.game_mode_active {
             let prev = (self.snapshot.profile.clone(), self.bitrate_choice);
             let mut game = StreamProfile::high_refresh_game();
-            if !self.control_ack.hardware_codec_enabled {
+            if !self.control_ack_snapshot().hardware_codec_enabled {
                 game.preferred_codec = VideoCodecKind::H264;
                 game.chroma = ChromaSubsampling::Yuv420;
                 game.color_depth = ColorDepth::Bit8;
@@ -239,12 +242,12 @@ impl RemoteSessionView {
 
     /// 切换本次远控会话的硬件编解码开关。
     pub(crate) fn toggle_hardware_codec(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.control_ack.pending_hardware_codec.is_some() {
+        if self.control_ack_snapshot().pending_hardware_codec.is_some() {
             return;
         }
         match self.bridge.set_hardware_codec(enabled) {
             Ok(()) => {
-                let note = self.control_ack.begin_hardware_codec(enabled);
+                let note = self.with_control_ack(|ack| ack.begin_hardware_codec(enabled));
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(BannerTone::Info, note, cx);
             }
@@ -384,12 +387,13 @@ impl RemoteSessionView {
 
     /// 切换本地麦克风向远端虚拟麦克风透传（与语音对讲互斥，任一通道等待回执期间禁止连点反转；已开启时始终允许关闭）。
     pub(crate) fn toggle_mic_passthrough(&mut self, cx: &mut Context<Self>) {
-        if self.control_ack.pending_mic_passthrough.is_some()
-            || self.control_ack.pending_voice_intercom.is_some()
+        let control_ack = self.control_ack_snapshot();
+        if control_ack.pending_mic_passthrough.is_some()
+            || control_ack.pending_voice_intercom.is_some()
         {
             return;
         }
-        let next = !self.control_ack.mic_passthrough_enabled;
+        let next = !control_ack.mic_passthrough_enabled;
         if next {
             let decision = self.feature_capability(SessionFeature::MicPassthrough);
             if !decision.enabled {
@@ -404,7 +408,7 @@ impl RemoteSessionView {
         }
         match self.bridge.set_mic_passthrough(next) {
             Ok(()) => {
-                let note = self.control_ack.begin_mic_passthrough(next);
+                let note = self.with_control_ack(|ack| ack.begin_mic_passthrough(next));
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(BannerTone::Info, note, cx);
             }
@@ -414,12 +418,13 @@ impl RemoteSessionView {
 
     /// 切换通过被控端扬声器实时对话的语音对讲模式（与虚拟麦克风互斥，绝不静默误切；已开启时始终允许关闭）。
     pub(crate) fn toggle_voice_intercom(&mut self, cx: &mut Context<Self>) {
-        if self.control_ack.pending_voice_intercom.is_some()
-            || self.control_ack.pending_mic_passthrough.is_some()
+        let control_ack = self.control_ack_snapshot();
+        if control_ack.pending_voice_intercom.is_some()
+            || control_ack.pending_mic_passthrough.is_some()
         {
             return;
         }
-        let next = !self.control_ack.voice_intercom_enabled;
+        let next = !control_ack.voice_intercom_enabled;
         if next {
             let decision = self.feature_capability(SessionFeature::VoiceIntercom);
             if !decision.enabled {
@@ -434,7 +439,7 @@ impl RemoteSessionView {
         }
         match self.bridge.set_voice_intercom(next) {
             Ok(()) => {
-                let note = self.control_ack.begin_voice_intercom(next);
+                let note = self.with_control_ack(|ack| ack.begin_voice_intercom(next));
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(BannerTone::Info, note, cx);
             }

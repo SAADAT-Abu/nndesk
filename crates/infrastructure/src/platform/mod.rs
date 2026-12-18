@@ -43,7 +43,11 @@ pub mod mac_virtual_display;
 #[cfg(feature = "desktop")]
 pub mod mac_window_fit;
 #[cfg(feature = "desktop")]
+pub mod physical_input_lock;
+#[cfg(feature = "desktop")]
 pub mod privacy_curtain_artwork;
+#[cfg(feature = "desktop")]
+pub mod privacy_lifecycle;
 #[cfg(feature = "desktop")]
 pub mod pty_buffer;
 #[cfg(feature = "desktop")]
@@ -179,7 +183,7 @@ pub use mac_pasteboard_promise::{
 pub use mac_power::{
     MAC_ASSERTION_TYPE_DISPLAY_SLEEP, MAC_ASSERTION_TYPE_SYSTEM_SLEEP, MacPowerControl,
     MacSleepInhibitor, list_mac_installed_apps_v2, mac_host_capabilities,
-    sanitize_mac_assertion_reason,
+    mac_privacy_command_revoked, sanitize_mac_assertion_reason,
 };
 #[cfg(feature = "desktop")]
 pub use mac_privacy_curtain::*;
@@ -200,7 +204,20 @@ pub use mac_window_fit::{
 #[cfg(feature = "desktop")]
 pub use mtt_vdd_pool::*;
 #[cfg(feature = "desktop")]
+pub use physical_input_lock::{
+    PhysicalInputLockLedger, PhysicalInputLockService, PhysicalInputOs, SystemBlockInputOs,
+    global_physical_input_lock, global_physical_input_lock_ledger,
+    install_global_physical_input_executor, retry_global_physical_input_unlock,
+};
+#[cfg(feature = "desktop")]
 pub use privacy_curtain_artwork::*;
+#[cfg(feature = "desktop")]
+pub use privacy_lifecycle::{
+    PRIVACY_TRANSITION_TIMEOUT, PrivacyCompletionDecision, PrivacyLifecycleController,
+    PrivacyLifecyclePhase, PrivacyResource, PrivacyResourceLedger, PrivacyStatePushCallback,
+    PrivacyStatePushRegistration, PrivacyTransitionToken, notify_privacy_state_push_callbacks,
+    register_privacy_state_push_callback, unregister_privacy_state_push_callback,
+};
 #[cfg(feature = "desktop")]
 pub use pty_buffer::{
     ConhostFilterOutcome, ConhostHandshakeFilter, PTY_REATTACH_REDRAW_DELAY,
