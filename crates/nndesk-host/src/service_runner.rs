@@ -6,23 +6,30 @@
 use std::{sync::Arc, time::Duration};
 
 use nndesk_application::{
-    AppError, AudioEndpointPort, ShutdownDeadline, ports::media::VirtualDisplayPort,
+    AppError, AudioEndpointPort, ShutdownDeadline,
+    ports::{media::VirtualDisplayPort, storage::SecretVault},
 };
 use nndesk_infrastructure::{
-    DataDirLayout, InfraError, LocalSealedKeyFileProvider, ServiceDispatchHooks,
-    SystemVirtualDisplayPort, WindowsServiceConfig, WindowsSessionSupervisorBackend,
-    create_audio_endpoint_port, create_persistent_terminal_port, ensure_service_data_dir_acl,
-    find_bundled_vdd_dir, install_or_update_windows_service, run_windows_service_dispatcher,
-    setup_bundled_vdd_driver, setup_steam_virtual_audio, uninstall_managed_vdd_driver,
-    uninstall_windows_service, virtual_display_state_path,
+    DataDirLayout, EncryptedSecretVault, InfraError, LocalSealedKeyFileProvider,
+    ServiceDispatchHooks, SystemVirtualDisplayPort, WindowsServiceConfig,
+    WindowsSessionSupervisorBackend, create_audio_endpoint_port, create_persistent_terminal_port,
+    ensure_service_data_dir_acl, find_bundled_vdd_dir, install_or_update_windows_service,
+    run_windows_service_dispatcher, setup_bundled_vdd_driver, setup_steam_virtual_audio,
+    uninstall_managed_vdd_driver, uninstall_windows_service, virtual_display_state_path,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::{
     cli::{HostCliOptions, HostRunMode, format_usage},
-    control_ipc::{default_control_pipe_name, run_host_control_pipe_server},
-    headless_host::{HeadlessHostConfig, HeadlessHostRuntime},
+    cloud_sync::HOST_ACCOUNT_SESSION_VAULT_KEY,
+    control_ipc::{
+        IDENTITY_ADOPTED_MARKER_FILENAME, default_control_pipe_name, run_host_control_pipe_server,
+    },
+    headless_host::{
+        HeadlessHostConfig, HeadlessHostRuntime, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY,
+    },
+    host_prefs::HostRuntimePrefs,
     supervisor::{Session0Supervisor, SupervisorConfig},
     terminal_ipc::{RemoteTerminalBackend, run_terminal_helper_pipe_server},
     terminal_security::{
@@ -97,6 +104,7 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
         }
         HostRunMode::UninstallService => {
             uninstall_windows_service(&options.service_name)?;
+            cleanup_service_state_on_uninstall(&options);
             info!(service = %options.service_name, "Windows 宿主服务已卸载");
             Ok(())
         }
@@ -141,14 +149,78 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
     }
 }
 
-/// 解析本次启动应使用的 `DataDirLayout`（服务/Worker 模式在 Windows 下默认落于 `%ProgramData%\nnDesk\host`）。
+/// 卸载服务后尽力清理服务目录的身份移交标记、配置修订号与敏感 Vault 凭据，
+/// 防止重新启用/重装服务时旧密码、旧账号短暂复活或旧 `config_revision` 拒绝新装首轮 rev 1 移交（Codex M05 / P1-01）。
+///
+/// 设计原因：清理失败仅记录警告日志而不阻断卸载返回成功，避免残留权限异常导致用户无法卸载服务。
+pub async fn cleanup_service_state_for_layout(layout: &DataDirLayout) {
+    let marker_path = layout.root().join(IDENTITY_ADOPTED_MARKER_FILENAME);
+    match std::fs::remove_file(&marker_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            warn!(path = %marker_path.display(), "卸载服务时清理身份移交标记失败：{err}");
+        }
+    }
+    if HostRuntimePrefs::file_path(layout.root()).is_file() {
+        let mut prefs = HostRuntimePrefs::load_from_root(layout.root());
+        if prefs.config_revision != 0 {
+            prefs.config_revision = 0;
+            if let Err(err) = prefs.save_atomic(layout.root()) {
+                warn!("卸载服务时重置服务配置修订号失败：{err}");
+            }
+        }
+    }
+    let vault = EncryptedSecretVault::new(
+        layout.vault_path(),
+        Arc::new(LocalSealedKeyFileProvider::new(
+            layout.local_vault_key_path(),
+        )),
+    );
+    if let Err(err) = vault
+        .delete_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
+        .await
+    {
+        warn!("卸载服务时清理 Vault 无人值守密钥失败：{err}");
+    }
+    if let Err(err) = vault.delete_secret(HOST_ACCOUNT_SESSION_VAULT_KEY).await {
+        warn!("卸载服务时清理 Vault 云端账号会话失败：{err}");
+    }
+}
+
+/// 在同步卸载 CLI 入口创建有界临时运行时并执行服务目录状态清理。
+fn cleanup_service_state_on_uninstall(options: &HostCliOptions) {
+    let layout = match resolve_layout(options) {
+        Ok(layout) => layout,
+        Err(err) => {
+            warn!("卸载服务时解析服务目录失败，跳过状态清理：{err}");
+            return;
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            warn!("卸载服务时初始化异步运行时清理状态失败：{err}");
+            return;
+        }
+    };
+    rt.block_on(cleanup_service_state_for_layout(&layout));
+}
+
+/// 解析本次启动应使用的 `DataDirLayout`（服务/Worker/安装卸载模式在 Windows 下默认落于 `%ProgramData%\nnDesk\host`）。
 pub fn resolve_layout(options: &HostCliOptions) -> Result<DataDirLayout, AppError> {
     match &options.config_root {
         Some(root) => Ok(DataDirLayout::from_root(root.clone())?),
         None if cfg!(windows)
             && matches!(
                 options.mode,
-                HostRunMode::RunService | HostRunMode::RunWorker { .. }
+                HostRunMode::RunService
+                    | HostRunMode::RunWorker { .. }
+                    | HostRunMode::InstallService
+                    | HostRunMode::UninstallService
             ) =>
         {
             Ok(DataDirLayout::resolve_windows_service_default()?)

@@ -164,3 +164,12 @@ pub fn map_dto_auth_mode(mode: HostAssistAuthModeDto) -> AssistAuthMode {
         HostAssistAuthModeDto::Both => AssistAuthMode::Both,
     }
 }
+
+/// 将应用层 `AssistAuthMode` 映射为控制面鉴权模式 DTO，供运行快照回读当前生效鉴权模式。
+pub fn map_app_auth_mode_to_dto(mode: AssistAuthMode) -> HostAssistAuthModeDto {
+    match mode {
+        AssistAuthMode::TempPinOnly => HostAssistAuthModeDto::PinOnly,
+        AssistAuthMode::UnattendedOnly => HostAssistAuthModeDto::UnattendedOnly,
+        AssistAuthMode::Both => HostAssistAuthModeDto::Both,
+    }
+}

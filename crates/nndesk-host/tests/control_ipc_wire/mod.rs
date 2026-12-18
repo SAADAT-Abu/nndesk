@@ -2,6 +2,7 @@
 //!
 //! @author kongweiguang
 
+mod cloud_sync_and_policy;
 mod codec_generation;
 
 use std::{sync::Arc, time::Duration};
@@ -212,9 +213,10 @@ async fn wire_vault_delete_failure_returns_error_and_preserves_old_credential() 
     let original = std::fs::read(&vault_path).expect("read original vault");
     let lock = std::fs::OpenOptions::new()
         .read(true)
-        .share_mode(0)
+        // 仅共享读权限（FILE_SHARE_READ）：允许前置回滚快照读取成功，但阻止 delete_secret 替换落盘。
+        .share_mode(1)
         .open(&vault_path)
-        .expect("exclusively lock vault");
+        .expect("read-share lock vault");
 
     let (failed, _) = execute_wire(
         &host,

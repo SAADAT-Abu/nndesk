@@ -64,6 +64,7 @@ impl Drop for HandleGuard {
 
 /// 创建受严格 SDDL（`SY + BA + IU`）与 `PIPE_REJECT_REMOTE_CLIENTS` 保护的异步命名管道服务端实例；
 /// 首次绑定管道时传 `first_instance = true` 启用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 防止同机低权限进程抢注。
+/// `NamedPipeServer::from_raw_handle` 在构造阶段即接管内核句柄所有权，因此绑定 IOCP 失败时由 Mio `Drop` 自动释放，禁止重复关闭。
 pub fn create_host_control_pipe_server(
     pipe_name: &str,
     first_instance: bool,
@@ -132,11 +133,10 @@ pub fn create_host_control_pipe_server(
         ));
     }
 
-    // SAFETY: `raw_handle` 是由 `CreateNamedPipeW` 新建并带 `FILE_FLAG_OVERLAPPED` 的独占管道句柄。
-    unsafe {
-        tokio::net::windows::named_pipe::NamedPipeServer::from_raw_handle(raw_handle.0)
-            .map_err(|err| InfraError::storage_io("绑定控制面命名管道至 IOCP", err))
-    }
+    // SAFETY: `raw_handle` 是由 `CreateNamedPipeW` 新建并带 `FILE_FLAG_OVERLAPPED` 的独占管道句柄；
+    // `NamedPipeServer::from_raw_handle` 会先将所有权移交给 Mio 再注册 IOCP，失败时由其 `Drop` 自动关闭句柄。
+    unsafe { tokio::net::windows::named_pipe::NamedPipeServer::from_raw_handle(raw_handle.0) }
+        .map_err(|err| InfraError::storage_io("绑定控制面命名管道至 IOCP", err))
 }
 
 /// 在服务端 `connect()` 成功后核验客户端进程身份：

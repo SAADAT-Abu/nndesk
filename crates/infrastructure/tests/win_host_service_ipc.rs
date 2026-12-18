@@ -195,6 +195,9 @@ fn host_hardware_codec_dto_roundtrip_covers_all_modes_and_legacy_snapshot_compat
             freshly_tripped_fault: true,
         }),
         config_revision: None,
+        assist_auth_mode: Some(HostAssistAuthModeDto::Both),
+        allow_same_account: Some(true),
+        unattended_password_configured: Some(false),
     };
     let mut value = serde_json::to_value(&snapshot).expect("serialize snapshot");
     let back: HostServiceSnapshot =
@@ -256,6 +259,9 @@ async fn host_control_named_pipe_roundtrip_succeeds_with_self_client_verificatio
         }],
         hardware_codec: None,
         config_revision: None,
+        assist_auth_mode: Some(HostAssistAuthModeDto::PinOnly),
+        allow_same_account: Some(true),
+        unattended_password_configured: Some(true),
     };
     let snap_for_server = expected_snap.clone();
 
@@ -286,4 +292,201 @@ async fn host_control_named_pipe_roundtrip_succeeds_with_self_client_verificatio
     srv_task.await.expect("server join");
 
     assert_eq!(resp, HostServiceResponse::Snapshot(Box::new(expected_snap)));
+}
+
+/// 回归测试：旧版服务端 JSON（缺少 `assist_auth_mode`、`allow_same_account`、
+/// `unattended_password_configured` 三个新增字段）反序列化 `HostServiceSnapshot` 时应全部解码为 `None`，
+/// 且 `PatchValue` 与 `HostServiceSnapshot` 往返序列化/反序列化保持向后兼容。
+#[test]
+fn legacy_host_service_snapshot_missing_new_auth_fields_decodes_as_none_and_keeps_compat() {
+    let endpoint_id = nndesk_domain::EndpointIdentity::parse("c".repeat(64)).expect("endpoint");
+    let modern_snap = HostServiceSnapshot {
+        endpoint_id,
+        direct_addrs: vec!["192.168.1.10:5000".to_owned()],
+        relay_url: Some("https://relay.example.com".to_owned()),
+        relay_connected: true,
+        observed_public_addrs: 1,
+        relay_last_error: None,
+        host_name: "Modern-Host".to_owned(),
+        current_pin: "246810".to_owned(),
+        allow_incoming: true,
+        allow_file_transfer: false,
+        identity_adopted: true,
+        incoming_controllers: Vec::new(),
+        hardware_codec: None,
+        config_revision: Some(3),
+        assist_auth_mode: Some(HostAssistAuthModeDto::UnattendedOnly),
+        allow_same_account: Some(false),
+        unattended_password_configured: Some(true),
+    };
+
+    // 新版快照经 JSON 与完整 IPC 帧往返后，3 个新增字段必须精准保留
+    let framed_resp = encode_host_ipc_frame(&nndesk_infrastructure::HostServiceResponse::Snapshot(
+        Box::new(modern_snap.clone()),
+    ))
+    .expect("encode snapshot response");
+    let decoded_resp: nndesk_infrastructure::HostServiceResponse =
+        decode_host_ipc_frame(&framed_resp).expect("decode snapshot response");
+    assert_eq!(
+        decoded_resp,
+        nndesk_infrastructure::HostServiceResponse::Snapshot(Box::new(modern_snap.clone()))
+    );
+
+    // 模拟旧版服务 JSON（完全不包含 3 个新字段）：必须全部向后兼容解码为 None
+    let mut legacy_json = serde_json::to_value(&modern_snap).expect("snapshot to json");
+    let obj = legacy_json.as_object_mut().expect("json object");
+    assert!(obj.remove("assist_auth_mode").is_some());
+    assert!(obj.remove("allow_same_account").is_some());
+    assert!(obj.remove("unattended_password_configured").is_some());
+
+    let legacy_snap: HostServiceSnapshot =
+        serde_json::from_value(legacy_json).expect("deserialize legacy snapshot");
+    assert_eq!(legacy_snap.assist_auth_mode, None);
+    assert_eq!(legacy_snap.allow_same_account, None);
+    assert_eq!(legacy_snap.unattended_password_configured, None);
+    assert_eq!(legacy_snap.host_name, "Modern-Host");
+    assert_eq!(legacy_snap.config_revision, Some(3));
+
+    // 新增字段均为 None 时，序列化应省略对应键，且再次反序列化仍保持 None
+    let serialized_legacy = serde_json::to_string(&legacy_snap).expect("serialize none fields");
+    assert!(!serialized_legacy.contains("assist_auth_mode"));
+    assert!(!serialized_legacy.contains("allow_same_account"));
+    assert!(!serialized_legacy.contains("unattended_password_configured"));
+    let roundtrip_legacy: HostServiceSnapshot =
+        serde_json::from_str(&serialized_legacy).expect("roundtrip legacy snapshot");
+    assert_eq!(roundtrip_legacy, legacy_snap);
+
+    // PatchValue 三态与新增认证策略补丁字段经 IPC 帧往返保持向后兼容
+    let patch = HostServiceConfigPatch {
+        assist_auth_mode: Some(HostAssistAuthModeDto::PinOnly),
+        allow_same_account: Some(false),
+        unattended_secret_b64: PatchValue::Clear,
+        account_session_json: PatchValue::Unchanged,
+        preferred_virtual_display: PatchValue::Set("mtt_vdd".to_owned()),
+        ..HostServiceConfigPatch::default()
+    };
+    let framed_req =
+        encode_host_ipc_frame(&HostServiceRequest::UpdateConfig(patch.clone())).expect("encode");
+    let decoded_req: HostServiceRequest =
+        decode_host_ipc_frame(&framed_req).expect("decode update config");
+    assert_eq!(decoded_req, HostServiceRequest::UpdateConfig(patch));
+
+    // 旧版仅携带部分字段且无新三态字段的 JSON 也应安全反序列化为 Unchanged
+    let legacy_patch_json = r#"{"op":"update_config","assist_auth_mode":"unattended_only","unattended_secret_b64":null}"#;
+    let legacy_req: HostServiceRequest =
+        serde_json::from_str(legacy_patch_json).expect("decode legacy patch");
+    let HostServiceRequest::UpdateConfig(legacy_patch) = legacy_req else {
+        panic!("expected UpdateConfig");
+    };
+    assert_eq!(
+        legacy_patch.assist_auth_mode,
+        Some(HostAssistAuthModeDto::UnattendedOnly)
+    );
+    assert_eq!(legacy_patch.allow_same_account, None);
+    assert_eq!(legacy_patch.unattended_secret_b64, PatchValue::Clear);
+    assert_eq!(legacy_patch.account_session_json, PatchValue::Unchanged);
+}
+
+/// P1-08 回归测试：`HostServiceConfigPatch::into_legacy_clear_compatible` 必须将全部 4 个可清空字段的
+/// `Clear` 转换为旧版 v0.1.29 可识别的空串 `Set("")`，同时原样保留 `Unchanged` 与 `Set(非空)`。
+#[test]
+fn legacy_clear_compatible_converts_clear_to_empty_string_and_preserves_set_and_unchanged() {
+    let patch = HostServiceConfigPatch {
+        unattended_secret_b64: PatchValue::Clear,
+        account_session_json: PatchValue::Set("{\"token\":\"keep\"}".to_owned()),
+        preferred_virtual_display: PatchValue::Clear,
+        preferred_virtual_audio: PatchValue::Unchanged,
+        ..HostServiceConfigPatch::default()
+    };
+
+    let adapted = patch.into_legacy_clear_compatible();
+    assert_eq!(
+        adapted.unattended_secret_b64,
+        PatchValue::Set(String::new())
+    );
+    assert_eq!(
+        adapted.account_session_json,
+        PatchValue::Set("{\"token\":\"keep\"}".to_owned())
+    );
+    assert_eq!(
+        adapted.preferred_virtual_display,
+        PatchValue::Set(String::new())
+    );
+    assert_eq!(adapted.preferred_virtual_audio, PatchValue::Unchanged);
+
+    let framed = encode_host_ipc_frame(&HostServiceRequest::UpdateConfig(adapted))
+        .expect("encode legacy-compatible patch");
+    let raw_json: serde_json::Value = serde_json::from_slice(&framed[4..]).expect("parse raw json");
+    assert_eq!(
+        raw_json.get("unattended_secret_b64"),
+        Some(&serde_json::Value::String(String::new()))
+    );
+    assert_eq!(
+        raw_json.get("preferred_virtual_display"),
+        Some(&serde_json::Value::String(String::new()))
+    );
+    assert_eq!(
+        raw_json.get("account_session_json"),
+        Some(&serde_json::Value::String(
+            "{\"token\":\"keep\"}".to_owned()
+        ))
+    );
+    assert!(raw_json.get("preferred_virtual_audio").is_none());
+}
+
+/// P2-03 回归测试：重复以 `first_instance = true` 抢占同一命名管道必须返回错误而不发生双重 `CloseHandle`，
+/// 且原首实例服务端仍能正常完成客户端控制面请求。
+#[cfg(windows)]
+#[tokio::test]
+async fn create_host_control_pipe_server_rejects_duplicate_first_instance_without_double_close() {
+    use std::time::Duration;
+
+    use nndesk_infrastructure::{
+        create_host_control_pipe_server, read_host_ipc_frame, send_host_control_request,
+        verify_host_control_pipe_client, write_host_ipc_frame,
+    };
+
+    let pipe_name = format!(
+        r"\\.\pipe\nndesk-test-first-instance-{}",
+        uuid::Uuid::new_v4()
+    );
+    let mut primary = create_host_control_pipe_server(&pipe_name, true).expect("primary pipe");
+    let dup = create_host_control_pipe_server(&pipe_name, true);
+    assert!(
+        dup.is_err(),
+        "重复 first_instance = true 绑定同一管道名必须失败"
+    );
+
+    let srv_task = tokio::spawn(async move {
+        primary.connect().await.expect("accept client");
+        verify_host_control_pipe_client(&primary, true).expect("verify client");
+        let req: HostServiceRequest = read_host_ipc_frame(&mut primary)
+            .await
+            .expect("read req")
+            .expect("some req");
+        assert_eq!(req, HostServiceRequest::RotatePin);
+        write_host_ipc_frame(
+            &mut primary,
+            &nndesk_infrastructure::HostServiceResponse::PinRotated {
+                pin: "654321".to_owned(),
+            },
+        )
+        .await
+        .expect("write resp");
+    });
+
+    let resp = send_host_control_request(
+        &pipe_name,
+        &HostServiceRequest::RotatePin,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("primary pipe stays healthy");
+    srv_task.await.expect("join primary pipe");
+    assert_eq!(
+        resp,
+        nndesk_infrastructure::HostServiceResponse::PinRotated {
+            pin: "654321".to_owned()
+        }
+    );
 }

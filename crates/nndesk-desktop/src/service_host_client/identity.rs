@@ -2,13 +2,11 @@
 //!
 //! @author kongweiguang
 
-use std::sync::atomic::Ordering;
-
 use nndesk_infrastructure::HostServiceSnapshot;
 
 use super::{
-    ServiceHostClient, adopt::AdoptFlow, convergence::SnapshotApply, ipc, lock_unpoison,
-    state::ConvergenceState,
+    SNAPSHOT_ORDERING, ServiceHostClient, adopt::AdoptFlow, convergence::SnapshotApply, ipc,
+    lock_unpoison, state::ConvergenceState,
 };
 
 impl ServiceHostClient {
@@ -58,6 +56,8 @@ impl ServiceHostClient {
         let mut connection = lock_unpoison(&self.connected_online);
         connection.restart_pending = false;
         connection.endpoint_rejected = false;
+        connection.snapshot_verified_gen = Some(connection.connection_gen);
+        connection.identity_verified_gen = Some(connection.connection_gen);
         connection.mark_identity_verified();
         Ok(())
     }
@@ -68,7 +68,7 @@ impl ServiceHostClient {
         snapshot: HostServiceSnapshot,
     ) -> Result<HostServiceSnapshot, String> {
         let rejected = snapshot.clone();
-        match self.apply_snapshot_and_notify(snapshot, None, true) {
+        match self.apply_snapshot_and_notify(snapshot, None, None, true) {
             SnapshotApply::EndpointMismatch => Err(self.endpoint_mismatch_error(&rejected)),
             SnapshotApply::DeferredAdopt(snapshot) => Ok(*snapshot),
             SnapshotApply::Applied | SnapshotApply::Stale => Ok(self.snapshot()),
@@ -77,31 +77,36 @@ impl ServiceHostClient {
 
     /// 进入 Adopt 重启等待并递增快照代次，使等待前的旧响应全部失效。
     fn mark_adopt_restarting(&self) {
+        let _snapshot_guard = lock_unpoison(&self.snapshot);
         let mut connection = lock_unpoison(&self.connected_online);
         connection.mark_restarting();
-        self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
+        self.snapshot_epoch.fetch_add(1, SNAPSHOT_ORDERING);
     }
 
     /// 重启等待超时后释放保护标记，允许后续轮询携带仍保留的 pending adopt 重试。
     fn mark_restart_failed(&self) {
-        {
-            let mut connection = lock_unpoison(&self.connected_online);
-            connection.state = ConvergenceState::Connected;
-            connection.restart_pending = false;
-            connection.endpoint_rejected = false;
-            connection.connection_failed = true;
-            connection.desired.synced_config_revision = 0;
-        }
-        self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
+        let _snapshot_guard = lock_unpoison(&self.snapshot);
+        let mut connection = lock_unpoison(&self.connected_online);
+        connection.state = ConvergenceState::Connected;
+        connection.restart_pending = false;
+        connection.endpoint_rejected = false;
+        connection.snapshot_verified_gen = None;
+        connection.identity_verified_gen = None;
+        connection.connection_failed = true;
+        connection.desired.synced_config_revision = 0;
+        self.snapshot_epoch.fetch_add(1, SNAPSHOT_ORDERING);
     }
 
-    /// 校验目标 Endpoint，失败时主动降级并返回可展示错误。
+    /// 校验目标 Endpoint，失败时主动降级、递增连接与快照代次并清空已验证代次，返回可展示错误。
     fn validate_endpoint(&self, snapshot: &HostServiceSnapshot) -> Result<(), String> {
         if snapshot.endpoint_id == self.expected_endpoint_id {
             return Ok(());
         }
-        self.mark_identity_failed();
-        lock_unpoison(&self.connected_online).endpoint_rejected = true;
+        {
+            let _snapshot_guard = lock_unpoison(&self.snapshot);
+            lock_unpoison(&self.connected_online).mark_endpoint_rejected();
+            self.snapshot_epoch.fetch_add(1, SNAPSHOT_ORDERING);
+        }
         Err(self.endpoint_mismatch_error(snapshot))
     }
 
@@ -114,12 +119,16 @@ impl ServiceHostClient {
         )
     }
 
-    /// 身份失败时保留连通诊断但清除已确认修订；Endpoint 拒绝由调用方单独标记。
+    /// 身份失败时保留连通诊断、递增快照代次、清空已验证代次并清除已确认修订。
     fn mark_identity_failed(&self) {
+        let _snapshot_guard = lock_unpoison(&self.snapshot);
         let mut connection = lock_unpoison(&self.connected_online);
         connection.state = ConvergenceState::Connected;
         connection.connection_failed = true;
         connection.endpoint_rejected = false;
+        connection.snapshot_verified_gen = None;
+        connection.identity_verified_gen = None;
         connection.desired.synced_config_revision = 0;
+        self.snapshot_epoch.fetch_add(1, SNAPSHOT_ORDERING);
     }
 }

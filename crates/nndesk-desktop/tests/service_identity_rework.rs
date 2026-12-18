@@ -84,6 +84,13 @@ fn snapshot(
             freshly_tripped_fault: false,
         }),
         config_revision: Some(revision),
+        assist_auth_mode: config.assist_auth_mode,
+        allow_same_account: config.allow_same_account,
+        unattended_password_configured: match &config.unattended_secret_b64 {
+            PatchValue::Set(_) => Some(true),
+            PatchValue::Clear => Some(false),
+            PatchValue::Unchanged => None,
+        },
     }
 }
 

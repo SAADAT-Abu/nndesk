@@ -164,14 +164,47 @@ impl ServiceHostClient {
         })
     }
 
+    /// 构造允许旧版降级的显式收敛测试客户端（与生产 `connect_and_adopt` 的降级开关一致），
+    /// 用于验证旧版带修订服务在 Vault `Unchanged` 场景下回退无修订补丁重试而不抹除密钥。
+    pub fn from_test_snapshot_with_legacy_fallback_convergence(
+        pipe_name: String,
+        runtime_handle: tokio::runtime::Handle,
+        initial_snapshot: HostServiceSnapshot,
+        expected_endpoint_id: EndpointIdentity,
+        initial_config: HostServiceConfigPatch,
+        pending_adopt: Option<HostServiceAdoptPayload>,
+        window_cmd_tx: Sender<WindowCommand>,
+    ) -> Arc<Self> {
+        Self::assemble(ServiceHostClientInit {
+            pipe_name,
+            runtime_handle,
+            initial_snapshot,
+            transport_connected: true,
+            connection_failed: false,
+            pending_adopt,
+            initial_config,
+            config_revisioned: true,
+            allow_legacy_fallback: true,
+            expected_endpoint_id,
+            assume_ready: false,
+            window_cmd_tx,
+        })
+    }
+
     /// 统一装配控制面客户端字段，确保测试与生产构造路径连接态/代次/对账状态完全一致。
     fn assemble(init: ServiceHostClientInit) -> Arc<Self> {
+        let initial_identity_verified = init.transport_connected
+            && !init.connection_failed
+            && init.pending_adopt.is_none()
+            && init.initial_snapshot.identity_adopted
+            && init.initial_snapshot.endpoint_id == init.expected_endpoint_id;
         let connection = ConnectionState::new(
             init.transport_connected,
             init.connection_failed,
             init.initial_config,
             init.config_revisioned,
             init.assume_ready && init.initial_snapshot.identity_adopted,
+            initial_identity_verified,
         );
         Arc::new(Self {
             pipe_name: init.pipe_name,
@@ -229,6 +262,17 @@ impl ServiceHostClient {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .connection_gen
+    }
+
+    /// 在统一锁序（`snapshot -> connected_online`）内捕获当前 `(snapshot_epoch, connection_gen)` 戳记，
+    /// 供异步 IPC 往返后核验是否跨越了快照写入、`endpoint_rejected` 或断线重连事件。
+    pub(self) fn capture_snapshot_stamp(&self) -> state::SnapshotStamp {
+        let _snapshot_guard = lock_unpoison(&self.snapshot);
+        let connection = lock_unpoison(&self.connected_online);
+        state::SnapshotStamp {
+            epoch: self.snapshot_epoch.load(SNAPSHOT_ORDERING),
+            generation: connection.connection_gen,
+        }
     }
 
     /// 返回本次收敛必须匹配的目标 Endpoint，绝不把任意已采用身份的服务当成本机。

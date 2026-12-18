@@ -119,6 +119,15 @@ pub struct HostServiceSnapshot {
     /// `None` 表示旧版服务不支持该回读能力。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_revision: Option<u64>,
+    /// 服务侧当前生效的外部验证模式；旧版服务缺失时保持 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist_auth_mode: Option<HostAssistAuthModeDto>,
+    /// 服务侧当前生效的「允许同账号控制本设备」开关；旧版服务缺失时保持 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_same_account: Option<bool>,
+    /// 服务侧当前是否已配置固定无人值守密码；旧版服务缺失时保持 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattended_password_configured: Option<bool>,
 }
 
 /// 配置补丁字段的显式三态模型：
@@ -257,7 +266,11 @@ pub struct HostServiceConfigPatch {
 }
 
 impl HostServiceConfigPatch {
-    /// 版本化同步是否包含全部配置字段；局部补丁不得占用或推进全局配置 revision。
+    /// 版本化同步是否包含全部非加密 Vault 配置字段；局部补丁不得占用或推进全局配置 revision。
+    ///
+    /// 设计约束：桌面端启动若遇到本地 Vault 临时读取异常，`unattended_secret_b64` 与
+    /// `account_session_json` 必须保持 `PatchValue::Unchanged`（绝不折叠为 `Clear` 抹除
+    /// 服务端有效凭据），同时不得阻塞其余完整配置字段的正常版本化收敛。
     pub fn is_complete_config_snapshot(&self) -> bool {
         self.device_name.is_some()
             && self.relay_policy.is_some()
@@ -266,12 +279,31 @@ impl HostServiceConfigPatch {
             && self.assist_auth_mode.is_some()
             && self.allow_file_transfer.is_some()
             && self.allow_same_account.is_some()
-            && !self.unattended_secret_b64.is_unchanged()
-            && !self.account_session_json.is_unchanged()
             && !self.preferred_virtual_display.is_unchanged()
             && !self.preferred_virtual_audio.is_unchanged()
             && self.hardware_codec_enabled.is_some()
             && self.keep_virtual_displays_on_disconnect.is_some()
+    }
+
+    /// 将新版 `PatchValue::Clear`（JSON `null`）转换为 v0.1.29 旧版服务可识别的空串清除语义（`Set("")`）。
+    ///
+    /// 设计原因：v0.1.29 服务端使用 `Option<Option<String>>` 反序列化 `HostServiceConfigPatch`，
+    /// JSON `null` 会被 `serde` 折叠为外层 `None` 直接跳过，导致清除无人值守密码、云端会话或恢复自动驱动出现假成功；
+    /// 而 JSON `""`（`Some(Some(""))`）在旧版服务各对应字段中均会走明确清除/归一化为自动分支。
+    pub fn into_legacy_clear_compatible(mut self) -> Self {
+        if self.unattended_secret_b64.is_clear() {
+            self.unattended_secret_b64 = PatchValue::Set(String::new());
+        }
+        if self.account_session_json.is_clear() {
+            self.account_session_json = PatchValue::Set(String::new());
+        }
+        if self.preferred_virtual_display.is_clear() {
+            self.preferred_virtual_display = PatchValue::Set(String::new());
+        }
+        if self.preferred_virtual_audio.is_clear() {
+            self.preferred_virtual_audio = PatchValue::Set(String::new());
+        }
+        self
     }
 }
 

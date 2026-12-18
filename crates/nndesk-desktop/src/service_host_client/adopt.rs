@@ -47,12 +47,28 @@ impl ServiceHostClient {
         let Some(mut payload) = pending else {
             return AdoptFlow::NotNeeded;
         };
-        // AdoptAndSync 与后续 UpdateConfig 共用同一份完整 desired，避免只携带硬编偏好。
-        payload.config = lock_unpoison(&self.connected_online).desired.full_patch();
+        // 重装或未清理状态目录时服务端可能保留更高 `config_revision`：在发送 `AdoptAndSync` 前将期望修订
+        // 抬高至严格大于服务端已确认修订，保证单调修订不变量在跨重装/再移交场景下持续成立；
+        // 同时与后续 `UpdateConfig` 共用同一份完整 `desired`，避免只携带硬编偏好。
+        payload.config = {
+            let mut connection = lock_unpoison(&self.connected_online);
+            if connection.desired.revisioned
+                && let Some(service_rev) = snapshot.config_revision
+                && service_rev >= connection.desired.desired_config_revision
+            {
+                connection.desired.desired_config_revision = service_rev.saturating_add(1);
+                connection.retry = Default::default();
+            }
+            connection.desired.full_patch()
+        };
         *lock_unpoison(&self.pending_adopt) = Some(payload.clone());
+        let mut wire_payload = payload;
+        if snapshot.config_revision.is_none() && self.allow_legacy_fallback {
+            wire_payload.config = wire_payload.config.into_legacy_clear_compatible();
+        }
         match ipc::send_request(
             &self.pipe_name,
-            &HostServiceRequest::AdoptAndSync(payload),
+            &HostServiceRequest::AdoptAndSync(wire_payload),
             Duration::from_secs(3),
         )
         .await

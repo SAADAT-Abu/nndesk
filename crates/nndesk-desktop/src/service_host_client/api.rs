@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 use nndesk_domain::{EndpointIdentity, SessionId};
 use nndesk_infrastructure::{
     HostServiceAdoptPayload, HostServiceConfigPatch, HostServiceRequest, HostServiceResponse,
-    HostServiceSnapshot, encode_host_secret_b64, endpoint_id_from_ed25519_seed,
+    HostServiceSnapshot, PatchValue, encode_host_secret_b64, endpoint_id_from_ed25519_seed,
 };
 use tracing::{debug, info, warn};
 
@@ -22,6 +22,7 @@ struct UnattendedRollbackGuard<'a> {
     revision: u64,
     patch: HostServiceConfigPatch,
     checkpoint: Option<DesiredConfigState>,
+    rollback_secret_patch: Option<PatchValue<String>>,
 }
 
 impl UnattendedRollbackGuard<'_> {
@@ -34,8 +35,12 @@ impl UnattendedRollbackGuard<'_> {
 impl Drop for UnattendedRollbackGuard<'_> {
     fn drop(&mut self) {
         if let Some(checkpoint) = self.checkpoint.take() {
-            self.client
-                .rollback_unattended_config(self.revision, &self.patch, checkpoint);
+            self.client.rollback_unattended_config(
+                self.revision,
+                &self.patch,
+                checkpoint,
+                self.rollback_secret_patch.take(),
+            );
         }
     }
 }
@@ -72,6 +77,9 @@ impl ServiceHostClient {
             incoming_controllers: Vec::new(),
             hardware_codec: None,
             config_revision: None,
+            assist_auth_mode: None,
+            allow_same_account: None,
+            unattended_password_configured: None,
         };
         let client = Self::assemble(ServiceHostClientInit {
             pipe_name: pipe_name.clone(),
@@ -142,18 +150,41 @@ impl ServiceHostClient {
             .map(|_| ())
     }
 
-    /// 无人值守凭据强确认：未提交时即使 Future 被超时取消也会精确回滚 desired。
+    /// 无人值守凭据强确认入口（沿用检查点本身记录的旧密钥状态）。
     pub async fn update_unattended_config_strong(
         &self,
         patch: HostServiceConfigPatch,
     ) -> Result<(), String> {
-        let checkpoint = lock_unpoison(&self.connected_online).desired.clone();
-        let revision = self.record_desired_patch(patch.clone());
+        self.update_unattended_config_strong_with_rollback(patch, None)
+            .await
+    }
+
+    /// 无人值守凭据强确认（支持调用方显式提供从本地检查点推导的 `rollback_secret_patch`）：
+    /// 在单次连接状态锁内原子捕获回滚快照并合并补丁，消除两次加锁之间并发 `push_config_async`
+    /// 被回滚吞掉的竞态窗口；即使启动期 Vault 读取失败导致原 `desired` 为 `Unchanged`，
+    /// 失败或超时取消时仍能确定性以 `Set` 或 `Clear` 在补偿修订上还原服务侧旧密码状态。
+    pub async fn update_unattended_config_strong_with_rollback(
+        &self,
+        mut patch: HostServiceConfigPatch,
+        rollback_secret_patch: Option<PatchValue<String>>,
+    ) -> Result<(), String> {
+        patch.unattended_secret_b64 =
+            super::state::normalize_secret_patch(patch.unattended_secret_b64);
+        let (checkpoint, revision) = {
+            let mut connection = lock_unpoison(&self.connected_online);
+            let checkpoint = connection.desired.clone();
+            let revision = connection.apply_desired_patch(patch.clone());
+            (checkpoint, revision)
+        };
+        let _ = self
+            .window_cmd_tx
+            .send(WindowCommand::RefreshConsoleSnapshots);
         let mut rollback = UnattendedRollbackGuard {
             client: self,
             revision,
             patch,
             checkpoint: Some(checkpoint),
+            rollback_secret_patch,
         };
         let result = self
             .converge_entry(None, false, ipc::IPC_CALL_TIMEOUT, false)
@@ -200,7 +231,7 @@ impl ServiceHostClient {
             account_session_json: nndesk_infrastructure::PatchValue::Clear,
             ..HostServiceConfigPatch::default()
         });
-        let start_epoch = self.snapshot_epoch.load(super::SNAPSHOT_ORDERING);
+        let start_stamp = self.capture_snapshot_stamp();
         match ipc::send_request(
             &self.pipe_name,
             &HostServiceRequest::ClearCloudSession,
@@ -215,7 +246,7 @@ impl ServiceHostClient {
             Ok(HostServiceResponse::Error { message }) => Err(message),
             Ok(other) => Err(format!("清理系统服务云端会话返回异常：{other:?}")),
             Err(err) => {
-                self.mark_offline_if_epoch_fresh(start_epoch);
+                self.mark_offline_if_stamp_fresh(start_stamp);
                 Err(format!("清理系统服务云端会话失败：{err}"))
             }
         }
@@ -298,7 +329,7 @@ impl ServiceHostClient {
     /// 可等待地请求系统服务强制重新探测硬件编解码能力，成功后仍经统一收敛确认状态。
     pub async fn reprobe_hardware_codecs_await(&self) -> Result<HostServiceSnapshot, String> {
         let _guard = self.mutation_lock.lock().await;
-        let start_epoch = self.snapshot_epoch.load(super::SNAPSHOT_ORDERING);
+        let start_stamp = self.capture_snapshot_stamp();
         match ipc::send_request(
             &self.pipe_name,
             &HostServiceRequest::ReprobeHardwareCodecs,
@@ -319,7 +350,7 @@ impl ServiceHostClient {
             }
             Ok(other) => Err(format!("系统服务重新检测硬件编解码返回异常响应：{other:?}")),
             Err(err) => {
-                self.mark_offline_if_epoch_fresh(start_epoch);
+                self.mark_offline_if_stamp_fresh(start_stamp);
                 Err(format!("请求系统服务重新检测硬件编解码失败：{err}"))
             }
         }

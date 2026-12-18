@@ -6,7 +6,10 @@
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -51,6 +54,16 @@ struct CloudSyncState {
     controller_endpoints: Vec<EndpointIdentity>,
 }
 
+/// 可合并去重的云端后台同步与中继热切换调度状态：同一时刻至多存在一个执行中的后台工作循环，
+/// 连续配置变更仅保留最新目标中继策略并合并为单次后续云端同步，绝不阻塞控制面 IPC 或因旧端点 `close()` 超时。
+#[derive(Default)]
+struct CoalescedCloudSync {
+    pending_relay_policy: Option<RelayPolicy>,
+    pending: bool,
+    restart_heartbeat: bool,
+    worker_running: bool,
+}
+
 /// 系统服务 / 无头宿主云端心跳与同账号免密白名单管理器。
 pub struct HostCloudSyncManager {
     api: ServerApiClient,
@@ -63,7 +76,15 @@ pub struct HostCloudSyncManager {
     allow_same_account: Mutex<bool>,
     device_name: Mutex<String>,
     sync_lock: AsyncMutex<()>,
+    /// 串行化跨 Vault 读写/删除、切换账号与恢复/注销清理操作，避免并发交错覆盖状态。
+    pub(crate) session_op_lock: AsyncMutex<()>,
+    /// 串行化有效访问策略重算与对 `orchestrator` 的发布，避免乱序覆盖。
+    policy_apply_lock: Mutex<()>,
     heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
+    coalesced_sync: Mutex<CoalescedCloudSync>,
+    /// 单调递增的会话变更代次：每次外部/内部主动写入或清除会话时递增，
+    /// 供启动异步 `restore_saved_session` 跨 `.await` 核验并发竞态（DEFECT-08）。
+    session_generation: AtomicU64,
 }
 
 impl HostCloudSyncManager {
@@ -90,8 +111,69 @@ impl HostCloudSyncManager {
             allow_same_account: Mutex::new(allow_same_account),
             device_name: Mutex::new(clean_name),
             sync_lock: AsyncMutex::new(()),
+            session_op_lock: AsyncMutex::new(()),
+            policy_apply_lock: Mutex::new(()),
             heartbeat_cancel: AsyncMutex::new(None),
+            coalesced_sync: Mutex::new(CoalescedCloudSync::default()),
+            session_generation: AtomicU64::new(0),
         }))
+    }
+
+    /// 判断当前内存会话是否与给定会话完全一致（供配置事务在写 Vault 前判重）。
+    pub(crate) fn is_same_session(&self, stored: &StoredHostAccountSession) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .session
+            .as_ref()
+            .is_some_and(|existing| same_stored_session(existing, stored))
+    }
+
+    /// 在调用方已持有 `session_op_lock` 且完成 Vault 落盘后提交新会话内存态；
+    /// 若账号身份（`server_url` 或 `username`）发生变更，立即清空旧账号动态白名单并重算有效策略。
+    pub(crate) fn commit_stored_session_memory_with_guard(
+        &self,
+        _op_guard: &tokio::sync::MutexGuard<'_, ()>,
+        stored: StoredHostAccountSession,
+    ) -> Result<bool, String> {
+        let unchanged = self.is_same_session(&stored);
+        if unchanged {
+            return Ok(false);
+        }
+        self.apply_stored_session_memory(stored)?;
+        Ok(true)
+    }
+
+    /// 在调用方已持有 `session_op_lock` 且完成 Vault 清理后撤销内存会话、心跳与同账号免密白名单。
+    pub(crate) async fn commit_cleared_session_memory_with_guard(
+        &self,
+        _op_guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), String> {
+        self.revoke_session_memory_locked().await
+    }
+
+    /// 更新内存中的云端会话；若与原会话账号身份不同（或原本无会话但残留端点），
+    /// 立即清空动态信任端点并重算有效访问策略，防止旧账号设备越权保留至新账号。
+    fn apply_stored_session_memory(&self, stored: StoredHostAccountSession) -> Result<(), String> {
+        let need_policy_refresh = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            self.session_generation.fetch_add(1, Ordering::SeqCst);
+            let identity_changed = guard.session.as_ref().is_some_and(|prev| {
+                prev.server_url != stored.server_url || prev.username != stored.username
+            });
+            let had_stale_endpoints =
+                !guard.synced_endpoints.is_empty() || !guard.controller_endpoints.is_empty();
+            guard.session = Some(stored);
+            if identity_changed || had_stale_endpoints {
+                guard.synced_endpoints.clear();
+                guard.controller_endpoints.clear();
+                guard.last_synced_instant = None;
+            }
+            identity_changed || had_stale_endpoints
+        };
+        if need_policy_refresh {
+            self.apply_effective_access_policy()?;
+        }
+        Ok(())
     }
 
     /// 仅将最新云端账号会话加密落盘并写入内存态（不立即上报注册），供调用方在完成中继策略/端点热切换后再统一触发上线注册，
@@ -100,17 +182,106 @@ impl HostCloudSyncManager {
         &self,
         stored: StoredHostAccountSession,
     ) -> Result<(), String> {
+        let _op_guard = self.session_op_lock.lock().await;
+        self.store_session_without_sync_locked(stored).await
+    }
+
+    /// 在 `session_op_lock` 保护下执行会话落盘与内存切换：先推进代次阻断并发恢复/迟到响应，再写 Vault 并刷新动态白名单。
+    async fn store_session_without_sync_locked(
+        &self,
+        stored: StoredHostAccountSession,
+    ) -> Result<(), String> {
+        self.session_generation.fetch_add(1, Ordering::SeqCst);
         let encoded =
             serde_json::to_vec(&stored).map_err(|err| format!("编码服务账号会话失败：{err}"))?;
         self.vault
             .store_secret(HOST_ACCOUNT_SESSION_VAULT_KEY, &encoded)
             .await
             .map_err(|err| format!("写入服务加密 Vault 账号会话失败：{err}"))?;
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.session = Some(stored);
+        self.apply_stored_session_memory(stored)
+    }
+
+    /// 仅在云端账号会话实际发生变化时加密落盘并写入内存态，返回是否发生变更；
+    /// 用于避免未变化的配置重放或局部同步重复触发云端注册请求。
+    pub async fn store_session_without_sync_if_changed(
+        &self,
+        stored: StoredHostAccountSession,
+    ) -> Result<bool, String> {
+        let _op_guard = self.session_op_lock.lock().await;
+        if self.is_same_session(&stored) {
+            return Ok(false);
         }
-        Ok(())
+        self.store_session_without_sync_locked(stored).await?;
+        Ok(true)
+    }
+
+    /// 调度一次可合并去重的后台云端同步（绝不在控制面 IPC 关键路径上同步等待远端 HTTP）；
+    /// 若当前已有后台同步任务运行，则仅置位挂起标志，由同一任务在结束后顺带消费最新状态。
+    pub fn schedule_background_sync(self: &Arc<Self>, restart_heartbeat: bool) {
+        self.schedule_relay_rebind_and_sync(None, true, restart_heartbeat);
+    }
+
+    /// 在独立合并后台循环中串行执行中继端点热切换（含旧端点有界关闭）与可选的云端同步/心跳重启，
+    /// 确保控制面 2s IPC 确认路径不被长达数秒的 `old_endpoint.close()` 拖垮，同时保证连续切换按最新策略生效。
+    pub fn schedule_relay_rebind_and_sync(
+        self: &Arc<Self>,
+        relay_policy: Option<RelayPolicy>,
+        sync_cloud: bool,
+        restart_heartbeat: bool,
+    ) {
+        let effective_sync = sync_cloud && self.has_session();
+        if relay_policy.is_none() && !effective_sync {
+            return;
+        }
+        let should_spawn = {
+            let mut guard = self
+                .coalesced_sync
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(policy) = relay_policy {
+                guard.pending_relay_policy = Some(policy);
+            }
+            if effective_sync {
+                guard.pending = true;
+            }
+            guard.restart_heartbeat |= restart_heartbeat;
+            if guard.worker_running {
+                false
+            } else {
+                guard.worker_running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let mgr = Arc::clone(self);
+        self.runtime_handle.spawn(async move {
+            loop {
+                let (next_relay_policy, do_sync, restart_hb) = {
+                    let mut guard = mgr.coalesced_sync.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.pending_relay_policy.is_none() && !guard.pending {
+                        guard.worker_running = false;
+                        break;
+                    }
+                    (
+                        guard.pending_relay_policy.take(),
+                        std::mem::take(&mut guard.pending),
+                        std::mem::take(&mut guard.restart_heartbeat),
+                    )
+                };
+                if let Some(policy) = next_relay_policy {
+                    mgr.apply_relay_policy_with_matching_hint(&policy).await;
+                }
+                if !do_sync || !mgr.has_session() {
+                    continue;
+                }
+                let _ = mgr.register_and_sync_once().await;
+                if restart_hb && mgr.has_session() {
+                    mgr.restart_heartbeat_task().await;
+                }
+            }
+        });
     }
 
     /// 判断当前是否已持有登录态云端会话。
@@ -131,7 +302,7 @@ impl HostCloudSyncManager {
         self.restart_heartbeat_task().await;
     }
 
-    /// 接收来自桌面端控制管道同步的最新云端账号会话：先加密落盘并按当前策略挂载匹配中继提示，再立即上报最新端点地址上线。
+    /// 接收来自桌面端控制管道同步的最新云端账号会话：先加密落盘并按当前策略挂载匹配中继提示，再调度后台上线同步。
     pub async fn apply_session(
         self: &Arc<Self>,
         session: Option<StoredHostAccountSession>,
@@ -142,56 +313,121 @@ impl HostCloudSyncManager {
         self.store_session_without_sync(stored).await?;
         self.apply_relay_policy_with_matching_hint(&self.endpoint.relay_policy())
             .await;
-        self.sync_and_restart_heartbeat().await;
+        self.schedule_background_sync(true);
         Ok(())
     }
 
     /// 清空本地内存与 Vault 中的云端会话，停止后台心跳并立即剔除同账号免密白名单（不主动调用服务端 `/logout`，避免与桌面端竞态）。
     pub async fn clear_session(&self) -> Result<(), String> {
-        self.shutdown().await;
-        let _ = self
-            .vault
-            .delete_secret(HOST_ACCOUNT_SESSION_VAULT_KEY)
-            .await;
+        let _op_guard = self.session_op_lock.lock().await;
+        self.clear_session_locked().await
+    }
+
+    /// 仅当当前会话代次仍等于 `expected_gen` 时才清理本地内存与 Vault 会话，返回是否实际执行了清理；
+    /// 防止旧会话异步请求返回 `unauthorized` 时误清已切换的新账号会话。
+    pub async fn clear_session_if_generation(&self, expected_gen: u64) -> Result<bool, String> {
+        let _op_guard = self.session_op_lock.lock().await;
+        if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+            return Ok(false);
+        }
+        self.clear_session_locked().await?;
+        Ok(true)
+    }
+
+    /// 立即推进会话代次、撤销内存会话与动态白名单并停掉心跳，但不触碰 Vault 持久层。
+    async fn revoke_session_memory_locked(&self) -> Result<(), String> {
+        self.session_generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut guard = self
+                .coalesced_sync
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.pending = false;
+            guard.restart_heartbeat = false;
+        }
         {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            self.session_generation.fetch_add(1, Ordering::SeqCst);
             guard.session = None;
             guard.last_synced_instant = None;
             guard.synced_endpoints.clear();
             guard.controller_endpoints.clear();
         }
+        self.shutdown().await;
         self.apply_effective_access_policy()
     }
 
-    /// 更新基础访问策略、可选同账号免密开关（`None` 时保留现有设置）与设备名称，并即时重算有效白名单。
+    /// 在 `session_op_lock` 保护下执行完整会话清理：先立即撤销内存信任与心跳，再严格删除 Vault 会话并向上透传 Vault 错误。
+    async fn clear_session_locked(&self) -> Result<(), String> {
+        let policy_res = self.revoke_session_memory_locked().await;
+        self.vault
+            .delete_secret(HOST_ACCOUNT_SESSION_VAULT_KEY)
+            .await
+            .map_err(|err| format!("清除服务 Vault 云端会话失败：{err}"))?;
+        policy_res
+    }
+
+    /// 仅在本地更新基础访问策略、同账号免密开关与设备名称并重算白名单，返回是否需要触发云端同步
+    /// （基础策略/设备名称变更或启用同账号免密；仅关闭同账号免密已在本地立即撤除白名单，无需远端重注册）；
+    /// 由调用方在全事务完成后统一按需调度可合并后台同步，避免局部或无变更补丁反复触发远端请求。
+    pub(crate) fn apply_policy_and_name_local(
+        &self,
+        policy: AccessPolicy,
+        allow_same_account: Option<bool>,
+        device_name: String,
+    ) -> Result<bool, String> {
+        let effective = resolve_effective_device_name(&device_name);
+        let policy_changed = {
+            let mut guard = self.base_policy.lock().unwrap_or_else(|p| p.into_inner());
+            if *guard != policy {
+                *guard = policy;
+                true
+            } else {
+                false
+            }
+        };
+        let (allow_changed, allow_enabled) = if let Some(allow) = allow_same_account {
+            let mut guard = self
+                .allow_same_account
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if *guard != allow {
+                *guard = allow;
+                (true, allow)
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
+        let name_changed = {
+            let mut guard = self.device_name.lock().unwrap_or_else(|p| p.into_inner());
+            if *guard != effective {
+                *guard = effective.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if name_changed {
+            self.orchestrator.update_host_name(&effective);
+        }
+        if policy_changed || allow_changed {
+            self.apply_effective_access_policy()?;
+        }
+        Ok(policy_changed || allow_enabled || name_changed)
+    }
+
+    /// 更新基础访问策略、可选同账号免密开关（`None` 时保留现有设置）与设备名称，仅在实际变更时调度后台同步。
     pub fn update_policy_and_name(
         self: &Arc<Self>,
         policy: AccessPolicy,
         allow_same_account: Option<bool>,
         device_name: String,
     ) -> Result<(), String> {
-        let effective = resolve_effective_device_name(&device_name);
-        *self.base_policy.lock().unwrap_or_else(|p| p.into_inner()) = policy;
-        if let Some(allow) = allow_same_account {
-            *self
-                .allow_same_account
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = allow;
-        }
-        *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = effective.clone();
-        self.orchestrator.update_host_name(&effective);
-        self.apply_effective_access_policy()?;
-        let signed_in = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session
-            .is_some();
-        if signed_in {
-            let mgr = Arc::clone(self);
-            self.runtime_handle.spawn(async move {
-                let _ = mgr.register_and_sync_once().await;
-            });
+        let changed = self.apply_policy_and_name_local(policy, allow_same_account, device_name)?;
+        if changed && self.has_session() {
+            self.schedule_background_sync(false);
         }
         Ok(())
     }
@@ -248,7 +484,7 @@ impl HostCloudSyncManager {
         else {
             return;
         };
-        let sess = {
+        let (expected_gen, sess) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let Some(sess) = guard.session.clone() else {
                 return;
@@ -266,7 +502,7 @@ impl HostCloudSyncManager {
             {
                 return;
             }
-            sess
+            (self.session_generation.load(Ordering::SeqCst), sess)
         };
         match tokio::time::timeout(
             PRE_HANDSHAKE_SYNC_TIMEOUT,
@@ -275,12 +511,13 @@ impl HostCloudSyncManager {
         .await
         {
             Ok(Ok(list)) => {
-                self.update_cloud_endpoints(&list);
-                let _ = self.apply_effective_access_policy();
+                if self.update_cloud_endpoints_if_generation(expected_gen, &list) {
+                    let _ = self.apply_effective_access_policy();
+                }
             }
             Ok(Err(err)) if err.contains("unauthorized") => {
                 drop(_sync_guard);
-                let _ = self.clear_session().await;
+                let _ = self.clear_session_if_generation(expected_gen).await;
             }
             Ok(Err(err)) => debug!("服务握手前刷新云端白名单暂不可用：{err}"),
             Err(_) => debug!("服务握手前刷新云端白名单超时，沿用最近缓存"),
@@ -294,15 +531,17 @@ impl HostCloudSyncManager {
         }
     }
 
+    /// 持同步锁向云端注册本机并拉取同账号设备列表，跨 HTTP `.await` 核对代次防止旧账号响应污染当前会话。
     async fn register_and_sync_once(&self) -> Result<usize, String> {
         let _guard = self.sync_lock.lock().await;
-        let sess = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session
-            .clone()
-            .ok_or_else(|| "服务未配置云端会话".to_owned())?;
+        let (expected_gen, sess) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let sess = guard
+                .session
+                .clone()
+                .ok_or_else(|| "服务未配置云端会话".to_owned())?;
+            (self.session_generation.load(Ordering::SeqCst), sess)
+        };
 
         let local_id = self.endpoint.local_endpoint_id();
         let local_addr = self.endpoint.local_peer_address().ok();
@@ -331,19 +570,47 @@ impl HostCloudSyncManager {
             relay_url,
             direct_addrs,
         };
-        self.api
+        if let Err(err) = self
+            .api
             .register_device(&sess.server_url, &sess.token, &reg_req)
-            .await?;
-        let list = self.api.list_devices(&sess.server_url, &sess.token).await?;
-        self.update_cloud_endpoints(&list);
-        self.apply_effective_access_policy()?;
+            .await
+        {
+            if err.contains("unauthorized") {
+                drop(_guard);
+                let _ = self.clear_session_if_generation(expected_gen).await;
+            }
+            return Err(err);
+        }
+        if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+            return Ok(0);
+        }
+        let list = match self.api.list_devices(&sess.server_url, &sess.token).await {
+            Ok(list) => list,
+            Err(err) => {
+                if err.contains("unauthorized") {
+                    drop(_guard);
+                    let _ = self.clear_session_if_generation(expected_gen).await;
+                }
+                return Err(err);
+            }
+        };
+        if !self.update_cloud_endpoints_if_generation(expected_gen, &list) {
+            return Ok(0);
+        }
+        if self.session_generation.load(Ordering::SeqCst) == expected_gen {
+            self.apply_effective_access_policy()?;
+        }
         Ok(list.devices.len())
     }
 
+    /// 重启后台 30s 云端心跳任务，并在每次上报与拉取设备列表前后校验会话代次。
     async fn restart_heartbeat_task(self: &Arc<Self>) {
         let next_cancel = CancellationToken::new();
         {
             let mut guard = self.heartbeat_cancel.lock().await;
+            if !self.has_session() {
+                return;
+            }
             if let Some(old) = guard.replace(next_cancel.clone()) {
                 old.cancel();
             }
@@ -356,13 +623,13 @@ impl HostCloudSyncManager {
                 tokio::select! {
                     _ = next_cancel.cancelled() => break,
                     _ = interval.tick() => {
-                        let sess = mgr
-                            .state
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .session
-                            .clone();
-                        let Some(sess) = sess else { break; };
+                        let (expected_gen, sess) = {
+                            let guard = mgr.state.lock().unwrap_or_else(|p| p.into_inner());
+                            let Some(sess) = guard.session.clone() else {
+                                break;
+                            };
+                            (mgr.session_generation.load(Ordering::SeqCst), sess)
+                        };
                         let local_id = mgr.endpoint.local_endpoint_id();
                         let local_addr = mgr.endpoint.local_peer_address().ok();
                         let hb_req = HeartbeatDeviceRequest {
@@ -379,11 +646,17 @@ impl HostCloudSyncManager {
                             Ok(_) => {}
                             Err(err) if err.contains("unauthorized") => {
                                 warn!("服务 30s 心跳检测到账号令牌失效，清理会话：{err}");
-                                let _ = mgr.clear_session().await;
-                                break;
+                                if mgr.clear_session_if_generation(expected_gen).await.unwrap_or(false)
+                                    || !mgr.has_session()
+                                {
+                                    break;
+                                }
+                                continue;
                             }
                             Err(err) if err.contains("not_found") => {
-                                let _ = mgr.register_and_sync_once().await;
+                                if mgr.session_generation.load(Ordering::SeqCst) == expected_gen {
+                                    let _ = mgr.register_and_sync_once().await;
+                                }
                                 continue;
                             }
                             Err(err) => {
@@ -391,10 +664,28 @@ impl HostCloudSyncManager {
                                 continue;
                             }
                         }
+                        if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
+                            continue;
+                        }
                         let _guard = mgr.sync_lock.lock().await;
-                        if let Ok(list) = mgr.api.list_devices(&sess.server_url, &sess.token).await {
-                            mgr.update_cloud_endpoints(&list);
-                            let _ = mgr.apply_effective_access_policy();
+                        if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
+                            continue;
+                        }
+                        match mgr.api.list_devices(&sess.server_url, &sess.token).await {
+                            Ok(list) => {
+                                if mgr.update_cloud_endpoints_if_generation(expected_gen, &list) {
+                                    let _ = mgr.apply_effective_access_policy();
+                                }
+                            }
+                            Err(err) if err.contains("unauthorized") => {
+                                drop(_guard);
+                                if mgr.clear_session_if_generation(expected_gen).await.unwrap_or(false)
+                                    || !mgr.has_session()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
@@ -402,7 +693,12 @@ impl HostCloudSyncManager {
         });
     }
 
-    fn update_cloud_endpoints(&self, cloud: &ServerDevicesListResponse) {
+    /// 仅当内存会话仍存在且代次匹配 `expected_gen` 时才更新云端同步端点白名单，返回是否已采纳。
+    fn update_cloud_endpoints_if_generation(
+        &self,
+        expected_gen: u64,
+        cloud: &ServerDevicesListResponse,
+    ) -> bool {
         let local_id = self.endpoint.local_endpoint_id();
         let mut controller_eps = Vec::new();
         for raw in &cloud.controller_endpoint_ids {
@@ -430,12 +726,22 @@ impl HostCloudSyncManager {
             }
         }
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if self.session_generation.load(Ordering::SeqCst) != expected_gen || guard.session.is_none()
+        {
+            return false;
+        }
         guard.synced_endpoints = synced_eps;
         guard.controller_endpoints = controller_eps;
         guard.last_synced_instant = Some(Instant::now());
+        true
     }
 
+    /// 串行汇总基础访问策略与同账号免密端点并发布到 `HostSessionOrchestrator`。
     fn apply_effective_access_policy(&self) -> Result<(), String> {
+        let _apply_guard = self
+            .policy_apply_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let mut policy = self
             .base_policy
             .lock()
@@ -488,4 +794,16 @@ impl HostCloudSyncManager {
             .update_access_policy(policy)
             .map_err(|err| format!("更新服务被控端访问策略失败：{err}"))
     }
+}
+
+/// 逐字段比对云端账号会话是否完全一致，用于避免未变更会话触发冗余注册与中继重绑。
+fn same_stored_session(a: &StoredHostAccountSession, b: &StoredHostAccountSession) -> bool {
+    a.server_url == b.server_url
+        && a.username == b.username
+        && a.token == b.token
+        && a.relay_url == b.relay_url
+        && a.relay_quic_port == b.relay_quic_port
+        && a.relay_stun_ports == b.relay_stun_ports
+        && a.relay_quic_cert_pem == b.relay_quic_cert_pem
+        && a.nat_discovery == b.nat_discovery
 }

@@ -7,7 +7,7 @@ use nndesk_application::ports::{storage::SecretVault, transport::RelayPolicy};
 use nndesk_infrastructure::cloud::server_client::parse_pem_certs_to_der;
 use nndesk_transport::CustomRelayHint;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use tracing::{info, warn};
 
 /// 与桌面端共享 Vault 格式，旧会话可以缺少自建中继发现信息。
@@ -133,16 +133,33 @@ impl HostCloudSyncManager {
             .unwrap_or_default()
     }
 
-    /// 先刷新并恢复中继提示再注册设备，确保首次心跳上报最终绑定的端口。
+    /// 先刷新并恢复中继提示再注册设备，确保首次心跳上报最终绑定的端口；
+    /// `health()` 放在 `session_op_lock` 之外避免阻塞并发注销，其余 Vault 读写、内存提交与重启心跳均在锁内核对 `session_generation`（DEFECT-08 / Codex M02）。
     pub async fn restore_saved_session(self: &Arc<Self>) {
-        let Ok(Some(raw)) = self.vault.load_secret(HOST_ACCOUNT_SESSION_VAULT_KEY).await else {
-            return;
+        let initial_gen;
+        let mut stored = {
+            let _op_guard = self.session_op_lock.lock().await;
+            initial_gen = self.session_generation.load(Ordering::SeqCst);
+            if initial_gen != 0 {
+                return;
+            }
+            let Ok(Some(raw)) = self.vault.load_secret(HOST_ACCOUNT_SESSION_VAULT_KEY).await else {
+                return;
+            };
+            if self.session_generation.load(Ordering::SeqCst) != initial_gen {
+                return;
+            }
+            let Ok(parsed) = serde_json::from_slice::<StoredHostAccountSession>(&raw) else {
+                warn!("服务 Vault 中的云端账号会话 JSON 损坏，已忽略");
+                return;
+            };
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) != initial_gen {
+                return;
+            }
+            guard.session = Some(parsed.clone());
+            parsed
         };
-        let Ok(mut stored) = serde_json::from_slice::<StoredHostAccountSession>(&raw) else {
-            warn!("服务 Vault 中的云端账号会话 JSON 损坏，已忽略");
-            return;
-        };
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).session = Some(stored.clone());
         if let Ok((health, _)) = self.api.health(&stored.server_url).await {
             let changed = stored.relay_url != health.relay_url
                 || stored.relay_quic_port != health.relay_quic_port
@@ -155,7 +172,17 @@ impl HostCloudSyncManager {
                 stored.relay_stun_ports = health.relay_stun_ports;
                 stored.relay_quic_cert_pem = health.relay_quic_cert_pem;
                 stored.nat_discovery = health.nat_discovery.clone();
-                self.state.lock().unwrap_or_else(|p| p.into_inner()).session = Some(stored.clone());
+                let _op_guard = self.session_op_lock.lock().await;
+                if self.session_generation.load(Ordering::SeqCst) != initial_gen {
+                    return;
+                }
+                {
+                    let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if self.session_generation.load(Ordering::SeqCst) != initial_gen {
+                        return;
+                    }
+                    guard.session = Some(stored.clone());
+                }
                 match serde_json::to_vec(&stored) {
                     Ok(encoded) => {
                         if let Err(err) = self
@@ -170,18 +197,28 @@ impl HostCloudSyncManager {
                 }
             }
         }
+        if self.session_generation.load(Ordering::SeqCst) != initial_gen {
+            return;
+        }
         self.apply_relay_policy_with_matching_hint(&self.endpoint.relay_policy())
             .await;
+        if self.session_generation.load(Ordering::SeqCst) != initial_gen {
+            return;
+        }
         match self.register_and_sync_once().await {
             Ok(count) => {
                 info!(username = %stored.username, devices = count, "系统服务已恢复云端账号登录态并完成本机上线注册")
             }
             Err(err) if err.contains("unauthorized") => {
                 warn!("服务已保存的云端令牌失效，自动清理：{err}");
-                let _ = self.clear_session().await;
+                let _ = self.clear_session_if_generation(initial_gen).await;
                 return;
             }
             Err(err) => warn!("服务启动同步云端暂不可达，已保留会话由后台 30s 心跳自动重连：{err}"),
+        }
+        let _op_guard = self.session_op_lock.lock().await;
+        if self.session_generation.load(Ordering::SeqCst) != initial_gen {
+            return;
         }
         self.restart_heartbeat_task().await;
     }

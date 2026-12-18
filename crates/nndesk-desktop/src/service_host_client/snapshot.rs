@@ -2,23 +2,25 @@
 //!
 //! @author kongweiguang
 
-use std::sync::atomic::Ordering;
-
 use nndesk_infrastructure::HostServiceSnapshot;
 
 use super::{
-    ServiceHostClient, convergence::SnapshotApply, ipc, lock_unpoison, state::ConvergenceState,
+    SNAPSHOT_ORDERING, ServiceHostClient, convergence::SnapshotApply, ipc, lock_unpoison,
+    state::ConvergenceState,
 };
 use crate::runtime::WindowCommand;
 
 impl ServiceHostClient {
-    /// 应用权威快照；首次待移交快照和重启期旧 Worker 快照与真正的 Endpoint 拒绝严格分流。
+    /// 应用权威快照；严格按 `(snapshot_epoch, connection_gen)` 隔离过期轮询响应，
+    /// 并将首次待移交快照、重启期旧 Worker 快照与真正的 Endpoint 拒绝分流处理。
     pub(super) fn apply_snapshot_and_notify(
         &self,
         fresh: HostServiceSnapshot,
         expected_epoch: Option<u64>,
+        expected_gen: Option<u64>,
         mark_connected: bool,
     ) -> SnapshotApply {
+        let has_pending_adopt = self.has_pending_adopt();
         let (
             incoming_changed,
             console_changed,
@@ -27,12 +29,18 @@ impl ServiceHostClient {
             deferred_adopt,
         ) = {
             let mut snapshot_guard = lock_unpoison(&self.snapshot);
+            let mut connection = lock_unpoison(&self.connected_online);
             if let Some(expected) = expected_epoch
-                && self.snapshot_epoch.load(Ordering::SeqCst) != expected
+                && self.snapshot_epoch.load(SNAPSHOT_ORDERING) != expected
             {
                 return SnapshotApply::Stale;
             }
-            if lock_unpoison(&self.connected_online).restart_pending
+            if let Some(expected) = expected_gen
+                && connection.connection_gen != expected
+            {
+                return SnapshotApply::Stale;
+            }
+            if connection.restart_pending
                 && (fresh.endpoint_id != self.expected_endpoint_id || !fresh.identity_adopted)
             {
                 // Adopt 重启期间的旧 Worker/临时身份不得污染缓存、代次或 Endpoint 拒绝标记。
@@ -40,35 +48,27 @@ impl ServiceHostClient {
             }
             let defer_first_adopt = fresh.endpoint_id != self.expected_endpoint_id
                 && !fresh.identity_adopted
-                && self.has_pending_adopt();
+                && has_pending_adopt;
             if fresh.endpoint_id != self.expected_endpoint_id && !defer_first_adopt {
-                let mut connection = lock_unpoison(&self.connected_online);
                 let before = connection.state;
-                if before != ConvergenceState::Disconnected {
-                    connection.connection_gen = connection.connection_gen.saturating_add(1);
-                }
-                connection.state = ConvergenceState::Connected;
-                connection.connection_failed = true;
-                connection.restart_pending = false;
-                connection.endpoint_rejected = true;
-                connection.desired.synced_config_revision = 0;
+                connection.mark_endpoint_rejected();
+                self.snapshot_epoch.fetch_add(1, SNAPSHOT_ORDERING);
                 (false, false, before != connection.state, true, None)
             } else if defer_first_adopt {
-                let mut connection = lock_unpoison(&self.connected_online);
                 let before = connection.snapshot();
                 if mark_connected && !connection.restart_pending {
                     connection.state = ConvergenceState::Connected;
                     connection.connection_failed = false;
                     connection.endpoint_rejected = false;
+                    connection.snapshot_verified_gen = None;
+                    connection.identity_verified_gen = None;
                     connection.desired.synced_config_revision = 0;
                 }
-                (
-                    false,
-                    false,
-                    before != connection.snapshot(),
-                    false,
-                    Some(fresh),
-                )
+                let changed = before != connection.snapshot();
+                if changed {
+                    self.snapshot_epoch.fetch_add(1, SNAPSHOT_ORDERING);
+                }
+                (false, false, changed, false, Some(fresh))
             } else {
                 let inc_changed = snapshot_guard.incoming_controllers != fresh.incoming_controllers;
                 let con_changed = snapshot_guard.endpoint_id != fresh.endpoint_id
@@ -77,24 +77,31 @@ impl ServiceHostClient {
                     || snapshot_guard.relay_url != fresh.relay_url
                     || snapshot_guard.host_name != fresh.host_name
                     || snapshot_guard.hardware_codec != fresh.hardware_codec
-                    || snapshot_guard.config_revision != fresh.config_revision;
+                    || snapshot_guard.config_revision != fresh.config_revision
+                    || snapshot_guard.assist_auth_mode != fresh.assist_auth_mode
+                    || snapshot_guard.allow_same_account != fresh.allow_same_account
+                    || snapshot_guard.unattended_password_configured
+                        != fresh.unattended_password_configured;
                 *snapshot_guard = fresh.clone();
-                self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
-                let mut connection = lock_unpoison(&self.connected_online);
+                self.snapshot_epoch.fetch_add(1, SNAPSHOT_ORDERING);
                 let before = connection.state;
                 connection.endpoint_rejected = false;
                 if mark_connected {
                     connection.mark_transport_connected();
-                    if !fresh.identity_adopted
-                        && matches!(
+                    connection.snapshot_verified_gen = Some(connection.connection_gen);
+                    if !fresh.identity_adopted {
+                        connection.identity_verified_gen = None;
+                        if matches!(
                             connection.state,
                             ConvergenceState::IdentityVerified
                                 | ConvergenceState::ConfigSynchronized
                                 | ConvergenceState::Ready
-                        )
-                    {
-                        connection.state = ConvergenceState::Connected;
-                        connection.desired.synced_config_revision = 0;
+                        ) {
+                            connection.state = ConvergenceState::Connected;
+                            connection.desired.synced_config_revision = 0;
+                        }
+                    } else {
+                        connection.identity_verified_gen = Some(connection.connection_gen);
                     }
                 }
                 (
@@ -133,23 +140,30 @@ impl ServiceHostClient {
         SnapshotApply::Applied
     }
 
-    /// 读取并应用一份快照，供重测等已完成自身请求的操作使用；不绕过后续收敛入口。
+    /// 读取并应用一份权威快照，供收敛主路径与重测等操作使用；
+    /// 若往返期间连接代次已变化（例如发生重连或并发 `endpoint_rejected`），拒绝退回陈旧缓存快照。
     pub(super) async fn fetch_snapshot_and_apply_authoritative(
         &self,
         timeout: std::time::Duration,
     ) -> Result<HostServiceSnapshot, String> {
-        let start_epoch = self.snapshot_epoch.load(Ordering::SeqCst);
+        let start_stamp = self.capture_snapshot_stamp();
         match ipc::get_snapshot(&self.pipe_name, timeout).await {
             Ok(snapshot) => {
                 let rejected = snapshot.clone();
-                match self.apply_snapshot_and_notify(snapshot, None, true) {
+                match self.apply_snapshot_and_notify(
+                    snapshot,
+                    None,
+                    Some(start_stamp.generation),
+                    true,
+                ) {
                     SnapshotApply::EndpointMismatch => Err(self.endpoint_mismatch_error(&rejected)),
+                    SnapshotApply::Stale => Err("连接代次已变化，拒绝采纳过期服务快照".to_owned()),
                     SnapshotApply::DeferredAdopt(snapshot) => Ok(*snapshot),
-                    SnapshotApply::Applied | SnapshotApply::Stale => Ok(self.snapshot()),
+                    SnapshotApply::Applied => Ok(self.snapshot()),
                 }
             }
             Err(err) => {
-                self.mark_offline_if_epoch_fresh(start_epoch);
+                self.mark_offline_if_stamp_fresh(start_stamp);
                 Err(format!("读取系统服务快照失败：{err}"))
             }
         }

@@ -100,6 +100,9 @@ pub struct HeadlessHostRuntime {
     pub(crate) configured_prefer_hardware_encoder: bool,
     /// 最近一次权威探测/热切换发布的硬件编解码状态缓存，供 `GetSnapshot` 0ms 非阻塞克隆。
     pub(crate) hardware_codec_status: Arc<StdRwLock<HostHardwareCodecDto>>,
+    /// 串行化控制面配置事务（`validate_request -> 持久化/运行时应用 -> confirm_applied`），
+    /// 故意与 `codec_mutation_lock` 分离，避免 15s 后台硬编探测阻塞 2s 超时的配置同步。
+    pub(crate) config_tx_lock: Arc<AsyncMutex<()>>,
     /// 串行化全部配置/运行时偏好写入与硬件编解码重测，避免并发修改互相覆盖状态、偏好快照或临时文件。
     pub(crate) codec_mutation_lock: Arc<AsyncMutex<()>>,
     pub(crate) codec_probe_override: Option<CodecProbeOverride>,
@@ -381,7 +384,8 @@ impl HeadlessHostRuntime {
                 Arc::new(DefaultHostAuthVerifier),
                 Some(Arc::clone(&virtual_display)),
             )?
-            .with_interactive_desktop(crate::host_net_diag::standalone_app_authorized),
+            .with_interactive_desktop(crate::host_net_diag::standalone_app_authorized)
+            .with_clock(Arc::new(Utc::now)),
         );
 
         let unattended_secret_loaded = match vault
@@ -479,24 +483,20 @@ impl HeadlessHostRuntime {
             encoder_override: config.encoder_override.clone(),
         };
 
-        let cloud_sync = if !config.loopback_only {
-            match HostCloudSyncManager::new(
-                runtime.clone(),
-                Arc::clone(&vault),
-                Arc::clone(&endpoint),
-                Arc::clone(&orchestrator),
-                settings.access_policy.clone(),
-                persisted_prefs.allow_same_account,
-                settings.device_name.clone(),
-            ) {
-                Ok(mgr) => Some(mgr),
-                Err(err) => {
-                    warn!("初始化无头被控端云端同步管理器失败，降级为纯局域网/票据模式：{err}");
-                    None
-                }
+        let cloud_sync = match HostCloudSyncManager::new(
+            runtime.clone(),
+            Arc::clone(&vault),
+            Arc::clone(&endpoint),
+            Arc::clone(&orchestrator),
+            settings.access_policy.clone(),
+            persisted_prefs.allow_same_account,
+            settings.device_name.clone(),
+        ) {
+            Ok(mgr) => Some(mgr),
+            Err(err) => {
+                warn!("初始化无头被控端云端同步管理器失败，降级为纯局域网/票据模式：{err}");
+                None
             }
-        } else {
-            None
         };
 
         let allow_file_transfer = Arc::new(AtomicBool::new(effective_allow_file_transfer));
@@ -533,6 +533,7 @@ impl HeadlessHostRuntime {
             codec_pref_generation: AtomicU64::new(0),
             configured_prefer_hardware_encoder: configured_prefer_hw,
             hardware_codec_status: Arc::new(StdRwLock::new(initial_hardware_codec)),
+            config_tx_lock: Arc::new(AsyncMutex::new(())),
             codec_mutation_lock: Arc::new(AsyncMutex::new(())),
             codec_probe_override: config.codec_probe_override.clone(),
             preferred_virtual_mic,
@@ -549,7 +550,9 @@ impl HeadlessHostRuntime {
         // 统一启动发布路径：保证首份快照与后续热切换共享同一事实源（含准入快照、能力声明与 DTO 缓存）。
         crate::control_ipc::codec::publish_hardware_codec_outcome(&host, codec_outcome);
 
-        if let Some(mgr) = cloud_sync {
+        if !config.loopback_only
+            && let Some(mgr) = cloud_sync
+        {
             runtime.spawn(async move {
                 mgr.restore_saved_session().await;
             });

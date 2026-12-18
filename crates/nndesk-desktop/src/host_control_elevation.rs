@@ -159,7 +159,11 @@ async fn build_pre_takeover_service_config_patch(ctx: &ControlRxContext) -> Host
         HostServiceConfigPatch {
             device_name: Some(ctx.deps.orchestrator.host_name()),
             relay_policy: Some(ctx.deps.endpoint.relay_policy()),
-            access_policy: Some(ctx.deps.orchestrator.access_policy()),
+            access_policy: Some(
+                crate::account_sync::strip_dynamic_same_account_trusted_peers(
+                    ctx.deps.orchestrator.access_policy(),
+                ),
+            ),
             allow_file_transfer: Some(ctx.deps.allow_file_transfer.load(Ordering::Relaxed)),
             ..HostServiceConfigPatch::default()
         }
@@ -199,19 +203,32 @@ async fn adopt_host_seed_into_service_before_takeover(ctx: &ControlRxContext) {
         return;
     };
     let config = build_pre_takeover_service_config_patch(ctx).await;
-    if snap.identity_adopted && snap.endpoint_id == expected_ep {
-        let _ = send_host_control_request(
-            pipe_name,
-            &HostServiceRequest::UpdateConfig(config),
-            PRE_TAKEOVER_IPC_TIMEOUT,
-        )
-        .await;
+    let wire_config = if snap.config_revision.is_none() {
+        config.into_legacy_clear_compatible()
+    } else {
+        config
+    };
+    if snap.identity_adopted {
+        if snap.endpoint_id == expected_ep {
+            let _ = send_host_control_request(
+                pipe_name,
+                &HostServiceRequest::UpdateConfig(wire_config),
+                PRE_TAKEOVER_IPC_TIMEOUT,
+            )
+            .await;
+        } else {
+            warn!(
+                service_endpoint = %snap.endpoint_id.short_label(),
+                expected_endpoint = %expected_ep.short_label(),
+                "NNDeskHostService 已采用其他节点身份，拒绝在托管切换前覆盖 AdoptAndSync"
+            );
+        }
         return;
     }
 
     let adopt_payload = HostServiceAdoptPayload {
         node_seed_b64: encode_host_secret_b64(&host_seed),
-        config,
+        config: wire_config,
     };
     match send_host_control_request(
         pipe_name,

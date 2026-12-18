@@ -60,6 +60,9 @@ async fn service_host_client_optimistic_disconnect_and_snapshot_accessors() {
             connected_secs: 45,
         }],
         hardware_codec: None,
+        assist_auth_mode: None,
+        allow_same_account: None,
+        unattended_password_configured: None,
     };
     let (tx, _rx) = unbounded();
     let client = ServiceHostClient::from_test_snapshot(
@@ -110,6 +113,9 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
         identity_adopted: true,
         incoming_controllers: Vec::new(),
         hardware_codec: None,
+        assist_auth_mode: None,
+        allow_same_account: None,
+        unattended_password_configured: None,
     };
 
     let pipe_for_srv = pipe_name.clone();
@@ -209,6 +215,7 @@ fn host_service_state_maps_cleanly_to_ui_snapshot() {
     assert!(stopped.supported);
     assert!(stopped.installed);
     assert!(!stopped.running);
+    assert!(!stopped.stopping);
 
     let running = map_host_service_state_to_snapshot(HostServiceRuntimeState::Running, true);
     assert!(running.supported);
@@ -217,11 +224,22 @@ fn host_service_state_maps_cleanly_to_ui_snapshot() {
     assert!(running.delegated_active);
     assert!(running.ipc_online);
     assert!(!running.starting);
+    assert!(!running.stopping);
 
     let starting = map_host_service_state_to_snapshot(HostServiceRuntimeState::StartPending, true);
     assert!(starting.running);
     assert!(starting.starting);
+    assert!(!starting.stopping);
     assert!(!starting.ipc_online);
+
+    // 停用过渡态（StopPending）必须显式置位 stopping，同时保持 installed=true 与 running=false。
+    let stopping = map_host_service_state_to_snapshot(HostServiceRuntimeState::StopPending, true);
+    assert!(stopping.supported);
+    assert!(stopping.installed);
+    assert!(!stopping.running);
+    assert!(stopping.stopping);
+    assert!(!stopping.starting);
+    assert!(!stopping.ipc_online);
 }
 
 #[cfg(windows)]
@@ -254,6 +272,9 @@ fn test_codec_snapshot(
             fault_recorded_at_unix: None,
             freshly_tripped_fault: false,
         }),
+        assist_auth_mode: None,
+        allow_same_account: None,
+        unattended_password_configured: None,
     }
 }
 
@@ -662,6 +683,9 @@ fn legacy_snapshot() -> HostServiceSnapshot {
         identity_adopted: true,
         incoming_controllers: Vec::new(),
         hardware_codec: None,
+        assist_auth_mode: None,
+        allow_same_account: None,
+        unattended_password_configured: None,
     }
 }
 

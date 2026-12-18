@@ -2,17 +2,15 @@
 //!
 //! @author kongweiguang
 
-use std::sync::atomic::Ordering;
-
 use nndesk_infrastructure::{
     HostServiceConfigPatch, HostServiceRequest, HostServiceResponse, HostServiceSnapshot,
 };
 use tracing::debug;
 
 use super::{
-    ConnectionTransition, ServiceHostClient, ipc, lock_unpoison,
+    ConnectionTransition, SNAPSHOT_ORDERING, ServiceHostClient, ipc, lock_unpoison,
     revision::RevisionProgress,
-    state::{ConnectionState, ConvergenceState, observable_config_matches},
+    state::{ConnectionState, ConvergenceState, SnapshotStamp, observable_config_matches},
 };
 use crate::runtime::WindowCommand;
 
@@ -23,6 +21,12 @@ pub(super) enum SnapshotApply {
     DeferredAdopt(Box<HostServiceSnapshot>),
     Stale,
     EndpointMismatch,
+}
+
+/// 单次 `UpdateConfig` 发送错误分类，区分服务业务拒绝（可触发旧服务降级重试）与传输/协议失败。
+enum UpdateConfigSendError {
+    ServiceRejected(String),
+    Failed(String),
 }
 
 impl ServiceHostClient {
@@ -37,24 +41,35 @@ impl ServiceHostClient {
         transition
     }
 
-    /// 在快照锁外更新连接态，返回真正的状态翻转而非仅在线布尔值变化。
+    /// 在快照锁外更新连接态，返回真正的状态翻转而非仅在线布尔值变化；
+    /// 状态发生翻转时同步递增 `snapshot_epoch`，使断线/重连前在途的旧轮询响应失效。
     fn transition_connected_online_locked(&self, online: bool) -> ConnectionTransition {
+        let _snapshot_guard = lock_unpoison(&self.snapshot);
         let mut connection = lock_unpoison(&self.connected_online);
-        transition_connection(&mut connection, online)
+        let transition = transition_connection(&mut connection, online);
+        if transition.changed {
+            self.snapshot_epoch.fetch_add(1, SNAPSHOT_ORDERING);
+        }
+        transition
     }
 
-    /// 仅在当前快照代次仍新鲜时翻转离线态，防止旧轮询错误覆盖更新的成功变更。
-    pub(super) fn mark_offline_if_epoch_fresh(&self, start_epoch: u64) -> bool {
+    /// 仅在 `(snapshot_epoch, connection_gen)` 仍与请求发起前一致时翻转离线态，
+    /// 防止旧轮询失败覆盖更新的成功变更、重连或 `endpoint_rejected` 状态。
+    pub(super) fn mark_offline_if_stamp_fresh(&self, start_stamp: SnapshotStamp) -> bool {
         let transition = {
             let _snapshot_guard = lock_unpoison(&self.snapshot);
-            if self.snapshot_epoch.load(Ordering::SeqCst) != start_epoch {
-                return false;
-            }
             let mut connection = lock_unpoison(&self.connected_online);
-            if connection.restart_pending {
+            if self.snapshot_epoch.load(SNAPSHOT_ORDERING) != start_stamp.epoch
+                || connection.connection_gen != start_stamp.generation
+                || connection.restart_pending
+            {
                 return false;
             }
-            transition_connection(&mut connection, false)
+            let transition = transition_connection(&mut connection, false);
+            if transition.changed {
+                self.snapshot_epoch.fetch_add(1, SNAPSHOT_ORDERING);
+            }
+            transition
         };
         if transition.changed {
             let _ = self
@@ -68,7 +83,7 @@ impl ServiceHostClient {
     pub(super) fn mark_mutation_roundtrip_online(&self) -> ConnectionTransition {
         let transition = {
             let _snapshot_guard = lock_unpoison(&self.snapshot);
-            self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
+            self.snapshot_epoch.fetch_add(1, SNAPSHOT_ORDERING);
             let mut connection = lock_unpoison(&self.connected_online);
             transition_connection(&mut connection, true)
         };
@@ -84,15 +99,7 @@ impl ServiceHostClient {
     pub(super) fn record_desired_patch(&self, patch: HostServiceConfigPatch) -> u64 {
         let revision = {
             let mut connection = lock_unpoison(&self.connected_online);
-            let revision = connection.desired.merge_patch(patch);
-            if matches!(
-                connection.state,
-                ConvergenceState::Ready | ConvergenceState::ConfigSynchronized
-            ) {
-                connection.state = ConvergenceState::IdentityVerified;
-            }
-            connection.retry = Default::default();
-            revision
+            connection.apply_desired_patch(patch)
         };
         let _ = self
             .window_cmd_tx
@@ -125,7 +132,7 @@ impl ServiceHostClient {
         let mut current = match fresh {
             Some(snapshot) => {
                 let rejected = snapshot.clone();
-                match self.apply_snapshot_and_notify(snapshot, None, true) {
+                match self.apply_snapshot_and_notify(snapshot, None, None, true) {
                     SnapshotApply::EndpointMismatch => {
                         return Err(self.endpoint_mismatch_error(&rejected));
                     }
@@ -135,14 +142,18 @@ impl ServiceHostClient {
             }
             None => self.snapshot(),
         };
-        if !has_fresh_snapshot && (fetch_first || !self.is_transport_connected()) {
+        if !has_fresh_snapshot
+            && (fetch_first
+                || !self.is_transport_connected()
+                || self.needs_fresh_identity_snapshot())
+        {
             current = self.fetch_snapshot_and_apply_authoritative(timeout).await?;
         }
         self.ensure_identity_converged(&mut current).await?;
 
         // 最多追随数次并发修改；每轮都发送最新完整快照，避免旧增量覆盖新意图。
         for _ in 0..4 {
-            let (revision, synced, revisioned, patch, generation, state) = {
+            let (revision, synced, mut revisioned, patch, generation, state) = {
                 let connection = lock_unpoison(&self.connected_online);
                 (
                     connection.desired.desired_config_revision,
@@ -181,13 +192,17 @@ impl ServiceHostClient {
                 true
             };
             if revision == synced && revision_receipt_matches {
-                if state != ConvergenceState::Ready {
-                    self.mark_ready(generation);
+                if observable_config_matches(&current, &patch, false) {
+                    if state != ConvergenceState::Ready {
+                        self.mark_ready(generation);
+                    }
+                    if self.is_online() {
+                        return Ok(self.snapshot());
+                    }
+                    return Err("配置修订已记录但身份或连接尚未进入 Ready".to_owned());
                 }
-                if self.is_online() {
-                    return Ok(self.snapshot());
-                }
-                return Err("配置修订已记录但身份或连接尚未进入 Ready".to_owned());
+                // 同修订号下若服务侧配置已漂移，先撤回已确认标记并向下走重试推送，绝不直接恢复 Ready。
+                self.mark_revision_unconfirmed(generation, revision.saturating_sub(1), false);
             }
 
             // 旧版服务没有整份配置回读时，只有可观察字段明确匹配才允许免写；
@@ -208,30 +223,35 @@ impl ServiceHostClient {
                 return Err("配置同步正在退避，最新 revision 尚未确认".to_owned());
             }
             self.mark_syncing(generation);
-            let start_epoch = self.snapshot_epoch.load(Ordering::SeqCst);
-            match ipc::send_request(
-                &self.pipe_name,
-                &HostServiceRequest::UpdateConfig(patch.clone()),
-                timeout,
-            )
-            .await
+            let wire_patch = if current.config_revision.is_none() && self.allow_legacy_fallback {
+                patch.clone().into_legacy_clear_compatible()
+            } else {
+                patch.clone()
+            };
+            let send_res = match self.send_update_config_once(wire_patch, timeout).await {
+                Err(UpdateConfigSendError::ServiceRejected(message))
+                    if self.allow_legacy_fallback
+                        && (patch.unattended_secret_b64.is_unchanged()
+                            || patch.account_session_json.is_unchanged())
+                        && message.contains("版本化同步必须携带完整配置快照") =>
+                {
+                    // 旧版带 revision 服务在 Vault 异常时拒绝 Unchanged：仅关闭 revisioned 并下发适配补丁重试，
+                    // 绝不把 Unchanged 转为 Clear 抹除服务侧已存密钥或会话。
+                    lock_unpoison(&self.connected_online).desired.revisioned = false;
+                    revisioned = false;
+                    let mut legacy_patch = patch.clone().into_legacy_clear_compatible();
+                    legacy_patch.config_revision = None;
+                    self.send_update_config_once(legacy_patch, timeout).await
+                }
+                other => other,
+            };
+            if let Err(
+                UpdateConfigSendError::ServiceRejected(message)
+                | UpdateConfigSendError::Failed(message),
+            ) = send_res
             {
-                Ok(HostServiceResponse::Ok) => {
-                    self.mark_mutation_roundtrip_online();
-                }
-                Ok(HostServiceResponse::Error { message }) => {
-                    self.record_failure(generation, revision);
-                    return Err(message);
-                }
-                Ok(other) => {
-                    self.record_failure(generation, revision);
-                    return Err(format!("同步配置到系统服务返回异常：{other:?}"));
-                }
-                Err(err) => {
-                    self.mark_offline_if_epoch_fresh(start_epoch);
-                    self.record_failure(generation, revision);
-                    return Err(format!("同步配置到系统服务失败：{err}"));
-                }
+                self.record_failure(generation, revision);
+                return Err(message);
             }
 
             current = self
@@ -279,25 +299,39 @@ impl ServiceHostClient {
 
     /// 后台轮询与手动刷新共用的单次入口；锁忙时只应用只读快照，不并发 Adopt 或写配置。
     pub(super) async fn refresh_snapshot_once(&self) -> bool {
-        let start_epoch = self.snapshot_epoch.load(Ordering::SeqCst);
+        let start_stamp = self.capture_snapshot_stamp();
         let fresh =
             match ipc::get_snapshot(&self.pipe_name, std::time::Duration::from_millis(900)).await {
                 Ok(snapshot) => snapshot,
                 Err(_) => {
-                    self.mark_offline_if_epoch_fresh(start_epoch);
+                    self.mark_offline_if_stamp_fresh(start_stamp);
                     return false;
                 }
             };
         let Ok(_guard) = self.mutation_lock.clone().try_lock_owned() else {
-            return !matches!(
-                self.apply_snapshot_and_notify(fresh, Some(start_epoch), true),
-                SnapshotApply::EndpointMismatch
-            );
+            return match self.apply_snapshot_and_notify(
+                fresh,
+                Some(start_stamp.epoch),
+                Some(start_stamp.generation),
+                true,
+            ) {
+                SnapshotApply::EndpointMismatch => false,
+                SnapshotApply::Stale => !lock_unpoison(&self.connected_online).endpoint_rejected,
+                SnapshotApply::Applied | SnapshotApply::DeferredAdopt(_) => true,
+            };
         };
-        // 在进入收敛前先做代次校验；锁外等待期间的旧响应在此被丢弃，不能覆盖新修改。
+        // 在进入收敛前先做 `(snapshot_epoch, connection_gen)` 校验；
+        // 锁外等待期间跨越 `endpoint_rejected` 或重连的旧响应在此被丢弃，绝不覆盖新状态。
         let mut deferred_adopt = None;
-        match self.apply_snapshot_and_notify(fresh, Some(start_epoch), true) {
-            SnapshotApply::Stale => return true,
+        match self.apply_snapshot_and_notify(
+            fresh,
+            Some(start_stamp.epoch),
+            Some(start_stamp.generation),
+            true,
+        ) {
+            SnapshotApply::Stale => {
+                return !lock_unpoison(&self.connected_online).endpoint_rejected;
+            }
             SnapshotApply::EndpointMismatch => return false,
             SnapshotApply::DeferredAdopt(snapshot) => deferred_adopt = Some(*snapshot),
             SnapshotApply::Applied => {}
@@ -345,6 +379,10 @@ impl ServiceHostClient {
     }
 
     /// 服务修订回退或回执消失时撤回已确认标记；旧版降级必须重新完成可观察字段对账。
+    ///
+    /// 设计约束：绝不在此处无条件清空 `retry` 退避状态，否则每次后台轮询都会把连续失败积累的
+    /// 指数退避窗口抹零，导致持久拒绝下每秒高频轰击控制管道；仅当 `(connection_gen, revision)` 变化、
+    /// 新修改入队或收敛成功时才重置退避。
     fn mark_revision_unconfirmed(
         &self,
         generation: u64,
@@ -368,7 +406,6 @@ impl ServiceHostClient {
                 {
                     connection.state = ConvergenceState::IdentityVerified;
                 }
-                connection.retry = Default::default();
                 before != connection.snapshot()
             }
         };
@@ -377,6 +414,11 @@ impl ServiceHostClient {
                 .window_cmd_tx
                 .send(WindowCommand::RefreshConsoleSnapshots);
         }
+    }
+
+    /// 检查当前连接代次是否因 Endpoint 拒绝或尚未核验而必须重新拉取新鲜服务快照。
+    fn needs_fresh_identity_snapshot(&self) -> bool {
+        lock_unpoison(&self.connected_online).needs_fresh_identity_snapshot()
     }
 
     /// 服务出现更新revision时抬高本地单调目标，避免旧完整快照覆盖新配置。
@@ -397,6 +439,39 @@ impl ServiceHostClient {
     /// 记录失败并保留 desired，供后续轮询自动重试。
     fn record_failure(&self, generation: u64, revision: u64) {
         lock_unpoison(&self.connected_online).record_failure(generation, revision);
+    }
+
+    /// 发送单次 `UpdateConfig` 控制面请求并统一归类响应，便于降级重试与主路径共享错误处理。
+    async fn send_update_config_once(
+        &self,
+        wire_patch: HostServiceConfigPatch,
+        timeout: std::time::Duration,
+    ) -> Result<(), UpdateConfigSendError> {
+        let start_stamp = self.capture_snapshot_stamp();
+        match ipc::send_request(
+            &self.pipe_name,
+            &HostServiceRequest::UpdateConfig(wire_patch),
+            timeout,
+        )
+        .await
+        {
+            Ok(HostServiceResponse::Ok) => {
+                self.mark_mutation_roundtrip_online();
+                Ok(())
+            }
+            Ok(HostServiceResponse::Error { message }) => {
+                Err(UpdateConfigSendError::ServiceRejected(message))
+            }
+            Ok(other) => Err(UpdateConfigSendError::Failed(format!(
+                "同步配置到系统服务返回异常：{other:?}"
+            ))),
+            Err(err) => {
+                self.mark_offline_if_stamp_fresh(start_stamp);
+                Err(UpdateConfigSendError::Failed(format!(
+                    "同步配置到系统服务失败：{err}"
+                )))
+            }
+        }
     }
 }
 
