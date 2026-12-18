@@ -311,7 +311,11 @@ fn render_card_title_with_status(
                 .items_center()
                 .gap(px(5.0))
                 .text_size(theme.text_xs)
-                .text_color(if ready { theme.success } else { theme.muted })
+                .text_color(if ready {
+                    theme.success_text
+                } else {
+                    theme.muted
+                })
                 .child(status_dot(theme, ready))
                 .child(status_text),
         )

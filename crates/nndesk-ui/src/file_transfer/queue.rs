@@ -282,8 +282,12 @@ fn render_transfer_row(
         }
         TransferState::Paused => (format!("{pct}% · 已暂停"), theme.subtle, theme.muted),
         TransferState::Verifying => ("尾包 BLAKE3 核验中".to_owned(), theme.accent, theme.accent),
-        TransferState::Completed => ("已完成 · BLAKE3 ✓".to_owned(), theme.success, theme.success),
-        TransferState::Cancelled => ("已取消".to_owned(), theme.subtle, theme.subtle),
+        TransferState::Completed => (
+            "已完成 · BLAKE3 ✓".to_owned(),
+            theme.success,
+            theme.success_text,
+        ),
+        TransferState::Cancelled => ("已取消".to_owned(), theme.subtle, theme.muted),
         TransferState::Failed => (
             task.error_message
                 .as_deref()

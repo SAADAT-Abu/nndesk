@@ -2,6 +2,11 @@
 //!
 //! @author kongweiguang
 
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
 use chrono::Utc;
 use nndesk_application::{DisplayDescriptor, ports::storage::ThemePreference};
 use nndesk_domain::{Device, DeviceOs, EndpointIdentity};
@@ -547,4 +552,154 @@ fn rendered_semantic_role_text_pairs_meet_wcag_aa_in_both_themes() {
             "{mode}: warning_text on tinted warning background contrast {warning_on_tinted:.2} < 4.5"
         );
     }
+}
+
+/// 回归测试：驱动就绪标签与文件传输队列状态文字在浅/深双模式下均满足 WCAG AA (>= 4.5)。
+#[test]
+fn driver_and_transfer_status_text_pairs_meet_wcag_aa_in_both_themes() {
+    for dark in [false, true] {
+        let tokens = ThemeTokens::from_dark(dark, px(16.0));
+        let mode = if dark { "dark" } else { "light" };
+        for (label, fg, bg_label, bg) in [
+            (
+                "driver ready success_text",
+                tokens.success_text,
+                "surface_subtle",
+                tokens.surface_subtle,
+            ),
+            (
+                "driver pending muted",
+                tokens.muted,
+                "surface_subtle",
+                tokens.surface_subtle,
+            ),
+            (
+                "transfer completed success_text",
+                tokens.success_text,
+                "surface",
+                tokens.surface,
+            ),
+            (
+                "transfer cancelled muted",
+                tokens.muted,
+                "surface",
+                tokens.surface,
+            ),
+        ] {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{mode}: {label} on {bg_label} contrast {ratio:.2} < 4.5"
+            );
+        }
+    }
+}
+
+/// 递归收集目录下的 Rust 源码文件，供源码级语义前景卫生回归测试扫描。
+fn collect_rs_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, files);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+}
+
+/// 提取源码中的全部 `.text_color(...)` 调用文本（按括号配平，兼容 rustfmt 多行换行）。
+fn text_color_calls(source: &str) -> Vec<String> {
+    const PREFIX: &str = ".text_color(";
+    let mut calls = Vec::new();
+    let mut search_from = 0;
+    while let Some(relative_start) = source[search_from..].find(PREFIX) {
+        let start = search_from + relative_start;
+        let mut depth = 0_usize;
+        let mut end = None;
+        for (offset, ch) in source[start + PREFIX.len()..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' if depth == 0 => {
+                    end = Some(start + PREFIX.len() + offset + 1);
+                    break;
+                }
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            break;
+        };
+        calls.push(source[start..end].to_owned());
+        search_from = end;
+    }
+    calls
+}
+
+/// 判断调用是否引用裸 `theme.success` / `theme.warning` 装饰令牌（明确排除 `_text` 语义文字令牌）。
+fn uses_bare_semantic_decorative_token(call: &str) -> bool {
+    ["theme.success", "theme.warning"].iter().any(|token| {
+        call.match_indices(token).any(|(index, _)| {
+            let next = call[index + token.len()..].chars().next();
+            !next.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+    })
+}
+
+/// 归一化空白，便于比较 rustfmt 换行前后的调用文本。
+fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 源码卫生回归：UI 视图中的文字前景禁用裸 `theme.success` / `theme.warning`。
+/// 仅放行已逐一核实为装饰图标的两处调用，其余出现即视为未迁移缺陷。
+#[test]
+fn semantic_decorative_tokens_are_not_used_as_text_foregrounds_in_views() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+
+    // 白名单仅含已核实的装饰图标调用：
+    // - settings_update_progress.rs 中 Shield 图标容器的 success 着色；
+    // - overlays.rs 中 Shield Icon 自身的 warning 着色。
+    let decorative_allowlist = [
+        (
+            "console/settings_update_progress.rs",
+            ".text_color(theme.success)",
+        ),
+        ("session/overlays.rs", ".text_color(theme.warning)"),
+    ];
+
+    let mut violations = Vec::new();
+    for file in files {
+        let Ok(source) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let relative = file
+            .strip_prefix(&src_root)
+            .expect("source file under src root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        for call in text_color_calls(&source) {
+            if !uses_bare_semantic_decorative_token(&call) {
+                continue;
+            }
+            let normalized = normalize_whitespace(&call);
+            let allowed = decorative_allowlist
+                .iter()
+                .any(|(path, expected)| relative == *path && normalized == *expected);
+            if !allowed {
+                violations.push(format!("{relative}: {normalized}"));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "存在未迁移的语义文字前景调用，应改用 success_text/warning_text:\n{}",
+        violations.join("\n")
+    );
 }
