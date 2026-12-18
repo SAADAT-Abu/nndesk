@@ -1,3 +1,7 @@
+//! 无头被控端主动安全状态推送邮箱单元测试。
+//!
+//! @author kongweiguang
+
 use super::*;
 
 /// 测试辅助：直接向邮箱注入显式快照（生产路径由 request_sample 脏代次驱动采样）。
@@ -146,5 +150,41 @@ fn privacy_ack_preserves_input_lock_dirty_generation_for_proactive_push() {
     assert!(!pending.input_sent);
     assert_eq!(pending.snapshot, snapshot);
     mailbox.confirm_sample_served(generations);
+    assert!(mailbox.take_or_sample(|| panic!("all served")).is_none());
+}
+
+/// 拓扑同步失败进入 `recovery_pending = true` 时立即推送告警状态，
+/// 重试自愈清除后再次推送 `recovery_pending = false`，绝不丢失状态翻转。
+#[test]
+fn recovery_pending_transition_pushes_true_then_false_authoritatively() {
+    let mailbox = ProactiveSecurityMailbox::default();
+    mailbox.request_sample();
+    let pending_snapshot = ProactiveSecuritySnapshot {
+        effective_privacy_mode: PrivacyScreenMode::BlackoutCurtain,
+        input_locked: false,
+        privacy_recovery_pending: true,
+        input_lock_recovery_pending: false,
+    };
+    let (first, gen1) = mailbox
+        .take_or_sample(|| pending_snapshot)
+        .expect("进入恢复待确认时必须采样主动推送");
+    assert_eq!(first.snapshot, pending_snapshot);
+    assert!(!first.privacy_sent);
+    mailbox.confirm_sample_served(gen1);
+
+    mailbox.request_sample();
+    let recovered_snapshot = ProactiveSecuritySnapshot {
+        effective_privacy_mode: PrivacyScreenMode::BlackoutCurtain,
+        input_locked: false,
+        privacy_recovery_pending: false,
+        input_lock_recovery_pending: false,
+    };
+    let (second, gen2) = mailbox
+        .take_or_sample(|| recovered_snapshot)
+        .expect("恢复清除后必须再次采样推送清除 recovery_pending");
+    assert_eq!(second.snapshot, recovered_snapshot);
+    assert!(!second.privacy_sent);
+    assert!(gen2.0 > gen1.0);
+    mailbox.confirm_sample_served(gen2);
     assert!(mailbox.take_or_sample(|| panic!("all served")).is_none());
 }

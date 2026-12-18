@@ -6,13 +6,17 @@
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
 use std::sync::{
-    Arc, Mutex, OnceLock, Weak,
+    Arc, Condvar, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
 use nndesk_domain::PrivacyScreenMode;
 
 use crate::error::InfraError;
+pub use crate::platform::privacy_lifecycle::{
+    DisplayCoverageBounds, LayoutSyncFailureAction, MAC_PRIVACY_LAYOUT_RESYNC_MAX_ATTEMPTS,
+    MacLayoutResyncStateMachine, current_screens_covered_by, decide_layout_sync_failure_action,
+};
 #[cfg(target_os = "macos")]
 use crate::platform::{
     mac_virtual_display::MAC_VIRTUAL_DISPLAY_VENDOR_ID,
@@ -39,6 +43,26 @@ pub type MacPrivacyEmergencyExitCallback = Arc<dyn Fn() + Send + Sync + 'static>
 /// macOS 屏幕插拔重排导致重建透明防窥窗时的布局变更通知回调（携带 layout_epoch 与新一代透明窗口 ID 并集）。
 pub type MacPrivacyLayoutChangedCallback = Arc<dyn Fn(u64, Vec<u32>) + Send + Sync + 'static>;
 
+/// macOS 屏幕拓扑回滚决策结果：区分安全回退旧窗口、覆盖守卫保留全屏遮罩与代次过期。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayoutRollbackOutcome {
+    RolledBackToPrevious,
+    PreservedFullCoverage,
+    StaleEpoch,
+}
+
+/// 跨平台确定性测试观测到的模拟 macOS 防窥幕布布局与显影状态快照。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SimulatedMacLayoutSnapshot {
+    pub active_displays: Vec<DisplayCoverageBounds>,
+    pub active_window_ids: Vec<u32>,
+    pub retiring_displays: Vec<DisplayCoverageBounds>,
+    pub retiring_window_ids: Vec<u32>,
+    pub curtain_revealed: bool,
+    pub rollback_shrunk_blocked_count: u64,
+    pub rollback_performed_count: u64,
+}
+
 static MAC_ACTIVE_PRIVACY_MODE: AtomicU8 = AtomicU8::new(0);
 static MAC_LAYOUT_EPOCH: AtomicU64 = AtomicU64::new(1);
 /// 测试注入的模拟布局代次开关：即使运行在 macOS 上也使用可推进的非零模拟代次，
@@ -47,6 +71,7 @@ static MAC_SIMULATED_LAYOUT_EPOCH: AtomicBool = AtomicBool::new(false);
 static MAC_EMERGENCY_CB: OnceLock<Mutex<Option<MacPrivacyEmergencyExitCallback>>> = OnceLock::new();
 static MAC_LAYOUT_CB: OnceLock<Mutex<Option<MacPrivacyLayoutChangedCallback>>> = OnceLock::new();
 static MAC_BOUND_MODE_SLOTS: OnceLock<Mutex<Vec<BoundMacPrivacyState>>> = OnceLock::new();
+static MAC_SIMULATED_LAYOUT: OnceLock<Mutex<SimulatedMacLayoutSnapshot>> = OnceLock::new();
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -80,7 +105,11 @@ unsafe extern "C" {
     fn nndesk_mac_privacy_hide_checked() -> i32;
     fn nndesk_mac_restore_gamma_and_cursor();
     fn nndesk_mac_privacy_commit_layout(layout_epoch: u64) -> i32;
-    fn nndesk_mac_privacy_rollback_layout(layout_epoch: u64);
+    fn nndesk_mac_privacy_rollback_layout_guarded(layout_epoch: u64) -> i32;
+    fn nndesk_mac_privacy_current_window_ids(
+        out_window_ids: *mut u32,
+        max_window_ids: usize,
+    ) -> usize;
     fn nndesk_mac_privacy_layout_epoch() -> u64;
 }
 
@@ -107,12 +136,13 @@ pub(crate) fn set_global_mac_privacy_mode_tag(mode: PrivacyScreenMode) {
     MAC_ACTIVE_PRIVACY_MODE.store(encode_mac_mode(mode), Ordering::Release);
 }
 
-/// 绑定到 `MacPowerControl` 实例的共享运行态弱引用：热键紧急退出时同步撤销模式、生命周期与真实资源标记。
+/// 绑定到 `MacPowerControl` 实例的共享运行态弱引用：热键紧急退出时同步撤销模式、生命周期、真实资源标记并唤醒重试线程。
 struct BoundMacPrivacyState {
     mode: Weak<Mutex<PrivacyScreenMode>>,
     lifecycle: Weak<Mutex<crate::platform::privacy_lifecycle::PrivacyLifecycleController>>,
     gamma_dark: Weak<std::sync::atomic::AtomicBool>,
     cursor_hidden: Weak<std::sync::atomic::AtomicBool>,
+    resync_wake: Weak<Condvar>,
 }
 
 /// 将 `MacPowerControl` 实例的共享状态弱引用注册到 `⌃⌥P` 自动归零列表，防止单槽上层回调覆盖后状态失步。
@@ -121,6 +151,7 @@ pub(crate) fn bind_mac_power_mode_slot(
     lifecycle: &Arc<Mutex<crate::platform::privacy_lifecycle::PrivacyLifecycleController>>,
     gamma_dark: &Arc<std::sync::atomic::AtomicBool>,
     cursor_hidden: &Arc<std::sync::atomic::AtomicBool>,
+    resync_wake: &Arc<Condvar>,
 ) {
     let list = MAC_BOUND_MODE_SLOTS.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(mut guard) = list.lock() {
@@ -130,6 +161,7 @@ pub(crate) fn bind_mac_power_mode_slot(
             lifecycle: Arc::downgrade(lifecycle),
             gamma_dark: Arc::downgrade(gamma_dark),
             cursor_hidden: Arc::downgrade(cursor_hidden),
+            resync_wake: Arc::downgrade(resync_wake),
         });
     }
 }
@@ -200,8 +232,21 @@ pub fn handle_mac_emergency_hotkey_reset_with_cleanup_status(cleanup_status: i32
                     );
                 }
             }
+            if let Some(wake) = bound.resync_wake.upgrade() {
+                wake.notify_all();
+            }
             true
         });
+    }
+    if cleanup_ok && MAC_SIMULATED_LAYOUT_EPOCH.load(Ordering::Acquire) {
+        let mut sim = simulated_layout_slot()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        sim.curtain_revealed = false;
+        sim.active_displays.clear();
+        sim.active_window_ids.clear();
+        sim.retiring_displays.clear();
+        sim.retiring_window_ids.clear();
     }
     if cleanup_ok
         && let Some(cb) = MAC_EMERGENCY_CB
@@ -329,6 +374,65 @@ pub fn inject_mac_privacy_layout_epoch_for_test(initial_epoch: u64) -> u64 {
     MAC_LAYOUT_EPOCH.store(epoch, Ordering::Release);
     MAC_SIMULATED_LAYOUT_EPOCH.store(true, Ordering::Release);
     epoch
+}
+
+/// 获取模拟 macOS 布局状态槽（供跨平台确定性热插拔回归测试读写）。
+fn simulated_layout_slot() -> &'static Mutex<SimulatedMacLayoutSnapshot> {
+    MAC_SIMULATED_LAYOUT.get_or_init(|| Mutex::new(SimulatedMacLayoutSnapshot::default()))
+}
+
+/// 读取当前模拟 macOS 防窥幕布布局与覆盖状态快照。
+pub fn simulated_mac_layout_snapshot() -> SimulatedMacLayoutSnapshot {
+    simulated_layout_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+/// 初始化或重置测试模拟 macOS 防窥幕布的当前覆盖屏幕、窗口 ID 与显影状态。
+pub fn set_simulated_mac_layout_screens_for_test(
+    displays: Vec<DisplayCoverageBounds>,
+    window_ids: Vec<u32>,
+    revealed: bool,
+) {
+    MAC_SIMULATED_LAYOUT_EPOCH.store(true, Ordering::Release);
+    MAC_LAYOUT_EPOCH.fetch_max(1, Ordering::AcqRel);
+    let mut sim = simulated_layout_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *sim = SimulatedMacLayoutSnapshot {
+        active_displays: displays,
+        active_window_ids: window_ids,
+        retiring_displays: Vec::new(),
+        retiring_window_ids: Vec::new(),
+        curtain_revealed: revealed,
+        rollback_shrunk_blocked_count: 0,
+        rollback_performed_count: 0,
+    };
+}
+
+/// 供跨平台确定性单测模拟触发带真实物理屏集合变化的 macOS 显示器热插拔透明窗重建事件。
+///
+/// 设计意图：复现「已有屏幕 A 幕布 -> 热插拔接入扩展屏 B 后重建 `alpha=0` 新窗 [A', B'] 并将 [A] 设为待退役」
+/// 的完整换代拓扑上下文，使测试能够在 Windows/Linux 上严格验证覆盖守卫禁止缩回单屏覆盖。
+pub fn notify_mac_layout_topology_changed_for_test(
+    new_displays: Vec<DisplayCoverageBounds>,
+    new_window_ids: Vec<u32>,
+) {
+    let combined_ids = {
+        let mut sim = simulated_layout_slot()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        sim.retiring_displays = std::mem::take(&mut sim.active_displays);
+        sim.retiring_window_ids = std::mem::take(&mut sim.active_window_ids);
+        sim.active_displays = new_displays;
+        sim.active_window_ids = new_window_ids;
+        sim.curtain_revealed = false;
+        let mut combined = sim.active_window_ids.clone();
+        combined.extend(sim.retiring_window_ids.iter().copied());
+        combined
+    };
+    notify_mac_layout_changed_for_test(combined_ids);
 }
 
 /// 供跨平台确定性单测模拟触发 macOS 显示器热插拔透明窗重建事件。
@@ -532,6 +636,14 @@ pub(crate) fn commit_mac_privacy_layout(layout_epoch: u64) -> Result<(), InfraEr
     {
         if MAC_SIMULATED_LAYOUT_EPOCH.load(Ordering::Acquire) {
             if layout_epoch != 0 && layout_epoch == MAC_LAYOUT_EPOCH.load(Ordering::Acquire) {
+                let mut sim = simulated_layout_slot()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !sim.active_displays.is_empty() || !sim.active_window_ids.is_empty() {
+                    sim.curtain_revealed = true;
+                    sim.retiring_displays.clear();
+                    sim.retiring_window_ids.clear();
+                }
                 return Ok(());
             }
             return Err(InfraError::SystemControl {
@@ -551,36 +663,111 @@ pub(crate) fn commit_mac_privacy_layout(layout_epoch: u64) -> Result<(), InfraEr
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if MAC_SIMULATED_LAYOUT_EPOCH.load(Ordering::Acquire)
-            && (layout_epoch == 0 || layout_epoch != MAC_LAYOUT_EPOCH.load(Ordering::Acquire))
-        {
-            return Err(InfraError::SystemControl {
-                action: "privacy_screen",
-                reason: "macOS 防窥模拟布局代次已过期".to_owned(),
-            });
+        if MAC_SIMULATED_LAYOUT_EPOCH.load(Ordering::Acquire) {
+            if layout_epoch == 0 || layout_epoch != MAC_LAYOUT_EPOCH.load(Ordering::Acquire) {
+                return Err(InfraError::SystemControl {
+                    action: "privacy_screen",
+                    reason: "macOS 防窥模拟布局代次已过期".to_owned(),
+                });
+            }
+            let mut sim = simulated_layout_slot()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !sim.active_displays.is_empty() || !sim.active_window_ids.is_empty() {
+                sim.curtain_revealed = true;
+                sim.retiring_displays.clear();
+                sim.retiring_window_ids.clear();
+            }
         }
         Ok(())
     }
 }
 
-/// 回滚 macOS 屏幕拓扑换代事务（仅匹配当前 layout_epoch 时生效）。
-pub(crate) fn rollback_mac_privacy_layout(layout_epoch: u64) {
+/// 在模拟布局状态中执行与 Objective-C 覆盖守卫等价的回滚决策。
+fn rollback_simulated_mac_privacy_layout(layout_epoch: u64) -> LayoutRollbackOutcome {
+    let advanced = MAC_LAYOUT_EPOCH
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (layout_epoch != 0 && layout_epoch == cur).then_some(cur.saturating_add(1))
+        })
+        .is_ok();
+    if !advanced {
+        return LayoutRollbackOutcome::StaleEpoch;
+    }
+    let mut sim = simulated_layout_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if sim.retiring_displays.is_empty() && sim.retiring_window_ids.is_empty() {
+        return LayoutRollbackOutcome::RolledBackToPrevious;
+    }
+    match decide_layout_sync_failure_action(&sim.retiring_displays, &sim.active_displays) {
+        LayoutSyncFailureAction::RollbackToPreviousWindows => {
+            sim.active_displays = std::mem::take(&mut sim.retiring_displays);
+            sim.active_window_ids = std::mem::take(&mut sim.retiring_window_ids);
+            sim.curtain_revealed = true;
+            sim.rollback_performed_count = sim.rollback_performed_count.saturating_add(1);
+            LayoutRollbackOutcome::RolledBackToPrevious
+        }
+        LayoutSyncFailureAction::PreserveFullCoverageAndResync => {
+            // 禁止回滚缩回覆盖范围更小的旧集合：保留当前覆盖全屏的新窗口与屏幕集合，
+            // 立即置为已显影（alpha=1.0）防止旁人窥视新增屏幕，并清理旧窗口记录。
+            sim.retiring_displays.clear();
+            sim.retiring_window_ids.clear();
+            sim.curtain_revealed = true;
+            sim.rollback_shrunk_blocked_count = sim.rollback_shrunk_blocked_count.saturating_add(1);
+            LayoutRollbackOutcome::PreservedFullCoverage
+        }
+    }
+}
+
+/// 带屏幕覆盖守卫的 macOS 拓扑回滚：若旧幕布无法覆盖当前全部物理屏则禁止缩回旧集合，
+/// 改为保留全屏遮罩并显影，返回结果供上层安排有界重试同步 SCK 排除。
+pub(crate) fn rollback_mac_privacy_layout_guarded(layout_epoch: u64) -> LayoutRollbackOutcome {
     #[cfg(target_os = "macos")]
     {
         if !MAC_SIMULATED_LAYOUT_EPOCH.load(Ordering::Acquire) {
-            unsafe { nndesk_mac_privacy_rollback_layout(layout_epoch) };
-            return;
+            let rc = unsafe { nndesk_mac_privacy_rollback_layout_guarded(layout_epoch) };
+            let latest_epoch = unsafe { nndesk_mac_privacy_layout_epoch() };
+            MAC_LAYOUT_EPOCH.fetch_max(latest_epoch, Ordering::AcqRel);
+            return match rc {
+                0 => LayoutRollbackOutcome::RolledBackToPrevious,
+                -3 => LayoutRollbackOutcome::StaleEpoch,
+                _ => LayoutRollbackOutcome::PreservedFullCoverage,
+            };
         }
-        let _ = MAC_LAYOUT_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            (layout_epoch != 0 && layout_epoch == cur).then_some(cur.saturating_add(1))
-        });
+        rollback_simulated_mac_privacy_layout(layout_epoch)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        // 仅匹配当前代次的回滚才推进代次，使同 epoch 的迟到显影/提交在确定性测试中同样失效。
-        let _ = MAC_LAYOUT_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            (layout_epoch != 0 && layout_epoch == cur).then_some(cur.saturating_add(1))
-        });
+        rollback_simulated_mac_privacy_layout(layout_epoch)
+    }
+}
+
+/// 回滚 macOS 屏幕拓扑换代事务（仅匹配当前 layout_epoch 时生效，内部同样受覆盖守卫约束）。
+pub(crate) fn rollback_mac_privacy_layout(layout_epoch: u64) {
+    let _ = rollback_mac_privacy_layout_guarded(layout_epoch);
+}
+
+/// 读取当前活跃防窥窗口 `CGWindowID` 列表；若当前处于跨平台模拟或尚未建立窗口则回退给定切片。
+pub(crate) fn current_mac_privacy_window_ids(fallback: &[u32]) -> Vec<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        if !MAC_SIMULATED_LAYOUT_EPOCH.load(Ordering::Acquire) {
+            let mut buf = [0u32; 32];
+            let count =
+                unsafe { nndesk_mac_privacy_current_window_ids(buf.as_mut_ptr(), buf.len()) };
+            if count > 0 {
+                return buf[..count.min(buf.len())].to_vec();
+            }
+            return fallback.to_vec();
+        }
+    }
+    let sim = simulated_layout_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if !sim.active_window_ids.is_empty() {
+        sim.active_window_ids.clone()
+    } else {
+        fallback.to_vec()
     }
 }
 
@@ -602,6 +789,16 @@ pub fn hide_mac_privacy_curtain() -> Result<(), InfraError> {
     #[cfg(not(target_os = "macos"))]
     {
         set_global_mac_privacy_mode_tag(PrivacyScreenMode::Off);
+    }
+    if MAC_SIMULATED_LAYOUT_EPOCH.load(Ordering::Acquire) {
+        let mut sim = simulated_layout_slot()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        sim.curtain_revealed = false;
+        sim.active_displays.clear();
+        sim.active_window_ids.clear();
+        sim.retiring_displays.clear();
+        sim.retiring_window_ids.clear();
     }
     Ok(())
 }

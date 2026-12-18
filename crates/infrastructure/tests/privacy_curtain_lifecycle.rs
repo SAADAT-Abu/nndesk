@@ -7,21 +7,33 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
 
+use nndesk_application::ports::system::HostPowerControlPort;
 use nndesk_domain::PrivacyScreenMode;
-use nndesk_infrastructure::{
-    DisplayTopologyEntry, DisplayTopologySnapshot, InfraError, PRIVACY_TRANSITION_TIMEOUT,
-    PhysicalDisplayRecovery, PrivacyCompletionDecision, PrivacyLifecycleController,
-    PrivacyLifecyclePhase, PrivacyResource, PrivacyStatePushRegistration,
-    advance_physical_display_release_state, can_disarm_ccd_watchdog,
-    classify_physical_display_recovery, execute_emergency_privacy_exit_sequence,
-    mac_privacy_command_revoked, notify_privacy_state_push_callbacks, release_takeover_with,
+use nndesk_infrastructure::platform::privacy_lifecycle::{
+    CurtainSlotInitialVisibility, decide_curtain_slot_initial_visibility,
+    plan_curtain_slot_initial_visibilities,
 };
+use nndesk_infrastructure::{
+    DisplayCoverageBounds, DisplayTopologyEntry, DisplayTopologySnapshot, InfraError,
+    LayoutSyncFailureAction, MAC_PRIVACY_LAYOUT_RESYNC_MAX_ATTEMPTS, MacLayoutResyncStateMachine,
+    MacPowerControl, PRIVACY_TRANSITION_TIMEOUT, PhysicalDisplayRecovery,
+    PrivacyCompletionDecision, PrivacyLifecycleController, PrivacyLifecyclePhase, PrivacyResource,
+    PrivacyStatePushRegistration, advance_physical_display_release_state, can_disarm_ccd_watchdog,
+    classify_physical_display_recovery, decide_layout_sync_failure_action,
+    execute_emergency_privacy_exit_sequence, mac_privacy_command_revoked,
+    notify_mac_layout_topology_changed_for_test, notify_privacy_state_push_callbacks,
+    register_mac_privacy_layout_change_callback, release_takeover_with,
+    set_simulated_mac_layout_screens_for_test, simulated_mac_layout_snapshot,
+};
+
+static PRIVACY_PUSH_AND_LAYOUT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// 释放失败必须保留活动标志并传播错误，第二次 `Off` 重试成功后才清除标志。
 #[test]
@@ -388,6 +400,9 @@ fn emergency_exit_stops_before_lock_and_teardown_when_display_not_confirmed() {
 /// 主动安全状态推送回调：通知触发全部回调，RAII 守卫退出后立即注销不再收到推送。
 #[test]
 fn privacy_state_push_registration_notifies_and_unregisters_on_drop() {
+    let _serial = PRIVACY_PUSH_AND_LAYOUT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let hits = Arc::new(AtomicUsize::new(0));
     let guard = PrivacyStatePushRegistration::new(Arc::new({
         let hits = Arc::clone(&hits);
@@ -442,4 +457,255 @@ fn uniform_timeout_and_complete_resource_ledger() {
     }
     controller.confirm_resource_recovered(resources[resources.len() - 1]);
     assert!(!controller.ledger().has_recovery());
+}
+
+/// 纯覆盖守卫状态机：新增扩展屏、置换新屏或单屏分辨率扩大时严禁回滚缩回旧集合，
+/// 仅拔出副屏或同屏无扩张重排时允许安全回滚至旧窗口集合。
+#[test]
+fn coverage_guard_forbids_shrinking_rollback_when_new_display_added() {
+    let display_a = DisplayCoverageBounds::new(1001, 0, 0, 1920, 1080);
+    let display_b = DisplayCoverageBounds::new(1002, 1920, 0, 2560, 1440);
+    let display_a_larger = DisplayCoverageBounds::new(1001, 0, 0, 2560, 1440);
+
+    // 单屏 A -> 接入扩展屏 B：旧集合仅覆盖 A，禁止缩回单屏让 B 裸露。
+    assert_eq!(
+        decide_layout_sync_failure_action(&[display_a], &[display_a, display_b]),
+        LayoutSyncFailureAction::PreserveFullCoverageAndResync
+    );
+    // 拔掉扩展屏 B：旧集合 {A, B} 仍覆盖 {A}，允许安全回滚。
+    assert_eq!(
+        decide_layout_sync_failure_action(&[display_a, display_b], &[display_a]),
+        LayoutSyncFailureAction::RollbackToPreviousWindows
+    );
+    // 同屏 A 分辨率扩大：旧 1080p 窗无法覆盖 1440p，禁止缩回旧窗。
+    assert_eq!(
+        decide_layout_sync_failure_action(&[display_a], &[display_a_larger]),
+        LayoutSyncFailureAction::PreserveFullCoverageAndResync
+    );
+    // 同屏同尺寸：允许回滚。
+    assert_eq!(
+        decide_layout_sync_failure_action(&[display_a], &[display_a]),
+        LayoutSyncFailureAction::RollbackToPreviousWindows
+    );
+    // 替换不同 display_id 的同尺寸显示器：旧窗对应旧屏，禁止直接缩回。
+    assert_eq!(
+        decide_layout_sync_failure_action(
+            &[DisplayCoverageBounds::by_display_id(1)],
+            &[DisplayCoverageBounds::by_display_id(2)],
+        ),
+        LayoutSyncFailureAction::PreserveFullCoverageAndResync
+    );
+}
+
+/// 拓扑排除有界重试状态机：指数退避封顶、达最大重试次数后停止排队，且新代次接管与取消立即失效旧代次。
+#[test]
+fn layout_resync_state_machine_enforces_bounded_retries_and_epoch_fencing() {
+    let mut sm =
+        MacLayoutResyncStateMachine::new(3, Duration::from_millis(50), Duration::from_millis(150));
+    sm.schedule(10, vec![201, 202], Some("sck timeout".to_owned()));
+    assert!(sm.is_pending());
+    assert_eq!(sm.next_backoff(), Duration::from_millis(50));
+    assert!(sm.mark_failed(10, "err1"));
+    assert_eq!(sm.attempts(), 1);
+    assert_eq!(sm.next_backoff(), Duration::from_millis(100));
+    assert!(sm.mark_failed(10, "err2"));
+    assert_eq!(sm.attempts(), 2);
+    assert_eq!(sm.next_backoff(), Duration::from_millis(150));
+    // 过期代次失败/成功不得推进或清空当前代次。
+    assert!(!sm.mark_failed(9, "stale"));
+    assert!(!sm.mark_succeeded(9));
+    assert_eq!(sm.attempts(), 2);
+    // 第 3 次失败触及上限，停止继续重试并保留最后错误。
+    assert!(!sm.mark_failed(10, "err3"));
+    assert!(!sm.is_pending());
+    assert_eq!(sm.last_error(), Some("err3"));
+
+    // 新代次重置预算，取消立即清空待重试任务。
+    sm.schedule(11, vec![301], None);
+    assert!(sm.is_pending());
+    assert_eq!(sm.attempts(), 0);
+    sm.cancel();
+    assert!(!sm.is_pending());
+    assert_eq!(MAC_PRIVACY_LAYOUT_RESYNC_MAX_ATTEMPTS, 6);
+}
+
+/// P0 回归（跨平台可运行）：单屏 BlackoutCurtain -> 热插拔新增第二屏 B 且 SCK 排除首次同步失败时：
+/// 1. 禁止回滚缩回单屏覆盖（保留 A+B 全屏窗口与黑屏遮罩生效）；
+/// 2. 立即进入 `RecoveryPending` 并主动向已连接主控端推送 `recovery_pending = true`；
+/// 3. 后台有界重试同步排除成功后自动退出 `RecoveryPending` 并再次推送 `recovery_pending = false`。
+#[test]
+fn hotplug_new_display_sync_failure_preserves_full_coverage_pushes_recovery_and_auto_heals() {
+    let _serial = PRIVACY_PUSH_AND_LAYOUT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let display_a = DisplayCoverageBounds::new(1, 0, 0, 1920, 1080);
+    let display_b = DisplayCoverageBounds::new(2, 1920, 0, 2560, 1440);
+
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let synced_batches = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
+    let (retry_done_tx, retry_done_rx) = mpsc::channel::<()>();
+    let retry_done_tx = Mutex::new(Some(retry_done_tx));
+
+    let sync_calls_cb = Arc::clone(&sync_calls);
+    let synced_batches_cb = Arc::clone(&synced_batches);
+    let mp = Arc::new(MacPowerControl::new().with_privacy_exclusion_synchronizer(
+        Arc::new(move |ids| {
+            let attempt = sync_calls_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            synced_batches_cb
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(ids.to_vec());
+            if attempt == 1 {
+                return Err(InfraError::InvalidInput {
+                    field: "privacy_exclusion",
+                    reason: "模拟 SCShareableContent 热插拔瞬时超时".to_owned(),
+                });
+            }
+            if let Ok(mut slot) = retry_done_tx.lock()
+                && let Some(tx) = slot.take()
+            {
+                let _ = tx.send(());
+            }
+            Ok(())
+        }),
+        true,
+    ));
+
+    let (push_tx, push_rx) = mpsc::channel::<(PrivacyScreenMode, bool, bool)>();
+    let mp_for_push = Arc::clone(&mp);
+    let _push_reg = PrivacyStatePushRegistration::new(Arc::new(move || {
+        let snap = simulated_mac_layout_snapshot();
+        let _ = push_tx.send((
+            mp_for_push.effective_privacy_mode(),
+            mp_for_push.privacy_recovery_pending(),
+            snap.curtain_revealed,
+        ));
+    }));
+
+    mp.set_simulated_privacy_mode_for_test(PrivacyScreenMode::BlackoutCurtain);
+    set_simulated_mac_layout_screens_for_test(vec![display_a], vec![101], true);
+
+    // 热插拔接入扩展屏 B：新窗 [201, 202] 覆盖 A+B，首次同步排除失败。
+    notify_mac_layout_topology_changed_for_test(vec![display_a, display_b], vec![201, 202]);
+
+    // 验证 1：首次推送必须报告 BlackoutCurtain + recovery_pending=true + 遮罩已显影覆盖 A+B。
+    let first_push = push_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("进入 RecoveryPending 时必须立即推送权威安全状态");
+    assert_eq!(first_push, (PrivacyScreenMode::BlackoutCurtain, true, true));
+
+    let after_fail_snap = simulated_mac_layout_snapshot();
+    assert_eq!(
+        after_fail_snap.active_displays,
+        vec![display_a, display_b],
+        "禁止回滚缩回单屏 A，必须保留 A+B 全屏覆盖"
+    );
+    assert_eq!(after_fail_snap.active_window_ids, vec![201, 202]);
+    assert!(
+        after_fail_snap.curtain_revealed,
+        "覆盖守卫必须立即显影新增屏幕遮罩，防止旁人窥视 B"
+    );
+    assert_eq!(after_fail_snap.rollback_shrunk_blocked_count, 1);
+    assert_eq!(after_fail_snap.rollback_performed_count, 0);
+
+    // 验证 2：等待后台有界重试线程自动完成第 2 次同步排除并清除 recovery_pending。
+    retry_done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("后台有界重试必须自动重新同步 SCK 排除列表");
+    let second_push = push_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("重试自愈成功后必须再次推送状态清除 recovery_pending");
+    assert_eq!(
+        second_push,
+        (PrivacyScreenMode::BlackoutCurtain, false, true)
+    );
+    assert!(!mp.privacy_recovery_pending());
+    assert_eq!(
+        mp.effective_privacy_mode(),
+        PrivacyScreenMode::BlackoutCurtain
+    );
+    assert!(!mp.has_pending_layout_resync());
+
+    let batches = synced_batches
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0], vec![201, 202, 101]);
+    assert_eq!(batches[1], vec![201, 202]);
+
+    register_mac_privacy_layout_change_callback(None);
+}
+
+/// P1-06：防窥幕布重建初始透明度决策：
+/// 1. 首次准备期（未显影）全部屏幕保持 `alpha = 0.0` 延迟显影，防止黑屏自锁；
+/// 2. 已显影热插拔换代时，仅已被旧幕布完整覆盖的屏幕保持 `alpha = 0.0` 无缝换代，
+///    新增显示器、被替换新显示器及分辨率扩容屏幕必须立即 `alpha = 1.0` 遮挡，消除同步期泄密窗口。
+#[test]
+fn rebuild_curtain_visibility_defers_only_previously_covered_screens() {
+    let display_a = DisplayCoverageBounds::new(1001, 0, 0, 1920, 1080);
+    let display_b = DisplayCoverageBounds::new(1002, 1920, 0, 2560, 1440);
+    let display_a_expanded = DisplayCoverageBounds::new(1001, 0, 0, 2560, 1440);
+    let display_c_replaced = DisplayCoverageBounds::new(1003, 0, 0, 1920, 1080);
+
+    // 首次开启两阶段准备期：尚未显影时所有屏幕必须延迟至 SCK 排除后再显影。
+    assert_eq!(
+        plan_curtain_slot_initial_visibilities(false, &[], &[display_a, display_b]),
+        vec![
+            (display_a, CurtainSlotInitialVisibility::DeferredHidden),
+            (display_b, CurtainSlotInitialVisibility::DeferredHidden),
+        ]
+    );
+    assert_eq!(
+        CurtainSlotInitialVisibility::DeferredHidden.alpha_value(),
+        0.0
+    );
+    assert_eq!(
+        CurtainSlotInitialVisibility::ImmediateOpaque.alpha_value(),
+        1.0
+    );
+
+    // 已显影状态热插拔新增扩展屏 B：A 已被旧可见幕布覆盖保持 0.0 无缝接管；B 必须立即 1.0 遮挡。
+    assert_eq!(
+        plan_curtain_slot_initial_visibilities(true, &[display_a], &[display_a, display_b]),
+        vec![
+            (display_a, CurtainSlotInitialVisibility::DeferredHidden),
+            (display_b, CurtainSlotInitialVisibility::ImmediateOpaque),
+        ]
+    );
+
+    // 按纯 display_id 集合匹配同样成立：已有屏 1 延迟显影，新接入屏 2 立即不透明。
+    assert_eq!(
+        decide_curtain_slot_initial_visibility(
+            true,
+            &[DisplayCoverageBounds::by_display_id(1)],
+            &DisplayCoverageBounds::by_display_id(1),
+        ),
+        CurtainSlotInitialVisibility::DeferredHidden
+    );
+    assert_eq!(
+        decide_curtain_slot_initial_visibility(
+            true,
+            &[DisplayCoverageBounds::by_display_id(1)],
+            &DisplayCoverageBounds::by_display_id(2),
+        ),
+        CurtainSlotInitialVisibility::ImmediateOpaque
+    );
+
+    // 已有屏幕分辨率扩容或被不同 display_id 显示器替换：旧幕布无法覆盖新区域，必须立即 1.0 遮挡。
+    assert_eq!(
+        decide_curtain_slot_initial_visibility(true, &[display_a], &display_a_expanded),
+        CurtainSlotInitialVisibility::ImmediateOpaque
+    );
+    assert_eq!(
+        decide_curtain_slot_initial_visibility(true, &[display_a], &display_c_replaced),
+        CurtainSlotInitialVisibility::ImmediateOpaque
+    );
+
+    // 拔掉副屏 B 仅保留已覆盖的主屏 A：A 保持 0.0 无闪烁换代。
+    assert_eq!(
+        plan_curtain_slot_initial_visibilities(true, &[display_a, display_b], &[display_a]),
+        vec![(display_a, CurtainSlotInitialVisibility::DeferredHidden)]
+    );
 }

@@ -25,8 +25,10 @@ typedef bool (*NNDeskMacPrivacyShouldProceedFn)(void *ctx);
 typedef int32_t (*CGSDefaultConnectionFn)(void);
 typedef int32_t (*CGSSetConnectionPropertyFn)(int32_t, int32_t, CFStringRef, CFTypeRef);
 
-static NSMutableArray<NSWindow *> *g_privacy_windows = nil;
-static NSMutableArray<NSWindow *> *g_retiring_windows = nil;
+@class NNDeskCurtainSlot;
+
+static NSMutableArray<NNDeskCurtainSlot *> *g_privacy_slots = nil;
+static NSMutableArray<NNDeskCurtainSlot *> *g_retiring_slots = nil;
 static id g_screen_observer = nil;
 static dispatch_source_t g_gamma_timer = nil;
 static CFMachPortRef g_key_tap = NULL;
@@ -40,6 +42,9 @@ static uint32_t g_gamma_darkened = 0;
 static uint64_t g_layout_epoch = 0;
 static uint64_t g_pending_layout_epoch = 0;
 static bool g_layout_pending = false;
+// 独立记录防窥遮罩是否已实际显影（alpha=1.0）：首次两阶段开启期间为 false（全透明防黑屏自锁），
+// 显影后热插拔换代时仅已被旧代可见幕布覆盖的屏幕保持 alpha=0.0 延迟切换，新增屏幕立即 alpha=1.0 遮挡。
+static bool g_curtain_revealed = false;
 static bool g_eaten_p = false;
 static bool g_show_notice = true;
 static uint32_t g_our_virtual_vendor = 0x4E4E;
@@ -514,16 +519,97 @@ static void draw_rounded_rect(NSRect rect, CGFloat radius, NSColor *fill, NSColo
 
 @end
 
+@interface NNDeskCurtainSlot : NSObject
+@property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, assign) uint32_t displayId;
+@property (nonatomic, assign) NSRect screenFrame;
+@end
+
+@implementation NNDeskCurtainSlot
+@end
+
 static NSView *build_curtain_view(NSSize size, bool show_notice) {
     (void)show_notice;
     return [[NNDeskPrivacyCurtainView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)];
 }
 
-// 创建新一代覆盖所有屏幕的透明防窥窗（alpha=0.0，先排在旧幕布之上但不遮挡）。
-static NSMutableArray<NSWindow *> *build_curtain_windows_for_screens(void) {
-    NSMutableArray<NSWindow *> *fresh = [[NSMutableArray alloc] init];
+// 提取 NSScreen 对应的 CGDirectDisplayID（NSScreenNumber）；缺失时返回 0。
+static uint32_t screen_display_id(NSScreen *screen) {
+    id num = screen.deviceDescription[@"NSScreenNumber"];
+    if ([num isKindOfClass:[NSNumber class]]) {
+        return (uint32_t)[(NSNumber *)num unsignedIntValue];
+    }
+    return 0;
+}
+
+// 校验给定防窥幕布槽位集合是否完整覆盖当前所有物理 NSScreen（联合核验 displayId 与屏幕矩形）。
+static bool slots_cover_all_current_screens(NSArray<NNDeskCurtainSlot *> *slots) {
+    NSCAssert([NSThread isMainThread], @"slots_cover_all_current_screens must run on main thread");
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens.count == 0 || !slots || slots.count == 0) {
+        return false;
+    }
+    for (NSScreen *screen in screens) {
+        uint32_t did = screen_display_id(screen);
+        NSRect target = screen.frame;
+        bool covered = false;
+        for (NNDeskCurtainSlot *slot in slots) {
+            bool id_matches = (did == 0) || (slot.displayId == 0) || (slot.displayId == did);
+            if (id_matches &&
+                (NSEqualRects(slot.screenFrame, target) || NSContainsRect(slot.window.frame, target))) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 判断当前物理屏幕是否已被已有幕布槽位集合中的某个已显影窗口完整覆盖。
+// 约束：仅当旧槽位存在、window 非空、alphaValue >= 0.99 且 displayId 与屏幕矩形匹配覆盖时才返回 true，
+// 防止把透明未显影旧窗或尺寸更小的旧窗误判为已覆盖而导致新屏幕/扩容区域在 SCK 同步期裸露。
+static bool screen_covered_by_revealed_slots(
+    NSArray<NNDeskCurtainSlot *> *slots,
+    NSScreen *screen
+) {
+    if (!slots || slots.count == 0 || !screen) {
+        return false;
+    }
+    uint32_t did = screen_display_id(screen);
+    NSRect target = screen.frame;
+    for (NNDeskCurtainSlot *slot in slots) {
+        if (!slot.window || slot.window.alphaValue < 0.99) {
+            continue;
+        }
+        bool id_matches = (did == 0) || (slot.displayId == 0) || (slot.displayId == did);
+        if (id_matches &&
+            (NSEqualRects(slot.screenFrame, target) || NSContainsRect(slot.window.frame, target))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 创建新一代覆盖所有屏幕的防窥窗槽位（绑定 displayId 与 screenFrame）：
+// - 首次开启两阶段准备期（curtain_revealed == false）统一以 alphaValue = 0.0 创建，
+//   待 SCK 完成排除后再显影，避免采集端录到黑幕引发黑屏自锁；
+// - 活跃防窥态热插拔换代（curtain_revealed == true）时，仅已被 previous_slots 可见幕布
+//   完整覆盖的屏幕保持 alphaValue = 0.0（由旧幕布无缝遮挡至同步提交），任何新增或未覆盖屏幕
+//   必须立即 alphaValue = 1.0 并 orderFrontRegardless，消除最长 2s 的 SCK 同步期桌面裸露。
+static NSMutableArray<NNDeskCurtainSlot *> *build_curtain_slots_for_screens(
+    NSArray<NNDeskCurtainSlot *> *previous_slots,
+    bool curtain_revealed
+) {
+    NSCAssert([NSThread isMainThread], @"build_curtain_slots_for_screens must run on main thread");
+    NSMutableArray<NNDeskCurtainSlot *> *fresh = [[NSMutableArray alloc] init];
     NSInteger shield_level = (NSInteger)CGShieldingWindowLevel();
     for (NSScreen *screen in [NSScreen screens]) {
+        bool already_covered = curtain_revealed &&
+            screen_covered_by_revealed_slots(previous_slots, screen);
+        CGFloat initial_alpha = (curtain_revealed && !already_covered) ? 1.0 : 0.0;
         NSWindow *w = [[NSWindow alloc] initWithContentRect:screen.frame
                                                   styleMask:NSWindowStyleMaskBorderless
                                                     backing:NSBackingStoreBuffered
@@ -539,83 +625,130 @@ static NSMutableArray<NSWindow *> *build_curtain_windows_for_screens(void) {
                                NSWindowCollectionBehaviorStationary |
                                NSWindowCollectionBehaviorIgnoresCycle;
         w.sharingType = NSWindowSharingNone;
-        w.alphaValue = 0.0;
+        w.alphaValue = initial_alpha;
         w.contentView = build_curtain_view(screen.frame.size, g_show_notice);
         [w setFrame:screen.frame display:NO];
         [w orderFrontRegardless];
-        [fresh addObject:w];
+        NNDeskCurtainSlot *slot = [[NNDeskCurtainSlot alloc] init];
+        slot.window = w;
+        slot.displayId = screen_display_id(screen);
+        slot.screenFrame = screen.frame;
+        [fresh addObject:slot];
     }
     return fresh;
 }
 
 // 提交换代事务：必须携带当前 layout_epoch，先校验新一代完整覆盖当前全部屏幕，再显影并回收旧一代。
-// 返回 0 表示成功；-3 表示过期代次；-4 表示新一代未覆盖全部屏幕，调用方必须回滚。
+// 返回 0 表示成功；-3 表示过期代次；-4 表示新一代未覆盖全部屏幕，调用方必须执行守卫回滚。
 static int32_t commit_layout_on_main(uint64_t layout_epoch) {
+    NSCAssert([NSThread isMainThread], @"commit_layout_on_main must run on main thread");
     if (layout_epoch == 0 || layout_epoch != __atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE)) {
         return -3;
     }
+    if (!slots_cover_all_current_screens(g_privacy_slots)) {
+        return -4;
+    }
     if (!g_layout_pending) {
+        for (NNDeskCurtainSlot *slot in g_privacy_slots) {
+            slot.window.alphaValue = 1.0;
+        }
+        g_curtain_revealed = true;
         return 0;
     }
     g_layout_pending = false;
-    if (!g_retiring_windows || g_retiring_windows.count == 0) {
+    if (!g_retiring_slots || g_retiring_slots.count == 0) {
+        for (NNDeskCurtainSlot *slot in g_privacy_slots) {
+            slot.window.alphaValue = 1.0;
+        }
+        g_curtain_revealed = true;
         return 0;
     }
-    NSUInteger screen_count = [NSScreen screens].count;
-    if (screen_count == 0 || g_privacy_windows.count < screen_count) {
-        return -4;
+    for (NNDeskCurtainSlot *slot in g_privacy_slots) {
+        slot.window.alphaValue = 1.0;
     }
-    for (NSWindow *w in g_privacy_windows) {
-        w.alphaValue = 1.0;
+    g_curtain_revealed = true;
+    for (NNDeskCurtainSlot *slot in g_retiring_slots) {
+        [slot.window orderOut:nil];
     }
-    for (NSWindow *w in g_retiring_windows) {
-        [w orderOut:nil];
-    }
-    [g_retiring_windows removeAllObjects];
-    g_retiring_windows = nil;
+    [g_retiring_slots removeAllObjects];
+    g_retiring_slots = nil;
     return 0;
 }
 
-// 回滚换代事务：只有匹配当前 layout_epoch 且保留旧一代时生效；移除未显影新窗并恢复旧幕布不透明。
-static void rollback_layout_on_main(uint64_t layout_epoch) {
+// 回滚换代事务：仅匹配当前 layout_epoch 时生效。
+// 覆盖守卫：若旧幕布无法覆盖当前全部物理显示器（例如热插拔新增屏幕 B），严禁缩回覆盖范围更小的旧集合，
+// 改为保留覆盖当前全部屏幕的新窗口集合并立即显影（alphaValue = 1.0），防止新增屏幕暴露远端画面。
+// 返回：0=已回滚至旧集合或无需回滚；1=触发覆盖守卫保留全屏遮罩待重试同步；-3=过期代次。
+static int32_t rollback_layout_on_main(uint64_t layout_epoch) {
+    NSCAssert([NSThread isMainThread], @"rollback_layout_on_main must run on main thread");
     if (layout_epoch == 0 || layout_epoch != __atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE)) {
-        return;
+        return -3;
     }
-    if (g_layout_pending) {
-        g_layout_pending = false;
-    }
+    g_layout_pending = false;
     // 无论是否存在旧幕布，回滚都必须推进代次，使同一 layout_epoch 的迟到显影/提交全部失效。
     __atomic_add_fetch(&g_layout_epoch, 1, __ATOMIC_ACQ_REL);
-    if (!g_retiring_windows || g_retiring_windows.count == 0) {
-        return;
+    if (!g_retiring_slots || g_retiring_slots.count == 0) {
+        return 0;
     }
-    NSMutableArray<NSWindow *> *fresh = g_privacy_windows;
-    g_privacy_windows = g_retiring_windows;
-    g_retiring_windows = nil;
-    for (NSWindow *w in fresh) {
-        [w orderOut:nil];
+    if (slots_cover_all_current_screens(g_retiring_slots)) {
+        NSMutableArray<NNDeskCurtainSlot *> *fresh = g_privacy_slots;
+        g_privacy_slots = g_retiring_slots;
+        g_retiring_slots = nil;
+        for (NNDeskCurtainSlot *slot in g_privacy_slots) {
+            slot.window.alphaValue = 1.0;
+        }
+        g_curtain_revealed = true;
+        for (NNDeskCurtainSlot *slot in fresh) {
+            [slot.window orderOut:nil];
+        }
+        [fresh removeAllObjects];
+        return 0;
     }
-    for (NSWindow *w in g_privacy_windows) {
-        w.alphaValue = 1.0;
+    if (!slots_cover_all_current_screens(g_privacy_slots)) {
+        NSMutableArray<NNDeskCurtainSlot *> *incomplete = g_privacy_slots;
+        NSMutableArray<NNDeskCurtainSlot *> *full = build_curtain_slots_for_screens(nil, true);
+        for (NNDeskCurtainSlot *slot in full) {
+            slot.window.alphaValue = 1.0;
+            [slot.window orderFrontRegardless];
+        }
+        g_privacy_slots = full;
+        for (NNDeskCurtainSlot *slot in incomplete) {
+            [slot.window orderOut:nil];
+        }
+        [incomplete removeAllObjects];
+    } else {
+        for (NNDeskCurtainSlot *slot in g_privacy_slots) {
+            slot.window.alphaValue = 1.0;
+            [slot.window orderFrontRegardless];
+        }
     }
+    g_curtain_revealed = true;
+    for (NNDeskCurtainSlot *slot in g_retiring_slots) {
+        [slot.window orderOut:nil];
+    }
+    [g_retiring_slots removeAllObjects];
+    g_retiring_slots = nil;
+    return 1;
 }
 
-// 显示参数变化时换代重建：先把上一代未确认事务回滚到旧幕布，再预备新一代透明窗；
-// 新代次必须等待 Rust 完成 SCK 排除并集同步后凭新 epoch 提交，禁止自动显影绕过确认。
+// 显示参数变化时换代重建：先把上一代未确认事务按覆盖守卫收尾，再按旧幕布覆盖情况重建新窗；
+// 已覆盖屏幕以 alpha=0.0 等待 SCK 排除同步后提交，新增/未覆盖屏幕立即 alpha=1.0 并置前遮挡。
 static uint64_t rebuild_transparent_windows_on_main(void) {
-    if (g_retiring_windows && g_retiring_windows.count > 0) {
-        rollback_layout_on_main(__atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE));
+    NSCAssert([NSThread isMainThread], @"rebuild_transparent_windows_on_main must run on main thread");
+    if (g_retiring_slots && g_retiring_slots.count > 0) {
+        (void)rollback_layout_on_main(__atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE));
     }
     uint64_t next_epoch = __atomic_add_fetch(&g_layout_epoch, 1, __ATOMIC_ACQ_REL);
     g_pending_layout_epoch = next_epoch;
     g_layout_pending = true;
-    NSMutableArray<NSWindow *> *previous = g_privacy_windows;
-    NSMutableArray<NSWindow *> *fresh = build_curtain_windows_for_screens();
-    g_privacy_windows = fresh;
+    NSMutableArray<NNDeskCurtainSlot *> *previous = g_privacy_slots;
+    NSMutableArray<NNDeskCurtainSlot *> *fresh =
+        build_curtain_slots_for_screens(previous, g_curtain_revealed);
+    g_privacy_slots = fresh;
     if (previous.count > 0) {
-        g_retiring_windows = previous;
+        g_retiring_slots = previous;
     } else {
-        g_retiring_windows = nil;
+        g_retiring_slots = nil;
     }
     return next_epoch;
 }
@@ -631,11 +764,39 @@ int32_t nndesk_mac_privacy_commit_layout(uint64_t layout_epoch) {
     return status;
 }
 
-// 回滚换代窗口：保留旧幕布，移除未显影新窗（仅接受当前 layout_epoch）。
+// 回滚换代窗口（带覆盖守卫返回值）：0=已回滚至旧窗；1=旧窗覆盖不足已保留全屏遮罩待重试；-3=过期代次；-2=非主循环。
+int32_t nndesk_mac_privacy_rollback_layout_guarded(uint64_t layout_epoch) {
+    __block int32_t status = 0;
+    if (!run_on_appkit_main_sync(^{
+            status = rollback_layout_on_main(layout_epoch);
+        })) {
+        return -2;
+    }
+    return status;
+}
+
+// 回滚换代窗口（保留旧签名兼容包装）：内部始终执行覆盖守卫，禁止缩回覆盖范围变小的旧窗口集合。
 void nndesk_mac_privacy_rollback_layout(uint64_t layout_epoch) {
+    (void)nndesk_mac_privacy_rollback_layout_guarded(layout_epoch);
+}
+
+// 读取当前活跃防窥窗口 `CGWindowID` 列表（供拓扑同步失败有界重试同步最新覆盖窗口）。
+size_t nndesk_mac_privacy_current_window_ids(uint32_t *out_window_ids, size_t max_window_ids) {
+    if (!out_window_ids || max_window_ids == 0) {
+        return 0;
+    }
+    __block size_t written = 0;
     (void)run_on_appkit_main_sync(^{
-        rollback_layout_on_main(layout_epoch);
+        size_t n = g_privacy_slots ? g_privacy_slots.count : 0;
+        if (n > max_window_ids) {
+            n = max_window_ids;
+        }
+        for (size_t i = 0; i < n; i++) {
+            out_window_ids[i] = (uint32_t)g_privacy_slots[i].window.windowNumber;
+        }
+        written = n;
     });
+    return written;
 }
 
 uint64_t nndesk_mac_privacy_layout_epoch(void) {
@@ -696,17 +857,17 @@ static void install_hotkey_and_screen_observer_on_main(void) {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
                         (void)note;
-                        if (g_privacy_windows.count == 0) {
+                        if (g_privacy_slots.count == 0) {
                             return;
                         }
                         uint64_t layout_epoch = rebuild_transparent_windows_on_main();
                         if (g_gamma_dark) {
                             reapply_gamma_for_current_layout(true);
                         }
-                        NSUInteger total = g_privacy_windows.count +
-                            (g_retiring_windows ? g_retiring_windows.count : 0);
+                        NSUInteger total = g_privacy_slots.count +
+                            (g_retiring_slots ? g_retiring_slots.count : 0);
                         if (!g_on_layout_cb) {
-                            rollback_layout_on_main(layout_epoch);
+                            (void)rollback_layout_on_main(layout_epoch);
                             return;
                         }
                         if (total > 0) {
@@ -714,11 +875,11 @@ static void install_hotkey_and_screen_observer_on_main(void) {
                             NSMutableData *buf = [NSMutableData dataWithLength:total * sizeof(uint32_t)];
                             uint32_t *ids = (uint32_t *)buf.mutableBytes;
                             size_t n = 0;
-                            for (NSWindow *w in g_privacy_windows) {
-                                ids[n++] = (uint32_t)w.windowNumber;
+                            for (NNDeskCurtainSlot *slot in g_privacy_slots) {
+                                ids[n++] = (uint32_t)slot.window.windowNumber;
                             }
-                            for (NSWindow *w in g_retiring_windows) {
-                                ids[n++] = (uint32_t)w.windowNumber;
+                            for (NNDeskCurtainSlot *slot in g_retiring_slots) {
+                                ids[n++] = (uint32_t)slot.window.windowNumber;
                             }
                             NNDeskMacLayoutChangedFn cb = g_on_layout_cb;
                             // 异步派发到交互优先级后台队列：避免阻塞 AppKit 主线程导致 SCShareableContent 与 reveal dispatch_sync 互锁。
@@ -744,7 +905,12 @@ static void install_hotkey_and_screen_observer_on_main(void) {
 }
 
 static int32_t hide_all_on_main(void) {
+    NSCAssert([NSThread isMainThread], @"hide_all_on_main must run on main thread");
     stop_gamma_timer_and_restore_colorsync();
+    g_layout_pending = false;
+    g_curtain_revealed = false;
+    g_pending_layout_epoch = 0;
+    __atomic_add_fetch(&g_layout_epoch, 1, __ATOMIC_ACQ_REL);
     g_eaten_p = false;
     int32_t cursor_status = 0;
     if (g_pointer_hidden) {
@@ -769,15 +935,15 @@ static int32_t hide_all_on_main(void) {
         [[NSNotificationCenter defaultCenter] removeObserver:g_screen_observer];
         g_screen_observer = nil;
     }
-    for (NSWindow *w in g_privacy_windows) {
-        [w orderOut:nil];
+    for (NNDeskCurtainSlot *slot in g_privacy_slots) {
+        [slot.window orderOut:nil];
     }
-    [g_privacy_windows removeAllObjects];
-    for (NSWindow *w in g_retiring_windows) {
-        [w orderOut:nil];
+    [g_privacy_slots removeAllObjects];
+    for (NNDeskCurtainSlot *slot in g_retiring_slots) {
+        [slot.window orderOut:nil];
     }
-    [g_retiring_windows removeAllObjects];
-    g_retiring_windows = nil;
+    [g_retiring_slots removeAllObjects];
+    g_retiring_slots = nil;
     g_artwork_image = nil;
     g_brand_image = nil;
     return cursor_status;
@@ -816,26 +982,30 @@ int32_t nndesk_mac_privacy_prepare_hidden(
             g_brand_image = nil;
         }
         uint64_t epoch = 0;
-        if (g_privacy_windows.count == 0) {
+        if (g_privacy_slots.count == 0) {
             epoch = rebuild_transparent_windows_on_main();
         } else {
-            if (g_retiring_windows && g_retiring_windows.count > 0) {
-                rollback_layout_on_main(__atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE));
+            if (g_retiring_slots && g_retiring_slots.count > 0) {
+                (void)rollback_layout_on_main(__atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE));
             }
-            for (NSWindow *w in g_privacy_windows) {
-                w.contentView = build_curtain_view(w.frame.size, g_show_notice);
+            if (!slots_cover_all_current_screens(g_privacy_slots)) {
+                epoch = rebuild_transparent_windows_on_main();
+            } else {
+                for (NNDeskCurtainSlot *slot in g_privacy_slots) {
+                    slot.window.contentView = build_curtain_view(slot.window.frame.size, g_show_notice);
+                }
+                epoch = __atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE);
+                g_pending_layout_epoch = epoch;
+                g_layout_pending = true;
             }
-            epoch = __atomic_load_n(&g_layout_epoch, __ATOMIC_ACQUIRE);
-            g_pending_layout_epoch = epoch;
-            g_layout_pending = true;
         }
         install_hotkey_and_screen_observer_on_main();
-        size_t n = g_privacy_windows.count;
+        size_t n = g_privacy_slots.count;
         if (n > max_window_ids) {
             n = max_window_ids;
         }
         for (size_t i = 0; i < n; i++) {
-            out_window_ids[i] = (uint32_t)g_privacy_windows[i].windowNumber;
+            out_window_ids[i] = (uint32_t)g_privacy_slots[i].window.windowNumber;
         }
         written = n;
         if (out_layout_epoch) {
@@ -866,7 +1036,7 @@ int32_t nndesk_mac_privacy_reveal(
             status = -3;
             return;
         }
-        if (g_privacy_windows.count == 0) {
+        if (g_privacy_slots.count == 0) {
             status = -3;
             return;
         }
@@ -881,13 +1051,14 @@ int32_t nndesk_mac_privacy_reveal(
             status = committed;
             return;
         }
-        if (g_privacy_windows.count < [NSScreen screens].count) {
+        if (!slots_cover_all_current_screens(g_privacy_slots)) {
             status = -4;
             return;
         }
-        for (NSWindow *w in g_privacy_windows) {
-            w.alphaValue = 1.0;
+        for (NNDeskCurtainSlot *slot in g_privacy_slots) {
+            slot.window.alphaValue = 1.0;
         }
+        g_curtain_revealed = true;
         if (hide_cursor && !g_pointer_hidden) {
             if (enable_background_cursor_control() &&
                 CGDisplayHideCursor(CGMainDisplayID()) == kCGErrorSuccess) {

@@ -476,6 +476,47 @@ impl SecurityCommandRegistry {
                 self.active.remove(&key);
             }
         }
+        self.entries.retain(|weak| {
+            weak.upgrade()
+                .is_some_and(|item| !item.finished.load(Ordering::Acquire))
+        });
+        self.reclaim_idle_input_lock_owner(&entry.owner, entry.target);
+    }
+
+    /// 当物理输入锁维度的指定会话 owner 满足「无活跃命令、无当前持有者、无待恢复记录、无在途补偿/命令」时，
+    /// 回收其 `latest_registered_generation` 与 `committed_owner_generation` 条目，防止长期服务内存单调增长；
+    /// 共享隐私屏资源继续保留全局单调代次保护，绝不回收。
+    fn reclaim_idle_input_lock_owner(&mut self, owner: &str, target: &'static str) {
+        if target != SECURITY_RESOURCE_INPUT_LOCK {
+            return;
+        }
+        self.entries.retain(|weak| {
+            weak.upgrade()
+                .is_some_and(|item| !item.finished.load(Ordering::Acquire))
+        });
+        let key = resource_key(owner, target);
+        let has_active = self
+            .active
+            .get(&key)
+            .is_some_and(|generations| !generations.is_empty());
+        let is_held_by_owner = self
+            .held_resources
+            .get(target)
+            .is_some_and(|(held_owner, _)| held_owner == owner);
+        let has_recovery = self
+            .recovery_resources
+            .get(target)
+            .is_some_and(|owners| owners.contains(owner));
+        let has_unfinished_or_inflight =
+            self.entries.iter().filter_map(Weak::upgrade).any(|item| {
+                item.target == target
+                    && item.owner == owner
+                    && !item.finished.load(Ordering::Acquire)
+            });
+        if !has_active && !is_held_by_owner && !has_recovery && !has_unfinished_or_inflight {
+            self.latest_registered_generation.remove(&key);
+            self.committed_owner_generation.remove(&key);
+        }
     }
 
     fn revoke_owner(&mut self, owner: &str) -> usize {
@@ -668,6 +709,81 @@ fn mark_compensation_recovery(credential: &SecurityCommandCredential) {
         .insert(credential.inner.owner.clone());
 }
 
+/// 指定 owner 前缀下的安全命令注册表条目诊断快照（供内存有界回收回归测试验证）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SecurityRegistryDiagnostics {
+    pub input_lock_latest_registered_count: usize,
+    pub input_lock_committed_owner_count: usize,
+    pub input_lock_active_count: usize,
+    pub input_lock_recovery_owner_count: usize,
+    pub input_lock_unfinished_entry_count: usize,
+    pub input_lock_held_by_prefix: bool,
+    pub privacy_committed_generation: Option<u64>,
+}
+
+/// 统计指定 `owner_prefix` 在物理输入锁维度的注册表驻留条目数，以及共享隐私屏全局代次水位。
+pub fn security_registry_diagnostics_for_owner_prefix(
+    owner_prefix: &str,
+) -> SecurityRegistryDiagnostics {
+    let registry = global_registry().lock().unwrap_or_else(|p| p.into_inner());
+    let matches_input_lock_key = |(owner, target): &ResourceKey| -> bool {
+        *target == SECURITY_RESOURCE_INPUT_LOCK && owner.starts_with(owner_prefix)
+    };
+    let input_lock_latest_registered_count = registry
+        .latest_registered_generation
+        .keys()
+        .filter(|key| matches_input_lock_key(key))
+        .count();
+    let input_lock_committed_owner_count = registry
+        .committed_owner_generation
+        .keys()
+        .filter(|key| matches_input_lock_key(key))
+        .count();
+    let input_lock_active_count = registry
+        .active
+        .iter()
+        .filter(|(key, set)| matches_input_lock_key(key) && !set.is_empty())
+        .count();
+    let input_lock_recovery_owner_count = registry
+        .recovery_resources
+        .get(SECURITY_RESOURCE_INPUT_LOCK)
+        .map(|owners| {
+            owners
+                .iter()
+                .filter(|owner| owner.starts_with(owner_prefix))
+                .count()
+        })
+        .unwrap_or(0);
+    let input_lock_unfinished_entry_count = registry
+        .entries
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|entry| {
+            entry.target == SECURITY_RESOURCE_INPUT_LOCK
+                && entry.owner.starts_with(owner_prefix)
+                && !entry.finished.load(Ordering::Acquire)
+        })
+        .count();
+    let input_lock_held_by_prefix = registry
+        .held_resources
+        .get(SECURITY_RESOURCE_INPUT_LOCK)
+        .is_some_and(|(held_owner, _)| held_owner.starts_with(owner_prefix));
+    let privacy_key = resource_key("", SECURITY_RESOURCE_PRIVACY_SCREEN);
+    let privacy_committed_generation = registry
+        .committed_owner_generation
+        .get(&privacy_key)
+        .copied();
+    SecurityRegistryDiagnostics {
+        input_lock_latest_registered_count,
+        input_lock_committed_owner_count,
+        input_lock_active_count,
+        input_lock_recovery_owner_count,
+        input_lock_unfinished_entry_count,
+        input_lock_held_by_prefix,
+        privacy_committed_generation,
+    }
+}
+
 /// 查询指定规范资源是否仍实际归属该会话 owner（仅用于断线守卫自身资源判定）。
 pub fn security_resource_owned_by(owner: &str, target: &'static str) -> bool {
     let registry = global_registry().lock().unwrap_or_else(|p| p.into_inner());
@@ -721,6 +837,7 @@ pub fn clear_security_resource_ownership(owner: &str, target: &'static str) {
         }
     }
     remove_recovery_owner(&mut registry, target, owner);
+    registry.reclaim_idle_input_lock_owner(owner, target);
 }
 
 /// 补偿执行结果：跳过表示已被更新代次接管，必须保留新代次状态。

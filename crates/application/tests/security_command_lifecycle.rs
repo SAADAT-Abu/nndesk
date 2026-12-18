@@ -15,12 +15,14 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError, HostPlatformCapabilities, RemotePowerAction, SECURITY_RESOURCE_PRIVACY_SCREEN,
-    SecurityCommandOutcome, SecurityCommandTicket, active_security_command_count,
+    AppError, HostPlatformCapabilities, RemotePowerAction, SECURITY_RESOURCE_INPUT_LOCK,
+    SECURITY_RESOURCE_PRIVACY_SCREEN, SecurityCommandOutcome, SecurityCommandTicket,
+    active_security_command_count, clear_security_resource_ownership,
     compensate_privacy_mode_to_prior_mode, ensure_platform_security_effect_allowed,
     ports::system::HostPowerControlPort, record_platform_security_effect_outcome,
     register_security_command, revoke_security_commands_for_owner, run_security_command,
-    security_resource_owned_by,
+    security_command::security_registry_diagnostics_for_owner_prefix, security_resource_owned_by,
+    security_resource_recovery_pending_for_owner,
 };
 use nndesk_domain::PrivacyScreenMode;
 use tokio::sync::oneshot;
@@ -29,6 +31,8 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 /// 进程级隐私屏资源槽跨 owner 共享，相关测试串行化避免并行测试互相接管代次。
 static PRIVACY_RESOURCE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// 全局 `held_resources[SECURITY_RESOURCE_INPUT_LOCK]` 槽跨测试共享，相关回归测试串行化。
+static INPUT_LOCK_RESOURCE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 凭证在进入原生副作用前被撤销时，不得执行操作也不得补偿。
 #[tokio::test]
@@ -988,5 +992,213 @@ async fn close_command_committed_off_then_disconnect_blocks_prior_mode_late_comp
             .is_err(),
         "断线清理后旧关闭命令的补偿票据必须失效"
     );
+    Ok(())
+}
+
+/// P2 回归（A-10）：100 轮多会话创建/加锁/解锁与断线清理后，`SecurityCommandRegistry` 中
+/// 物理输入锁维度的 `latest_registered_generation` 与 `committed_owner_generation` 必须全部回收归零。
+#[tokio::test]
+async fn multi_session_input_lock_lifecycle_reclaims_registry_generations_to_zero() -> TestResult {
+    let _serial = INPUT_LOCK_RESOURCE_TEST_LOCK.lock().await;
+    let lock_prefix = "host-session-a10-lock-";
+    for idx in 0..100usize {
+        let owner = format!("{lock_prefix}{idx}");
+        let lock_cred =
+            register_security_command(&owner, SECURITY_RESOURCE_INPUT_LOCK, Duration::from_secs(5));
+        let lock_outcome = run_security_command(
+            lock_cred,
+            Duration::from_secs(5),
+            |ticket| {
+                assert!(ticket.try_commit_effect(true));
+                Ok(())
+            },
+            |_ticket| Ok(()),
+        )
+        .await;
+        assert_eq!(lock_outcome, SecurityCommandOutcome::Applied);
+
+        // 持锁期间必须保留归属与代次条目，绝不提前回收。
+        let held_diag = security_registry_diagnostics_for_owner_prefix(lock_prefix);
+        assert_eq!(held_diag.input_lock_latest_registered_count, 1);
+        assert_eq!(held_diag.input_lock_committed_owner_count, 1);
+        assert!(held_diag.input_lock_held_by_prefix);
+
+        let unlock_cred =
+            register_security_command(&owner, SECURITY_RESOURCE_INPUT_LOCK, Duration::from_secs(5));
+        let unlock_outcome = run_security_command(
+            unlock_cred,
+            Duration::from_secs(5),
+            |ticket| {
+                assert!(ticket.try_commit_effect(false));
+                Ok(())
+            },
+            |_ticket| Ok(()),
+        )
+        .await;
+        assert_eq!(unlock_outcome, SecurityCommandOutcome::Applied);
+    }
+
+    let after_unlock = security_registry_diagnostics_for_owner_prefix(lock_prefix);
+    assert_eq!(after_unlock.input_lock_latest_registered_count, 0);
+    assert_eq!(after_unlock.input_lock_committed_owner_count, 0);
+    assert_eq!(after_unlock.input_lock_active_count, 0);
+    assert_eq!(after_unlock.input_lock_recovery_owner_count, 0);
+    assert_eq!(after_unlock.input_lock_unfinished_entry_count, 0);
+    assert!(!after_unlock.input_lock_held_by_prefix);
+
+    // 另一组 100 轮：加锁后直接走断线守卫清理（未发解锁命令），也必须全部回收归零。
+    let disc_prefix = "host-session-a10-disc-";
+    for idx in 0..100usize {
+        let owner = format!("{disc_prefix}{idx}");
+        let lock_cred =
+            register_security_command(&owner, SECURITY_RESOURCE_INPUT_LOCK, Duration::from_secs(5));
+        let outcome = run_security_command(
+            lock_cred,
+            Duration::from_secs(5),
+            |ticket| {
+                ticket.record_outcome(true);
+                Ok(())
+            },
+            |_ticket| Ok(()),
+        )
+        .await;
+        assert_eq!(outcome, SecurityCommandOutcome::Applied);
+        revoke_security_commands_for_owner(&owner);
+        clear_security_resource_ownership(&owner, SECURITY_RESOURCE_INPUT_LOCK);
+    }
+
+    let after_disconnect = security_registry_diagnostics_for_owner_prefix(disc_prefix);
+    assert_eq!(after_disconnect.input_lock_latest_registered_count, 0);
+    assert_eq!(after_disconnect.input_lock_committed_owner_count, 0);
+    assert_eq!(after_disconnect.input_lock_active_count, 0);
+    assert_eq!(after_disconnect.input_lock_recovery_owner_count, 0);
+    assert_eq!(after_disconnect.input_lock_unfinished_entry_count, 0);
+    assert!(!after_disconnect.input_lock_held_by_prefix);
+    Ok(())
+}
+
+/// P2 回归（A-10 守卫边界）：存在在途补偿任务或待恢复责任时不得提前回收输入锁代次；
+/// 共享隐私屏全局代次在释放后继续保持单调递增保护。
+#[tokio::test]
+async fn input_lock_reclaim_waits_for_inflight_compensation_and_recovery_while_privacy_stays_monotonic()
+-> TestResult {
+    let _input_serial = INPUT_LOCK_RESOURCE_TEST_LOCK.lock().await;
+    let _serial = PRIVACY_RESOURCE_TEST_LOCK.lock().await;
+    let prefix = "host-session-a10-guard-";
+    let owner_inflight = format!("{prefix}inflight");
+
+    let cred = register_security_command(
+        &owner_inflight,
+        SECURITY_RESOURCE_INPUT_LOCK,
+        Duration::from_secs(5),
+    );
+    let cred_for_task = cred.clone();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let task = tokio::spawn(async move {
+        run_security_command(
+            cred_for_task,
+            Duration::from_secs(5),
+            move |ticket| {
+                ticket.record_outcome(true);
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            },
+            |_ticket| Ok(()),
+        )
+        .await
+    });
+
+    started_rx.await?;
+    assert!(cred.cancel("测试在途撤销"));
+    // 清除归属时仍有未完成命令/补偿任务（!finished），不得提前回收代次条目。
+    clear_security_resource_ownership(&owner_inflight, SECURITY_RESOURCE_INPUT_LOCK);
+    let during_inflight = security_registry_diagnostics_for_owner_prefix(prefix);
+    assert_eq!(during_inflight.input_lock_latest_registered_count, 1);
+    assert_eq!(during_inflight.input_lock_committed_owner_count, 1);
+    assert_eq!(during_inflight.input_lock_unfinished_entry_count, 1);
+
+    release_tx.send(())?;
+    let outcome = task.await?;
+    assert!(matches!(
+        outcome,
+        SecurityCommandOutcome::RevokedAfterEffect {
+            op_error: None,
+            compensation_error: None,
+        }
+    ));
+    let after_inflight = security_registry_diagnostics_for_owner_prefix(prefix);
+    assert_eq!(after_inflight.input_lock_latest_registered_count, 0);
+    assert_eq!(after_inflight.input_lock_committed_owner_count, 0);
+    assert_eq!(after_inflight.input_lock_unfinished_entry_count, 0);
+
+    // 补偿失败登记待恢复责任时，`mark_finished` 后仍须保留条目直到显式清除恢复责任。
+    let owner_recovery = format!("{prefix}recovery");
+    let rec_cred = register_security_command(
+        &owner_recovery,
+        SECURITY_RESOURCE_INPUT_LOCK,
+        Duration::from_secs(5),
+    );
+    let rec_cred_task = rec_cred.clone();
+    let (rec_started_tx, rec_started_rx) = oneshot::channel();
+    let (rec_release_tx, rec_release_rx) = std::sync::mpsc::channel();
+    let rec_task = tokio::spawn(async move {
+        run_security_command(
+            rec_cred_task,
+            Duration::from_secs(5),
+            move |ticket| {
+                ticket.record_outcome(true);
+                let _ = rec_started_tx.send(());
+                let _ = rec_release_rx.recv();
+                Ok(())
+            },
+            |_ticket| Err(AppError::Internal("模拟解锁补偿失败".to_owned())),
+        )
+        .await
+    });
+    rec_started_rx.await?;
+    assert!(rec_cred.cancel("测试补偿失败保留恢复责任"));
+    rec_release_tx.send(())?;
+    let rec_outcome = rec_task.await?;
+    assert!(matches!(
+        rec_outcome,
+        SecurityCommandOutcome::RevokedAfterEffect {
+            op_error: None,
+            compensation_error: Some(_),
+        }
+    ));
+    assert!(security_resource_recovery_pending_for_owner(
+        &owner_recovery,
+        SECURITY_RESOURCE_INPUT_LOCK
+    ));
+    let during_recovery = security_registry_diagnostics_for_owner_prefix(prefix);
+    assert_eq!(during_recovery.input_lock_latest_registered_count, 1);
+    assert_eq!(during_recovery.input_lock_committed_owner_count, 1);
+    assert_eq!(during_recovery.input_lock_recovery_owner_count, 1);
+
+    clear_security_resource_ownership(&owner_recovery, SECURITY_RESOURCE_INPUT_LOCK);
+    let after_recovery = security_registry_diagnostics_for_owner_prefix(prefix);
+    assert_eq!(after_recovery.input_lock_latest_registered_count, 0);
+    assert_eq!(after_recovery.input_lock_committed_owner_count, 0);
+    assert_eq!(after_recovery.input_lock_recovery_owner_count, 0);
+
+    // 共享隐私屏资源在清理后必须继续保留全局代次单调递增保护。
+    let priv_owner = format!("{prefix}privacy");
+    let priv_cred = register_security_command(
+        &priv_owner,
+        SECURITY_RESOURCE_PRIVACY_SCREEN,
+        Duration::from_secs(5),
+    );
+    assert!(SecurityCommandTicket::effect(&priv_cred).try_commit_effect(true));
+    priv_cred.mark_finished();
+    let before_clear_priv_gen = security_registry_diagnostics_for_owner_prefix(prefix)
+        .privacy_committed_generation
+        .expect("隐私屏已提交应有全局代次");
+    clear_security_resource_ownership(&priv_owner, SECURITY_RESOURCE_PRIVACY_SCREEN);
+    let after_clear_priv_gen = security_registry_diagnostics_for_owner_prefix(prefix)
+        .privacy_committed_generation
+        .expect("清理后共享隐私屏全局代次仍必须保留并单调推进");
+    assert!(after_clear_priv_gen > before_clear_priv_gen);
     Ok(())
 }

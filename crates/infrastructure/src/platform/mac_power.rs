@@ -17,7 +17,7 @@ mod native;
 mod sleep;
 
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -40,16 +40,19 @@ use crate::{
     error::InfraError,
     platform::{
         mac_privacy_curtain::{
-            MacWindowExclusionSyncFn, bind_mac_power_mode_slot, commit_mac_privacy_layout,
-            current_mac_privacy_layout_epoch, current_mac_privacy_mode, hide_mac_privacy_curtain,
+            LayoutRollbackOutcome, MAC_PRIVACY_LAYOUT_RESYNC_MAX_ATTEMPTS,
+            MacLayoutResyncStateMachine, MacWindowExclusionSyncFn, bind_mac_power_mode_slot,
+            commit_mac_privacy_layout, current_mac_privacy_layout_epoch, current_mac_privacy_mode,
+            current_mac_privacy_window_ids, hide_mac_privacy_curtain,
             prepare_mac_privacy_curtain_hidden, register_mac_privacy_layout_change_callback,
             reveal_mac_privacy_curtain_effective, reveal_mac_privacy_curtain_effective_with_ticket,
-            rollback_mac_privacy_layout, set_global_mac_privacy_mode_tag,
+            rollback_mac_privacy_layout, rollback_mac_privacy_layout_guarded,
+            set_global_mac_privacy_mode_tag,
         },
         mac_service::MacPermissionChecker,
         privacy_lifecycle::{
             PrivacyCompletionDecision, PrivacyLifecycleController, PrivacyLifecyclePhase,
-            PrivacyResource,
+            PrivacyResource, notify_privacy_state_push_callbacks,
         },
         viewport_ledger::HostViewportFitController,
         win_apps::validate_launch_path,
@@ -102,6 +105,455 @@ pub fn mac_host_capabilities(missing_permissions: Vec<String>) -> HostPlatformCa
     }
 }
 
+/// 供布局变更回调与有界重试线程共享的防窥同步运行时状态句柄集合。
+#[derive(Clone)]
+struct MacPrivacySyncRuntime {
+    sync_fn: MacWindowExclusionSyncFn,
+    mode_slot: Arc<Mutex<PrivacyScreenMode>>,
+    lifecycle: Arc<Mutex<PrivacyLifecycleController>>,
+    failure: Arc<Mutex<Option<String>>>,
+    gamma_dark: Arc<AtomicBool>,
+    cursor_hidden: Arc<AtomicBool>,
+    layout_lock: Arc<Mutex<()>>,
+}
+
+struct MacLayoutResyncWorkerState {
+    machine: MacLayoutResyncStateMachine,
+    worker_running: bool,
+    stopped: bool,
+}
+
+/// macOS 屏幕拓扑排除同步失败后的有界重试协调器。
+///
+/// 设计原因：热插拔扩展屏时若 `SCShareableContent` 瞬时超时或失败，必须在保留全屏黑幕遮罩的
+/// 同时通过后台线程按指数退避有界重试同步排除列表，成功后清除 `RecoveryPending` 并主动推送主控端。
+struct MacLayoutResyncCoordinator {
+    state: Mutex<MacLayoutResyncWorkerState>,
+    wake: Arc<Condvar>,
+}
+
+impl Default for MacLayoutResyncCoordinator {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(MacLayoutResyncWorkerState {
+                machine: MacLayoutResyncStateMachine::new(
+                    MAC_PRIVACY_LAYOUT_RESYNC_MAX_ATTEMPTS,
+                    std::time::Duration::from_millis(50),
+                    std::time::Duration::from_secs(1),
+                ),
+                worker_running: false,
+                stopped: false,
+            }),
+            wake: Arc::new(Condvar::new()),
+        }
+    }
+}
+
+impl MacLayoutResyncCoordinator {
+    /// 安排或刷新指定代次的 SCK 排除有界重试，必要时按需拉起唯一后台恢复线程。
+    fn schedule(
+        self: &Arc<Self>,
+        runtime: &MacPrivacySyncRuntime,
+        epoch: u64,
+        window_ids: Vec<u32>,
+        reason: String,
+    ) {
+        let should_spawn = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.stopped || epoch == 0 {
+                return;
+            }
+            guard.machine.schedule(epoch, window_ids, Some(reason));
+            self.wake.notify_all();
+            if guard.worker_running {
+                false
+            } else {
+                guard.worker_running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let coordinator = Arc::clone(self);
+        let runtime = runtime.clone();
+        if std::thread::Builder::new()
+            .name("nndesk-mac-privacy-resync".to_owned())
+            .spawn(move || run_layout_resync_worker(coordinator, runtime))
+            .is_err()
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.worker_running = false;
+            tracing::warn!("启动 macOS 防窥拓扑排除有界重试线程失败");
+        }
+    }
+
+    /// 检查给定代次是否仍为当前待重试任务。
+    fn is_epoch_active(&self, epoch: u64) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        !guard.stopped && guard.machine.is_pending() && guard.machine.target_epoch() == epoch
+    }
+
+    /// 记录指定代次重试成功并清除待重同步状态。
+    fn mark_succeeded(&self, epoch: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.machine.mark_succeeded(epoch) {
+            self.wake.notify_all();
+        }
+    }
+
+    /// 记录指定代次单次重试失败，返回是否仍有剩余预算可继续重试。
+    fn mark_failed(&self, epoch: u64, reason: String) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let more = guard.machine.mark_failed(epoch, reason);
+        if !more {
+            self.wake.notify_all();
+        }
+        more
+    }
+
+    /// 仅当目标代次匹配时清理待重试状态（用于被新拓扑代次接管后的收尾）。
+    fn clear_if_epoch(&self, epoch: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.machine.target_epoch() == epoch {
+            guard.machine.cancel();
+            self.wake.notify_all();
+        }
+    }
+
+    /// 取消当前待重试任务并立即唤醒休眠中的重试线程。
+    fn cancel(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.machine.cancel();
+        self.wake.notify_all();
+    }
+
+    /// 停止协调器（用于 `MacPowerControl::drop`），通知后台重试线程尽快退出。
+    fn stop(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.stopped = true;
+        guard.machine.cancel();
+        self.wake.notify_all();
+    }
+
+    /// 判断当前是否仍有正在排队的拓扑排除重试任务。
+    fn is_pending(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        !guard.stopped && guard.machine.is_pending()
+    }
+}
+
+/// 有界重试后台工作循环：在叶子锁 + 条件变量上退避等待，不占用 `layout_lock`。
+fn run_layout_resync_worker(
+    coordinator: Arc<MacLayoutResyncCoordinator>,
+    runtime: MacPrivacySyncRuntime,
+) {
+    loop {
+        let (epoch, window_ids) = {
+            let mut guard = coordinator.state.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if guard.stopped || !guard.machine.is_pending() {
+                    guard.worker_running = false;
+                    return;
+                }
+                let wait = guard.machine.next_backoff();
+                let (next_guard, wait_res) = coordinator
+                    .wake
+                    .wait_timeout(guard, wait)
+                    .unwrap_or_else(|p| p.into_inner());
+                guard = next_guard;
+                if guard.stopped || !guard.machine.is_pending() {
+                    guard.worker_running = false;
+                    return;
+                }
+                if wait_res.timed_out() {
+                    break (
+                        guard.machine.target_epoch(),
+                        guard.machine.window_ids().to_vec(),
+                    );
+                }
+            }
+        };
+        attempt_layout_resync_once(&runtime, &coordinator, epoch, &window_ids);
+    }
+}
+
+/// 执行单次拓扑排除重同步尝试；成功后提交布局、清除 `RecoveryPending` 并主动推送主控端。
+fn attempt_layout_resync_once(
+    runtime: &MacPrivacySyncRuntime,
+    coordinator: &MacLayoutResyncCoordinator,
+    target_epoch: u64,
+    fallback_window_ids: &[u32],
+) {
+    let Ok(_serial) = runtime.layout_lock.lock() else {
+        coordinator.cancel();
+        return;
+    };
+    if target_epoch == 0
+        || target_epoch != current_mac_privacy_layout_epoch()
+        || !coordinator.is_epoch_active(target_epoch)
+    {
+        coordinator.clear_if_epoch(target_epoch);
+        return;
+    }
+    let before = runtime
+        .mode_slot
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(PrivacyScreenMode::Off);
+    let commit_allowed = runtime
+        .lifecycle
+        .lock()
+        .map(|g| g.layout_commit_allowed())
+        .unwrap_or(false);
+    if before == PrivacyScreenMode::Off
+        || current_mac_privacy_mode() == PrivacyScreenMode::Off
+        || !commit_allowed
+    {
+        coordinator.cancel();
+        return;
+    }
+    let latest_ids = current_mac_privacy_window_ids(fallback_window_ids);
+    if let Err(err) = (runtime.sync_fn)(&latest_ids) {
+        if target_epoch != current_mac_privacy_layout_epoch() {
+            coordinator.clear_if_epoch(target_epoch);
+            return;
+        }
+        let reason = format!("macOS 屏幕拓扑排除重试同步失败：{err}");
+        if let Ok(mut f) = runtime.failure.lock() {
+            *f = Some(reason.clone());
+        }
+        if let Ok(mut lc) = runtime.lifecycle.lock()
+            && lc.layout_commit_allowed()
+        {
+            lc.note_layout_failure(reason.clone(), std::time::Instant::now());
+        }
+        if !coordinator.mark_failed(target_epoch, reason) {
+            tracing::warn!(
+                target_epoch,
+                "macOS 屏幕拓扑排除有界重试已耗尽预算，继续保留全屏防窥遮罩与待恢复标记"
+            );
+        }
+        return;
+    }
+    let after = runtime
+        .mode_slot
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(PrivacyScreenMode::Off);
+    let still_allowed = runtime
+        .lifecycle
+        .lock()
+        .map(|g| g.layout_commit_allowed())
+        .unwrap_or(false);
+    if after == PrivacyScreenMode::Off
+        || current_mac_privacy_mode() == PrivacyScreenMode::Off
+        || !still_allowed
+    {
+        coordinator.cancel();
+        return;
+    }
+    if let Err(err) = commit_mac_privacy_layout(target_epoch) {
+        if target_epoch != current_mac_privacy_layout_epoch() {
+            return;
+        }
+        let reason = format!("macOS 防窥幕布重同步后确认可见性失败：{err}");
+        if let Ok(mut f) = runtime.failure.lock() {
+            *f = Some(reason.clone());
+        }
+        if let Ok(mut lc) = runtime.lifecycle.lock()
+            && lc.layout_commit_allowed()
+        {
+            lc.note_layout_failure(reason.clone(), std::time::Instant::now());
+        }
+        let _ = coordinator.mark_failed(target_epoch, reason);
+        return;
+    }
+    let actual = if after == PrivacyScreenMode::MonitorPowerOff
+        && !runtime.gamma_dark.load(Ordering::Acquire)
+    {
+        PrivacyScreenMode::BlackoutCurtain
+    } else {
+        after
+    };
+    if actual != after
+        && let Ok(mut g) = runtime.mode_slot.lock()
+    {
+        *g = actual;
+    }
+    if let Ok(mut f) = runtime.failure.lock() {
+        *f = None;
+    }
+    if let Ok(mut lc) = runtime.lifecycle.lock() {
+        lc.note_layout_committed(actual, std::time::Instant::now());
+    }
+    set_global_mac_privacy_mode_tag(actual);
+    coordinator.mark_succeeded(target_epoch);
+    drop(_serial);
+    // 重试同步恢复成功后立即向已连接主控端推送最新权威状态（清除 recovery_pending）。
+    notify_privacy_state_push_callbacks();
+}
+
+/// 处理一次 macOS 屏幕拓扑热插拔通知：执行排除同步，失败时以覆盖守卫禁止缩回旧集合，
+/// 进入 `RecoveryPending`、立即推送 `recovery_pending = true` 并调度有界重试自愈。
+fn handle_layout_change_event(
+    runtime: &MacPrivacySyncRuntime,
+    coordinator: &Arc<MacLayoutResyncCoordinator>,
+    layout_epoch: u64,
+    combined_ids: Vec<u32>,
+) {
+    let mut should_push = false;
+    {
+        let Ok(_serial) = runtime.layout_lock.lock() else {
+            return;
+        };
+        if layout_epoch == 0 || layout_epoch != current_mac_privacy_layout_epoch() {
+            return;
+        }
+        let before = runtime
+            .mode_slot
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(PrivacyScreenMode::Off);
+        if before == PrivacyScreenMode::Off
+            || !runtime
+                .lifecycle
+                .lock()
+                .map(|g| g.layout_commit_allowed())
+                .unwrap_or(false)
+        {
+            rollback_mac_privacy_layout(layout_epoch);
+            if hide_mac_privacy_curtain().is_ok() {
+                runtime.gamma_dark.store(false, Ordering::Release);
+                runtime.cursor_hidden.store(false, Ordering::Release);
+            }
+            coordinator.cancel();
+            return;
+        }
+        if let Err(err) = (runtime.sync_fn)(&combined_ids) {
+            // 异步排除等待期间若拓扑代次已推进，旧回调不得回滚或污染新代次生命周期。
+            if layout_epoch != current_mac_privacy_layout_epoch() {
+                return;
+            }
+            let rollback_outcome = rollback_mac_privacy_layout_guarded(layout_epoch);
+            if rollback_outcome == LayoutRollbackOutcome::StaleEpoch {
+                return;
+            }
+            let resync_epoch = current_mac_privacy_layout_epoch();
+            let resync_ids = current_mac_privacy_window_ids(&combined_ids);
+            let reason = match rollback_outcome {
+                LayoutRollbackOutcome::PreservedFullCoverage => {
+                    format!(
+                        "macOS 屏幕拓扑新增显示器后刷新采集排除失败，已保留全屏防窥遮罩等待重试：{err}"
+                    )
+                }
+                LayoutRollbackOutcome::RolledBackToPrevious | LayoutRollbackOutcome::StaleEpoch => {
+                    format!("macOS 屏幕拓扑变化后刷新采集排除失败：{err}")
+                }
+            };
+            if let Ok(mut f) = runtime.failure.lock() {
+                *f = Some(reason.clone());
+            }
+            let active_target = runtime
+                .lifecycle
+                .lock()
+                .map(|mut lc| {
+                    if lc.layout_commit_allowed() {
+                        lc.note_layout_failure(reason.clone(), std::time::Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if active_target {
+                coordinator.schedule(runtime, resync_epoch, resync_ids, reason);
+                should_push = true;
+            }
+        } else {
+            let after = runtime
+                .mode_slot
+                .lock()
+                .map(|g| *g)
+                .unwrap_or(PrivacyScreenMode::Off);
+            if after == PrivacyScreenMode::Off
+                || current_mac_privacy_mode() == PrivacyScreenMode::Off
+            {
+                rollback_mac_privacy_layout(layout_epoch);
+                if hide_mac_privacy_curtain().is_ok() {
+                    runtime.gamma_dark.store(false, Ordering::Release);
+                    runtime.cursor_hidden.store(false, Ordering::Release);
+                }
+                coordinator.cancel();
+                return;
+            }
+            if let Err(err) = commit_mac_privacy_layout(layout_epoch) {
+                if layout_epoch != current_mac_privacy_layout_epoch() {
+                    return;
+                }
+                if rollback_mac_privacy_layout_guarded(layout_epoch)
+                    == LayoutRollbackOutcome::StaleEpoch
+                {
+                    return;
+                }
+                let resync_epoch = current_mac_privacy_layout_epoch();
+                let resync_ids = current_mac_privacy_window_ids(&combined_ids);
+                let reason = format!("macOS 防窥幕布遮挡维持失败：{err}");
+                if let Ok(mut f) = runtime.failure.lock() {
+                    *f = Some(reason.clone());
+                }
+                let active_target = runtime
+                    .lifecycle
+                    .lock()
+                    .map(|mut lc| {
+                        if lc.layout_commit_allowed() {
+                            lc.note_layout_failure(reason.clone(), std::time::Instant::now());
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if active_target {
+                    coordinator.schedule(runtime, resync_epoch, resync_ids, reason);
+                    should_push = true;
+                }
+            } else {
+                let actual = if after == PrivacyScreenMode::MonitorPowerOff
+                    && !runtime.gamma_dark.load(Ordering::Acquire)
+                {
+                    PrivacyScreenMode::BlackoutCurtain
+                } else {
+                    after
+                };
+                if actual != after
+                    && let Ok(mut g) = runtime.mode_slot.lock()
+                {
+                    *g = actual;
+                }
+                if let Ok(mut f) = runtime.failure.lock() {
+                    *f = None;
+                }
+                let was_recovery_pending = runtime
+                    .lifecycle
+                    .lock()
+                    .map(|mut lc| {
+                        let pending = lc.recovery_pending();
+                        lc.note_layout_committed(actual, std::time::Instant::now());
+                        pending
+                    })
+                    .unwrap_or(false);
+                set_global_mac_privacy_mode_tag(actual);
+                coordinator.cancel();
+                should_push = was_recovery_pending || actual != after;
+            }
+        }
+    }
+    if should_push {
+        notify_privacy_state_push_callbacks();
+    }
+}
+
 /// macOS 宿主机电源、两阶段零泄密防窥真熄屏与外放静音控制适配器。
 #[derive(Default)]
 pub struct MacPowerControl {
@@ -116,6 +568,7 @@ pub struct MacPowerControl {
     actual_gamma_dark: Arc<AtomicBool>,
     actual_cursor_hidden: Arc<AtomicBool>,
     layout_lock: Arc<Mutex<()>>,
+    resync_coordinator: Arc<MacLayoutResyncCoordinator>,
 }
 
 impl MacPowerControl {
@@ -125,11 +578,13 @@ impl MacPowerControl {
         let privacy_lifecycle = Arc::new(Mutex::new(PrivacyLifecycleController::new()));
         let actual_gamma_dark = Arc::new(AtomicBool::new(false));
         let actual_cursor_hidden = Arc::new(AtomicBool::new(false));
+        let resync_coordinator = Arc::new(MacLayoutResyncCoordinator::default());
         bind_mac_power_mode_slot(
             &active_privacy_mode,
             &privacy_lifecycle,
             &actual_gamma_dark,
             &actual_cursor_hidden,
+            &resync_coordinator.wake,
         );
         Self {
             permission_checker: MacPermissionChecker::new(),
@@ -143,6 +598,7 @@ impl MacPowerControl {
             actual_gamma_dark,
             actual_cursor_hidden,
             layout_lock: Arc::new(Mutex::new(())),
+            resync_coordinator,
         }
     }
 
@@ -155,7 +611,7 @@ impl MacPowerControl {
         self
     }
 
-    /// 绑定两阶段防窥窗口排除同步器（含屏幕热插拔异步重排除及 `sync` 返回后防竞态二次校验闭环）。
+    /// 绑定两阶段防窥窗口排除同步器（含屏幕热插拔异步重排除、覆盖守卫与有界重试自愈闭环）。
     pub fn with_privacy_exclusion_synchronizer(
         mut self,
         sync_fn: MacWindowExclusionSyncFn,
@@ -166,107 +622,31 @@ impl MacPowerControl {
             &self.privacy_lifecycle,
             &self.actual_gamma_dark,
             &self.actual_cursor_hidden,
+            &self.resync_coordinator.wake,
         );
-        let mode_slot = Arc::clone(&self.active_privacy_mode);
-        let lifecycle = Arc::clone(&self.privacy_lifecycle);
-        let failure = Arc::clone(&self.privacy_failure);
-        let gamma_dark = Arc::clone(&self.actual_gamma_dark);
-        let cursor_hidden = Arc::clone(&self.actual_cursor_hidden);
-        let layout_lock = Arc::clone(&self.layout_lock);
-        let sync_clone = Arc::clone(&sync_fn);
+        let runtime = MacPrivacySyncRuntime {
+            sync_fn: Arc::clone(&sync_fn),
+            mode_slot: Arc::clone(&self.active_privacy_mode),
+            lifecycle: Arc::clone(&self.privacy_lifecycle),
+            failure: Arc::clone(&self.privacy_failure),
+            gamma_dark: Arc::clone(&self.actual_gamma_dark),
+            cursor_hidden: Arc::clone(&self.actual_cursor_hidden),
+            layout_lock: Arc::clone(&self.layout_lock),
+        };
+        let coordinator = Arc::clone(&self.resync_coordinator);
         register_mac_privacy_layout_change_callback(Some(Arc::new(
             move |layout_epoch, combined_ids| {
-                let Ok(_serial) = layout_lock.lock() else {
-                    return;
-                };
-                if layout_epoch == 0 || layout_epoch != current_mac_privacy_layout_epoch() {
-                    return;
-                }
-                let before = mode_slot
-                    .lock()
-                    .map(|g| *g)
-                    .unwrap_or(PrivacyScreenMode::Off);
-                if before == PrivacyScreenMode::Off
-                    || !lifecycle
-                        .lock()
-                        .map(|g| g.layout_commit_allowed())
-                        .unwrap_or(false)
-                {
-                    rollback_mac_privacy_layout(layout_epoch);
-                    if hide_mac_privacy_curtain().is_ok() {
-                        gamma_dark.store(false, Ordering::Release);
-                        cursor_hidden.store(false, Ordering::Release);
-                    }
-                    return;
-                }
-                if let Err(err) = sync_clone(&combined_ids) {
-                    // 异步排除等待期间若拓扑代次已推进，旧回调不得回滚或污染新代次生命周期。
-                    if layout_epoch != current_mac_privacy_layout_epoch() {
-                        return;
-                    }
-                    rollback_mac_privacy_layout(layout_epoch);
-                    let reason = format!("macOS 屏幕拓扑变化后刷新采集排除失败：{err}");
-                    if let Ok(mut f) = failure.lock() {
-                        *f = Some(reason.clone());
-                    }
-                    if let Ok(mut lc) = lifecycle.lock() {
-                        lc.note_layout_failure(reason, std::time::Instant::now());
-                    }
-                    return;
-                }
-                let after = mode_slot
-                    .lock()
-                    .map(|g| *g)
-                    .unwrap_or(PrivacyScreenMode::Off);
-                if after == PrivacyScreenMode::Off
-                    || current_mac_privacy_mode() == PrivacyScreenMode::Off
-                {
-                    rollback_mac_privacy_layout(layout_epoch);
-                    if hide_mac_privacy_curtain().is_ok() {
-                        gamma_dark.store(false, Ordering::Release);
-                        cursor_hidden.store(false, Ordering::Release);
-                    }
-                    return;
-                }
-                if let Err(err) = commit_mac_privacy_layout(layout_epoch) {
-                    // 提交失败也可能是更高拓扑代次已接管；过期代次静默退出，仅当前代真实失败保留旧窗口组并记录重试。
-                    if layout_epoch != current_mac_privacy_layout_epoch() {
-                        return;
-                    }
-                    rollback_mac_privacy_layout(layout_epoch);
-                    let reason = format!("macOS 防窥幕布遮挡维持失败：{err}");
-                    if let Ok(mut f) = failure.lock() {
-                        *f = Some(reason.clone());
-                    }
-                    if let Ok(mut lc) = lifecycle.lock() {
-                        lc.note_layout_failure(reason, std::time::Instant::now());
-                    }
-                    return;
-                }
-                let actual = if after == PrivacyScreenMode::MonitorPowerOff
-                    && !gamma_dark.load(Ordering::Acquire)
-                {
-                    PrivacyScreenMode::BlackoutCurtain
-                } else {
-                    after
-                };
-                if actual != after
-                    && let Ok(mut g) = mode_slot.lock()
-                {
-                    *g = actual;
-                }
-                if let Ok(mut f) = failure.lock() {
-                    *f = None;
-                }
-                if let Ok(mut lc) = lifecycle.lock() {
-                    lc.note_layout_committed(actual, std::time::Instant::now());
-                }
-                set_global_mac_privacy_mode_tag(actual);
+                handle_layout_change_event(&runtime, &coordinator, layout_epoch, combined_ids);
             },
         )));
         self.privacy_exclusion_sync = Some(sync_fn);
         self.privacy_hide_cursor = hide_local_cursor;
         self
+    }
+
+    /// 查询当前是否仍有正在排队的屏幕拓扑排除有界重试任务（供诊断与回归测试校验）。
+    pub fn has_pending_layout_resync(&self) -> bool {
+        self.resync_coordinator.is_pending()
     }
 
     /// 返回内部活动窗口自适应控制器引用。
@@ -344,6 +724,9 @@ impl MacPowerControl {
                 })?
             }
         }
+        if mode == PrivacyScreenMode::Off {
+            self.resync_coordinator.cancel();
+        }
         let Ok(_serial) = self.layout_lock.lock() else {
             return Err(InfraError::SystemControl {
                 action: "privacy_screen",
@@ -366,6 +749,7 @@ impl MacPowerControl {
                 reason: "macOS 防窥生命周期锁已中毒".to_owned(),
             })?;
         if mode == PrivacyScreenMode::Off {
+            self.resync_coordinator.cancel();
             if let Some(ticket) = ticket
                 && let Err(err) = ticket.check()
             {
@@ -410,6 +794,7 @@ impl MacPowerControl {
                 }
             }
         } else {
+            self.resync_coordinator.cancel();
             if let Some(ticket) = ticket
                 && let Err(err) = ticket.check()
             {
@@ -824,8 +1209,9 @@ impl MacPowerControl {
 }
 
 impl Drop for MacPowerControl {
-    /// 实例释放时若仍处于防窥激活态则自动撤除遮罩幕布并还原 Gamma/光标。
+    /// 实例释放时停止拓扑重试线程，若仍处于防窥激活态则自动撤除遮罩幕布并还原 Gamma/光标。
     fn drop(&mut self) {
+        self.resync_coordinator.stop();
         if (self.privacy_screen_mode() != PrivacyScreenMode::Off
             || self
                 .lifecycle()
@@ -858,6 +1244,7 @@ impl HostPowerControlPort for MacPowerControl {
 
     /// 按真实资源账本兜底关闭仍残留的 macOS 防窥幕、Gamma 与光标（忽略会话布尔标记）。
     fn reconcile_security_resources(&self) -> Result<(), AppError> {
+        self.resync_coordinator.cancel();
         let needs_cleanup = self.privacy_screen_mode() != PrivacyScreenMode::Off
             || self
                 .lifecycle()
