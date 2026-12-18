@@ -510,6 +510,18 @@ fn desktop_connection_rejects_standalone_input_epoch() {
     assert!(!ConnectionPurpose::Desktop.allows_host_control(&input));
 }
 
+/// 单应用连接必须放行能力扩展包 `PeerCapabilitiesExt`，确保主机编解码与发现信息正常送达。
+#[test]
+fn peer_capabilities_ext_is_allowed_by_standalone_app_purpose() {
+    use nndesk_application::ports::transport::ConnectionPurpose;
+    let ext = Message::PeerCapabilitiesExt {
+        feature_bits: nndesk_protocol::FEAT_STANDALONE_INPUT_EPOCH,
+        hw_encode: true,
+        capture_backend: "dxgi".into(),
+    };
+    assert!(ConnectionPurpose::StandaloneApp.allows_host_control(&ext));
+}
+
 /// 无连续性证明的新连接不能隐式选择实例；即使只发现一窗也必须由用户重新选择。
 #[test]
 fn reconnect_does_not_implicitly_choose_an_instance() {

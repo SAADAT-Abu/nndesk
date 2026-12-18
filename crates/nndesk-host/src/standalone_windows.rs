@@ -1133,7 +1133,7 @@ impl Session {
                 if decision == discovery::LaunchDiscoveryDecision::Reject {
                     let reply = self.book.fail(id, Launch::Rejected);
                     self.emit(reply);
-                    return false;
+                    return true;
                 }
                 if reattach {
                     let tokens = lookup_resume_windows(&self.start.record, &app);

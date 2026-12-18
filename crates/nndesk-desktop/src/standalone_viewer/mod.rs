@@ -604,11 +604,13 @@ impl Actor {
     /// 重连期间撤销全部输入与帧槽，不清理用户仍可看到的窗口。
     fn disconnected(&mut self, attempt: u32) {
         self.revoke_bindings();
+        const MAX_ATTEMPTS: u32 = 3;
+        let clamped_attempt = attempt.clamp(1, MAX_ATTEMPTS);
         for state in self.windows.values_mut() {
             if !matches!(state.snapshot.status, Status::LaunchFailed { .. }) {
                 state.snapshot.status = Status::Reconnecting {
-                    attempt,
-                    max_attempts: 3,
+                    attempt: clamped_attempt,
+                    max_attempts: MAX_ATTEMPTS,
                 };
             }
         }
@@ -838,7 +840,15 @@ impl Actor {
             }
             let next_binding = (item.window_id, item.stream_slot, item.generation);
             let binding_changed = state.snapshot.binding() != next_binding;
+            let generation_changed = state.snapshot.generation != item.generation;
+            let stays_blocked = !item.focused
+                && !generation_changed
+                && matches!(
+                    state.snapshot.control_state,
+                    nndesk_ui::AppWindowControlState::Blocked(_)
+                );
             let continuous_rebind = item.state == RemoteAppWindowState::Streaming
+                && (!binding_changed || self.supports_input_epoch)
                 && state.continuity.is_some_and(|continuity| {
                     continuity.connection_generation == self.generation
                         && continuity.window_id == item.window_id
@@ -847,7 +857,8 @@ impl Actor {
                     state.snapshot.status,
                     Status::Streaming | Status::Launching { .. }
                 );
-            if item.state == RemoteAppWindowState::Streaming && !continuous_rebind {
+            if item.state == RemoteAppWindowState::Streaming && !continuous_rebind && !stays_blocked
+            {
                 self.next_input_epoch = self.next_input_epoch.saturating_add(1);
                 state.set_continuity(Some(InputContinuity {
                     connection_generation: self.generation,
@@ -868,7 +879,6 @@ impl Actor {
                     && pending.window_id == item.window_id
                     && pending.generation == item.generation
             });
-            let generation_changed = state.snapshot.generation != item.generation;
             let hard_reason = self.hard_pauses.get(&shell).copied();
             state.snapshot.window_id = item.window_id;
             state.snapshot.generation = item.generation;

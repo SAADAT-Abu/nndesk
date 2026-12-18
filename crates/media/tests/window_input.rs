@@ -568,3 +568,52 @@ fn single_window_pause_never_releases_sibling_held_inputs_in_same_session() {
     assert_eq!(coord.held_window_input(session_id), None);
     assert_eq!(coord.owner(), &InputOwner::None);
 }
+
+/// 跨归属接管时若目标窗口缓存几何略滞后于系统实时外框，应先刷新外框再校验，避免首次接管误退回 `GeometryChanged`。
+#[test]
+fn takeover_refreshes_stale_target_geometry_before_check() {
+    use nndesk_application::host::standalone_app::WindowSession;
+    use nndesk_domain::SessionId;
+    use nndesk_media::input::win_window_input::{InputCoordinator, InputDispatch, InputOwner};
+    use std::sync::Arc;
+
+    let session_id = SessionId::new();
+    let mut session = WindowSession::default();
+    let stale_win = test_discovered_window(7, 1001, 800);
+    session.reconcile([stale_win.clone()]);
+    let item = session.catalog().next().unwrap().clone();
+    let slot = item.stream_slot.unwrap();
+    let generation = item.generation;
+
+    let mut system = TestWindowSystem::new(1001);
+    system.rect = Rect {
+        x: 120,
+        y: 80,
+        width: 1024,
+        height: 600,
+    };
+    let system = Arc::new(system);
+
+    let mut coord = InputCoordinator::default();
+    let outcome = coord.inject_app_with_sink(
+        InputOwner::AppWindow {
+            session_id,
+            window_id: 7,
+            generation,
+        },
+        &session,
+        InputDispatch {
+            target: test_input_target(stale_win, Arc::clone(&system)),
+            slot,
+            generation,
+            input_epoch: 0,
+            event: Event::Button {
+                pos: NormalizedCoord::default(),
+                button: MouseButton::Left,
+                state: KeyState::Pressed,
+            },
+        },
+        |_| Ok(()),
+    );
+    assert_eq!(outcome, WindowInputOutcome::Injected);
+}

@@ -692,6 +692,9 @@ fn run(spec: &WindowMediaSpec, control: &Control) -> Result<WindowMediaStatus, A
                     ) {
                         Ok(next_effective) => {
                             effective = next_effective;
+                            current.chroma = effective.chroma;
+                            current.color_depth = effective.color_depth;
+                            consecutive_empty_outputs = 0;
                             consecutive_encode_errors = 0;
                             control.idr.store(true, Ordering::Release);
                             continue;

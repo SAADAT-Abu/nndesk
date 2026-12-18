@@ -914,3 +914,117 @@ async fn actor_catalog_bound_path_preserves_epoch_and_atomically_replaces_presen
     );
     assert_no_release_all(&mut intents);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// 回归 Batch 3：
+/// 1) 旧协议对端（`!supports_input_epoch`）发生绑定变化时 `continuous_rebind` 必须为假并分配新 `input_epoch`；
+/// 2) 当窗口处于 `Blocked(_)` 且目录流态刷新未聚焦也不换代时，不得伪造/新铸 `input_epoch`；
+/// 3) `disconnected` 必须把 `attempt` 夹紧在 `1..=3`，绝不渲染 `"第 4 次，共 3 次"`。
+async fn legacy_rebind_blocked_catalog_and_reconnect_attempt_clamping() {
+    use nndesk_infrastructure::DataDirLayout;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir().unwrap();
+    let layout = DataDirLayout::from_root(temp.path()).unwrap();
+    let runtime =
+        crate::runtime::DesktopRuntime::start(tokio::runtime::Handle::current(), layout, true)
+            .await
+            .unwrap();
+    let _commands = runtime.take_window_command_receiver().unwrap();
+    let (sender, _intents) = mpsc::unbounded_channel();
+    let (_unused_sender, actor_receiver) = mpsc::unbounded_channel();
+    let (done, _) = tokio::sync::watch::channel(false);
+    let mut router = Router::default();
+    assert!(router.begin_connection(1));
+    let shell_legacy = router.create_shell("legacy".into());
+    let shell_blocked = router.create_shell("blocked".into());
+    assert!(router.attach(shell_legacy, 7));
+    assert!(router.attach(shell_blocked, 8));
+
+    let mut legacy_state = window_state(shell_legacy, "legacy");
+    legacy_state.snapshot.status = Status::Streaming;
+    legacy_state.snapshot.window_id = 7;
+    legacy_state.snapshot.stream_slot = Some(1);
+    legacy_state.snapshot.generation = 1;
+    legacy_state.snapshot.input_epoch = 1;
+    legacy_state.continuity = Some(InputContinuity {
+        connection_generation: 1,
+        window_id: 7,
+        input_epoch: 1,
+    });
+
+    let mut blocked_state = window_state(shell_blocked, "blocked");
+    blocked_state.snapshot.status = Status::Streaming;
+    blocked_state.snapshot.window_id = 8;
+    blocked_state.snapshot.stream_slot = Some(2);
+    blocked_state.snapshot.generation = 1;
+    blocked_state.snapshot.control_state =
+        AppWindowControlState::Blocked(nndesk_ui::AppWindowInputBlock::FocusLost);
+    blocked_state.continuity = None;
+    blocked_state.snapshot.input_epoch = 0;
+
+    let mut actor = Actor {
+        runtime,
+        device: nndesk_domain::DeviceId::new(),
+        logical_id: SessionId::new(),
+        generation: 1,
+        sender,
+        accepting: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        receiver: actor_receiver,
+        router,
+        windows: BTreeMap::from([(shell_legacy, legacy_state), (shell_blocked, blocked_state)]),
+        requests: HashMap::new(),
+        cancelled_requests: HashSet::new(),
+        detached_windows: HashSet::new(),
+        requested_icons: HashSet::new(),
+        supports_icons: false,
+        supports_input_epoch: false,
+        next_input_epoch: 5,
+        next_request: 0,
+        cancel: CancellationToken::new(),
+        done,
+        profile: nndesk_domain::StreamProfile::balanced(),
+        hard_pauses: BTreeMap::new(),
+        pending_activation: None,
+    };
+
+    let mut item_legacy = candidate(7);
+    item_legacy.app_id = "legacy".into();
+    item_legacy.state = nndesk_protocol::RemoteAppWindowState::Streaming;
+    item_legacy.stream_slot = Some(3);
+    item_legacy.generation = 2;
+    item_legacy.focused = true;
+
+    let mut item_blocked = candidate(8);
+    item_blocked.app_id = "blocked".into();
+    item_blocked.state = nndesk_protocol::RemoteAppWindowState::Streaming;
+    item_blocked.stream_slot = Some(2);
+    item_blocked.generation = 1;
+    item_blocked.focused = false;
+
+    actor.catalog_with(vec![item_legacy, item_blocked], |_| {});
+
+    assert_eq!(
+        actor.windows[&shell_legacy]
+            .continuity
+            .map(|c| c.input_epoch),
+        Some(6),
+        "旧协议不支持 input_epoch 且绑定变化时不得沿用旧 continuity"
+    );
+    assert!(
+        actor.windows[&shell_blocked].continuity.is_none(),
+        "仍处于 Blocked(_) 的未聚焦窗口不得在无换代目录刷新时铸造新 input_epoch"
+    );
+    assert_eq!(actor.windows[&shell_blocked].snapshot.input_epoch, 0);
+    assert_eq!(actor.next_input_epoch, 6);
+
+    actor.disconnected(4);
+    assert_eq!(
+        actor.windows[&shell_legacy].snapshot.status,
+        Status::Reconnecting {
+            attempt: 3,
+            max_attempts: 3,
+        }
+    );
+}

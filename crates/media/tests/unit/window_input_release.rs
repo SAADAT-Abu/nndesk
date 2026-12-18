@@ -896,3 +896,33 @@ fn degraded_mouse_point_uses_the_same_absolute_mapping() {
         .map(|(_, absolute)| absolute)
     );
 }
+
+/// 窗口按住鼠标左键期间发生重绑后，在下一帧/指针移动抵达前执行 `inspect` 绝不得因旧 `mapped_rect` 反复报 `GeometryChanged`。
+#[test]
+fn inspect_after_rebind_suppresses_stale_mapped_rect_storm() {
+    let mut engine = release_ledger();
+    let rebind = WindowInputRebind {
+        window_id: 7,
+        old_slot: 2,
+        old_generation: 3,
+        new_slot: 4,
+        new_generation: 5,
+        handle: 1001,
+        input_epoch: 41,
+    };
+    assert!(engine.rebind_binding(rebind));
+    assert!(engine.rebound_pending_pointer);
+
+    let new_rect = Rect {
+        x: 100,
+        y: 50,
+        width: 1280,
+        height: 720,
+    };
+    let target = scripted_target(
+        std::sync::Arc::new(ScriptedSystem::new(new_rect, usize::MAX)),
+        new_rect,
+    );
+    // `bounds()` 调用 #1（`geometry_changed`）与 #2（`check_positional`）均匹配 `new_rect`，不得被旧 `800x600` 触发 `GeometryChanged`。
+    assert_eq!(engine.inspect(Some(&target)), WindowInputOutcome::Ignored);
+}

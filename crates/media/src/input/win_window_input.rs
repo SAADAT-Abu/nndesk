@@ -511,6 +511,8 @@ pub struct WindowInputEngine {
     buttons: HashSet<MouseButton>,
     held: Option<HeldInput>,
     retry: bool,
+    /// 同窗改绑后尚未收到新指针移动或按键事件前抑制旧 `mapped_rect` 比较，避免 83 Hz 假几何重扫风暴。
+    rebound_pending_pointer: bool,
 }
 
 impl Default for WindowInputEngine {
@@ -534,6 +536,7 @@ impl WindowInputEngine {
             buttons: HashSet::new(),
             held: None,
             retry: false,
+            rebound_pending_pointer: false,
         }
     }
 }
@@ -715,17 +718,11 @@ impl InputCoordinator {
             input_epoch,
             event,
         } = dispatch;
-        if self.owner != owner {
-            let window_id = target.window.window_id;
-            if session.bound(window_id, slot, generation) != Some(&target.window) {
-                return WindowInputOutcome::Ignored;
-            }
-            if !claims_input_ownership(&event) {
-                return WindowInputOutcome::Ignored;
-            }
-            if let Err(outcome) = target.check_event(&event) {
-                return outcome;
-            }
+        if self.owner != owner
+            && let Err(outcome) =
+                precheck_takeover_target(session, &target, slot, generation, &event)
+        {
+            return outcome;
         }
         let inject_event = event.clone();
         let dispatch_cell = std::cell::RefCell::new(dispatch_batch);
@@ -893,6 +890,28 @@ pub(super) fn release_desktop_input(
     inner.epoch = inner.epoch.wrapping_add(1);
 }
 
+/// 跨归属接管前按绑定、夺权事件语义与实时几何预检目标，避免移动后旧外框在预检阶段误报 `GeometryChanged`，
+/// 同时保留未改写的原始 `target` 供后续 `session.bound` 精确绑定核验。
+fn precheck_takeover_target(
+    session: &WindowSession,
+    target: &InputTarget,
+    slot: u16,
+    generation: u64,
+    event: &Event,
+) -> Result<(), WindowInputOutcome> {
+    let window_id = target.window.window_id;
+    if session.bound(window_id, slot, generation) != Some(&target.window) {
+        return Err(WindowInputOutcome::Ignored);
+    }
+    if !claims_input_ownership(event) {
+        return Err(WindowInputOutcome::Ignored);
+    }
+    let mut refreshed = target.clone();
+    refreshed.refresh_geometry()?;
+    refreshed.check_event(event)?;
+    Ok(())
+}
+
 /// 应用窗口输入按当前事件窗口原子进入归属；迟到释放绝不得抢走当前前台归属。
 ///
 /// 设计约束（根因）：早期实现在尚未校验事件语义与目标前台状态前就调用 `transition_locked`，
@@ -909,18 +928,10 @@ pub fn inject_window_input(
     event: Event,
 ) -> WindowInputOutcome {
     let mut inner = coordinator();
-    if inner.owner != owner {
-        let window_id = target.window.window_id;
-        if session.bound(window_id, slot, generation) != Some(&target.window) {
-            return WindowInputOutcome::Ignored;
-        }
-        if !claims_input_ownership(&event) {
-            return WindowInputOutcome::Ignored;
-        }
-        // 只有可能驱逐其他归属时才按事件类型核验真实目标；绝不把悬停/抬起变成暂停。
-        if let Err(outcome) = target.check_event(&event) {
-            return outcome;
-        }
+    if inner.owner != owner
+        && let Err(outcome) = precheck_takeover_target(session, &target, slot, generation, &event)
+    {
+        return outcome;
     }
     let inject_event = event.clone();
     inner.dispatch_app_event_with(
@@ -1055,6 +1066,7 @@ impl WindowInputEngine {
         }
         held.stream_slot = rebind.new_slot;
         held.generation = rebind.new_generation;
+        self.rebound_pending_pointer = true;
         true
     }
 
@@ -1074,7 +1086,8 @@ impl WindowInputEngine {
             )),
             Some(target) => target.inspect_held(
                 held.point,
-                (!self.buttons.is_empty()).then_some(held.mapped_rect),
+                (!self.buttons.is_empty() && !self.rebound_pending_pointer)
+                    .then_some(held.mapped_rect),
                 self.buttons.is_empty(),
             ),
         };
@@ -1120,6 +1133,7 @@ impl WindowInputEngine {
         if self.keys.is_empty() && self.buttons.is_empty() {
             self.held = None;
             self.retry = false;
+            self.rebound_pending_pointer = false;
             return Ok(());
         }
         self.retry = true;
@@ -1130,6 +1144,7 @@ impl WindowInputEngine {
                 Ok(()) => {
                     self.retry = false;
                     self.held = None;
+                    self.rebound_pending_pointer = false;
                     return Ok(());
                 }
                 Err(error) if attempt == 3 => return Err(error),
@@ -1572,6 +1587,7 @@ impl WindowInputEngine {
         } else {
             point.or(self.held.and_then(|old| old.point))
         };
+        self.rebound_pending_pointer = false;
         self.held = (!self.keys.is_empty() || !self.buttons.is_empty()).then_some(HeldInput {
             window_id: id,
             stream_slot: slot,

@@ -316,6 +316,7 @@ impl ConnectionPurpose {
                     | ControlMessage::AppWindowInputEpoch { .. }
                     | ControlMessage::AppWindowCommand { .. }
                     | ControlMessage::GetAppIcons { .. }
+                    | ControlMessage::PeerCapabilitiesExt { .. }
                     | ControlMessage::UpdateProfile(_)
                     | ControlMessage::RequestIdr { .. }
                     | ControlMessage::Ping { .. }

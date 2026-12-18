@@ -160,7 +160,7 @@ impl Actor {
                         self.expire_activation(std::time::Instant::now());
                     },
                     _ = token.cancelled() => {
-                        self.disconnected(attempt.saturating_add(1));
+                        self.disconnected(attempt.saturating_add(1).min(3));
                         let reason = tokio::select! {
                             _ = self.cancel.cancelled() => None,
                             reason = policy::video_disconnect_reason(|| transport.recv_control(), std::time::Duration::from_millis(300)) => reason,
