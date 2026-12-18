@@ -301,7 +301,8 @@ impl DesktopRuntime {
     }
 
     /// 读取该运行时最近一次确认落盘的完整设置快照；供写盘与重读双失败时执行确定性全量回滚。
-    pub(crate) fn last_confirmed_settings(&self) -> AppSettings {
+    #[doc(hidden)]
+    pub fn last_confirmed_settings(&self) -> AppSettings {
         self.ensure_confirmed_settings_baseline();
         let cache_ptr = Arc::as_ptr(&self.cached_settings);
         let registry = confirmed_settings_registry()
@@ -395,6 +396,50 @@ impl DesktopRuntime {
             }
         }
         self.record_confirmed_settings(saved, false);
+    }
+
+    /// 提交账号通告中继已落盘的设置，避免并发 GUI 自启乐观草稿污染 `last_confirmed`。
+    /// 锁序固定为 `settings_save_queue -> cached_settings -> confirmed_settings_registry`；
+    /// 自启字段仅取已确认基线，且队列非空时不覆盖仍在飞行的 GUI 草稿。
+    pub(crate) fn commit_advertised_relay_settings(&self, mut saved: AppSettings) {
+        let queue = self
+            .settings_save_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut cached = self
+            .cached_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let cache_ptr = Arc::as_ptr(&self.cached_settings);
+        let mut registry = confirmed_settings_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        registry.retain(|entry| entry.cache.strong_count() > 0);
+
+        let confirmed_launch_on_startup = registry
+            .iter()
+            .find(|entry| entry.cache.as_ptr() == cache_ptr)
+            .map(|entry| entry.settings.launch_on_startup)
+            .unwrap_or(cached.launch_on_startup);
+        saved.launch_on_startup = confirmed_launch_on_startup;
+
+        if let Some(entry) = registry
+            .iter_mut()
+            .find(|entry| entry.cache.as_ptr() == cache_ptr)
+        {
+            if saved.revision >= entry.settings.revision {
+                entry.settings = saved.clone();
+            }
+        } else {
+            registry.push(ConfirmedSettingsEntry {
+                cache: Arc::downgrade(&self.cached_settings),
+                settings: saved.clone(),
+            });
+        }
+
+        if queue.is_empty() && saved.revision >= cached.revision {
+            *cached = saved;
+        }
     }
 
     /// 以单一原子回滚事务清空建立在失败草稿之上的全部后代修订、还原缓存与 `last_confirmed`，

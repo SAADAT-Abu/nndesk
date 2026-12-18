@@ -2,7 +2,7 @@
 //!
 //! @author kongweiguang
 
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering};
 
 use nndesk_application::ports::{
     storage::{SecretVault, SettingsStore},
@@ -23,6 +23,16 @@ use crate::{
     },
     shared_peer::{current_device_os, resolve_effective_device_name},
 };
+
+/// 中继落盘前的集成测试观察点；回调克隆后再执行，避免测试门控中毒全局登记锁。
+type AdvertisedRelaySaveHook = Arc<dyn Fn() + Send + Sync + 'static>;
+static ADVERTISED_RELAY_SAVE_HOOK: OnceLock<Mutex<Option<AdvertisedRelaySaveHook>>> =
+    OnceLock::new();
+
+/// 获取中继落盘测试观察点，仅供确定性编排并发设置事务。
+fn advertised_relay_save_hook() -> &'static Mutex<Option<AdvertisedRelaySaveHook>> {
+    ADVERTISED_RELAY_SAVE_HOOK.get_or_init(|| Mutex::new(None))
+}
 
 impl AccountSyncManager {
     /// 启动恢复登录态后重新挂载发现提示。
@@ -476,12 +486,34 @@ impl AccountSyncManager {
         }
     }
 
+    /// 安装或清除中继落盘前的测试观察点；生产路径不安装时仅检查空观察点。
+    #[doc(hidden)]
+    pub fn set_advertised_relay_save_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *advertised_relay_save_hook()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    /// 在中继写盘前执行测试观察点，回调期间不持有登记表锁，避免门控与测试清理形成死锁。
+    fn run_advertised_relay_save_hook_for_test(&self) {
+        let hook = advertised_relay_save_hook()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// 登录/注册发现自建中继后自动应用或挂载 QAD 提示（尊重用户显式自定义或禁用中继策略）。
     ///
     /// 设计原因（Codex M09 / P2-01）：若已注入 `settings_save_lock`，持锁后若可取得 `DesktopRuntime` 弱引用，
     /// 必须先调用 `drain_settings_save_queue_locked` 排空待落盘 GUI 设置队列，再读取最新磁盘设置与修订号，
     /// 避免并发 GUI 保存队列中的修订因 CAS 冲突而丢失，同时保留内存中已与 OS 对账的 `launch_on_startup`。
-    /// 已落盘后的缓存更新必须复用 runtime 的修订感知入口，才能同步推进 `last_confirmed`，避免后台中继写入覆盖其他写者。
+    /// 已落盘后的提交流程必须同步维护缓存修订与 `last_confirmed`，且不得把并发 GUI 自启草稿写入确认基线。
     pub(super) async fn auto_apply_advertised_relay(&self, relay_url: &str) {
         let _save_guard = match self.settings_save_lock.get() {
             Some(lock) => Some(lock.lock().await),
@@ -507,6 +539,8 @@ impl AccountSyncManager {
                 let mut next = current.clone();
                 next.device_name = resolve_effective_device_name(&next.device_name);
                 next.relay_policy = RelayPolicy::Custom(urls);
+                // 测试可在此暂停已排空队列、尚未写盘的中继保存，确定性插入 GUI 乐观事务。
+                self.run_advertised_relay_save_hook_for_test();
                 if let Ok(saved) = self
                     .settings_store
                     .save_if_revision_matches(&next, current.revision)
@@ -515,20 +549,17 @@ impl AccountSyncManager {
                     *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) =
                         saved.device_name.clone();
                     self.host_orchestrator.update_host_name(&saved.device_name);
-                    let updated = {
-                        let cached = self
-                            .cached_settings
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        let mut updated = saved.clone();
-                        updated.launch_on_startup = cached.launch_on_startup;
-                        updated
-                    };
                     if let Some(rt) = &runtime {
-                        // 该入口同时维护缓存修订与 `last_confirmed`，不能绕过 runtime 直接覆盖共享缓存。
-                        rt.update_cached_settings_if_not_stale(&updated);
+                        // 专用提交流程以已确认自启值更新基线，并避让队列中的 GUI 乐观草稿。
+                        rt.commit_advertised_relay_settings(saved.clone());
                     } else {
                         // 独立管理器或运行时已销毁时保留原有原始锁回退路径。
+                        let mut updated = saved.clone();
+                        updated.launch_on_startup = self
+                            .cached_settings
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .launch_on_startup;
                         *self
                             .cached_settings
                             .lock()

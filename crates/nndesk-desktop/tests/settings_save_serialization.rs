@@ -63,6 +63,18 @@ impl Drop for GuiOptimisticHookGuard {
     }
 }
 
+/// 中继落盘观察点作用域守卫：确保断言失败也不会把门控泄漏给同二进制内的后续测试。
+struct AdvertisedRelaySaveHookGuard(Arc<DesktopRuntime>);
+
+impl Drop for AdvertisedRelaySaveHookGuard {
+    /// 清除进程全局中继落盘观察点。
+    fn drop(&mut self) {
+        self.0
+            .account_sync
+            .set_advertised_relay_save_hook_for_test(None);
+    }
+}
+
 /// 可控的模拟 `AutoStartPort`：支持在开启自启时按需卡住门控并注入确定性失败。
 struct ControlledFailingAutoStart {
     gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
@@ -109,6 +121,62 @@ impl AutoStartPort for ControlledFailingAutoStart {
         Err(AppError::Internal(
             "simulated auto_start failure".to_owned(),
         ))
+    }
+}
+
+/// 可门控且如实记录状态的自启端口：首次启用可暂停，后续回滚禁用必须成功并更新记录。
+struct GatedRecordingAutoStart {
+    enabled: Mutex<bool>,
+    gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+}
+
+impl GatedRecordingAutoStart {
+    /// 构造首次启用时发放入口通知并等待放行的自启端口。
+    fn gated() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        (
+            Self {
+                enabled: Mutex::new(false),
+                gate: Mutex::new(Some((entered_tx, release_rx))),
+            },
+            entered_rx,
+            release_tx,
+        )
+    }
+}
+
+impl AutoStartPort for GatedRecordingAutoStart {
+    /// 返回该测试端口最近一次成功应用的自启状态。
+    fn is_enabled(&self) -> Result<bool, AppError> {
+        Ok(*self
+            .enabled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    /// 首次启用时等待测试放行；放行后如实记录状态，禁用路径不门控以便验证失败回滚。
+    fn set_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        if enabled {
+            let gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                if release_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    return Err(AppError::Internal(
+                        "timed out waiting to apply auto_start".to_owned(),
+                    ));
+                }
+            }
+        }
+        *self
+            .enabled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = enabled;
+        Ok(())
     }
 }
 
@@ -1132,6 +1200,237 @@ async fn auto_apply_advertised_relay_drains_queued_gui_saves_before_cas_save() {
 
     let _ = stop_tx.send(());
     let _ = srv_task.await;
+    drop(bridge);
+    rt.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5)))
+        .await
+        .expect("shutdown desktop runtime");
+}
+
+/// P2 回归：中继写盘与 GUI 自启乐观事务交错时，提交流程不得把未确认的自启翻转写入基线；
+/// 后续 GUI 写盘与磁盘重读双失败后，缓存和 `last_confirmed` 必须保留原始自启值及新中继策略。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_apply_advertised_relay_never_commits_optimistic_autostart_to_rollback_baseline() {
+    use nndesk_application::ports::transport::TransportEndpoint;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let _gui_guard = GuiThreadTestGuard::acquire();
+    let temp = TempDir::new().expect("temp dir");
+    let layout = DataDirLayout::from_root(temp.path().to_path_buf()).expect("layout");
+    let rt = DesktopRuntime::start(tokio::runtime::Handle::current(), layout.clone(), true)
+        .await
+        .expect("start desktop runtime");
+    rt.account_sync.attach_desktop_runtime(&rt);
+    let bridge = rt.ui_bridge();
+
+    // 建立 rev = 1 的已确认基线：DefaultN0 且未启用自启。
+    assert!(!is_real_gui_thread(), "基线建立必须在非 GUI 线程执行");
+    let mut baseline = rt.cached_settings();
+    baseline.relay_policy = RelayPolicy::DefaultN0;
+    baseline.launch_on_startup = false;
+    let baseline_revision = baseline.revision;
+    let confirmed = bridge
+        .save_settings(baseline, baseline_revision)
+        .expect("confirmed baseline save");
+    let confirmed_revision = confirmed.revision;
+    let initial_launch_on_startup = confirmed.launch_on_startup;
+    assert!(!initial_launch_on_startup);
+    assert_eq!(confirmed.relay_policy, RelayPolicy::DefaultN0);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock auth server");
+    let server_url = format!("http://{}", listener.local_addr().expect("server addr"));
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let local_ep_str = rt.endpoint.local_endpoint_id().as_str().to_owned();
+    let srv_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                res = listener.accept() => {
+                    let Ok((mut stream, _)) = res else { break; };
+                    let local_ep = local_ep_str.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.starts_with("GET /api/v1/health") {
+                            serde_json::json!({
+                                "status": "ok",
+                                "version": "1.0.0",
+                                "relay_url": "https://p2-autostart-relay.example.com",
+                                "embedded_relay_enabled": true,
+                                "registration_mode": "open"
+                            }).to_string()
+                        } else if req.starts_with("POST /api/v1/auth/login") {
+                            serde_json::json!({
+                                "token": "p2-autostart-token",
+                                "expires_at": "2099-01-01T00:00:00Z",
+                                "user": { "id": "u-p2-autostart", "username": "p2-autostart-user" }
+                            }).to_string()
+                        } else if req.starts_with("POST /api/v1/devices/register") {
+                            serde_json::json!({
+                                "endpoint_id": local_ep,
+                                "name": "P2-Autostart-Host",
+                                "os": "windows",
+                                "role": "host",
+                                "favorite": false,
+                                "wol_mac": null,
+                                "wol_broadcast": null,
+                                "relay_url": "https://p2-autostart-relay.example.com",
+                                "direct_addrs": [],
+                                "last_seen_at": "2026-01-01T00:00:00Z",
+                                "online": true
+                            }).to_string()
+                        } else {
+                            serde_json::json!({
+                                "devices": [],
+                                "controller_endpoint_ids": []
+                            }).to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        }
+    });
+
+    // GUI 队列保存会在自启前置应用处暂停；放行后必须能成功应用自启，才能继续验证磁盘失败回滚。
+    let (auto_start, autostart_entered_rx, release_autostart_tx) = GatedRecordingAutoStart::gated();
+    let auto_start = Arc::new(auto_start);
+    let auto_start_port: Arc<dyn AutoStartPort> = auto_start.clone();
+    rt.prefs.set_auto_start_for_test(auto_start_port);
+
+    // 在中继完成初始队列排空、尚未写盘时暂停，方便在同一修订窗口插入真实 GUI 自启事务。
+    let (relay_save_entered_tx, relay_save_entered_rx) = mpsc::channel();
+    let (release_relay_save_tx, release_relay_save_rx) = mpsc::channel();
+    let release_relay_save_rx = Mutex::new(release_relay_save_rx);
+    rt.account_sync
+        .set_advertised_relay_save_hook_for_test(Some(Arc::new(move || {
+            relay_save_entered_tx
+                .send(())
+                .expect("notify relay save gate entered");
+            release_relay_save_rx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release relay save gate");
+        })));
+    let _relay_hook_guard = AdvertisedRelaySaveHookGuard(Arc::clone(&rt));
+
+    let rt_login = Arc::clone(&rt);
+    let url_for_login = server_url.clone();
+    let login_task = tokio::spawn(async move {
+        rt_login
+            .account_sync
+            .login(&url_for_login, "p2-autostart-user", "secret")
+            .await
+    });
+    relay_save_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("relay save pauses after draining the settings queue");
+
+    // 真实 GUI 路径先保留 rev = 1 的确认基线，再把自启乐观翻转及 rev = 2 草稿入队。
+    let rt_gui = Arc::clone(&rt);
+    let bridge_gui = Arc::clone(&bridge);
+    std::thread::spawn(move || {
+        record_gui_thread();
+        assert!(is_real_gui_thread(), "自启翻转必须走真实 GUI 乐观路径");
+        let mut draft = rt_gui.cached_settings();
+        assert_eq!(draft.revision, confirmed_revision);
+        assert_eq!(draft.relay_policy, RelayPolicy::DefaultN0);
+        draft.launch_on_startup = !initial_launch_on_startup;
+        let optimistic = bridge_gui
+            .save_settings(draft, confirmed_revision)
+            .expect("optimistic GUI autostart toggle enqueues");
+        assert_eq!(optimistic.revision, confirmed_revision + 1);
+        assert_eq!(optimistic.launch_on_startup, !initial_launch_on_startup);
+    })
+    .join()
+    .expect("join GUI autostart toggle");
+    assert_eq!(
+        rt.cached_settings().launch_on_startup,
+        !initial_launch_on_startup
+    );
+    assert_eq!(
+        rt.last_confirmed_settings().launch_on_startup,
+        initial_launch_on_startup,
+        "GUI 入队不得改写预翻转确认基线"
+    );
+
+    // 放行中继写盘；GUI 后台任务取得串行锁后会在自启门控处暂停，此时中继提交已经完成。
+    release_relay_save_tx
+        .send(())
+        .expect("release relay disk save");
+    autostart_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("queued GUI save pauses before its disk write");
+    let relay_saved = rt
+        .settings_store
+        .load()
+        .await
+        .expect("load successfully saved relay settings");
+    let settings_path = layout.settings_path();
+    let backup_toml = std::fs::read(&settings_path).expect("backup relay-saved settings.toml");
+
+    // 让排队 GUI 写盘与失败后的权威重读都失败，强制回滚使用 `last_confirmed`。
+    std::fs::remove_file(&settings_path).expect("remove relay-saved settings.toml");
+    std::fs::create_dir(&settings_path).expect("block settings.toml with dir");
+    release_autostart_tx
+        .send(())
+        .expect("release queued GUI autostart apply");
+    tokio::time::timeout(Duration::from_secs(10), rt.wait_for_settings_saves_idle())
+        .await
+        .expect("queued GUI failure and rollback settle");
+
+    // 先恢复现场并加入后台任务，再统一断言，避免失败时留下门控或服务器任务。
+    std::fs::remove_dir(&settings_path).expect("remove blocking dir");
+    std::fs::write(&settings_path, backup_toml).expect("restore relay-saved settings.toml");
+    login_task
+        .await
+        .expect("join login")
+        .expect("login succeeds");
+    let _ = stop_tx.send(());
+    let _ = srv_task.await;
+
+    let expected_relay_policy =
+        RelayPolicy::Custom(vec!["https://p2-autostart-relay.example.com".to_owned()]);
+    assert_eq!(relay_saved.revision, confirmed_revision + 1);
+    assert_eq!(relay_saved.relay_policy, expected_relay_policy);
+    assert_eq!(
+        relay_saved.launch_on_startup, initial_launch_on_startup,
+        "中继落盘回执必须保留已确认自启值"
+    );
+
+    let cached = rt.cached_settings();
+    assert_eq!(
+        cached.launch_on_startup, initial_launch_on_startup,
+        "双失败回滚不得恢复失败的 GUI 乐观自启翻转"
+    );
+    assert_eq!(cached.relay_policy, expected_relay_policy);
+    assert_eq!(cached.revision, relay_saved.revision);
+    let last_confirmed = rt.last_confirmed_settings();
+    assert_eq!(
+        last_confirmed.launch_on_startup, initial_launch_on_startup,
+        "中继提交绝不能把乐观自启草稿提升为 last_confirmed"
+    );
+    assert_eq!(last_confirmed.relay_policy, expected_relay_policy);
+    assert!(
+        !auto_start
+            .is_enabled()
+            .expect("read recorded auto_start state"),
+        "GUI 写盘失败后必须回滚 OS 自启状态"
+    );
+
+    rt.account_sync
+        .set_advertised_relay_save_hook_for_test(None);
     drop(bridge);
     rt.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5)))
         .await
