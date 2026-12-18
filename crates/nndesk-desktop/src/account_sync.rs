@@ -11,10 +11,11 @@ mod tasks;
 pub use relay::extract_startup_custom_relay_hint;
 #[path = "account_sync_trust.rs"]
 mod trust;
+pub(crate) use trust::strip_dynamic_same_account_trusted_peers;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -99,6 +100,11 @@ pub struct AccountSyncManager {
     pub(crate) allow_same_account: Mutex<bool>,
     pub(crate) device_name: Mutex<String>,
     pub(crate) sync_lock: AsyncMutex<()>,
+    /// 串行化 `base_policy` / `allow_same_account` 更新与向 `host_orchestrator` 发布有效策略，
+    /// 避免并发云端同步与本地开关竞态导致已关闭的 `allow_incoming` 被旧策略覆盖。
+    pub(crate) policy_apply_lock: Mutex<()>,
+    pub(crate) settings_save_lock: OnceLock<Arc<AsyncMutex<()>>>,
+    pub(crate) runtime_weak: OnceLock<Weak<crate::runtime::DesktopRuntime>>,
     pub(crate) heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
 }
 
@@ -137,8 +143,21 @@ impl AccountSyncManager {
             allow_same_account: Mutex::new(init.allow_same_account),
             device_name: Mutex::new(clean_name),
             sync_lock: AsyncMutex::new(()),
+            policy_apply_lock: Mutex::new(()),
+            settings_save_lock: OnceLock::new(),
+            runtime_weak: OnceLock::new(),
             heartbeat_cancel: AsyncMutex::new(None),
         }))
+    }
+
+    /// 注入桌面端设置持久化串行锁，保证后台中继自动切换与用户设置保存队列互斥不丢修订。
+    pub fn attach_settings_save_lock(&self, lock: Arc<AsyncMutex<()>>) {
+        let _ = self.settings_save_lock.set(lock);
+    }
+
+    /// 注入所属 `DesktopRuntime` 弱引用，供后台自动切换中继时在持 `settings_save_lock` 期间先排空待落盘 GUI 设置队列。
+    pub fn attach_desktop_runtime(&self, runtime: &Arc<crate::runtime::DesktopRuntime>) {
+        let _ = self.runtime_weak.set(Arc::downgrade(runtime));
     }
 
     /// 启动时从 `EncryptedSecretVault` 静默恢复已保存的账号会话，刷新健康检查 QAD 提示并启动 30s 心跳。
@@ -264,24 +283,42 @@ impl AccountSyncManager {
         self.update_base_policy_and_name_with_service_sync(policy, device_name, true)
     }
 
-    /// 供完整设置保存路径调用：由外层统一合并发送单次 `UpdateConfig` 时跳过重复异步推送，避免乱序覆盖。
+    /// 供完整设置保存路径调用：在 `policy_apply_lock` 保护下先更新 `base_policy` 再合成发布有效策略，
+    /// 失败时原子回滚 `base_policy`，防止并发云端同步在更新窗口内读到旧策略并覆盖新修改。
     pub(crate) fn update_base_policy_and_name_with_service_sync(
         self: &Arc<Self>,
         policy: AccessPolicy,
         device_name: String,
         push_to_service: bool,
     ) -> Result<(), String> {
+        policy
+            .validate()
+            .map_err(|err| format!("更新被控端访问策略失败：{err}"))?;
         let effective = resolve_effective_device_name(&device_name);
-        *self.base_policy.lock().unwrap_or_else(|p| p.into_inner()) = policy.clone();
-        *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = effective.clone();
-        self.host_orchestrator.update_host_name(&effective);
-        self.apply_effective_access_policy()?;
-        if push_to_service && let Some(ref svc) = self.service_host {
-            svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
-                device_name: Some(effective),
-                access_policy: Some(policy),
-                ..nndesk_infrastructure::HostServiceConfigPatch::default()
-            });
+        {
+            let _apply_guard = self
+                .policy_apply_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let prev_policy = {
+                let mut guard = self.base_policy.lock().unwrap_or_else(|p| p.into_inner());
+                let prev = guard.clone();
+                *guard = policy.clone();
+                prev
+            };
+            if let Err(err) = self.apply_effective_access_policy_locked() {
+                *self.base_policy.lock().unwrap_or_else(|p| p.into_inner()) = prev_policy;
+                return Err(err);
+            }
+            *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = effective.clone();
+            self.host_orchestrator.update_host_name(&effective);
+            if push_to_service && let Some(ref svc) = self.service_host {
+                svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
+                    device_name: Some(effective),
+                    access_policy: Some(policy),
+                    ..nndesk_infrastructure::HostServiceConfigPatch::default()
+                });
+            }
         }
         let signed_in = self
             .state
@@ -303,23 +340,40 @@ impl AccountSyncManager {
         self.set_allow_same_account_control_with_service_sync(allow, true)
     }
 
-    /// 完整偏好保存可跳过内部推送，由外层与其他字段合并为单次 UpdateConfig。
+    /// 完整偏好保存可跳过内部推送，由外层与其他字段合并为单次 UpdateConfig；
+    /// 更新与发布均受 `policy_apply_lock` 串行保护，失败时回滚旧开关。
     pub(crate) fn set_allow_same_account_control_with_service_sync(
         &self,
         allow: bool,
         push_to_service: bool,
     ) -> Result<(), String> {
-        *self
-            .allow_same_account
+        let _apply_guard = self
+            .policy_apply_lock
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = allow;
+            .unwrap_or_else(|p| p.into_inner());
+        let prev_allow = {
+            let mut guard = self
+                .allow_same_account
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let prev = *guard;
+            *guard = allow;
+            prev
+        };
+        if let Err(err) = self.apply_effective_access_policy_locked() {
+            *self
+                .allow_same_account
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = prev_allow;
+            return Err(err);
+        }
         if push_to_service && let Some(ref svc) = self.service_host {
             svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
                 allow_same_account: Some(allow),
                 ..nndesk_infrastructure::HostServiceConfigPatch::default()
             });
         }
-        self.apply_effective_access_policy()
+        Ok(())
     }
 
     /// 探测自建服务器 `/api/v1/health` 连通性，缓存 QAD 端口与证书固定信息并返回实测延迟与中继状态。

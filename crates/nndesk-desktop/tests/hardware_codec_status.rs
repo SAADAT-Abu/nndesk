@@ -58,6 +58,9 @@ fn service_snapshot(dto: Option<HostHardwareCodecDto>) -> HostServiceSnapshot {
         identity_adopted: true,
         incoming_controllers: Vec::new(),
         hardware_codec: dto,
+        assist_auth_mode: None,
+        allow_same_account: None,
+        unattended_password_configured: None,
     }
 }
 

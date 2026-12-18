@@ -882,13 +882,12 @@ fn select_primary_vdd_inf(infs: &[PathBuf]) -> Option<PathBuf> {
 
 /// 在仅用于真实 MttVDD 在线探测时，安全核验目标配置目录是否对当前用户进程可写（使用随机 UUID 原子创建并立即清理空探针文件，避免多线程并发冲突）。
 #[cfg(windows)]
-#[cfg(windows)]
 mod win_ops {
     use std::{
         fs,
         mem::size_of,
         os::windows::process::CommandExt,
-        path::Path,
+        path::{Path, PathBuf},
         process::Command,
         time::{Duration, Instant},
     };
@@ -980,6 +979,16 @@ mod win_ops {
         }
     }
 
+    /// 拼接 `%SystemRoot%\System32\<tool>` 绝对路径（缺省回退 `C:\Windows`），防止提权路径受 `PATH` 劫持。
+    fn system32_tool_path(tool_name: &str) -> PathBuf {
+        let system_root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        system_root.join("System32").join(tool_name)
+    }
+
+    /// 管理员提权安装随包 MttVDD 驱动并配置配置目录跨语言 ACL。
     pub(super) fn setup_bundled_vdd_driver_win(inf_path: &Path) -> Result<String, InfraError> {
         ensure_elevated(
             "setup_bundled_vdd_driver",
@@ -1010,12 +1019,13 @@ mod win_ops {
         .map_err(|err| err.into_infra_error())?;
 
         let grant_spec = format!("{BUILTIN_USERS_SID}:(OI)(CI)M");
-        let acl_output = Command::new("icacls.exe")
+        let icacls_path = system32_tool_path("icacls.exe");
+        let acl_output = Command::new(&icacls_path)
             .args([MTT_VDD_CONFIG_DIR, "/grant", &grant_spec, "/T", "/C"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|err| InfraError::VirtualDisplay {
-                reason: format!("执行 icacls.exe 配置目录权限失败：{err}"),
+                reason: format!("执行 {} 配置目录权限失败：{err}", icacls_path.display()),
             })?;
         if !acl_output.status.success() {
             let acl_diag = format!(
@@ -1042,14 +1052,15 @@ mod win_ops {
         }
 
         // 3. 通过 pnputil 预置驱动包至 DriverStore 并获取发布名 oem<N>.inf。
-        let output = Command::new("pnputil.exe")
+        let pnputil_path = system32_tool_path("pnputil.exe");
+        let output = Command::new(&pnputil_path)
             .arg("/add-driver")
             .arg(inf_path)
             .arg("/install")
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|err| InfraError::VirtualDisplay {
-                reason: format!("执行 pnputil.exe 安装驱动失败：{err}"),
+                reason: format!("执行 {} 安装驱动失败：{err}", pnputil_path.display()),
             })?;
 
         let exit_code = output.status.code().unwrap_or(-1);
@@ -1211,12 +1222,16 @@ mod win_ops {
             String::from("已清理 NNDesk 虚拟屏托管标记")
         };
         if let Some(oem_inf) = target_oem {
-            let output = Command::new("pnputil.exe")
+            let pnputil_path = system32_tool_path("pnputil.exe");
+            let output = Command::new(&pnputil_path)
                 .args(["/delete-driver", &oem_inf, "/uninstall", "/force"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .map_err(|err| InfraError::VirtualDisplay {
-                    reason: format!("执行 pnputil.exe 卸载驱动 {oem_inf} 失败：{err}"),
+                    reason: format!(
+                        "执行 {} 卸载驱动 {oem_inf} 失败：{err}",
+                        pnputil_path.display()
+                    ),
                 })?;
             let exit_code = output.status.code().unwrap_or(-1);
             if exit_code != 0 && exit_code != EXIT_REBOOT_REQUIRED {
@@ -1381,6 +1396,7 @@ mod win_ops {
         ))
     }
 
+    /// 定位同目录 `nndesk-host.exe`，通过 Win32 `ShellExecuteExW("runas", ...)` 发起受控白名单 UAC 提权执行并等待退出。
     pub(super) fn launch_elevated_host_driver_setup_win(
         action: DriverSetupAction,
     ) -> Result<(), InfraError> {
@@ -1421,7 +1437,7 @@ mod win_ops {
         // SAFETY: 所有宽字符串缓冲在 `ShellExecuteExW` 调用期间保持有效，`cbSize` 已正确初始化。
         if let Err(err) = unsafe { ShellExecuteExW(&mut exec_info) } {
             let last_err = unsafe { GetLastError() };
-            if last_err == ERROR_CANCELLED {
+            if err.code() == ERROR_CANCELLED.to_hresult() || last_err == ERROR_CANCELLED {
                 return Err(InfraError::PermissionDenied {
                     action: "launch_elevated_host_driver_setup",
                     reason: "用户取消了管理员权限确认（UAC）".to_owned(),
@@ -1484,7 +1500,7 @@ mod win_ops {
         if !is_valid_inf_filename(source_inf_name) {
             return None;
         }
-        let output = Command::new("pnputil.exe")
+        let output = Command::new(system32_tool_path("pnputil.exe"))
             .arg("/enum-drivers")
             .creation_flags(CREATE_NO_WINDOW)
             .output()

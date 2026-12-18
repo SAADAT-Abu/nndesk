@@ -57,6 +57,83 @@ use crate::{
     transfer_manager::TransferManager,
 };
 
+/// 从本地加密 Vault 加载的被控服务敏感凭据快照与三态补丁；
+/// 读取异常时保持 `PatchValue::Unchanged` 并记录告警，绝不折叠为 `Clear` 误抹除服务密钥。
+pub struct LoadedVaultServiceSecrets {
+    pub unattended_secret: Option<zeroize::Zeroizing<Vec<u8>>>,
+    pub unattended_secret_patch: nndesk_infrastructure::PatchValue<String>,
+    pub account_session_json: Option<String>,
+    pub account_session_patch: nndesk_infrastructure::PatchValue<String>,
+}
+
+/// 统一读取本地 Vault 中的无人值守密钥与云端账号会话并映射为精确三态补丁。
+///
+/// 设计原因（A-07 根治）：`load_secret(...).ok().flatten()` 会把 Vault 临时读取或解密异常
+/// 折叠成 `None`，再经 `PatchValue::from_clearable` 变成 `Clear` 抹除系统服务密钥；
+/// 必须显式区分 `Ok(None)`（`Clear`）与 `Err`（`Unchanged`）。
+pub async fn load_vault_service_secrets(vault: &dyn SecretVault) -> LoadedVaultServiceSecrets {
+    let (unattended_secret, unattended_secret_patch) = match vault
+        .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
+        .await
+    {
+        Ok(Some(raw)) if !raw.is_empty() => {
+            let sec = zeroize::Zeroizing::new(raw);
+            let patch =
+                nndesk_infrastructure::PatchValue::Set(encode_host_secret_b64(sec.as_slice()));
+            (Some(sec), patch)
+        }
+        Ok(_) => (None, nndesk_infrastructure::PatchValue::Clear),
+        Err(err) => {
+            warn!("读取加密 Vault 无人值守密钥失败，保留服务现有密钥不变：{err}");
+            (None, nndesk_infrastructure::PatchValue::Unchanged)
+        }
+    };
+    let (account_session_json, account_session_patch) =
+        match vault.load_secret(ACCOUNT_SESSION_VAULT_KEY).await {
+            Ok(Some(raw)) => match String::from_utf8(raw) {
+                Ok(text) if !text.trim().is_empty() => (
+                    Some(text.clone()),
+                    nndesk_infrastructure::PatchValue::Set(text),
+                ),
+                Ok(_) => (None, nndesk_infrastructure::PatchValue::Clear),
+                Err(err) => {
+                    warn!("解码加密 Vault 云端会话 UTF-8 失败，保留服务现有会话不变：{err}");
+                    (None, nndesk_infrastructure::PatchValue::Unchanged)
+                }
+            },
+            Ok(None) => (None, nndesk_infrastructure::PatchValue::Clear),
+            Err(err) => {
+                warn!("读取加密 Vault 云端会话失败，保留服务现有会话不变：{err}");
+                (None, nndesk_infrastructure::PatchValue::Unchanged)
+            }
+        };
+    LoadedVaultServiceSecrets {
+        unattended_secret,
+        unattended_secret_patch,
+        account_session_json,
+        account_session_patch,
+    }
+}
+
+/// 按是否已显式持久化界面偏好、无人值守策略与密钥就绪态推导启动期有效远程协助鉴权模式。
+///
+/// 设计原因：内嵌冷启动、服务委派冷启动与远程提权补丁构造必须复用同一规则，
+/// 避免仅配置过无人值守密码而尚未保存 `ui_preferences.json` 时服务侧退回 `PinOnly`。
+pub(crate) fn resolve_startup_assist_auth_mode(
+    has_explicit_assist_auth_mode: bool,
+    ui_mode: nndesk_ui::AssistAuthMode,
+    allow_unattended: bool,
+    has_unattended_secret: bool,
+) -> nndesk_ui::AssistAuthMode {
+    if has_explicit_assist_auth_mode {
+        ui_mode
+    } else if allow_unattended && has_unattended_secret {
+        nndesk_ui::AssistAuthMode::Both
+    } else {
+        nndesk_ui::AssistAuthMode::PinOnly
+    }
+}
+
 /// 冷启动阶段探测并按需移交后台系统服务身份所需的只读输入上下文。
 pub(super) struct ServiceHostBootstrapArgs<'a> {
     pub(super) runtime_handle: &'a tokio::runtime::Handle,
@@ -65,8 +142,10 @@ pub(super) struct ServiceHostBootstrapArgs<'a> {
     pub(super) host_seed: zeroize::Zeroizing<[u8; 32]>,
     pub(super) settings: &'a AppSettings,
     pub(super) ui_prefs: &'a UiExtraPreferences,
-    pub(super) saved_unattended_secret: Option<&'a zeroize::Zeroizing<Vec<u8>>>,
-    pub(super) saved_account_session_json: Option<String>,
+    pub(super) has_explicit_assist_auth_mode: bool,
+    pub(super) has_unattended_secret: bool,
+    pub(super) unattended_secret_patch: nndesk_infrastructure::PatchValue<String>,
+    pub(super) account_session_patch: nndesk_infrastructure::PatchValue<String>,
     pub(super) window_cmd_tx: &'a Sender<WindowCommand>,
 }
 
@@ -84,21 +163,22 @@ pub(super) async fn connect_service_host_and_select_seed(
             .map(|state| state.is_active_or_starting())
             .unwrap_or(false);
         if service_active {
+            let startup_auth_mode = resolve_startup_assist_auth_mode(
+                args.has_explicit_assist_auth_mode,
+                args.ui_prefs.assist_auth_mode,
+                args.settings.access_policy.allow_unattended,
+                args.has_unattended_secret,
+            );
             let initial_patch = HostServiceConfigPatch {
                 device_name: Some(args.settings.device_name.clone()),
                 relay_policy: Some(args.settings.relay_policy.clone()),
                 access_policy: Some(args.settings.access_policy.clone()),
                 enable_lan_discovery: Some(args.settings.enable_lan_discovery),
-                assist_auth_mode: Some(map_ui_auth_mode_to_dto(args.ui_prefs.assist_auth_mode)),
+                assist_auth_mode: Some(map_ui_auth_mode_to_dto(startup_auth_mode)),
                 allow_file_transfer: Some(args.ui_prefs.allow_assist_file_transfer),
                 allow_same_account: Some(args.ui_prefs.allow_same_account_control),
-                unattended_secret_b64: nndesk_infrastructure::PatchValue::from_clearable(
-                    args.saved_unattended_secret
-                        .map(|sec| encode_host_secret_b64(sec.as_slice())),
-                ),
-                account_session_json: nndesk_infrastructure::PatchValue::from_clearable(
-                    args.saved_account_session_json.clone(),
-                ),
+                unattended_secret_b64: args.unattended_secret_patch,
+                account_session_json: args.account_session_patch,
                 preferred_virtual_display: nndesk_infrastructure::PatchValue::from_clearable(
                     args.ui_prefs.preferred_virtual_display_driver.clone(),
                 ),
@@ -287,41 +367,28 @@ pub(super) fn build_and_start_host_service(
         let allow_ft = Arc::clone(&allow_ft_for_adopt);
         Box::pin(async move {
             let ui_prefs = prefs.ui_preferences();
-            let enable_lan_discovery = cached_settings
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .enable_lan_discovery;
-            let saved_unattended_secret = vault
-                .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
-                .await
-                .ok()
-                .flatten()
-                .map(zeroize::Zeroizing::new)
-                .filter(|secret| !secret.is_empty());
-            let saved_account_session_json = vault
-                .load_secret(ACCOUNT_SESSION_VAULT_KEY)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|raw| String::from_utf8(raw).ok())
-                .filter(|s| !s.trim().is_empty());
+            let (enable_lan_discovery, cached_access_policy) = {
+                let guard = cached_settings.lock().unwrap_or_else(|p| p.into_inner());
+                (guard.enable_lan_discovery, guard.access_policy.clone())
+            };
+            let loaded_secrets = load_vault_service_secrets(vault.as_ref()).await;
+            let startup_auth_mode = resolve_startup_assist_auth_mode(
+                prefs.has_explicit_assist_auth_mode(),
+                ui_prefs.assist_auth_mode,
+                cached_access_policy.allow_unattended,
+                loaded_secrets.unattended_secret.is_some(),
+            );
 
             HostServiceConfigPatch {
                 device_name: Some(orchestrator.host_name()),
                 relay_policy: Some(endpoint.relay_policy()),
-                access_policy: Some(orchestrator.access_policy()),
+                access_policy: Some(cached_access_policy),
                 enable_lan_discovery: Some(enable_lan_discovery),
-                assist_auth_mode: Some(map_ui_auth_mode_to_dto(ui_prefs.assist_auth_mode)),
+                assist_auth_mode: Some(map_ui_auth_mode_to_dto(startup_auth_mode)),
                 allow_file_transfer: Some(allow_ft.load(Ordering::Relaxed)),
                 allow_same_account: Some(ui_prefs.allow_same_account_control),
-                unattended_secret_b64: nndesk_infrastructure::PatchValue::from_clearable(
-                    saved_unattended_secret
-                        .as_ref()
-                        .map(|sec| encode_host_secret_b64(sec.as_slice())),
-                ),
-                account_session_json: nndesk_infrastructure::PatchValue::from_clearable(
-                    saved_account_session_json,
-                ),
+                unattended_secret_b64: loaded_secrets.unattended_secret_patch,
+                account_session_json: loaded_secrets.account_session_patch,
                 preferred_virtual_display: nndesk_infrastructure::PatchValue::from_clearable(
                     ui_prefs.preferred_virtual_display_driver.clone(),
                 ),

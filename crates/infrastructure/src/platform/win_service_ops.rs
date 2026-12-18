@@ -165,16 +165,39 @@ pub fn ensure_service_data_dir_acl(dir: &Path) -> Result<(), InfraError> {
     std::fs::create_dir_all(dir).map_err(|err| InfraError::storage_io("创建系统服务数据目录", err))
 }
 
+/// 等待 Windows 服务退出过渡态的轮询步长（250ms）。
+#[cfg(windows)]
+const SERVICE_STOP_POLL_INTERVAL_MS: u64 = 250;
+
+/// 等待 Windows 服务停止或退出 `STOP_PENDING` 的最大轮询次数（48 × 250ms = 12s）。
+#[cfg(windows)]
+const SERVICE_STOP_POLL_MAX_ATTEMPTS: usize = 48;
+
+/// `CreateServiceW` 遇到 `ERROR_SERVICE_MARKED_FOR_DELETE` 时的最大退避重试次数（20 × 250ms = 5s）。
+#[cfg(windows)]
+const CREATE_SERVICE_DELETE_RETRY_LIMIT: usize = 20;
+
 /// 幂等安装或更新 Windows 宿主服务、配置崩溃自动重启策略并立即启动至运行态（需要管理员权限）。
+///
+/// 关键稳健性处理：
+/// - 打开 SCM 显式申请 `SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE`，确保既有服务更新与新建均具合法权限；
+/// - `CreateServiceW` / `OpenServiceW` 取得的句柄在循环内立即由 `ScHandleGuard` 接管，避免 `ChangeServiceConfigW` 失败时句柄泄漏；
+/// - `CreateServiceW` 若遇 `ERROR_SERVICE_MARKED_FOR_DELETE`（1072），最多退避 20 × 250ms 等待 SCM 清理；
+/// - 若现有服务处于 `SERVICE_STOP_PENDING`，等待预算放宽至 12s（48 × 250ms），超时仍未退出停止态直接报错；
+/// - `StartServiceW` 若遇 `ERROR_SERVICE_ALREADY_RUNNING`（1056），立即复查 SCM 真实状态：
+///   若已运行则直接成功返回，若处于 `SERVICE_STOP_PENDING` 则等待停止后再重试启动，若已为 `SERVICE_STOPPED` 则单次重试启动再等待就绪。
 #[cfg(windows)]
 pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Result<(), InfraError> {
     use std::time::{Duration, Instant};
 
     use windows::Win32::{
-        Foundation::{ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_EXISTS, GetLastError},
+        Foundation::{
+            ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE,
+            GetLastError,
+        },
         System::Services::{
             ChangeServiceConfig2W, ChangeServiceConfigW, CreateServiceW, OpenSCManagerW,
-            OpenServiceW, QueryServiceStatus, SC_ACTION, SC_ACTION_RESTART,
+            OpenServiceW, QueryServiceStatus, SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_CONNECT,
             SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
             SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
             SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP_PENDING,
@@ -203,79 +226,97 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
     let display_name_w = to_wide_null(&config.display_name);
     let cmd_line_w = to_wide_null(&cmd_line);
 
-    // SAFETY: 打开本机 SCM（需要管理员权限），立即交由 RAII 守卫释放。
-    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CREATE_SERVICE) }
-        .map_err(|err| InfraError::InvalidInput {
-            field: "scm",
-            reason: format!("打开 Windows 服务管理器失败（请使用管理员权限运行）：{err}"),
-        })?;
+    // SAFETY: 显式申请 `SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE` 打开本机 SCM（需要管理员权限），立即交由 RAII 守卫释放。
+    let scm = unsafe {
+        OpenSCManagerW(
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE,
+        )
+    }
+    .map_err(|err| InfraError::InvalidInput {
+        field: "scm",
+        reason: format!("打开 Windows 服务管理器失败（请使用管理员权限运行）：{err}"),
+    })?;
     let _scm_guard = ScHandleGuard(scm);
 
-    let service = match unsafe {
-        CreateServiceW(
-            scm,
-            PCWSTR(service_name_w.as_ptr()),
-            PCWSTR(display_name_w.as_ptr()),
-            SERVICE_ALL_ACCESS,
-            SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_AUTO_START,
-            SERVICE_ERROR_NORMAL,
-            PCWSTR(cmd_line_w.as_ptr()),
-            PCWSTR::null(),
-            None,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            PCWSTR::null(),
-        )
-    } {
-        Ok(handle) => handle,
-        Err(err)
-            if err.code() == ERROR_SERVICE_EXISTS.to_hresult()
-                || unsafe { GetLastError() } == ERROR_SERVICE_EXISTS =>
-        {
-            // 已存在同名服务：打开并幂等校准可执行路径、显示名与自动启动类型，兼容升级覆盖安装。
-            let existing =
-                unsafe { OpenServiceW(scm, PCWSTR(service_name_w.as_ptr()), SERVICE_ALL_ACCESS) }
-                    .map_err(|open_err| InfraError::InvalidInput {
+    let mut marked_delete_retries = 0usize;
+    let service = loop {
+        // SAFETY: 所有宽字符串均以 NUL 结尾且在调用期间存活；返回的句柄立即交由 `ScHandleGuard` 释放。
+        match unsafe {
+            CreateServiceW(
+                scm,
+                PCWSTR(service_name_w.as_ptr()),
+                PCWSTR(display_name_w.as_ptr()),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                PCWSTR(cmd_line_w.as_ptr()),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            )
+        } {
+            Ok(handle) => break ScHandleGuard(handle),
+            Err(err) => {
+                let last = unsafe { GetLastError() };
+                if (err.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult()
+                    || last == ERROR_SERVICE_MARKED_FOR_DELETE)
+                    && marked_delete_retries < CREATE_SERVICE_DELETE_RETRY_LIMIT
+                {
+                    marked_delete_retries += 1;
+                    std::thread::sleep(Duration::from_millis(SERVICE_STOP_POLL_INTERVAL_MS));
+                    continue;
+                }
+                if err.code() == ERROR_SERVICE_EXISTS.to_hresult() || last == ERROR_SERVICE_EXISTS {
+                    // 已存在同名服务：立即以 `ScHandleGuard` 包装句柄并幂等校准配置，防止配置更新失败时泄漏句柄。
+                    let existing = ScHandleGuard(
+                        unsafe {
+                            OpenServiceW(scm, PCWSTR(service_name_w.as_ptr()), SERVICE_ALL_ACCESS)
+                        }
+                        .map_err(|open_err| InfraError::InvalidInput {
+                            field: "service",
+                            reason: format!(
+                                "打开既有 Windows 服务 {} 失败：{open_err}",
+                                config.service_name
+                            ),
+                        })?,
+                    );
+                    // SAFETY: 所有宽字符串均以 NUL 结尾且在调用期间存活。
+                    unsafe {
+                        ChangeServiceConfigW(
+                            existing.0,
+                            SERVICE_WIN32_OWN_PROCESS,
+                            SERVICE_AUTO_START,
+                            SERVICE_ERROR_NORMAL,
+                            PCWSTR(cmd_line_w.as_ptr()),
+                            PCWSTR::null(),
+                            None,
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            PCWSTR(display_name_w.as_ptr()),
+                        )
+                    }
+                    .map_err(|cfg_err| InfraError::InvalidInput {
+                        field: "service",
+                        reason: format!(
+                            "更新 Windows 服务 {} 启动配置失败：{cfg_err}",
+                            config.service_name
+                        ),
+                    })?;
+                    break existing;
+                }
+                return Err(InfraError::InvalidInput {
                     field: "service",
-                    reason: format!(
-                        "打开既有 Windows 服务 {} 失败：{open_err}",
-                        config.service_name
-                    ),
-                })?;
-            // SAFETY: 所有宽字符串均以 NUL 结尾且在调用期间存活。
-            unsafe {
-                ChangeServiceConfigW(
-                    existing,
-                    SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
-                    SERVICE_ERROR_NORMAL,
-                    PCWSTR(cmd_line_w.as_ptr()),
-                    PCWSTR::null(),
-                    None,
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    PCWSTR(display_name_w.as_ptr()),
-                )
+                    reason: format!("注册 Windows 服务 {} 失败：{err}", config.service_name),
+                });
             }
-            .map_err(|cfg_err| InfraError::InvalidInput {
-                field: "service",
-                reason: format!(
-                    "更新 Windows 服务 {} 启动配置失败：{cfg_err}",
-                    config.service_name
-                ),
-            })?;
-            existing
-        }
-        Err(err) => {
-            return Err(InfraError::InvalidInput {
-                field: "service",
-                reason: format!("注册 Windows 服务 {} 失败：{err}", config.service_name),
-            });
         }
     };
-    let _svc_guard = ScHandleGuard(service);
 
     // 配置 SCM 崩溃自愈恢复策略：1/2/后续异常退出分别延迟 5s 自动拉起，1 天无崩溃复位计数。
     let mut actions = [
@@ -302,37 +343,94 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
     // SAFETY: `failure_actions` 与 `actions` 栈上存活，长度与指针精确匹配。
     let _ = unsafe {
         ChangeServiceConfig2W(
-            service,
+            service.0,
             SERVICE_CONFIG_FAILURE_ACTIONS,
             Some((&failure_actions as *const SERVICE_FAILURE_ACTIONSW).cast()),
         )
     };
 
-    // 若服务恰处于 STOP_PENDING，有界等待其退出停止过渡态后再启动。
-    let stop_wait_deadline = Instant::now() + Duration::from_secs(6);
-    loop {
+    // 若服务恰处于 STOP_PENDING，有界等待至多 12s（48 × 250ms）待其退出停止过渡态后再启动；
+    // 若等待结束后仍停留在 STOP_PENDING，则直接返回超时错误，避免盲目调 StartServiceW。
+    let mut last_stop_poll_state = None;
+    for _ in 0..SERVICE_STOP_POLL_MAX_ATTEMPTS {
         let mut status = SERVICE_STATUS::default();
-        if unsafe { QueryServiceStatus(service, &mut status) }.is_err() {
+        if unsafe { QueryServiceStatus(service.0, &mut status) }.is_err() {
+            last_stop_poll_state = None;
             break;
         }
+        last_stop_poll_state = Some(status.dwCurrentState);
         if status.dwCurrentState == SERVICE_RUNNING {
             return Ok(());
         }
-        if status.dwCurrentState != SERVICE_STOP_PENDING || Instant::now() >= stop_wait_deadline {
+        if status.dwCurrentState != SERVICE_STOP_PENDING {
             break;
         }
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(SERVICE_STOP_POLL_INTERVAL_MS));
+    }
+    if last_stop_poll_state == Some(SERVICE_STOP_PENDING) {
+        let mut status = SERVICE_STATUS::default();
+        if unsafe { QueryServiceStatus(service.0, &mut status) }.is_ok() {
+            if status.dwCurrentState == SERVICE_RUNNING {
+                return Ok(());
+            }
+            if status.dwCurrentState == SERVICE_STOP_PENDING {
+                return Err(InfraError::InvalidInput {
+                    field: "service_start",
+                    reason: "Windows 服务正在停止中，超时未完成停机，请稍后重试".to_owned(),
+                });
+            }
+        }
     }
 
-    // SAFETY: 无额外启动参数；若服务已在运行则按幂等成功处理。
-    if let Err(err) = unsafe { StartServiceW(service, None) }
-        && err.code() != ERROR_SERVICE_ALREADY_RUNNING.to_hresult()
-        && unsafe { GetLastError() } != ERROR_SERVICE_ALREADY_RUNNING
-    {
-        return Err(InfraError::InvalidInput {
-            field: "service_start",
-            reason: format!("启动 Windows 服务 {} 失败：{err}", config.service_name),
-        });
+    // SAFETY: 无额外启动参数；若服务返回 1056（ERROR_SERVICE_ALREADY_RUNNING），
+    // 立即查询 SCM 真实状态区分「已在运行」「正在停止过渡」与「刚停止退出」竞态窗口。
+    if let Err(err) = unsafe { StartServiceW(service.0, None) } {
+        let last = unsafe { GetLastError() };
+        if err.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult()
+            || last == ERROR_SERVICE_ALREADY_RUNNING
+        {
+            let mut status = SERVICE_STATUS::default();
+            if unsafe { QueryServiceStatus(service.0, &mut status) }.is_ok() {
+                if status.dwCurrentState == SERVICE_RUNNING {
+                    return Ok(());
+                }
+                let should_retry_start = match status.dwCurrentState {
+                    SERVICE_STOP_PENDING => {
+                        if !wait_service_stopped_bounded(service.0) {
+                            return Err(InfraError::InvalidInput {
+                                field: "service_start",
+                                reason: "Windows 服务正在停止中，超时未完成停机，请稍后重试"
+                                    .to_owned(),
+                            });
+                        }
+                        true
+                    }
+                    SERVICE_STOPPED => true,
+                    _ => false,
+                };
+                if should_retry_start
+                    && let Err(retry_err) = unsafe { StartServiceW(service.0, None) }
+                {
+                    let retry_last = unsafe { GetLastError() };
+                    if retry_err.code() != ERROR_SERVICE_ALREADY_RUNNING.to_hresult()
+                        && retry_last != ERROR_SERVICE_ALREADY_RUNNING
+                    {
+                        return Err(InfraError::InvalidInput {
+                            field: "service_start",
+                            reason: format!(
+                                "启动 Windows 服务 {} 失败：{retry_err}",
+                                config.service_name
+                            ),
+                        });
+                    }
+                }
+            }
+        } else {
+            return Err(InfraError::InvalidInput {
+                field: "service_start",
+                reason: format!("启动 Windows 服务 {} 失败：{err}", config.service_name),
+            });
+        }
     }
 
     // 有界等待至多 8s 确认服务进入 `SERVICE_RUNNING`；若服务启动后立即退回 `SERVICE_STOPPED` 或超时未就绪则返回错误。
@@ -341,7 +439,7 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
     let mut last_state = SERVICE_STOPPED;
     while Instant::now() < start_deadline {
         let mut status = SERVICE_STATUS::default();
-        if unsafe { QueryServiceStatus(service, &mut status) }.is_ok() {
+        if unsafe { QueryServiceStatus(service.0, &mut status) }.is_ok() {
             last_state = status.dwCurrentState;
             if status.dwCurrentState == SERVICE_RUNNING {
                 return Ok(());
@@ -379,20 +477,25 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
     ))
 }
 
-/// 在卸载服务前轮询等待服务到达 `SERVICE_STOPPED`（上限 8 秒），防止立刻删除触发挂起标记阻断重装。
+/// 在卸载服务前轮询等待服务到达 `SERVICE_STOPPED`（上限 12 秒，48 × 250ms），
+/// 确认停止返回 `true`，超时或无法查询返回 `false`，防止立刻删除触发挂起标记阻断重装。
 #[cfg(windows)]
-pub(super) fn wait_service_stopped_bounded(service: windows::Win32::System::Services::SC_HANDLE) {
-    use std::time::{Duration, Instant};
+pub(super) fn wait_service_stopped_bounded(
+    service: windows::Win32::System::Services::SC_HANDLE,
+) -> bool {
+    use std::time::Duration;
     use windows::Win32::System::Services::{QueryServiceStatus, SERVICE_STATUS, SERVICE_STOPPED};
 
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
+    for _ in 0..SERVICE_STOP_POLL_MAX_ATTEMPTS {
         let mut status = SERVICE_STATUS::default();
-        if unsafe { QueryServiceStatus(service, &mut status) }.is_err()
-            || status.dwCurrentState == SERVICE_STOPPED
+        if unsafe { QueryServiceStatus(service, &mut status) }.is_ok()
+            && status.dwCurrentState == SERVICE_STOPPED
         {
-            return;
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(SERVICE_STOP_POLL_INTERVAL_MS));
     }
+    let mut status = SERVICE_STATUS::default();
+    unsafe { QueryServiceStatus(service, &mut status) }.is_ok()
+        && status.dwCurrentState == SERVICE_STOPPED
 }

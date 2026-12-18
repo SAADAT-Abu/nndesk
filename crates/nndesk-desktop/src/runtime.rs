@@ -19,13 +19,15 @@ mod sessions;
 #[path = "runtime_types.rs"]
 mod types;
 
+pub use bootstrap::{LoadedVaultServiceSecrets, load_vault_service_secrets};
+pub(crate) use types::PendingSettingsSave;
 pub use types::{
     WindowCommand, map_ui_assist_auth_mode, primary_local_display_spec,
     resolve_launch_auth_strategy, select_auth_method_for_challenge,
 };
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64},
@@ -36,9 +38,8 @@ use std::{
 use chrono::Utc;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use nndesk_application::{
-    AppError, AssistAuthMode as AppAssistAuthMode, DefaultHostAuthVerifier, DeviceDirectoryService,
-    FileTransferService, HostSessionConfig, HostSessionOrchestrator, PortForwardService,
-    TokioTaskExecutor,
+    AppError, DefaultHostAuthVerifier, DeviceDirectoryService, FileTransferService,
+    HostSessionConfig, HostSessionOrchestrator, PortForwardService, TokioTaskExecutor,
     ports::{
         audio::AudioEndpointPort,
         media::{DisplayInfo, VirtualDisplayPort},
@@ -70,7 +71,7 @@ use bootstrap::{
 };
 
 use crate::{
-    account_sync::{ACCOUNT_SESSION_VAULT_KEY, AccountSyncInit, AccountSyncManager},
+    account_sync::{AccountSyncInit, AccountSyncManager},
     desktop_prefs::DesktopPrefsManager,
     host_service::HostRuntimeService,
     port_forward_runtime::PortForwardRuntime,
@@ -139,6 +140,12 @@ pub struct DesktopRuntime {
     pub(crate) current_pin: Arc<Mutex<String>>,
     pub(crate) pin_watchdog_cancel: CancellationToken,
     pub(super) cached_settings: Arc<Mutex<AppSettings>>,
+    /// 串行化 GUI 与后台设置持久化，避免并发 `save_if_revision_matches` 乱序竞态与假冲突。
+    pub(super) settings_save_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 按提交顺序保存待落盘草稿的 FIFO 队列，确保连续修改按提交先后逐修订落盘。
+    pub(super) settings_save_queue: Arc<Mutex<VecDeque<types::PendingSettingsSave>>>,
+    /// 串行化无人值守密码写入/清除与关联模式偏好更新，防止并发回执覆盖与状态撕裂。
+    pub(crate) unattended_password_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) cached_driver_report: Mutex<Option<DriverHealthReport>>,
     pub(crate) cached_peripheral_drivers: Mutex<PeripheralDriverSnapshot>,
     pub(crate) cached_host_service_status: Mutex<HostServiceStatusSnapshot>,
@@ -180,6 +187,37 @@ impl DesktopRuntime {
         loopback_only: bool,
         isolated_env: bool,
     ) -> Result<Arc<Self>, AppError> {
+        Self::start_with_options(runtime_handle, layout, loopback_only, isolated_env, None).await
+    }
+
+    /// 启动测试用桌面组合根并注入预构造的委派服务客户端；
+    /// 让依赖内部弱引用的运行期装配与测试委派注入从根源上互不冲突。
+    pub async fn start_with_service_host(
+        runtime_handle: tokio::runtime::Handle,
+        layout: DataDirLayout,
+        loopback_only: bool,
+        service_host: Option<Arc<ServiceHostClient>>,
+    ) -> Result<Arc<Self>, AppError> {
+        let isolated_env = loopback_only
+            || std::env::var_os(nndesk_infrastructure::CONFIG_ROOT_ENV_VAR)
+                .is_some_and(|v| !v.is_empty());
+        Self::start_with_options(
+            runtime_handle,
+            layout,
+            loopback_only,
+            isolated_env,
+            service_host,
+        )
+        .await
+    }
+
+    async fn start_with_options(
+        runtime_handle: tokio::runtime::Handle,
+        layout: DataDirLayout,
+        loopback_only: bool,
+        isolated_env: bool,
+        override_service_host: Option<Arc<ServiceHostClient>>,
+    ) -> Result<Arc<Self>, AppError> {
         crate::host_service::ensure_physical_input_executor_installed()?;
         let executor = Arc::new(TokioTaskExecutor::new(runtime_handle.clone()));
         let device_repo = Arc::new(SqliteDeviceRepository::open(layout.devices_db_path())?);
@@ -217,33 +255,26 @@ impl DesktopRuntime {
             layout.root(),
             isolated_env,
         ));
+        if !isolated_env
+            && let Ok(actual) = prefs.is_auto_start_enabled()
+            && actual != settings.launch_on_startup
+        {
+            settings.launch_on_startup = actual;
+        }
         let ui_prefs = prefs.ui_preferences();
         let (window_cmd_tx, window_cmd_rx) = unbounded();
 
-        let saved_unattended_secret = vault
-            .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
-            .await
-            .ok()
-            .flatten()
-            .map(zeroize::Zeroizing::new)
-            .filter(|secret| !secret.is_empty());
-        let saved_account_session_json = vault
-            .load_secret(ACCOUNT_SESSION_VAULT_KEY)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|raw| String::from_utf8(raw).ok())
-            .filter(|s| !s.trim().is_empty());
+        let loaded_secrets = bootstrap::load_vault_service_secrets(vault.as_ref()).await;
         let startup_relay_hint = if isolated_env {
             nndesk_transport::CustomRelayHint::default()
         } else {
             crate::account_sync::extract_startup_custom_relay_hint(
-                saved_account_session_json.as_deref(),
+                loaded_secrets.account_session_json.as_deref(),
                 &settings.relay_policy,
             )
         };
 
-        let (service_host, endpoint_seed) =
+        let (detected_service_host, endpoint_seed) =
             connect_service_host_and_select_seed(ServiceHostBootstrapArgs {
                 runtime_handle: &runtime_handle,
                 isolated_env,
@@ -251,11 +282,14 @@ impl DesktopRuntime {
                 host_seed,
                 settings: &settings,
                 ui_prefs: &ui_prefs,
-                saved_unattended_secret: saved_unattended_secret.as_ref(),
-                saved_account_session_json,
+                has_explicit_assist_auth_mode: prefs.has_explicit_assist_auth_mode(),
+                has_unattended_secret: loaded_secrets.unattended_secret.is_some(),
+                unattended_secret_patch: loaded_secrets.unattended_secret_patch,
+                account_session_patch: loaded_secrets.account_session_patch,
                 window_cmd_tx: &window_cmd_tx,
             })
             .await?;
+        let service_host = override_service_host.or(detected_service_host);
 
         let permission_checker = create_permission_checker();
         let (power_control, viewport_fit_controller) =
@@ -357,6 +391,7 @@ impl DesktopRuntime {
                 Arc::new(DefaultHostAuthVerifier),
                 Some(vdisp_port),
             )?
+            .with_clock(Arc::new(Utc::now))
             .with_interactive_desktop(bootstrap::interactive_app_desktop),
         );
         let (initial_peripheral_drivers, initial_driver_report) =
@@ -369,17 +404,18 @@ impl DesktopRuntime {
             .await;
 
         let mut has_unattended_secret = false;
-        if let Some(secret) = saved_unattended_secret {
+        if let Some(secret) = loaded_secrets.unattended_secret {
             host_orchestrator.set_unattended_secret(Some(secret.to_vec()));
             has_unattended_secret = true;
         }
-        let effective_auth_mode = if prefs.has_explicit_ui_preferences() {
-            map_ui_assist_auth_mode(ui_prefs.assist_auth_mode)
-        } else if settings.access_policy.allow_unattended && has_unattended_secret {
-            AppAssistAuthMode::Both
-        } else {
-            AppAssistAuthMode::TempPinOnly
-        };
+        let derived_ui_auth_mode = bootstrap::resolve_startup_assist_auth_mode(
+            prefs.has_explicit_assist_auth_mode(),
+            ui_prefs.assist_auth_mode,
+            settings.access_policy.allow_unattended,
+            has_unattended_secret,
+        );
+        prefs.set_startup_derived_auth_mode(derived_ui_auth_mode);
+        let effective_auth_mode = map_ui_assist_auth_mode(derived_ui_auth_mode);
         host_orchestrator.set_assist_auth_mode(effective_auth_mode);
         host_orchestrator
             .set_keep_virtual_displays_on_disconnect(ui_prefs.keep_virtual_displays_on_disconnect);
@@ -413,6 +449,7 @@ impl DesktopRuntime {
             window_cmd_tx: window_cmd_tx.clone(),
         });
 
+        let settings_save_lock = Arc::new(tokio::sync::Mutex::new(()));
         let account_sync = AccountSyncManager::new(AccountSyncInit {
             runtime_handle: runtime_handle.clone(),
             vault: Arc::clone(&vault),
@@ -427,6 +464,7 @@ impl DesktopRuntime {
             service_host: service_host.clone(),
         })
         .map_err(AppError::Internal)?;
+        account_sync.attach_settings_save_lock(Arc::clone(&settings_save_lock));
 
         if service_host.is_none() {
             let sync_for_hook = Arc::clone(&account_sync);
@@ -507,6 +545,9 @@ impl DesktopRuntime {
             current_pin,
             pin_watchdog_cancel,
             cached_settings,
+            settings_save_lock,
+            settings_save_queue: Arc::new(Mutex::new(VecDeque::new())),
+            unattended_password_lock: Arc::new(tokio::sync::Mutex::new(())),
             cached_driver_report: Mutex::new(initial_driver_report),
             cached_peripheral_drivers: Mutex::new(initial_peripheral_drivers),
             cached_host_service_status: Mutex::new(initial_host_service_status),
@@ -525,6 +566,7 @@ impl DesktopRuntime {
             window_cmd_tx,
             window_cmd_rx: Mutex::new(Some(window_cmd_rx)),
         });
+        rt.account_sync.attach_desktop_runtime(&rt);
         rt.set_cached_devices(raw_initial_devices);
         Ok(rt)
     }

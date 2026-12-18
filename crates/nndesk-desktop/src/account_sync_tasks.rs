@@ -328,7 +328,18 @@ impl AccountSyncManager {
     }
 
     /// 登录/注册发现自建中继后自动应用或挂载 QAD 提示（尊重用户显式自定义或禁用中继策略）。
+    ///
+    /// 设计原因（Codex M09 / P2-01）：若已注入 `settings_save_lock`，持锁后若可取得 `DesktopRuntime` 弱引用，
+    /// 必须先调用 `drain_settings_save_queue_locked` 排空待落盘 GUI 设置队列，再读取最新磁盘设置与修订号，
+    /// 避免并发 GUI 保存队列中的修订因 CAS 冲突而丢失，同时保留内存中已与 OS 对账的 `launch_on_startup`。
     pub(super) async fn auto_apply_advertised_relay(&self, relay_url: &str) {
+        let _save_guard = match self.settings_save_lock.get() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        if let Some(rt) = self.runtime_weak.get().and_then(std::sync::Weak::upgrade) {
+            rt.drain_settings_save_queue_locked().await;
+        }
         let current = match self.settings_store.load().await {
             Ok(settings) => settings,
             Err(_) => self
@@ -353,10 +364,16 @@ impl AccountSyncManager {
                     *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) =
                         saved.device_name.clone();
                     self.host_orchestrator.update_host_name(&saved.device_name);
-                    *self
-                        .cached_settings
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = saved.clone();
+                    {
+                        let mut cached = self
+                            .cached_settings
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let aligned_launch = cached.launch_on_startup;
+                        let mut updated = saved.clone();
+                        updated.launch_on_startup = aligned_launch;
+                        *cached = updated;
+                    }
                     let _ = self
                         .endpoint
                         .apply_relay_policy_with_hint(saved.relay_policy.clone(), hint)

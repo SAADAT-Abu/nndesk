@@ -7,7 +7,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use chrono::Utc;
@@ -390,7 +390,15 @@ impl DesktopRuntime {
     }
 
     /// 按统一绝对 `ShutdownDeadline` 有界回收所有主控会话、缓存通道、终端池、端口映射、被控宿主服务与传输层。
+    /// 退出前先有界排空待写设置队列，确保末尾设置同步仍可借助 `service_host` 完成下发。
     pub async fn shutdown(&self, deadline: ShutdownDeadline) -> Result<(), AppError> {
+        let drain_budget = deadline.remaining().min(Duration::from_secs(3));
+        if tokio::time::timeout(drain_budget, self.wait_for_settings_saves_idle())
+            .await
+            .is_err()
+        {
+            warn!("停机时排空设置保存队列超时，可能存在未落盘设置");
+        }
         self.pin_watchdog_cancel.cancel();
         if let Some(ref svc) = self.service_host {
             svc.shutdown();

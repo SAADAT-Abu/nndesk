@@ -19,7 +19,7 @@ use nndesk_application::{
     clean_peer_display_name_for_os, is_placeholder_device_name,
     ports::{storage::DeviceRepository, transport::PeerAddress},
 };
-use nndesk_domain::{AccessMode, Device, EndpointIdentity, TrustRecord};
+use nndesk_domain::{AccessMode, AccessPolicy, Device, EndpointIdentity, TrustRecord};
 use tracing::{debug, warn};
 
 use super::AccountSyncManager;
@@ -33,6 +33,15 @@ const PRE_HANDSHAKE_SYNC_TIMEOUT: Duration = Duration::from_millis(1_800);
 const UNKNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(300);
 /// 已知云端信任节点入站复核吊销状态的最小去抖间隔（合并同手机并发打开的多条轻量/桌面流）。
 const KNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// 从运行时 `AccessPolicy` 中剔除由云端同账号同步动态注入的免密信任节点，
+/// 防止跨进程移交策略时将动态条目污染为静态持久化白名单。
+pub(crate) fn strip_dynamic_same_account_trusted_peers(mut policy: AccessPolicy) -> AccessPolicy {
+    policy.trusted_peers.retain(|tp| {
+        tp.display_name != "同账号信任设备" && tp.display_name != "同账号信任移动设备"
+    });
+    policy
+}
 
 impl AccountSyncManager {
     /// 将服务端返回的受控主机列表合并入本地 SQLite 设备簿，并提取同账号移动端主控白名单（绝不将手机写入设备簿）。
@@ -171,8 +180,17 @@ impl AccountSyncManager {
         Ok(())
     }
 
-    /// 将基础 `AccessPolicy` 与同账号免 PIN 信任节点（桌面主机 + 移动端 `controller_endpoint_ids`）合成后写入被控端编排器。
+    /// 在 `policy_apply_lock` 保护下将基础 `AccessPolicy` 与同账号免 PIN 信任节点合成后写入被控端编排器。
     pub(super) fn apply_effective_access_policy(&self) -> Result<(), String> {
+        let _apply_guard = self
+            .policy_apply_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.apply_effective_access_policy_locked()
+    }
+
+    /// 已持有 `policy_apply_lock` 时执行的有效访问策略合成与发布共享路径。
+    pub(super) fn apply_effective_access_policy_locked(&self) -> Result<(), String> {
         let mut policy = self
             .base_policy
             .lock()

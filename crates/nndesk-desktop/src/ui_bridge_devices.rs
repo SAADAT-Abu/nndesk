@@ -66,12 +66,34 @@ impl DesktopUiBridge {
         if let Some(ref svc) = self.runtime.service_host {
             let snap = svc.snapshot();
             let endpoint_id = snap.endpoint_id;
-            if !svc.is_online() {
+            let scm = self.host_service_status_impl();
+            // 先于 `svc.is_online()` 校验 SCM 真实状态，避免服务被外部停止或卸载后仍残留陈旧在线提示。
+            let scm_unavailable = scm.supported
+                && (!scm.installed || scm.stopping || (!scm.running && !scm.starting));
+            if scm_unavailable || !svc.is_online() {
+                let (path_summary, detail_prefix) = if scm.supported && !scm.installed {
+                    (
+                        "后台系统服务未安装（需重启切回普通模式）",
+                        "Windows 后台系统服务已卸载，请重启 nnDesk 切回普通模式",
+                    )
+                } else if scm.supported && scm.stopping {
+                    ("后台系统服务停用中…", "Windows 后台系统服务正在停用")
+                } else if scm.supported && !scm.running && !scm.starting {
+                    (
+                        "后台系统服务已停止",
+                        "Windows 后台系统服务未运行，请在设置中重新启用或停用服务",
+                    )
+                } else {
+                    (
+                        "正在连接后台系统服务…",
+                        "Windows 后台系统服务正在初始化控制通道",
+                    )
+                };
                 return LocalNodeStatus {
                     ready: false,
-                    path_summary: "正在连接后台系统服务…".to_owned(),
+                    path_summary: path_summary.to_owned(),
                     detail_tooltip: format!(
-                        "Windows 后台系统服务正在初始化控制通道\n本机 EndpointId：{}",
+                        "{detail_prefix}\n本机 EndpointId：{}",
                         endpoint_id.as_str()
                     ),
                     endpoint_id,

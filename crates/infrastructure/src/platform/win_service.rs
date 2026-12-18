@@ -162,11 +162,19 @@ pub fn install_windows_service(config: &WindowsServiceConfig) -> Result<(), Infr
 }
 
 /// 停止并卸载指定名称的 Windows 服务（需要管理员权限）。
+///
+/// 设计约束：
+/// - 若目标服务在 SCM 中已不存在（`ERROR_SERVICE_DOES_NOT_EXIST`），按幂等已卸载返回 `Ok(())`；
+/// - 发出停止请求后有界等待 12 秒确认到达 `SERVICE_STOPPED`，超时则直接报错而非强行 `DeleteService`，
+///   防止留下 `ERROR_SERVICE_MARKED_FOR_DELETE` 僵尸状态阻断后续重装。
 #[cfg(windows)]
 pub fn uninstall_windows_service(service_name: &str) -> Result<(), InfraError> {
-    use windows::Win32::System::Services::{
-        ControlService, DeleteService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
-        SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_STATUS, SERVICE_STOP,
+    use windows::Win32::{
+        Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, GetLastError},
+        System::Services::{
+            ControlService, DeleteService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+            SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_STATUS, SERVICE_STOP,
+        },
     };
     use windows::core::PCWSTR;
 
@@ -183,24 +191,39 @@ pub fn uninstall_windows_service(service_name: &str) -> Result<(), InfraError> {
     let _scm_guard = ScHandleGuard(scm);
 
     // SAFETY: `service_name_w` 以 NUL 结尾，仅申请停止、查询与删除权限。
-    let service = unsafe {
+    let service = match unsafe {
         OpenServiceW(
             scm,
             PCWSTR(service_name_w.as_ptr()),
             SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE_RIGHT,
         )
-    }
-    .map_err(|err| InfraError::InvalidInput {
-        field: "service",
-        reason: format!("打开 Windows 服务 {service_name} 失败：{err}"),
-    })?;
+    } {
+        Ok(handle) => handle,
+        Err(err) => {
+            let last = unsafe { GetLastError() };
+            if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult()
+                || last == ERROR_SERVICE_DOES_NOT_EXIST
+            {
+                return Ok(());
+            }
+            return Err(InfraError::InvalidInput {
+                field: "service",
+                reason: format!("打开 Windows 服务 {service_name} 失败：{err}"),
+            });
+        }
+    };
     let _svc_guard = ScHandleGuard(service);
 
-    // 卸载前先尽力请求停止服务并有界等待落盘停止；若服务本就未运行则忽略停止失败继续删除。
+    // 卸载前先尽力请求停止服务并有界等待停止完成；超时则中止删除以避免留下挂起删除态。
     let mut status = SERVICE_STATUS::default();
     // SAFETY: `status` 已有效初始化。
     let _ = unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) };
-    ops::wait_service_stopped_bounded(service);
+    if !ops::wait_service_stopped_bounded(service) {
+        return Err(InfraError::InvalidInput {
+            field: "service",
+            reason: "等待 Windows 服务停止超时，请稍后重试卸载".to_owned(),
+        });
+    }
 
     // SAFETY: 句柄持有 `DELETE` 权限且受守卫管理。
     unsafe { DeleteService(service) }.map_err(|err| InfraError::InvalidInput {

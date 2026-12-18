@@ -12,12 +12,14 @@ use nndesk_application::{
     AssistAuthMode as AppAssistAuthMode, AuthMethod, is_placeholder_device_name,
     ports::{
         media::{DisplayInfo, VirtualDisplaySpec},
-        storage::{AppSettings, DeviceRepository, ThemePreference},
-        transport::TransportEndpoint,
+        storage::{AppSettings, DeviceRepository, SettingsStore, ThemePreference},
+        transport::{LanDiscovery, RelayPolicy, TransportEndpoint},
     },
 };
 use nndesk_domain::{Device, DeviceId, DeviceOs, EndpointIdentity, SessionId};
+use nndesk_transport::CustomRelayHint;
 use nndesk_ui::{AssistAuthMode as UiAssistAuthMode, UiAppBridge};
+use tracing::warn;
 
 use super::DesktopRuntime;
 use crate::{
@@ -27,7 +29,12 @@ use crate::{
     viewer_session::LiveViewerSession,
 };
 
-/// 桌面端组合根发往 GPUI 前台窗口线程的原生窗口动作指令。
+/// 待按提交顺序串行落盘的核心设置任务；在 GUI 主线程同步入队以保证严格 FIFO 顺序。
+pub(crate) struct PendingSettingsSave {
+    pub(crate) draft: AppSettings,
+    pub(crate) expected_revision: u64,
+    pub(crate) prev_launch_on_startup: bool,
+}
 pub enum WindowCommand {
     Standalone(Box<crate::windowing::StandaloneCommand>),
     OpenSessionWindow {
@@ -225,6 +232,156 @@ impl DesktopRuntime {
             .cached_settings
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = settings;
+    }
+
+    /// 仅在已落盘设置修订不低于当前缓存修订时回写内存缓存，防止旧异步任务覆盖新乐观状态。
+    pub(crate) fn update_cached_settings_if_not_stale(&self, saved: &AppSettings) {
+        let mut cached = self
+            .cached_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if saved.revision >= cached.revision {
+            *cached = saved.clone();
+        }
+    }
+
+    /// 获取串行落盘锁并按 FIFO 顺序排空全部待落盘设置；用于 GUI 异步落盘任务及测试显式等待。
+    pub async fn wait_for_settings_saves_idle(&self) {
+        let _save_guard = self.settings_save_lock.lock().await;
+        self.drain_settings_save_queue_locked().await;
+    }
+
+    /// 在持有 `settings_save_lock` 时按提交先后依次落盘设置；
+    /// 先同步 OS 开机自启再写入 `settings.toml`（失败不占掉下一笔 revision），
+    /// 若任意步骤失败则清空过期队列、恢复本次修改过的 OS 自启（未修改时绝不碰 OS 自启）并无条件从磁盘权威配置恢复全部内存态。
+    pub(crate) async fn drain_settings_save_queue_locked(&self) {
+        loop {
+            let job = {
+                self.settings_save_queue
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pop_front()
+            };
+            let Some(job) = job else {
+                break;
+            };
+            let auto_start_changed = job.prev_launch_on_startup != job.draft.launch_on_startup;
+            let mut auto_start_applied = false;
+            let persist_res: Result<AppSettings, String> = async {
+                if auto_start_changed {
+                    let prefs = Arc::clone(&self.prefs);
+                    let target_auto = job.draft.launch_on_startup;
+                    tokio::task::spawn_blocking(move || prefs.apply_auto_start(target_auto))
+                        .await
+                        .map_err(|err| format!("后台执行开机自启写入任务异常：{err}"))??;
+                    auto_start_applied = true;
+                }
+                match self
+                    .settings_store
+                    .save_if_revision_matches(&job.draft, job.expected_revision)
+                    .await
+                {
+                    Ok(saved) => Ok(saved),
+                    Err(err) => {
+                        if auto_start_applied {
+                            let prefs = Arc::clone(&self.prefs);
+                            let prev_auto = job.prev_launch_on_startup;
+                            if let Err(rollback_err) = tokio::task::spawn_blocking(move || {
+                                prefs.apply_auto_start(prev_auto)
+                            })
+                            .await
+                            .map_err(|e| format!("后台回滚开机自启任务异常：{e}"))
+                            .and_then(|r| r)
+                            {
+                                warn!("设置写盘失败后回滚开机自启状态失败：{rollback_err}");
+                            }
+                        }
+                        Err(err.to_string())
+                    }
+                }
+            }
+            .await;
+
+            match persist_res {
+                Ok(saved) => {
+                    self.update_cached_settings_if_not_stale(&saved);
+                    self.host_orchestrator.update_host_name(&saved.device_name);
+                    let relay_hint = match &saved.relay_policy {
+                        RelayPolicy::Custom(urls) => self.account_sync.custom_relay_hint_for(urls),
+                        _ => CustomRelayHint::default(),
+                    };
+                    if let Err(err) = self
+                        .endpoint
+                        .apply_relay_policy_with_hint(saved.relay_policy.clone(), relay_hint)
+                        .await
+                    {
+                        warn!("异步应用自定义中继策略失败：{err}");
+                    }
+                    if let Some(ref svc) = self.service_host {
+                        svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
+                            device_name: Some(saved.device_name.clone()),
+                            relay_policy: Some(saved.relay_policy.clone()),
+                            access_policy: Some(saved.access_policy.clone()),
+                            enable_lan_discovery: Some(saved.enable_lan_discovery),
+                            ..nndesk_infrastructure::HostServiceConfigPatch::default()
+                        });
+                    } else if let Some(mdns) = &self.lan_discovery {
+                        let _ = if saved.enable_lan_discovery {
+                            mdns.start_advertising(&saved.device_name, current_device_os())
+                                .await
+                        } else {
+                            mdns.stop_advertising().await
+                        };
+                    }
+                    let _ = self
+                        .window_cmd_tx
+                        .send(WindowCommand::RefreshConsoleSnapshots);
+                }
+                Err(err) => {
+                    warn!("后台异步落盘设置失败：{err}");
+                    self.settings_save_queue
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clear();
+                    match self.settings_store.load().await {
+                        Ok(mut authoritative) => {
+                            if !self.isolated_env
+                                && let Ok(actual) = self.prefs.is_auto_start_enabled()
+                            {
+                                authoritative.launch_on_startup = actual;
+                            }
+                            self.update_cached_settings(authoritative.clone());
+                            self.host_orchestrator
+                                .update_host_name(&authoritative.device_name);
+                            let _ = self
+                                .account_sync
+                                .update_base_policy_and_name_with_service_sync(
+                                    authoritative.access_policy.clone(),
+                                    authoritative.device_name.clone(),
+                                    false,
+                                );
+                            self.notify_theme_changed(
+                                authoritative.theme,
+                                authoritative.reduce_motion,
+                            );
+                        }
+                        Err(load_err) => {
+                            warn!("设置落盘失败后从磁盘重读权威配置失败：{load_err}");
+                            let mut cached = self
+                                .cached_settings
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            if cached.revision > job.expected_revision {
+                                cached.revision = job.expected_revision;
+                            }
+                        }
+                    }
+                    let _ = self
+                        .window_cmd_tx
+                        .send(WindowCommand::RefreshConsoleSnapshots);
+                }
+            }
+        }
     }
 
     /// 动态更新被控端远程协助文件传输开关。

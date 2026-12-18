@@ -48,8 +48,8 @@ impl DesktopUiBridge {
             let mut live = guard.clone();
             if live.supported {
                 live.delegated_active = live_delegated;
-                // SCM 尚未确认 Running 或处于 StartPending 时不可宣称 IPC 已就绪。
-                let scm_confirmed_running = live.running && !live.starting;
+                // SCM 尚未确认 Running 或处于 StartPending / StopPending 时不可宣称 IPC 已就绪。
+                let scm_confirmed_running = live.running && !live.starting && !live.stopping;
                 live.ipc_online = live_ipc_online && scm_confirmed_running;
                 live.ipc_connection_failed =
                     !live.ipc_online && scm_confirmed_running && live_ipc_failed;
@@ -79,23 +79,27 @@ impl DesktopUiBridge {
                 let rt = Arc::clone(&self.runtime);
                 self.runtime.runtime_handle.spawn(async move {
                     let delegated = rt.is_service_delegated();
-                    let ipc_online = rt.service_host.as_ref().is_some_and(|svc| svc.is_online());
-                    let ipc_connection_failed = rt
-                        .service_host
-                        .as_ref()
-                        .is_some_and(|svc| svc.connection_failed());
-                    let convergence = rt
-                        .service_host
-                        .as_ref()
-                        .map(|svc| svc.convergence_snapshot());
                     let fresh = tokio::task::spawn_blocking(move || {
-                        probe_host_service_snapshot_with_ipc(delegated, ipc_online)
+                        probe_host_service_snapshot_with_ipc(delegated, false)
                     })
                     .await;
                     match fresh {
                         Ok(Ok(mut fresh)) => {
-                            let scm_confirmed_running = fresh.running && !fresh.starting;
-                            fresh.ipc_online = fresh.ipc_online && scm_confirmed_running;
+                            // 在阻塞式 SCM 查询返回后再读取最新服务连接与收敛快照，避免旧快照覆写最新在线态。
+                            let ipc_online =
+                                rt.service_host.as_ref().is_some_and(|svc| svc.is_online());
+                            let ipc_connection_failed = rt
+                                .service_host
+                                .as_ref()
+                                .is_some_and(|svc| svc.connection_failed());
+                            let convergence = rt
+                                .service_host
+                                .as_ref()
+                                .map(|svc| svc.convergence_snapshot());
+                            let scm_confirmed_running =
+                                fresh.running && !fresh.starting && !fresh.stopping;
+                            fresh.delegated_active = rt.is_service_delegated();
+                            fresh.ipc_online = ipc_online && scm_confirmed_running;
                             fresh.ipc_connection_failed =
                                 !fresh.ipc_online && scm_confirmed_running && ipc_connection_failed;
                             fresh.desired_config_revision = convergence
