@@ -12,7 +12,7 @@ use nndesk_application::{
     ports::{storage::AppSettings, storage::SecretVault, transport::RelayPolicy},
 };
 use nndesk_desktop::account_sync::{AccountSyncInit, AccountSyncManager};
-use nndesk_domain::{AccessPolicy, DeviceOs, StreamProfile};
+use nndesk_domain::{AccessMode, AccessPolicy, DeviceOs, EndpointIdentity, StreamProfile};
 use nndesk_infrastructure::{
     DataDirLayout, EncryptedSecretVault, LocalSealedKeyFileProvider, SqliteDeviceRepository,
     TomlSettingsStore,
@@ -25,8 +25,10 @@ use tokio::{
     sync::{Notify, oneshot},
 };
 
-/// 构造测试 `AccountSyncManager` 所需的隔离依赖环境。
-async fn build_account_manager(dir: &std::path::Path) -> Arc<AccountSyncManager> {
+/// 构造测试 `AccountSyncManager` 及可观测其策略的 `HostSessionOrchestrator`。
+async fn build_account_manager_with_orchestrator(
+    dir: &std::path::Path,
+) -> (Arc<AccountSyncManager>, Arc<HostSessionOrchestrator>) {
     let layout = DataDirLayout::from_root(dir.to_path_buf()).expect("layout");
     let vault = Arc::new(EncryptedSecretVault::new(
         layout.vault_path(),
@@ -58,20 +60,62 @@ async fn build_account_manager(dir: &std::path::Path) -> Arc<AccountSyncManager>
         )
         .expect("create HostSessionOrchestrator"),
     );
-    AccountSyncManager::new(AccountSyncInit {
+    let manager = AccountSyncManager::new(AccountSyncInit {
         runtime_handle: tokio::runtime::Handle::current(),
         vault,
         device_repo,
         settings_store,
         cached_settings,
         endpoint,
-        host_orchestrator: orchestrator,
+        host_orchestrator: Arc::clone(&orchestrator),
         initial_policy: AccessPolicy::default(),
         allow_same_account: true,
         device_name: "Desktop-Test".to_owned(),
         service_host: None,
     })
-    .expect("create AccountSyncManager")
+    .expect("create AccountSyncManager");
+    (manager, orchestrator)
+}
+
+/// 保留原测试入口，仅返回账号管理器。
+async fn build_account_manager(dir: &std::path::Path) -> Arc<AccountSyncManager> {
+    build_account_manager_with_orchestrator(dir).await.0
+}
+
+/// 生成符合 `ServerDeviceView` 契约的单台设备 JSON。
+fn device_view_json(endpoint_id: &str, name: &str) -> String {
+    format!(
+        r#"{{"endpoint_id":"{endpoint_id}","name":"{name}","os":"windows","role":"host","favorite":false,"wol_mac":null,"wol_broadcast":null,"relay_url":null,"direct_addrs":[],"last_seen_at":"2026-01-01T00:00:00Z","online":true}}"#
+    )
+}
+
+/// 生成设备清单响应 JSON，便于mock云端同账号主机列表。
+fn devices_response_json(devices: &[(&str, &str)]) -> String {
+    let items = devices
+        .iter()
+        .map(|(endpoint_id, name)| device_view_json(endpoint_id, name))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(r#"{{"devices":[{items}],"controller_endpoint_ids":[]}}"#)
+}
+
+/// 生成登录成功响应 JSON。
+fn login_response_json(token: &str, username: &str) -> String {
+    format!(
+        r#"{{"token":"{token}","expires_at":"2099-01-01T00:00:00Z","user":{{"id":"u-{username}","username":"{username}"}}}}"#
+    )
+}
+
+/// 判断编排器当前策略是否仍授予指定端点动态信任。
+fn policy_has_trusted_peer(orchestrator: &HostSessionOrchestrator, endpoint_id: &str) -> bool {
+    let Ok(endpoint) = EndpointIdentity::parse(endpoint_id) else {
+        return false;
+    };
+    orchestrator
+        .access_policy()
+        .trusted_peers
+        .iter()
+        .any(|record| record.peer_endpoint == endpoint && !record.revoked)
 }
 
 /// 读取 HTTP/1.1 请求并返回请求行。
@@ -235,5 +279,307 @@ async fn stale_restore_unauthorized_cannot_wipe_newer_logged_in_session() {
     let disabled_hint = mgr.nat_discovery_hint_for(&RelayPolicy::Disabled);
     assert!(disabled_hint.stun_addrs.is_empty());
 
+    mgr.shutdown().await;
+}
+
+/// 回归 P0：账号 A 的迟到成功设备清单响应到达时账号 B 已登录，
+/// 必须按会话代次丢弃，且切换账号那一刻立即清除 A 的动态信任，绝不能把 A 设备授予 B 会话。
+#[tokio::test]
+async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
+    let dir = tempdir().expect("tempdir");
+    let (mgr, orchestrator) = build_account_manager_with_orchestrator(dir.path()).await;
+    let endpoint_a = "aaaa1111aaaa1111";
+    let endpoint_b = "bbbb2222bbbb2222";
+    let a_devices = devices_response_json(&[(endpoint_a, "Alice Workstation")]);
+    let b_devices = devices_response_json(&[(endpoint_b, "Bob Workstation")]);
+
+    // 服务器 A：前 4 个请求完成 alice 登录；第 5/6 个请求来自后台 sync_devices，
+    // 其中设备清单响应挂起，等 B 会话安装后再释放，模拟跨账号迟到成功响应。
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind A");
+    let url_a = format!("http://{}", listener_a.local_addr().expect("addr A"));
+    let (stale_list_entered_tx, stale_list_entered_rx) = oneshot::channel::<()>();
+    let release_stale = Arc::new(Notify::new());
+    let release_stale_srv = Arc::clone(&release_stale);
+    let a_devices_srv = a_devices.clone();
+    let srv_a = tokio::spawn(async move {
+        let mut stale_list_entered_tx = Some(stale_list_entered_tx);
+        let mut request_index = 0usize;
+        loop {
+            let (mut stream, _) = listener_a.accept().await.expect("accept A");
+            request_index += 1;
+            let line = read_request_line(&mut stream).await;
+            if line.starts_with("POST /api/v1/auth/login") {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &login_response_json("alice-token", "alice"),
+                )
+                .await;
+            } else if line.starts_with("GET /api/v1/health") {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    r#"{"status":"ok","version":"0.1.29","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open"}"#,
+                )
+                .await;
+            } else if line.starts_with("POST /api/v1/devices") {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &device_view_json("register0001", "Desktop-Test"),
+                )
+                .await;
+            } else if line.starts_with("GET /api/v1/devices") {
+                if request_index == 4 {
+                    write_json(&mut stream, "200 OK", &a_devices_srv).await;
+                } else {
+                    if let Some(tx) = stale_list_entered_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    release_stale_srv.notified().await;
+                    write_json(&mut stream, "200 OK", &a_devices_srv).await;
+                }
+            } else {
+                write_json(&mut stream, "404 Not Found", "{}").await;
+            }
+            if request_index >= 6 {
+                break;
+            }
+        }
+    });
+
+    let logged_in_a = mgr
+        .login(&url_a, "alice", "StrongPass!2026")
+        .await
+        .expect("login alice");
+    assert!(logged_in_a.signed_in);
+    assert!(
+        policy_has_trusted_peer(&orchestrator, endpoint_a),
+        "alice 登录后其云端设备应进入动态信任"
+    );
+
+    // 触发一次 A 会话下的设备同步，并让其 list_devices响应悬停。
+    let sync_mgr = Arc::clone(&mgr);
+    let sync_task = tokio::spawn(async move { sync_mgr.sync_devices().await });
+    tokio::time::timeout(Duration::from_secs(3), stale_list_entered_rx)
+        .await
+        .expect("stale A list_devices entered")
+        .expect("stale list signal");
+
+    // 服务器 B：bob 登录并返回自己的设备列表。
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
+    let url_b = format!("http://{}", listener_b.local_addr().expect("addr B"));
+    let b_devices_srv = b_devices.clone();
+    let srv_b = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut stream, _) = listener_b.accept().await.expect("accept B");
+            let line = read_request_line(&mut stream).await;
+            if line.starts_with("POST /api/v1/auth/login") {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &login_response_json("bob-token", "bob"),
+                )
+                .await;
+            } else if line.starts_with("GET /api/v1/health") {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    r#"{"status":"ok","version":"0.1.29","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open"}"#,
+                )
+                .await;
+            } else if line.starts_with("POST /api/v1/devices") {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &device_view_json("register0002", "Desktop-Test"),
+                )
+                .await;
+            } else if line.starts_with("GET /api/v1/devices") {
+                write_json(&mut stream, "200 OK", &b_devices_srv).await;
+            } else {
+                write_json(&mut stream, "404 Not Found", "{}").await;
+            }
+        }
+    });
+
+    let login_mgr = Arc::clone(&mgr);
+    let login_url_b = url_b.clone();
+    let login_task = tokio::spawn(async move {
+        login_mgr
+            .login(&login_url_b, "bob", "StrongPass!2026")
+            .await
+    });
+
+    // B 的内存会话安装发生在其等待 sync_lock 之前；此时必须已经撤销 A 的动态信任。
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if mgr.snapshot().username.as_deref() == Some("bob") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("bob session installed while A response is stale");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if !policy_has_trusted_peer(&orchestrator, endpoint_a) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("switching account immediately clears previous dynamic trust");
+    assert!(!policy_has_trusted_peer(&orchestrator, endpoint_a));
+
+    // 释放 A 的迟到成功响应；它必须被代次校验丢弃，随后 B 的同步才能继续。
+    release_stale.notify_one();
+    let stale_count = tokio::time::timeout(Duration::from_secs(3), sync_task)
+        .await
+        .expect("stale sync timeout")
+        .expect("stale sync task panicked")
+        .expect("stale sync should complete");
+    assert_eq!(stale_count, 0, "过期会话响应不得计入当前账号同步结果");
+
+    let logged_in_b = tokio::time::timeout(Duration::from_secs(3), login_task)
+        .await
+        .expect("login bob timeout")
+        .expect("login bob task panicked")
+        .expect("login bob");
+    assert!(logged_in_b.signed_in);
+    assert_eq!(logged_in_b.username.as_deref(), Some("bob"));
+
+    let policy = orchestrator.access_policy();
+    assert!(
+        !policy
+            .trusted_peers
+            .iter()
+            .any(|record| record.peer_endpoint.as_str() == endpoint_a && !record.revoked),
+        "账号 A 的设备绝不能在账号 B 会话下获得信任"
+    );
+    assert!(
+        policy.trusted_peers.iter().any(|record| {
+            record.peer_endpoint.as_str() == endpoint_b
+                && record.granted_mode == AccessMode::FullControl
+                && !record.revoked
+        }),
+        "账号 B 自己的设备应正常获得动态信任"
+    );
+
+    srv_a.await.expect("srv_a join");
+    srv_b.await.expect("srv_b join");
+    mgr.shutdown().await;
+}
+
+/// 回归 P1：本地 Vault 删除失败时 logout 必须返回错误，
+/// 但内存会话与动态信任必须已经撤销，不能报告成功却保留可恢复凭据对应的权限。
+#[tokio::test]
+async fn logout_surfaces_vault_delete_failure_after_revoking_memory_trust() {
+    let dir = tempdir().expect("tempdir");
+    let (mgr, orchestrator) = build_account_manager_with_orchestrator(dir.path()).await;
+    let endpoint_a = "cccc3333cccc3333";
+    let a_devices = devices_response_json(&[(endpoint_a, "Alice Workstation")]);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind logout server");
+    let url = format!(
+        "http://{}",
+        listener.local_addr().expect("addr logout server")
+    );
+    let srv = tokio::spawn(async move {
+        for _ in 0..5 {
+            let (mut stream, _) = listener.accept().await.expect("accept logout server");
+            let line = read_request_line(&mut stream).await;
+            if line.starts_with("POST /api/v1/auth/login") {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &login_response_json("alice-token", "alice"),
+                )
+                .await;
+            } else if line.starts_with("GET /api/v1/health") {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    r#"{"status":"ok","version":"0.1.29","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open"}"#,
+                )
+                .await;
+            } else if line.starts_with("POST /api/v1/devices") {
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &device_view_json("register0003", "Desktop-Test"),
+                )
+                .await;
+            } else if line.starts_with("GET /api/v1/devices") {
+                write_json(&mut stream, "200 OK", &a_devices).await;
+            } else if line.starts_with("POST /api/v1/auth/logout") {
+                write_json(&mut stream, "200 OK", r#"{"status":"ok"}"#).await;
+            } else {
+                write_json(&mut stream, "404 Not Found", "{}").await;
+            }
+        }
+    });
+
+    mgr.login(&url, "alice", "StrongPass!2026")
+        .await
+        .expect("login alice");
+    assert!(
+        policy_has_trusted_peer(&orchestrator, endpoint_a),
+        "登录后应存在动态信任以便验证注销撤销"
+    );
+
+    // 将 vault.toml 替换为同名目录，使 delete_secret/stable 写入均失败，模拟持久层故障。
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let vault_path = layout.vault_path();
+    std::fs::remove_file(&vault_path).expect("remove vault file before fault injection");
+    std::fs::create_dir(&vault_path).expect("replace vault file with directory");
+
+    let logout_result = mgr.logout().await;
+    assert!(
+        logout_result.is_err(),
+        "Vault 删除失败必须向调用方传播，而非返回 Ok(())：{logout_result:?}"
+    );
+    assert!(
+        !mgr.snapshot().signed_in,
+        "即使 Vault 删除失败，内存会话也必须立即清除"
+    );
+    assert!(
+        !policy_has_trusted_peer(&orchestrator, endpoint_a),
+        "即使 Vault 删除失败，旧账号动态信任也必须立即撤销"
+    );
+
+    srv.await.expect("logout server join");
+    mgr.shutdown().await;
+}
+
+/// 回归 P1：Vault 中残留的显式注销墓碑绝不能被当作可恢复会话在启动时静默恢复。
+#[tokio::test]
+async fn logged_out_vault_marker_prevents_stale_session_restore() {
+    let dir = tempdir().expect("tempdir");
+    let mgr = build_account_manager(dir.path()).await;
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let seed_vault = EncryptedSecretVault::new(
+        layout.vault_path(),
+        Arc::new(LocalSealedKeyFileProvider::new(
+            layout.local_vault_key_path(),
+        )),
+    );
+    // 同时带有合法会话字段，确保若实现误解析为 StoredAccountSession 也会尝试恢复，从而暴露回归。
+    let marker = br#"{"state":"logged_out","server_url":"stale","username":"stale-alice","token":"stale-token","relay_url":null}"#;
+    seed_vault
+        .store_secret("nndesk/account/session/v1", marker)
+        .await
+        .expect("seed logout marker");
+
+    mgr.restore_saved_session().await;
+
+    assert!(
+        !mgr.snapshot().signed_in,
+        "显式注销墓碑不得被静默恢复为登录会话"
+    );
     mgr.shutdown().await;
 }

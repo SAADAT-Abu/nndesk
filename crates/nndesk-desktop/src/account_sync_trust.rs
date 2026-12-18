@@ -46,16 +46,24 @@ pub(crate) fn strip_dynamic_same_account_trusted_peers(mut policy: AccessPolicy)
 
 impl AccountSyncManager {
     /// 将服务端返回的受控主机列表合并入本地 SQLite 设备簿，并提取同账号移动端主控白名单（绝不将手机写入设备簿）。
+    /// 设计约束：所有写入前与提交时均校验 `expected_gen`，旧账号迟到的成功响应必须返回 `false` 且不得污染设备簿或动态信任。
     pub(super) async fn merge_cloud_devices(
         &self,
+        expected_gen: u64,
         cloud: &ServerDevicesListResponse,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        if !self.session_generation_matches(expected_gen) {
+            return Ok(false);
+        }
         let now = Utc::now();
         let existing = self
             .device_repo
             .list_devices()
             .await
             .map_err(|err| format!("读取本地设备簿失败：{err}"))?;
+        if !self.session_generation_matches(expected_gen) {
+            return Ok(false);
+        }
         let mut by_ep: HashMap<String, Device> = existing
             .into_iter()
             .map(|dev| (dev.endpoint_id.as_str().to_owned(), dev))
@@ -76,6 +84,9 @@ impl AccountSyncManager {
         let mut synced_endpoints = Vec::new();
         let mut remote_count = 0usize;
         for item in &cloud.devices {
+            if !self.session_generation_matches(expected_gen) {
+                return Ok(false);
+            }
             let Ok(ep) = EndpointIdentity::parse(&item.endpoint_id) else {
                 continue;
             };
@@ -159,6 +170,9 @@ impl AccountSyncManager {
             } else {
                 dev.mark_offline(now);
             }
+            if !self.session_generation_matches(expected_gen) {
+                return Ok(false);
+            }
             if let Err(err) = self.device_repo.save_device_details(&dev).await {
                 warn!(endpoint = %ep.short_label(), "写入云端同步设备至本地 SQLite 失败：{err}");
             }
@@ -166,19 +180,32 @@ impl AccountSyncManager {
 
         // 自愈兜底：若本地 SQLite 曾因历史原因残留与纯主控手机同 EndpointId 的条目，立即剔除。
         for ctrl_ep in &controller_endpoints {
+            if !self.session_generation_matches(expected_gen) {
+                return Ok(false);
+            }
             if let Some(accidental) = by_ep.remove(ctrl_ep.as_str()) {
                 let _ = self.device_repo.delete_device(accidental.id).await;
             }
         }
 
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if self.session_generation.load(Ordering::SeqCst) != expected_gen || guard.session.is_none()
+        {
+            return Ok(false);
+        }
         guard.peer_hints = peer_hints;
         guard.synced_endpoints = synced_endpoints;
         guard.controller_endpoints = controller_endpoints;
         guard.last_sync_count = remote_count;
         guard.last_synced_at = Some(Local::now().format("%H:%M:%S").to_string());
         guard.last_synced_instant = Some(Instant::now());
-        Ok(())
+        Ok(true)
+    }
+
+    /// 核验当前登录会话仍存在且代次等于 `expected_gen`，防止旧账号成功响应在切换后提交动态信任。
+    fn session_generation_matches(&self, expected_gen: u64) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.session_generation.load(Ordering::SeqCst) == expected_gen && guard.session.is_some()
     }
 
     /// 在 `policy_apply_lock` 保护下将基础 `AccessPolicy` 与同账号免 PIN 信任节点合成后写入被控端编排器。
@@ -191,12 +218,16 @@ impl AccountSyncManager {
     }
 
     /// 已持有 `policy_apply_lock` 时执行的有效访问策略合成与发布共享路径。
+    /// 设计约束：每次合成先剔除保留标签的动态信任条目，确保切换/注销后旧账号设备无法以静态白名单残留。
     pub(super) fn apply_effective_access_policy_locked(&self) -> Result<(), String> {
         let mut policy = self
             .base_policy
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        policy.trusted_peers.retain(|tp| {
+            tp.display_name != "同账号信任设备" && tp.display_name != "同账号信任移动设备"
+        });
         let allow_same = *self
             .allow_same_account
             .lock()
@@ -303,7 +334,7 @@ impl AccountSyncManager {
             {
                 return;
             }
-            (sess, self.session_generation.load(Ordering::Acquire))
+            (sess, self.session_generation.load(Ordering::SeqCst))
         };
 
         match tokio::time::timeout(
@@ -313,15 +344,23 @@ impl AccountSyncManager {
         )
         .await
         {
-            Ok(Ok(cloud_resp)) => {
-                if self.merge_cloud_devices(&cloud_resp).await.is_ok() {
+            Ok(Ok(cloud_resp)) => match self.merge_cloud_devices(expected_gen, &cloud_resp).await {
+                Ok(true) => {
                     let _ = self.apply_effective_access_policy();
                 }
-            }
+                Ok(false) => {
+                    debug!("入站预检云端响应属于已过期账号会话代次，已丢弃");
+                }
+                Err(err) => {
+                    debug!("入站预检合并云端白名单失败：{err}");
+                }
+            },
             Ok(Err(err)) if err.contains("unauthorized") => {
                 warn!("入站预检发现桌面端账号令牌已失效，清理过期会话：{err}");
                 drop(_sync_guard);
-                let _ = self.clear_local_session_if_generation(expected_gen).await;
+                if let Err(clear_err) = self.clear_local_session_if_generation(expected_gen).await {
+                    warn!("入站预检失效会话清理本地凭据失败：{clear_err}");
+                }
             }
             Ok(Err(err)) => {
                 debug!("入站预检刷新云端白名单暂不可用，沿用最近缓存：{err}");

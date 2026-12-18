@@ -45,7 +45,22 @@ use crate::{
 };
 
 pub(crate) const ACCOUNT_SESSION_VAULT_KEY: &str = "nndesk/account/session/v1";
+/// 显式注销后若无法删除 Vault 条目，则回写该墓碑标记覆盖旧凭据，确保下次启动不会静默恢复已注销会话。
+pub(crate) const ACCOUNT_SESSION_LOGOUT_MARKER_JSON: &[u8] = br#"{"state":"logged_out"}"#;
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// 判断 Vault 原始字节是否为显式注销墓碑标记；仅接受固定 state 字符串，避免误判正常会话 JSON。
+fn is_logged_out_session_marker(raw: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("state")
+                .and_then(|state| state.as_str())
+                .map(str::to_owned)
+        })
+        .is_some_and(|state| state == "logged_out")
+}
 
 /// 加密存储在 `EncryptedSecretVault` 中的持久化账号会话凭据（新增字段使用 `serde(default)` 兼容旧版本）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,68 +187,97 @@ impl AccountSyncManager {
 
     /// 启动时从 `EncryptedSecretVault` 静默恢复已保存的账号会话，刷新健康检查 QAD 提示并启动 30s 心跳。
     ///
-    /// 设计约束：加载与写入内存会话在 `session_op_lock` 下推进 `session_generation`；
-    /// 在等待 `api.me` 后若发现代次已因显式登录或注销变化，立即放弃后续覆盖与清盘操作。
+    /// 设计约束：加载与写入内存会话在 `session_op_lock` 下推进 `session_generation` 并清除旧动态信任；
+    /// 显式注销墓碑直接跳过恢复；等待 `api.me`/`health` 后若代次已变化则放弃过期覆盖。
     pub async fn restore_saved_session(self: &Arc<Self>) {
         let (stored, expected_gen) = {
             let _op_guard = self.session_op_lock.lock().await;
             let Ok(Some(raw)) = self.vault.load_secret(ACCOUNT_SESSION_VAULT_KEY).await else {
                 return;
             };
+            if is_logged_out_session_marker(&raw) {
+                debug!("本地 Vault 存在显式注销墓碑标记，跳过旧账号会话恢复");
+                return;
+            }
             let Ok(stored) = serde_json::from_slice::<StoredAccountSession>(&raw) else {
                 warn!("加密 Vault 中的账号会话 JSON 已损坏，已忽略并保持离线模式");
                 return;
             };
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.session.is_some() {
-                return;
-            }
-            guard.discovered_relay = DiscoveredRelayInfo {
-                relay_url: stored.relay_url.clone(),
-                relay_quic_port: stored.relay_quic_port,
-                relay_stun_ports: stored.relay_stun_ports,
-                relay_quic_cert_pem: stored.relay_quic_cert_pem.clone(),
-                nat_discovery: stored.nat_discovery.clone(),
+            let next_gen = {
+                let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.session.is_some() {
+                    return;
+                }
+                guard.discovered_relay = DiscoveredRelayInfo {
+                    relay_url: stored.relay_url.clone(),
+                    relay_quic_port: stored.relay_quic_port,
+                    relay_stun_ports: stored.relay_stun_ports,
+                    relay_quic_cert_pem: stored.relay_quic_cert_pem.clone(),
+                    nat_discovery: stored.nat_discovery.clone(),
+                };
+                guard.session = Some(stored.clone());
+                guard.last_synced_at = None;
+                guard.last_synced_instant = None;
+                guard.last_sync_count = 0;
+                guard.peer_hints.clear();
+                guard.synced_endpoints.clear();
+                guard.controller_endpoints.clear();
+                self.session_generation.fetch_add(1, Ordering::SeqCst) + 1
             };
-            guard.session = Some(stored.clone());
-            let next_gen = self.session_generation.fetch_add(1, Ordering::AcqRel) + 1;
+            // 安装会话后立即重算策略，清除上一次登录遗留的动态同账号信任。
+            if let Err(err) = self.apply_effective_access_policy() {
+                warn!("恢复账号会话后清理旧动态信任策略失败：{err}");
+            }
             (stored, next_gen)
         };
         match self.api.me(&stored.server_url, &stored.token).await {
             Ok(me) => {
-                if self.session_generation.load(Ordering::Acquire) != expected_gen {
+                if self.session_generation.load(Ordering::SeqCst) != expected_gen {
                     debug!("账号会话在启动恢复期间已被新登录或注销替代，忽略过期的恢复响应");
                     return;
                 }
                 info!(username = %me.username, "已自动恢复自建服务器账号登录态");
                 if let Ok((health, _)) = self.api.health(&stored.server_url).await {
-                    if self.session_generation.load(Ordering::Acquire) != expected_gen {
+                    if self.session_generation.load(Ordering::SeqCst) != expected_gen {
                         return;
                     }
-                    self.record_discovered_health(&health);
-                    self.update_session_relay_metadata_and_persist(&health)
+                    if !self.record_discovered_health_if_generation(expected_gen, &health) {
+                        return;
+                    }
+                    self.update_session_relay_metadata_and_persist(expected_gen, &health)
                         .await;
+                    if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+                        return;
+                    }
                     // 纯 STUN 服务器恢复时同样要把自建 STUN 站点推给端点（审计 P0-02）。
                     self.apply_health_hint(&health).await;
+                    if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+                        return;
+                    }
                 }
                 self.push_current_session_to_service_host();
                 self.reapply_matching_custom_relay_hint().await;
+                if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+                    return;
+                }
                 let _ = self.register_local_and_sync().await;
-                if self.session_generation.load(Ordering::Acquire) == expected_gen {
+                if self.session_generation.load(Ordering::SeqCst) == expected_gen {
                     self.restart_heartbeat_task().await;
                 }
             }
             Err(err) if err.contains("unauthorized") => {
                 warn!("已保存的账号令牌已失效，自动切回未登录状态：{err}");
-                let _ = self.clear_local_session_if_generation(expected_gen).await;
+                if let Err(clear_err) = self.clear_local_session_if_generation(expected_gen).await {
+                    warn!("失效账号会话清理本地凭据失败：{clear_err}");
+                }
             }
             Err(err) => {
-                if self.session_generation.load(Ordering::Acquire) != expected_gen {
+                if self.session_generation.load(Ordering::SeqCst) != expected_gen {
                     return;
                 }
                 warn!("恢复账号态时暂未连通服务器，保留会话并在后台按心跳重试：{err}");
                 self.reapply_matching_custom_relay_hint().await;
-                if self.session_generation.load(Ordering::Acquire) == expected_gen {
+                if self.session_generation.load(Ordering::SeqCst) == expected_gen {
                     self.restart_heartbeat_task().await;
                 }
             }
@@ -469,18 +513,23 @@ impl AccountSyncManager {
     }
 
     /// 退出登录（服务委派安全时序）：
-    /// 0. 先停止桌面端 30s 心跳，杜绝心跳在 `DELETE` 与 `logout` 窗口内触发 `not_found` 自动重注册；
-    /// 1. 委派模式下先趁 Bearer 有效 `DELETE /api/v1/devices/{viewer_id}` 清理纯主控记录；
-    /// 2. 再经命名管道通知系统服务立即停止 30s 心跳并清空服务侧云端会话；
-    /// 3. 最后由桌面端统一调用一次 `/api/v1/auth/logout` 吊销令牌并清空本地 Vault 与白名单。
+    /// 0. 先立即清空内存会话、推进代次并撤销动态同账号信任（即使 Vault 删除失败也不会保留权限）；
+    /// 1. 串行删除本地加密 Vault 会话凭据并在失败时写入注销墓碑，删除失败必须向上传播而非静默成功；
+    /// 2. 委派模式下趁捕获的旧 Bearer 清理纯主控记录并通知系统服务停止心跳；
+    /// 3. 最后调用一次 `/api/v1/auth/logout` 尽力吊销令牌（远端失败仅记录日志，不影响本地注销结果）。
     pub async fn logout(&self) -> Result<(), String> {
-        self.shutdown().await;
-        let active = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session
-            .clone();
+        let (active, expected_gen) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                guard.session.clone(),
+                self.session_generation.load(Ordering::SeqCst),
+            )
+        };
+        // 先完成本地内存与持久凭据撤销，避免远端网络耗时让旧会话继续持有动态信任。
+        let clear_result = self
+            .clear_local_session_if_generation(expected_gen)
+            .await
+            .map(|_| ());
         if let Some(sess) = active {
             if let Some(ref svc) = self.service_host {
                 let viewer_id = self.endpoint.local_endpoint_id();
@@ -499,7 +548,7 @@ impl AccountSyncManager {
                 debug!("退出登录通知服务端吊销令牌失败（仍继续本地清理）：{err}");
             }
         }
-        self.clear_local_session().await
+        clear_result
     }
 
     /// 判断目标 `EndpointIdentity` 是否归属本机自身（桌面 `V` 或委派系统服务 `H`）。
