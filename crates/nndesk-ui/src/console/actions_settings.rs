@@ -4,6 +4,11 @@
 //!
 //! @author kongweiguang
 
+#[path = "actions_hw_codec.rs"]
+mod hw_codec;
+#[path = "actions_sync_error.rs"]
+mod sync_error;
+
 use std::sync::Arc;
 
 use gpui_kit::{Context, Focusable as _, Window};
@@ -11,12 +16,10 @@ use nndesk_application::ports::{storage::AppSettings, transport::RelayPolicy};
 use nndesk_domain::{DeviceId, TransferId};
 
 use crate::{
-    bridge::{HardwareCodecStatusSnapshot, UiExtraPreferences},
+    bridge::UiExtraPreferences,
     console::{
-        MainConsoleView, NoticeKind,
-        modals::ConsoleModal,
+        MainConsoleView, NoticeKind, SettingsSyncOperation, modals::ConsoleModal,
         settings_host_service::HostServiceActionKind,
-        settings_hw_codec::{self, HardwareCodecBusyKind},
     },
     theme::apply_theme_preference,
 };
@@ -58,7 +61,11 @@ impl MainConsoleView {
                 true
             }
             Err(err) => {
-                self.settings_save_error = Some(err);
+                if is_delegated_service_sync_error(&err) {
+                    self.set_settings_sync_error_for_config(err);
+                } else {
+                    self.settings_save_error = Some(err);
+                }
                 self.settings_status_note = None;
                 false
             }
@@ -88,7 +95,7 @@ impl MainConsoleView {
                 self.ui_prefs = self.bridge.ui_preferences();
                 self.settings_status_note = None;
                 if is_delegated_service_sync_error(&err) {
-                    self.settings_sync_error = Some(err);
+                    self.set_settings_sync_error_for_config(err);
                 } else {
                     self.settings_save_error = Some(err);
                 }
@@ -227,13 +234,18 @@ impl MainConsoleView {
                 match result {
                     Ok(msg) => {
                         view.settings_save_error = None;
-                        view.settings_sync_error = None;
+                        view.complete_settings_sync_operation(
+                            SettingsSyncOperation::EnableHostService,
+                        );
                         view.settings_status_note = Some(msg.clone());
                         view.show_notice(NoticeKind::Success, msg, cx);
                     }
                     Err(err) => {
                         view.settings_status_note = None;
-                        view.settings_sync_error = Some(err.clone());
+                        view.set_settings_sync_error_for_operation(
+                            err.clone(),
+                            SettingsSyncOperation::EnableHostService,
+                        );
                         view.show_notice(NoticeKind::Error, err, cx);
                     }
                 }
@@ -263,18 +275,26 @@ impl MainConsoleView {
                 match result {
                     Ok(_) if view.host_service_status.ipc_online => {
                         view.settings_save_error = None;
-                        view.settings_sync_error = None;
+                        view.complete_settings_sync_operation(
+                            SettingsSyncOperation::RetryHostService,
+                        );
                         view.settings_status_note = Some("已重新连接后台系统服务".to_owned());
                         view.show_notice(NoticeKind::Success, "已重新连接后台系统服务", cx);
                     }
                     Ok(_) => {
                         view.settings_status_note = None;
-                        view.settings_sync_error = Some("后台系统服务尚未连接".to_owned());
+                        view.set_settings_sync_error_for_operation(
+                            "后台系统服务尚未连接".to_owned(),
+                            SettingsSyncOperation::RetryHostService,
+                        );
                         view.show_notice(NoticeKind::Info, "后台系统服务尚未连接，请稍后重试", cx);
                     }
                     Err(err) => {
                         view.settings_status_note = None;
-                        view.settings_sync_error = Some(err.clone());
+                        view.set_settings_sync_error_for_operation(
+                            err.clone(),
+                            SettingsSyncOperation::RetryHostService,
+                        );
                         view.show_notice(NoticeKind::Error, err, cx);
                     }
                 }
@@ -380,112 +400,6 @@ impl MainConsoleView {
         .detach();
     }
 
-    /// 协调切换「硬件编解码加速」全局开关：后台落盘偏好、本机安全切换、串行等待服务同步并据实提示。
-    pub(crate) fn toggle_hardware_codec_async(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.hardware_codec_busy.is_some() {
-            return;
-        }
-        self.hardware_codec_busy = Some(if enabled {
-            HardwareCodecBusyKind::Enabling
-        } else {
-            HardwareCodecBusyKind::Disabling
-        });
-        cx.notify();
-        let bridge = Arc::clone(&self.bridge);
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { bridge.set_hardware_codec_enabled(enabled) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.hardware_codec_busy = None;
-                // 偏好已由桥接持久化（即使服务 IPC 失败也保留用户意图），始终以落盘快照回显。
-                view.ui_prefs = view.bridge.ui_preferences();
-                view.hardware_codec_status = view.bridge.hardware_codec_status();
-                match res {
-                    Ok(status) => {
-                        view.hardware_codec_status = status.clone();
-                        view.settings_save_error = None;
-                        view.settings_sync_error = None;
-                        view.settings_status_note = Some("已自动保存偏好设置".to_owned());
-                        if enabled {
-                            view.show_hardware_codec_outcome_notice(&status, cx);
-                        } else {
-                            view.show_notice(
-                                NoticeKind::Info,
-                                "已关闭硬件编解码加速，新会话将使用 OpenH264 软件编解码",
-                                cx,
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        view.settings_status_note = None;
-                        if is_local_hardware_codec_save_error(&err) {
-                            view.settings_save_error = Some(err.clone());
-                        } else {
-                            view.settings_save_error = None;
-                            view.settings_sync_error = Some(err.clone());
-                        }
-                        view.show_notice(NoticeKind::Error, err, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// 按权威状态角色与时真实提示结果，绝不对部分加速/旧版服务/离线服务宣称完整就绪。
-    fn show_hardware_codec_outcome_notice(
-        &mut self,
-        status: &HardwareCodecStatusSnapshot,
-        cx: &mut Context<Self>,
-    ) {
-        let (kind, text) = settings_hw_codec::describe_hardware_codec_outcome_notice(status);
-        self.show_notice(kind, text, cx);
-    }
-
-    /// 在后台线程触发强制跨进程硬件编解码重新检测，完成后更新设置状态并给出明确中文反馈。
-    pub(crate) fn reprobe_hardware_codecs_async(&mut self, cx: &mut Context<Self>) {
-        if self.hardware_codec_busy.is_some() {
-            return;
-        }
-        self.hardware_codec_busy = Some(HardwareCodecBusyKind::Reprobing);
-        cx.notify();
-        let bridge = Arc::clone(&self.bridge);
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { bridge.reprobe_hardware_codecs() })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.hardware_codec_busy = None;
-                // 即使服务侧重测失败，也先同步已刷新的本机权威状态。
-                view.hardware_codec_status = view.bridge.hardware_codec_status();
-                match res {
-                    Ok(status) => {
-                        view.hardware_codec_status = status.clone();
-                        view.settings_save_error = None;
-                        view.settings_sync_error = None;
-                        view.settings_status_note = Some("已重新检测硬件编解码能力".to_owned());
-                        view.show_hardware_codec_outcome_notice(&status, cx);
-                    }
-                    Err(err) => {
-                        view.settings_status_note = None;
-                        view.settings_sync_error = Some(err.clone());
-                        view.show_notice(
-                            NoticeKind::Error,
-                            format!("重新检测硬件编解码失败：{err}"),
-                            cx,
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// 在后台线程重试失败或取消的文件传输任务并刷新任务列表。
     pub(crate) fn retry_transfer(&mut self, transfer_id: TransferId, cx: &mut Context<Self>) {
         self.show_notice(NoticeKind::Info, "正在重试传输…", cx);
@@ -511,14 +425,9 @@ impl MainConsoleView {
     }
 }
 
-/// 判断错误是否属于本机硬件编解码偏好落盘失败（区别于委派服务同步失败）。
-fn is_local_hardware_codec_save_error(err: &str) -> bool {
-    err.contains("保存硬件编解码加速偏好失败")
-}
-
 /// 判断错误是否属于委派后台系统服务同步/连接失败而非本地偏好落盘失败。
 fn is_delegated_service_sync_error(err: &str) -> bool {
-    err.contains("后台系统服务") || err.starts_with("同步「")
+    err.contains("系统服务") || err.starts_with("同步「")
 }
 
 /// 判断当前中继策略是否已启用指定自建中继地址（忽略首尾空白与末尾斜杠及大小写差异）。

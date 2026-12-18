@@ -13,7 +13,7 @@ use nndesk_domain::{
     EndpointIdentity, SessionId, StreamProfile, TemporaryPin, VideoCodecKind,
 };
 use nndesk_protocol::{
-    AuthMethod, CodecCapabilities, DisplayDescriptor, HostPlatformCapabilities,
+    AuthMethod, AuthProof, CodecCapabilities, DisplayDescriptor, HostPlatformCapabilities,
     PeerCapabilitiesExtInfo, StreamNegotiation,
 };
 use serde::{Deserialize, Serialize};
@@ -369,6 +369,33 @@ impl HostSessionOrchestrator {
             .lock()
             .expect("host state mutex poisoned")
             .unattended_secret = secret;
+    }
+
+    /// 使用当前运行时密钥和鉴权策略核验无人值守 proof，不修改 PIN、会话或暴力破解计数。
+    /// 供诊断与端到端回归复用与真实握手相同的 verifier，清除密钥后旧 proof 必然失败。
+    pub fn verify_unattended_proof(
+        &self,
+        peer: &EndpointIdentity,
+        nonce: &[u8; 32],
+        proof: &AuthProof,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        let method_allowed = proof.method == AuthMethod::UnattendedPassword
+            && guard.policy.allow_unattended
+            && matches!(
+                guard.assist_auth_mode,
+                AssistAuthMode::UnattendedOnly | AssistAuthMode::Both
+            );
+        method_allowed
+            && self.verifier.verify_proof(
+                peer,
+                nonce,
+                proof,
+                None,
+                guard.unattended_secret.as_deref(),
+                now,
+            )
     }
 
     /// 更新运行期安全访问策略。

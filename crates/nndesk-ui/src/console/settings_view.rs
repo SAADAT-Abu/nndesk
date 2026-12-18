@@ -5,7 +5,7 @@
 //! @author kongweiguang
 
 #[path = "settings_security_tab.rs"]
-mod security_tab;
+pub mod security_tab;
 
 use gpui_kit::{
     AnyElement, Context, FontWeight,

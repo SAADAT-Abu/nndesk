@@ -115,8 +115,11 @@ pub fn merge_hardware_codec_status(
         return disconnected_delegated_snapshot(local, local_hw_decoder);
     };
 
-    let service_external = service.mode == HostHardwareCodecModeDto::DisabledByEnvOrCli;
-    let local_external = local.mode == HardwareCodecMode::DisabledByEnvOrCli;
+    let service_policy = service.mode == HostHardwareCodecModeDto::DisabledByPolicy;
+    let local_policy = local.mode == HardwareCodecMode::DisabledByPolicy;
+    let service_external =
+        service_policy || service.mode == HostHardwareCodecModeDto::DisabledByEnvOrCli;
+    let local_external = local_policy || local.mode == HardwareCodecMode::DisabledByEnvOrCli;
     if service_external || local_external {
         let source = match (service_external, local_external) {
             (true, true) => HardwareCodecSource::Both,
@@ -126,8 +129,13 @@ pub fn merge_hardware_codec_status(
         };
         let service_hw_encoder =
             service.mode == HostHardwareCodecModeDto::Active && service.hw_encoder;
+        let mode = if service_policy || local_policy {
+            HardwareCodecMode::DisabledByPolicy
+        } else {
+            HardwareCodecMode::DisabledByEnvOrCli
+        };
         return HardwareCodecStatusSnapshot {
-            mode: HardwareCodecMode::DisabledByEnvOrCli,
+            mode,
             hw_encoder: if service_external {
                 false
             } else {
@@ -188,13 +196,14 @@ pub fn merge_hardware_codec_status(
         };
     }
     if local_driver_fault {
-        // 本机驱动崩溃优先于服务侧临时探测超时，绝不静默丢弃崩溃证据或首次熔断标记。
+        // P2-01 角色分离：本机驱动崩溃（DriverFaultFallback）与服务侧临时探测不可用
+        // （ProbeUnavailable）是不同性质的状态，绝不能压缩误报为 source=Both
+        // （"本机与后台系统服务均检测到显卡驱动异常"）。ProbeUnavailable 仅表示服务侧
+        // 本次探测未完成（超时/子进程启动失败等临时因素），不是驱动崩溃证据。
+        // 因此 source 始终为 Local（故障证据仅来自本机），服务侧状态通过 hw_encoder=false
+        // 诚实反映「后台编码暂不可用」，由 UI 层组合出准确文案。
         let service_probe_unavailable = service.mode == HostHardwareCodecModeDto::ProbeUnavailable;
-        let source = if service_probe_unavailable {
-            HardwareCodecSource::Both
-        } else {
-            HardwareCodecSource::Local
-        };
+        let source = HardwareCodecSource::Local;
         return HardwareCodecStatusSnapshot {
             mode: HardwareCodecMode::DriverFaultFallback,
             hw_encoder: if service_probe_unavailable {

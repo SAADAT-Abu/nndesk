@@ -152,20 +152,52 @@ pub(super) fn render_security_tab(
                             .small()
                             .label("设置无人值守密码")
                             .on_click(cx.listener(|view, _, window, cx| {
+                                if view.unattended_password_pending.is_some() {
+                                    return;
+                                }
                                 let pwd =
                                     view.unattended_password_input.read(cx).value().to_string();
-                                match view.bridge.set_unattended_password(&pwd) {
-                                    Ok(()) => {
-                                        view.unattended_password_input.update(cx, |s, cx| {
-                                            s.set_value(String::new(), window, cx);
-                                        });
+                                let cleared = pwd.trim().is_empty();
+                                let operation_id = view.next_unattended_password_operation;
+                                view.next_unattended_password_operation =
+                                    operation_id.wrapping_add(1).max(1);
+                                view.unattended_password_pending = Some(operation_id);
+                                match view
+                                    .bridge
+                                    .set_unattended_password_with_operation(operation_id, &pwd)
+                                {
+                                    Ok(true) => view.finish_unattended_password_operation(
+                                        operation_id,
+                                        cleared,
+                                        Ok(()),
+                                        window,
+                                        cx,
+                                    ),
+                                    Ok(false) => view.show_notice(
+                                        NoticeKind::Info,
+                                        if cleared {
+                                            "正在清除无人值守密码…"
+                                        } else {
+                                            "正在保存无人值守密码…"
+                                        },
+                                        cx,
+                                    ),
+                                    Err(err) => {
+                                        view.unattended_password_pending = None;
                                         view.show_notice(
-                                            NoticeKind::Success,
-                                            "无人值守密码已加密写入系统 Vault",
+                                            NoticeKind::Error,
+                                            format!(
+                                                "{}失败：{err}",
+                                                if cleared {
+                                                    "清除无人值守密码"
+                                                } else {
+                                                    "保存无人值守密码"
+                                                }
+                                            ),
                                             cx,
                                         );
+                                        cx.notify();
                                     }
-                                    Err(err) => view.show_notice(NoticeKind::Error, err, cx),
                                 }
                             })),
                     ),
@@ -186,6 +218,79 @@ pub(super) fn render_security_tab(
                 .into_any_element(),
         ))
         .into_any_element()
+}
+
+/// 判断回执是否属于当前挂起操作，防止迟到旧结果清空新输入。
+pub fn should_apply_unattended_password_result(
+    pending_operation: Option<u64>,
+    operation_id: u64,
+) -> bool {
+    pending_operation == Some(operation_id)
+}
+
+/// 生成最终成功/失败提示；失败文案明确保留输入供重试。
+pub fn unattended_password_result_notice(
+    cleared: bool,
+    result: &Result<(), String>,
+) -> (NoticeKind, String) {
+    match result {
+        Ok(()) => (
+            NoticeKind::Success,
+            if cleared {
+                "无人值守密码已清除".to_owned()
+            } else {
+                "无人值守密码已写入".to_owned()
+            },
+        ),
+        Err(err) => (
+            NoticeKind::Error,
+            format!(
+                "{}失败：{err}，请保留输入后重试",
+                if cleared {
+                    "清除无人值守密码"
+                } else {
+                    "保存无人值守密码"
+                }
+            ),
+        ),
+    }
+}
+
+/// 应用指定操作的最终回执；只有当前挂起操作匹配才更新输入框和提示，迟到旧回执直接忽略。
+pub(crate) fn finish_unattended_password_operation(
+    view: &mut MainConsoleView,
+    operation_id: u64,
+    cleared: bool,
+    result: Result<(), String>,
+    window: &mut Window,
+    cx: &mut Context<MainConsoleView>,
+) {
+    if !should_apply_unattended_password_result(view.unattended_password_pending, operation_id) {
+        return;
+    }
+    view.unattended_password_pending = None;
+    let (kind, text) = unattended_password_result_notice(cleared, &result);
+    if result.is_ok() {
+        view.unattended_password_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+        });
+    }
+    view.show_notice(kind, text, cx);
+    cx.notify();
+}
+
+/// 主控制台方法形式，供 WindowCommand 在拿到窗口上下文后调用。
+impl MainConsoleView {
+    pub fn finish_unattended_password_operation(
+        &mut self,
+        operation_id: u64,
+        cleared: bool,
+        result: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        finish_unattended_password_operation(self, operation_id, cleared, result, window, cx);
+    }
 }
 
 /// 原子切换远程协助验证方式：先落盘 `assist_auth_mode` 再同步 `allow_unattended`；

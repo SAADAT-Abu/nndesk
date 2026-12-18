@@ -10,7 +10,7 @@
 use std::{
     future::Future,
     sync::{Arc, mpsc},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use nndesk_domain::DeviceId;
@@ -18,7 +18,9 @@ use nndesk_infrastructure::{
     CONFIG_ROOT_ENV_VAR, DriverSetupAction, HostServiceRuntimeState, NNDESK_SERVICE_NAME,
     launch_elevated_host_driver_setup, query_windows_service_status,
 };
-use nndesk_ui::{HardwareCodecStatusSnapshot, HostServiceStatusSnapshot};
+use nndesk_ui::{
+    HardwareCodecStatusSnapshot, HostServiceStatusSnapshot, bridge::HardwareCodecSettingError,
+};
 use tracing::warn;
 
 use super::DesktopUiBridge;
@@ -66,6 +68,8 @@ pub fn map_host_service_state_to_snapshot_with_ipc(
             ipc_online: false,
             starting: false,
             ipc_connection_failed: false,
+            desired_config_revision: 0,
+            synced_config_revision: 0,
         },
         HostServiceRuntimeState::NotInstalled => HostServiceStatusSnapshot {
             supported: true,
@@ -75,6 +79,8 @@ pub fn map_host_service_state_to_snapshot_with_ipc(
             ipc_online: false,
             starting: false,
             ipc_connection_failed: false,
+            desired_config_revision: 0,
+            synced_config_revision: 0,
         },
         HostServiceRuntimeState::Stopped | HostServiceRuntimeState::StopPending => {
             HostServiceStatusSnapshot {
@@ -85,6 +91,8 @@ pub fn map_host_service_state_to_snapshot_with_ipc(
                 ipc_online: false,
                 starting: false,
                 ipc_connection_failed: false,
+                desired_config_revision: 0,
+                synced_config_revision: 0,
             }
         }
         HostServiceRuntimeState::Running => HostServiceStatusSnapshot {
@@ -95,6 +103,8 @@ pub fn map_host_service_state_to_snapshot_with_ipc(
             ipc_online,
             starting: false,
             ipc_connection_failed: false,
+            desired_config_revision: 0,
+            synced_config_revision: 0,
         },
         HostServiceRuntimeState::StartPending => HostServiceStatusSnapshot {
             supported: true,
@@ -104,6 +114,8 @@ pub fn map_host_service_state_to_snapshot_with_ipc(
             ipc_online: false,
             starting: true,
             ipc_connection_failed: false,
+            desired_config_revision: 0,
+            synced_config_revision: 0,
         },
     }
 }
@@ -147,6 +159,8 @@ pub fn probe_host_service_snapshot(delegated_active: bool) -> HostServiceStatusS
                 ipc_online: false,
                 starting: false,
                 ipc_connection_failed: false,
+                desired_config_revision: 0,
+                synced_config_revision: 0,
             }
         }
     }
@@ -189,102 +203,6 @@ impl DesktopUiBridge {
             .window_command_sender()
             .send(WindowCommand::OpenFileTransferWindow { device_id })
             .map_err(|err| format!("发送打开文件传输窗口指令失败：{err}"))
-    }
-
-    /// 0ms 读取内存缓存的 Windows 后台系统服务状态快照，并在生产环境下按 2s 节流后台静默刷新 SCM 状态，
-    /// 确保用户在系统服务管理器外部启停服务时界面能实时同步而绝不阻塞 GPUI 主线程。
-    pub(super) fn host_service_status_impl(&self) -> HostServiceStatusSnapshot {
-        let live_delegated = self.runtime.is_service_delegated();
-        let live_ipc_online = self
-            .runtime
-            .service_host
-            .as_ref()
-            .is_some_and(|svc| svc.is_online());
-        let live_ipc_failed = self
-            .runtime
-            .service_host
-            .as_ref()
-            .is_some_and(|svc| svc.connection_failed());
-        let cached = {
-            let mut guard = self
-                .runtime
-                .cached_host_service_status
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let mut live = guard.clone();
-            if live.supported {
-                live.delegated_active = live_delegated;
-                // SCM 尚未确认 Running 或处于 StartPending 时不可宣称 IPC 已就绪。
-                let scm_confirmed_running = live.running && !live.starting;
-                live.ipc_online = live_ipc_online && scm_confirmed_running;
-                live.ipc_connection_failed =
-                    !live.ipc_online && scm_confirmed_running && live_ipc_failed;
-                if live != *guard {
-                    *guard = live.clone();
-                }
-            }
-            live
-        };
-        if cfg!(windows) && !is_isolated_runtime() && cached.supported {
-            let should_refresh = {
-                let mut ts = self
-                    .runtime
-                    .host_service_status_refreshed_at
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                if ts.elapsed() >= Duration::from_secs(2) {
-                    *ts = Instant::now();
-                    true
-                } else {
-                    false
-                }
-            };
-            if should_refresh {
-                let rt = Arc::clone(&self.runtime);
-                self.runtime.runtime_handle.spawn(async move {
-                    let delegated = rt.is_service_delegated();
-                    let ipc_online = rt.service_host.as_ref().is_some_and(|svc| svc.is_online());
-                    let ipc_connection_failed = rt
-                        .service_host
-                        .as_ref()
-                        .is_some_and(|svc| svc.connection_failed());
-                    let fresh = tokio::task::spawn_blocking(move || {
-                        probe_host_service_snapshot_with_ipc(delegated, ipc_online)
-                    })
-                    .await;
-                    match fresh {
-                        Ok(Ok(mut fresh)) => {
-                            let scm_confirmed_running = fresh.running && !fresh.starting;
-                            fresh.ipc_online = fresh.ipc_online && scm_confirmed_running;
-                            fresh.ipc_connection_failed =
-                                !fresh.ipc_online && scm_confirmed_running && ipc_connection_failed;
-                            let changed = {
-                                let mut guard = rt
-                                    .cached_host_service_status
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner());
-                                let diff = *guard != fresh;
-                                *guard = fresh;
-                                diff
-                            };
-                            if changed {
-                                let _ = rt
-                                    .window_cmd_tx
-                                    .send(WindowCommand::RefreshConsoleSnapshots);
-                            }
-                        }
-                        Ok(Err(err)) => {
-                            // SCM 临时查询失败绝不覆写为「未安装」或破坏已有缓存。
-                            warn!("后台刷新系统服务状态失败，保留上次已知状态：{err}");
-                        }
-                        Err(err) => {
-                            warn!("后台刷新系统服务状态任务异常：{err}");
-                        }
-                    }
-                });
-            }
-        }
-        cached
     }
 
     /// 受控 UAC 提权安装并启动 Windows 后台系统服务，回读 SCM 确认运行后自动重启桌面端切入服务委派模式；
@@ -367,21 +285,26 @@ impl DesktopUiBridge {
     pub(super) fn set_hardware_codec_enabled_impl(
         &self,
         enabled: bool,
-    ) -> Result<HardwareCodecStatusSnapshot, String> {
+    ) -> Result<HardwareCodecStatusSnapshot, HardwareCodecSettingError> {
         self.runtime
             .persist_hardware_codec_preference(enabled)
-            .map_err(|err| format!("保存硬件编解码加速偏好失败：{err}"))?;
+            .map_err(|err| {
+                HardwareCodecSettingError::local(format!("保存硬件编解码加速偏好失败：{err}"))
+            })?;
         let _local = self.runtime.apply_local_hardware_codec_toggle(enabled);
         let service_result = if let Some(svc) = self.runtime.service_host.clone() {
+            // 在 spawn 前记录意图，成功、失败和超时都指向同一个原操作 revision。
+            let revision = svc.record_hardware_codec_preference(enabled);
             await_off_gui(
                 &self.runtime.runtime_handle,
                 HARDWARE_CODEC_COORDINATION_TIMEOUT,
                 async move {
-                    svc.sync_hardware_codec_preference_await(enabled)
+                    svc.converge_hardware_codec_preference_await()
                         .await
                         .map(|_| ())
                 },
             )
+            .map_err(|err| (revision, err))
         } else {
             Ok(())
         };
@@ -391,8 +314,9 @@ impl DesktopUiBridge {
             .send(WindowCommand::RefreshConsoleSnapshots);
         match service_result {
             Ok(()) => Ok(self.runtime.hardware_codec_status()),
-            Err(err) => Err(format!(
-                "已保存本机设置，但同步后台系统服务硬件编解码开关失败：{err}"
+            Err((revision, err)) => Err(HardwareCodecSettingError::service(
+                revision,
+                format!("已保存本机设置，但同步后台系统服务硬件编解码开关失败：{err}"),
             )),
         }
     }

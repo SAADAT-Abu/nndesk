@@ -17,6 +17,31 @@ use crate::{
     session_bridge::is_real_gui_thread,
 };
 
+/// 将单次 UI 偏好保存构造为一个完整增量补丁，避免驱动、同账号和通用字段分别递增 revision。
+pub fn build_service_config_patch_for_ui_preferences(
+    previous: &nndesk_ui::UiExtraPreferences,
+    applied: &nndesk_ui::UiExtraPreferences,
+) -> nndesk_infrastructure::HostServiceConfigPatch {
+    let keep_vdd_changed =
+        previous.keep_virtual_displays_on_disconnect != applied.keep_virtual_displays_on_disconnect;
+    nndesk_infrastructure::HostServiceConfigPatch {
+        assist_auth_mode: Some(crate::service_host_client::map_ui_auth_mode_to_dto(
+            applied.assist_auth_mode,
+        )),
+        allow_file_transfer: Some(applied.allow_assist_file_transfer),
+        allow_same_account: Some(applied.allow_same_account_control),
+        preferred_virtual_display: nndesk_infrastructure::PatchValue::from_clearable(
+            applied.preferred_virtual_display_driver.clone(),
+        ),
+        preferred_virtual_audio: nndesk_infrastructure::PatchValue::from_clearable(
+            applied.preferred_virtual_audio_driver.clone(),
+        ),
+        keep_virtual_displays_on_disconnect: keep_vdd_changed
+            .then_some(applied.keep_virtual_displays_on_disconnect),
+        ..nndesk_infrastructure::HostServiceConfigPatch::default()
+    }
+}
+
 impl DesktopUiBridge {
     /// 同步唤醒全部远程桌面会话窗口与主控制台快照（保证会话内端口映射弹窗与主控制台抽屉双向实时同步）。
     fn notify_port_forward_changed(&self) {
@@ -322,6 +347,11 @@ impl DesktopUiBridge {
     ///
     /// 设计约束：硬件编解码开关是独立协调闭环，普通偏好保存必须保留磁盘上的权威
     /// `hardware_codec_enabled` 字段，且绝不触发本机/服务侧编解码切换，避免在途开关被旧快照回退。
+    ///
+    /// P1-10：GPUI 主线程严禁 `block_on`。服务托管模式下「断开远控后保留虚拟显示器」
+    /// 变更改为异步提交——本地先乐观更新，后台任务等待服务确认；成功/失败/超时后
+    /// 通过 `WindowCommand::RefreshConsoleSnapshots` 触发 UI 拉取服务权威快照对账，
+    /// 不卡主线程、不撕裂本地与服务状态。
     pub(super) fn save_ui_preferences_impl(
         &self,
         prefs: nndesk_ui::UiExtraPreferences,
@@ -329,19 +359,6 @@ impl DesktopUiBridge {
         let prev_prefs = self.runtime.prefs.ui_preferences();
         let keep_vdd_changed = prev_prefs.keep_virtual_displays_on_disconnect
             != prefs.keep_virtual_displays_on_disconnect;
-        // 服务托管模式下切换「断开远控后保留虚拟显示器」需同步等待服务确认，失败直接报错回滚 UI 开关。
-        if keep_vdd_changed && let Some(ref svc) = self.runtime.service_host {
-            let patch = nndesk_infrastructure::HostServiceConfigPatch {
-                keep_virtual_displays_on_disconnect: Some(
-                    prefs.keep_virtual_displays_on_disconnect,
-                ),
-                ..nndesk_infrastructure::HostServiceConfigPatch::default()
-            };
-            self.runtime
-                .runtime_handle
-                .block_on(svc.update_config(patch))
-                .map_err(|err| format!("同步「断开远控后保留虚拟显示器」至系统服务失败：{err}"))?;
-        }
         let applied = self
             .runtime
             .prefs
@@ -361,24 +378,29 @@ impl DesktopUiBridge {
         }
         self.runtime
             .set_allow_file_transfer(applied.allow_assist_file_transfer);
-        self.runtime.apply_preferred_drivers(
+        self.runtime.apply_preferred_drivers_with_service_sync(
             applied.preferred_virtual_display_driver.clone(),
             applied.preferred_virtual_audio_driver.clone(),
+            false,
         );
         self.runtime
             .account_sync
-            .set_allow_same_account_control(applied.allow_same_account_control)?;
+            .set_allow_same_account_control_with_service_sync(
+                applied.allow_same_account_control,
+                false,
+            )?;
         if let Some(ref svc) = self.runtime.service_host {
-            svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
-                assist_auth_mode: Some(crate::service_host_client::map_ui_auth_mode_to_dto(
-                    applied.assist_auth_mode,
-                )),
-                allow_file_transfer: Some(applied.allow_assist_file_transfer),
-                allow_same_account: Some(applied.allow_same_account_control),
-                keep_virtual_displays_on_disconnect: (!keep_vdd_changed)
-                    .then_some(applied.keep_virtual_displays_on_disconnect),
-                ..nndesk_infrastructure::HostServiceConfigPatch::default()
-            });
+            let patch = build_service_config_patch_for_ui_preferences(&prev_prefs, &applied);
+            if is_real_gui_thread() || !keep_vdd_changed {
+                // 同一次保存只提交一个 revision，成功/失败回执也只对应这一个操作。
+                svc.push_config_async(patch);
+            } else {
+                await_off_gui(&self.runtime.runtime_handle, Duration::from_secs(5), {
+                    let svc = Arc::clone(svc);
+                    async move { svc.update_config(patch).await }
+                })
+                .map_err(|err| format!("同步「断开远控后保留虚拟显示器」至系统服务失败：{err}"))?;
+            }
         }
         Ok(())
     }

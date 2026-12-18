@@ -44,6 +44,7 @@ fn service_dto(mode: HostHardwareCodecModeDto, hw_encoder: bool) -> HostHardware
 
 fn service_snapshot(dto: Option<HostHardwareCodecDto>) -> HostServiceSnapshot {
     HostServiceSnapshot {
+        config_revision: None,
         endpoint_id: EndpointIdentity::parse("a".repeat(64)).expect("endpoint"),
         direct_addrs: Vec::new(),
         relay_url: None,
@@ -254,6 +255,9 @@ fn asymmetric_external_disable_preserves_healthy_role_capability() {
 
 #[test]
 fn local_driver_fault_is_not_lost_when_service_has_transient_probe_timeout() {
+    // P2-01 回归：本机 DriverFaultFallback + 服务侧 ProbeUnavailable（临时探测超时，
+    // 非驱动崩溃）不得压缩误报为 source=Both（"本机与后台系统服务均检测到显卡驱动异常"）。
+    // 修复后 source=Local（故障证据仅来自本机），hw_encoder=false 诚实反映后台编码暂不可用。
     let mut local = local_snapshot(HardwareCodecMode::DriverFaultFallback, false, false);
     local.fault_code_hex = Some("0xC0000005".to_owned());
     local.fault_reason = Some("本机解码探测异常".to_owned());
@@ -264,7 +268,9 @@ fn local_driver_fault_is_not_lost_when_service_has_transient_probe_timeout() {
     let service = service_snapshot(Some(dto));
     let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
     assert_eq!(merged.mode, HardwareCodecMode::DriverFaultFallback);
-    assert_eq!(merged.source, HardwareCodecSource::Both);
+    // P2-01：服务侧 ProbeUnavailable 是临时探测未完成，不是驱动崩溃，
+    // 绝不能把 source 升级为 Both 误报「双方均检测到驱动异常」。
+    assert_eq!(merged.source, HardwareCodecSource::Local);
     assert_eq!(merged.fault_code_hex.as_deref(), Some("0xC0000005"));
     assert!(merged.freshly_tripped_fault);
     assert_eq!(merged.fault_recorded_at_unix, Some(1_760_000_222));
@@ -273,7 +279,7 @@ fn local_driver_fault_is_not_lost_when_service_has_transient_probe_timeout() {
 }
 
 #[test]
-fn disabled_policy_prefers_env_or_cli_over_user_disabled() {
+fn env_or_cli_disable_prefers_external_state_over_user_disabled() {
     let local = local_snapshot(HardwareCodecMode::DisabledByUser, false, false);
     let service = service_snapshot(Some(service_dto(
         HostHardwareCodecModeDto::DisabledByEnvOrCli,
@@ -284,4 +290,26 @@ fn disabled_policy_prefers_env_or_cli_over_user_disabled() {
     assert_eq!(merged.source, HardwareCodecSource::HostService);
     assert!(!merged.hw_encoder);
     assert!(!merged.hw_decoder);
+}
+
+#[test]
+fn role_matrix_policy_disable_preserves_local_decoder_without_claiming_encoder() {
+    let local = local_snapshot(HardwareCodecMode::Active, true, true);
+    let service = service_snapshot(Some(service_dto(
+        HostHardwareCodecModeDto::DisabledByPolicy,
+        false,
+    )));
+    let merged = merge_hardware_codec_status(&local, true, true, Some(&service));
+    assert_eq!(merged.mode, HardwareCodecMode::DisabledByPolicy);
+    assert_eq!(merged.source, HardwareCodecSource::HostService);
+    assert!(merged.service_connected);
+    assert!(!merged.hw_encoder);
+    assert!(merged.hw_decoder);
+
+    // 矩阵其它角色已有独立用例锁定：本机故障+服务临时不可用、双端故障、
+    // 服务离线、旧服务、部分加速；此处再验证策略禁用不会把这些状态合并误判。
+    let offline = merge_hardware_codec_status(&local, true, false, Some(&service));
+    assert!(!offline.service_connected);
+    assert!(!offline.hw_encoder);
+    assert!(offline.hw_decoder);
 }

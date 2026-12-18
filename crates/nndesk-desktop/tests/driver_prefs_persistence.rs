@@ -2,8 +2,11 @@
 //!
 //! @author kongweiguang
 
-use nndesk_desktop::desktop_prefs::DesktopPrefsManager;
-use nndesk_ui::UiExtraPreferences;
+use nndesk_desktop::{
+    desktop_prefs::DesktopPrefsManager, ui_bridge::build_service_config_patch_for_ui_preferences,
+};
+use nndesk_infrastructure::{HostAssistAuthModeDto, PatchValue};
+use nndesk_ui::{AssistAuthMode, UiExtraPreferences};
 
 /// 验证首选驱动偏好可跨重载持久化、自动将 `"auto"` 与空白归一化为 `None`，且兼容缺失新字段的旧版 `ui_preferences.json`。
 #[test]
@@ -114,4 +117,34 @@ fn unrelated_preference_save_preserves_in_flight_hardware_codec_toggle() {
         !reloaded.hardware_codec_enabled,
         "重载磁盘后硬件开关不得被旧 UI 快照回退"
     );
+}
+
+#[test]
+fn single_ui_preference_save_builds_one_complete_service_patch() {
+    let previous = UiExtraPreferences::default();
+    let applied = UiExtraPreferences {
+        assist_auth_mode: AssistAuthMode::Both,
+        allow_assist_file_transfer: false,
+        allow_same_account_control: false,
+        preferred_virtual_display_driver: Some("mtt_vdd".to_owned()),
+        preferred_virtual_audio_driver: Some("virtual-mic".to_owned()),
+        keep_virtual_displays_on_disconnect: true,
+        ..previous.clone()
+    };
+    let patch = build_service_config_patch_for_ui_preferences(&previous, &applied);
+    assert_eq!(patch.assist_auth_mode, Some(HostAssistAuthModeDto::Both));
+    assert_eq!(patch.allow_file_transfer, Some(false));
+    assert_eq!(patch.allow_same_account, Some(false));
+    assert_eq!(
+        patch.preferred_virtual_display,
+        PatchValue::Set("mtt_vdd".to_owned())
+    );
+    assert_eq!(
+        patch.preferred_virtual_audio,
+        PatchValue::Set("virtual-mic".to_owned())
+    );
+    assert_eq!(patch.keep_virtual_displays_on_disconnect, Some(true));
+
+    let unchanged = build_service_config_patch_for_ui_preferences(&applied, &applied);
+    assert_eq!(unchanged.keep_virtual_displays_on_disconnect, None);
 }

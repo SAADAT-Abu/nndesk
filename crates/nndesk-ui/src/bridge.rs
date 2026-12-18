@@ -37,11 +37,11 @@ pub use memory::InMemoryUiBridge;
 pub use session::{AudioDeviceItem, SessionCommandBridge};
 pub use types::{
     AccountSessionSnapshot, AssistAuthMode, ConsoleLinkDiagOutcome, DriverChoiceOption,
-    DriverReadiness, FsDirectoryListing, HardwareCodecMode, HardwareCodecSource,
-    HardwareCodecStatusSnapshot, HostServiceStatusSnapshot, IncomingControllerSession,
-    LocalNetProbeSnapshot, LocalNodeStatus, OfferedRemoteFilesSummary, PeripheralDriverSnapshot,
-    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, SystemControlAck,
-    TransferProgressItem, UiExtraPreferences, VirtualAudioDriverSummary,
+    DriverReadiness, FsDirectoryListing, HardwareCodecMode, HardwareCodecSettingError,
+    HardwareCodecSource, HardwareCodecStatusSnapshot, HostServiceStatusSnapshot,
+    IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus, OfferedRemoteFilesSummary,
+    PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
+    SystemControlAck, TransferProgressItem, UiExtraPreferences, VirtualAudioDriverSummary,
     VirtualDisplayDriverSummary,
 };
 
@@ -278,15 +278,25 @@ pub trait UiAppBridge: Send + Sync {
     fn set_hardware_codec_enabled(
         &self,
         enabled: bool,
-    ) -> Result<HardwareCodecStatusSnapshot, String> {
+    ) -> Result<HardwareCodecStatusSnapshot, HardwareCodecSettingError> {
         let mut prefs = self.ui_preferences();
         prefs.hardware_codec_enabled = enabled;
-        self.save_ui_preferences(prefs)?;
+        self.save_ui_preferences(prefs)
+            .map_err(HardwareCodecSettingError::local)?;
         Ok(self.hardware_codec_status())
     }
     /// 安全写入固定无人值守访问密码。
     fn set_unattended_password(&self, _password: &str) -> Result<(), String> {
         Err("当前尚未接入加密 Vault 无人值守密码保存服务".to_owned())
+    }
+    /// 带操作 ID 提交无人值守密码；返回 `true` 表示已同步完成，`false` 表示等待异步回执。
+    /// 默认桥接沿用同步旧接口，桌面端再覆盖为 GUI 异步、测试线程同步的实现。
+    fn set_unattended_password_with_operation(
+        &self,
+        _operation_id: u64,
+        password: &str,
+    ) -> Result<bool, String> {
+        self.set_unattended_password(password).map(|_| true)
     }
     /// 读取当前全部端口映射规则及其本地监听运行态快照。
     fn port_forward_rules(&self) -> Vec<PortForwardRuleView> {

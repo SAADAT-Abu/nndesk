@@ -27,6 +27,8 @@ fn service_status(
         ipc_online,
         starting,
         ipc_connection_failed: false,
+        desired_config_revision: 0,
+        synced_config_revision: 0,
     }
 }
 

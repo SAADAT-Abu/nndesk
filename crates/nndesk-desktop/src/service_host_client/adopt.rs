@@ -1,0 +1,72 @@
+//! 首次身份移交与延迟 AdoptAndSync；只产出身份结果，不直接修改 Ready 状态。
+//!
+//! @author kongweiguang
+
+use std::time::Duration;
+
+use nndesk_infrastructure::{HostServiceRequest, HostServiceResponse, HostServiceSnapshot};
+
+use super::{ServiceHostClient, ipc, lock_unpoison};
+
+/// 身份移交分支结果；`Restarting` 必须由收敛层继续等待新 Worker，不能当作成功在线。
+pub(super) enum AdoptFlow {
+    NotNeeded,
+    Restarting,
+    Updated(Box<HostServiceSnapshot>),
+    Failed(String),
+}
+
+impl ServiceHostClient {
+    /// 是否仍持有待补完的首次身份移交载荷。
+    pub(super) fn has_pending_adopt(&self) -> bool {
+        lock_unpoison(&self.pending_adopt).is_some()
+    }
+
+    /// 仅在目标 Endpoint 与身份同时确认后清空待移交缓存。
+    pub(super) fn clear_pending_adopt(&self) {
+        *lock_unpoison(&self.pending_adopt) = None;
+    }
+
+    /// 在持有 `mutation_lock` 时执行延迟身份移交，并把最新完整期望配置一起交给服务。
+    pub(super) async fn adopt_pending_if_needed_locked(
+        &self,
+        snapshot: &HostServiceSnapshot,
+    ) -> AdoptFlow {
+        if snapshot.identity_adopted {
+            if snapshot.endpoint_id == self.expected_endpoint_id {
+                self.clear_pending_adopt();
+                return AdoptFlow::NotNeeded;
+            }
+            return AdoptFlow::Failed(format!(
+                "服务 Endpoint {} 与目标 {} 不一致，拒绝身份移交确认",
+                snapshot.endpoint_id.short_label(),
+                self.expected_endpoint_id.short_label()
+            ));
+        }
+        let pending = lock_unpoison(&self.pending_adopt).clone();
+        let Some(mut payload) = pending else {
+            return AdoptFlow::NotNeeded;
+        };
+        // AdoptAndSync 与后续 UpdateConfig 共用同一份完整 desired，避免只携带硬编偏好。
+        payload.config = lock_unpoison(&self.connected_online).desired.full_patch();
+        *lock_unpoison(&self.pending_adopt) = Some(payload.clone());
+        match ipc::send_request(
+            &self.pipe_name,
+            &HostServiceRequest::AdoptAndSync(payload),
+            Duration::from_secs(3),
+        )
+        .await
+        {
+            Ok(HostServiceResponse::AdoptedRestarting) => AdoptFlow::Restarting,
+            Ok(HostServiceResponse::Snapshot(updated)) => {
+                self.clear_pending_adopt();
+                AdoptFlow::Updated(updated)
+            }
+            Ok(HostServiceResponse::Error { message }) => AdoptFlow::Failed(message),
+            Ok(other) => {
+                AdoptFlow::Failed(format!("系统服务响应 AdoptAndSync 非预期结果：{other:?}"))
+            }
+            Err(err) => AdoptFlow::Failed(format!("发送 AdoptAndSync 到系统服务失败：{err}")),
+        }
+    }
+}

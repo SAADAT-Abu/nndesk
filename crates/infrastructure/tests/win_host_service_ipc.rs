@@ -5,9 +5,104 @@
 use nndesk_infrastructure::{
     HOST_CONTROL_PIPE_SDDL, HostAssistAuthModeDto, HostHardwareCodecDto, HostHardwareCodecModeDto,
     HostServiceAdoptPayload, HostServiceConfigPatch, HostServiceRequest, HostServiceSnapshot,
-    MAX_HOST_CONTROL_IPC_FRAME_BYTES, decode_host_ipc_frame, decode_host_secret_b64,
+    MAX_HOST_CONTROL_IPC_FRAME_BYTES, PatchValue, decode_host_ipc_frame, decode_host_secret_b64,
     encode_host_ipc_frame, encode_host_secret_b64,
 };
+
+/// P0-04 回归测试：`PatchValue<T>` 三态（Unchanged/Clear/Set）经真实
+/// `encode_host_ipc_frame -> decode_host_ipc_frame` 完整链路必须精准往返，
+/// 且与旧版 `Option<Option<T>>` 线缆格式向后兼容（旧 `null` 解码为 `Clear`）。
+#[test]
+fn patch_value_tristate_roundtrip_through_real_ipc_frame_codec() {
+    // Unchanged：字段必须从 JSON 中完全省略。
+    let patch_unchanged = HostServiceConfigPatch::default();
+    let json = serde_json::to_value(&patch_unchanged).expect("serialize unchanged");
+    let obj = json.as_object().expect("object");
+    assert!(!obj.contains_key("unattended_secret_b64"));
+    assert!(!obj.contains_key("account_session_json"));
+    assert!(!obj.contains_key("preferred_virtual_display"));
+    assert!(!obj.contains_key("preferred_virtual_audio"));
+
+    // Clear：必须编码为显式 null，且解码回 Clear（旧版 Some(None) 会丢失此语义）。
+    let patch_clear = HostServiceConfigPatch {
+        unattended_secret_b64: PatchValue::Clear,
+        account_session_json: PatchValue::Clear,
+        preferred_virtual_display: PatchValue::Clear,
+        preferred_virtual_audio: PatchValue::Clear,
+        ..HostServiceConfigPatch::default()
+    };
+    let framed = encode_host_ipc_frame(&HostServiceRequest::UpdateConfig(patch_clear.clone()))
+        .expect("encode clear patch");
+    let decoded: HostServiceRequest = decode_host_ipc_frame(&framed).expect("decode clear patch");
+    let HostServiceRequest::UpdateConfig(decoded_patch) = decoded else {
+        panic!("expected UpdateConfig");
+    };
+    assert_eq!(decoded_patch.unattended_secret_b64, PatchValue::Clear);
+    assert_eq!(decoded_patch.account_session_json, PatchValue::Clear);
+    assert_eq!(decoded_patch.preferred_virtual_display, PatchValue::Clear);
+    assert_eq!(decoded_patch.preferred_virtual_audio, PatchValue::Clear);
+    // 线缆上 Clear 必须是显式 null（不是字段缺失）。UpdateConfig 为 internally-tagged 枚举，
+    // 补丁字段与 "op" 同层扁平化。
+    let raw_json: serde_json::Value = serde_json::from_slice(&framed[4..]).expect("parse raw json");
+    assert!(
+        raw_json
+            .get("unattended_secret_b64")
+            .is_some_and(|v| v.is_null())
+    );
+    assert!(
+        raw_json
+            .get("account_session_json")
+            .is_some_and(|v| v.is_null())
+    );
+
+    // Set：必须精准往返非空值。
+    let patch_set = HostServiceConfigPatch {
+        unattended_secret_b64: PatchValue::Set("c2VjcmV0".to_owned()),
+        account_session_json: PatchValue::Set("{\"token\":\"abc\"}".to_owned()),
+        preferred_virtual_display: PatchValue::Set("mtt_vdd".to_owned()),
+        preferred_virtual_audio: PatchValue::Set("vb_cable".to_owned()),
+        ..HostServiceConfigPatch::default()
+    };
+    let framed = encode_host_ipc_frame(&HostServiceRequest::UpdateConfig(patch_set.clone()))
+        .expect("encode set patch");
+    let decoded: HostServiceRequest = decode_host_ipc_frame(&framed).expect("decode set patch");
+    let HostServiceRequest::UpdateConfig(decoded_patch) = decoded else {
+        panic!("expected UpdateConfig");
+    };
+    assert_eq!(
+        decoded_patch.unattended_secret_b64,
+        PatchValue::Set("c2VjcmV0".to_owned())
+    );
+    assert_eq!(
+        decoded_patch.preferred_virtual_display,
+        PatchValue::Set("mtt_vdd".to_owned())
+    );
+
+    // 向后兼容：旧版线缆 JSON（字段缺失 / 显式 null / 字符串）必须精准解码。
+    let legacy_missing = r#"{"op":"update_config"}"#;
+    let decoded: HostServiceRequest =
+        serde_json::from_str(legacy_missing).expect("decode legacy missing");
+    let HostServiceRequest::UpdateConfig(p) = decoded else {
+        panic!("expected UpdateConfig");
+    };
+    assert_eq!(p.unattended_secret_b64, PatchValue::Unchanged);
+
+    let legacy_null = r#"{"op":"update_config","unattended_secret_b64":null}"#;
+    let decoded: HostServiceRequest =
+        serde_json::from_str(legacy_null).expect("decode legacy null");
+    let HostServiceRequest::UpdateConfig(p) = decoded else {
+        panic!("expected UpdateConfig");
+    };
+    assert_eq!(p.unattended_secret_b64, PatchValue::Clear);
+
+    let legacy_value = r#"{"op":"update_config","unattended_secret_b64":"b2xk"}"#;
+    let decoded: HostServiceRequest =
+        serde_json::from_str(legacy_value).expect("decode legacy value");
+    let HostServiceRequest::UpdateConfig(p) = decoded else {
+        panic!("expected UpdateConfig");
+    };
+    assert_eq!(p.unattended_secret_b64, PatchValue::Set("b2xk".to_owned()));
+}
 
 #[test]
 fn host_ipc_frame_roundtrip_and_length_guards() {
@@ -99,6 +194,7 @@ fn host_hardware_codec_dto_roundtrip_covers_all_modes_and_legacy_snapshot_compat
             fault_recorded_at_unix: Some(1_760_000_001),
             freshly_tripped_fault: true,
         }),
+        config_revision: None,
     };
     let mut value = serde_json::to_value(&snapshot).expect("serialize snapshot");
     let back: HostServiceSnapshot =
@@ -159,6 +255,7 @@ async fn host_control_named_pipe_roundtrip_succeeds_with_self_client_verificatio
             connected_secs: 12,
         }],
         hardware_codec: None,
+        config_revision: None,
     };
     let snap_for_server = expected_snap.clone();
 

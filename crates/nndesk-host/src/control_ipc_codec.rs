@@ -10,7 +10,7 @@
 //!
 //! @author kongweiguang
 
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 use nndesk_infrastructure::{HostHardwareCodecDto, HostHardwareCodecModeDto};
 use nndesk_media::{
@@ -36,7 +36,8 @@ pub(crate) fn guard_state_from_probe_report(report: &CodecProbeReport) -> Hardwa
 
 /// 纯函数：将媒体层护盾状态映射为跨进程 DTO，并叠加服务启动配置禁用与用户偏好优先级。
 ///
-/// 优先级：外部环境/CLI 或启动配置禁用（`DisabledByEnvOrCli`）> 用户主动关闭（`DisabledByUser`）>
+/// 优先级：外部环境/CLI（`DisabledByEnvOrCli`）与启动配置/管理策略（`DisabledByPolicy`）>
+/// 用户主动关闭（`DisabledByUser`）>
 /// 驱动故障保护降级 > 临时探测不可用 > 真实硬件能力；确保配置显式禁用硬编时绝不误报可用。
 pub(crate) fn host_hardware_codec_dto(
     guard_state: &HardwareCodecGuardState,
@@ -57,10 +58,17 @@ pub(crate) fn host_hardware_codec_dto(
     if matches!(
         guard_state,
         HardwareCodecGuardState::DisabledByEnv | HardwareCodecGuardState::DisabledByCli
-    ) || !configured_prefer_hardware_encoder
-    {
+    ) {
         return HostHardwareCodecDto {
             mode: HostHardwareCodecModeDto::DisabledByEnvOrCli,
+            ..base
+        };
+    }
+    if matches!(guard_state, HardwareCodecGuardState::DisabledByPolicy)
+        || !configured_prefer_hardware_encoder
+    {
+        return HostHardwareCodecDto {
+            mode: HostHardwareCodecModeDto::DisabledByPolicy,
             ..base
         };
     }
@@ -101,22 +109,19 @@ pub(crate) fn host_hardware_codec_dto(
             mode: HostHardwareCodecModeDto::DisabledByEnvOrCli,
             ..base
         },
+        HardwareCodecGuardState::DisabledByPolicy => HostHardwareCodecDto {
+            mode: HostHardwareCodecModeDto::DisabledByPolicy,
+            ..base
+        },
     }
 }
 
-/// 单一发布入口：原子刷新运行期硬编偏好、主机能力矩阵、NVENC 准入快照与 `GetSnapshot` 缓存 DTO。
-///
-/// 所有路径（启动、配置热更新、强制重测、测试注入报告）都必须经过本函数，任何一路遗漏都会导致
-/// 桌面端读取到过期状态或下一路会话错误尝试未准入的硬件编码器。
-pub(crate) fn publish_hardware_codec_outcome(
+/// 在调用方持有 `runtime_prefs` 锁时发布，偏好、代次、能力矩阵、NVENC 与 DTO 保持同一时序。
+fn publish_hardware_codec_outcome_locked(
     host: &HeadlessHostRuntime,
+    user_enabled: bool,
     outcome: IsolatedCodecProbeOutcome,
 ) {
-    let user_enabled = host
-        .runtime_prefs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .hardware_codec_enabled;
     let allow_hardware_encoder = host.configured_prefer_hardware_encoder
         && user_enabled
         && (outcome.report.has_hardware_encoder() || host.has_encoder_override());
@@ -137,56 +142,188 @@ pub(crate) fn publish_hardware_codec_outcome(
         .unwrap_or_else(|p| p.into_inner()) = dto;
 }
 
+/// 启动及显式外部报告使用的无条件当前态发布入口。
+pub(crate) fn publish_hardware_codec_outcome(
+    host: &HeadlessHostRuntime,
+    outcome: IsolatedCodecProbeOutcome,
+) {
+    let prefs = host.runtime_prefs.lock().unwrap_or_else(|p| p.into_inner());
+    publish_hardware_codec_outcome_locked(host, prefs.hardware_codec_enabled, outcome);
+}
+
+/// 异步探测专用发布：代次不匹配时整份丢弃，不触碰任何主机或全局运行态。
+fn publish_hardware_codec_outcome_if_generation(
+    host: &HeadlessHostRuntime,
+    generation: u64,
+    deferred: nndesk_media::DeferredCodecProbeOutcome,
+) -> bool {
+    let prefs = host.runtime_prefs.lock().unwrap_or_else(|p| p.into_inner());
+    if host.codec_pref_generation.load(Ordering::Acquire) != generation {
+        return false;
+    }
+    let outcome = nndesk_media::publish_deferred_codec_probe_outcome(deferred);
+    publish_hardware_codec_outcome_locked(host, prefs.hardware_codec_enabled, outcome);
+    true
+}
+
+/// 清除 DTO 中的故障证据，避免用户开关与旧故障阶段组成矛盾状态。
+fn clear_fault_fields(status: &mut HostHardwareCodecDto) {
+    status.fault_code_hex = None;
+    status.fault_stage = None;
+    status.fault_reason = None;
+    status.fault_recorded_at_unix = None;
+    status.freshly_tripped_fault = false;
+}
+
+/// 将编码准入与对外能力立即收敛为软件态；调用方须持有偏好锁以排定与探测发布的顺序。
+fn converge_software_runtime(host: &HeadlessHostRuntime) {
+    let report = nndesk_media::software_only_codec_probe_report();
+    host.prefer_hardware_encoder.store(false, Ordering::Relaxed);
+    host.orchestrator
+        .update_host_capabilities(report.host_capabilities());
+    nndesk_media::update_admitted_native_nvenc_codecs_from_report(&report);
+}
+
+/// 原子应用一次已落盘的硬编偏好；过期提交直接跳过，关闭方向不启动后台探测。
+pub(crate) fn apply_hardware_codec_preference(
+    host: &Arc<HeadlessHostRuntime>,
+    hw_enabled: bool,
+    hw_pref_changed: bool,
+    committed_generation: u64,
+) {
+    let prefs = host.runtime_prefs.lock().unwrap_or_else(|p| p.into_inner());
+    if prefs.hardware_codec_enabled != hw_enabled
+        || host.codec_pref_generation.load(Ordering::Acquire) != committed_generation
+    {
+        tracing::debug!(committed_generation, "跳过已过期的硬编偏好即时发布");
+        return;
+    }
+    let published = host
+        .hardware_codec_status
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if !hw_enabled {
+        {
+            let mut status = host
+                .hardware_codec_status
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let externally_disabled = matches!(
+                status.mode,
+                nndesk_infrastructure::HostHardwareCodecModeDto::DisabledByEnvOrCli
+                    | nndesk_infrastructure::HostHardwareCodecModeDto::DisabledByPolicy
+            );
+            status.user_enabled = false;
+            status.hw_encoder = false;
+            if !externally_disabled {
+                status.mode = nndesk_infrastructure::HostHardwareCodecModeDto::DisabledByUser;
+            }
+            clear_fault_fields(&mut status);
+        }
+        converge_software_runtime(host);
+        return;
+    }
+
+    let unpublished_divergence = published.user_enabled != hw_enabled;
+    let probe_unavailable_recovery = matches!(
+        published.mode,
+        nndesk_infrastructure::HostHardwareCodecModeDto::ProbeUnavailable
+    );
+    if !hw_pref_changed && !unpublished_divergence && !probe_unavailable_recovery {
+        return;
+    }
+    let transitioning_from_disabled = hw_pref_changed
+        || !published.user_enabled
+        || published.mode == nndesk_infrastructure::HostHardwareCodecModeDto::DisabledByUser;
+    {
+        let mut status = host
+            .hardware_codec_status
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        status.user_enabled = true;
+        let externally_disabled = matches!(
+            status.mode,
+            nndesk_infrastructure::HostHardwareCodecModeDto::DisabledByEnvOrCli
+                | nndesk_infrastructure::HostHardwareCodecModeDto::DisabledByPolicy
+        );
+        if transitioning_from_disabled && !externally_disabled {
+            // 正常开启只是“当前软件、等待确认”，不是探测失败，不得触发 ProbeUnavailable 告警。
+            status.mode = nndesk_infrastructure::HostHardwareCodecModeDto::SoftwareOnlyNoHardware;
+            status.hw_encoder = false;
+            clear_fault_fields(&mut status);
+        }
+    }
+    // 开启方向在真实报告发布前始终 fail-closed。
+    host.prefer_hardware_encoder.store(false, Ordering::Relaxed);
+    if transitioning_from_disabled {
+        converge_software_runtime(host);
+    }
+    let host_bg = Arc::clone(host);
+    tokio::spawn(async move {
+        let _codec_guard = host_bg.codec_mutation_lock.lock().await;
+        if let Err(err) = reprobe_hardware_codecs_and_refresh(&host_bg, false).await {
+            tracing::warn!("后台硬编探测失败：{err}");
+        }
+    });
+}
+
 /// 按当前偏好与全局护盾在阻塞线程执行一次权威探测并发布结果；返回执行错误以便控制面诚实回执。
 pub(crate) async fn reprobe_hardware_codecs_and_refresh(
     host: &HeadlessHostRuntime,
     force_reprobe: bool,
 ) -> Result<(), String> {
-    let hw_pref = host
-        .runtime_prefs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .hardware_codec_enabled;
-    let configured_pref = host.configured_prefer_hardware_encoder;
     let loopback_only = host.loopback_only;
+    let (generation, hw_pref) = {
+        let prefs = host.runtime_prefs.lock().unwrap_or_else(|p| p.into_inner());
+        let hw_pref = prefs.hardware_codec_enabled;
+        if !loopback_only {
+            // 全局用户门控与代次在同一把偏好锁内一致读/写，消除锁外 TOCTOU。
+            nndesk_media::set_hardware_codec_user_enabled(hw_pref);
+        }
+        (host.codec_pref_generation.load(Ordering::Acquire), hw_pref)
+    };
+    let configured_pref = host.configured_prefer_hardware_encoder;
     let root = host.layout.root().to_path_buf();
-    if !loopback_only {
-        nndesk_media::set_hardware_codec_user_enabled(hw_pref);
-    }
-    let outcome = tokio::task::spawn_blocking(move || {
+    let probe_override = host.codec_probe_override.clone();
+    let deferred = tokio::task::spawn_blocking(move || {
+        if let Some(probe) = probe_override {
+            return nndesk_media::DeferredCodecProbeOutcome::new(probe(force_reprobe));
+        }
         if !hw_pref || !configured_pref {
             let guard_state = if is_hardware_codec_disabled_by_env() {
                 HardwareCodecGuardState::DisabledByEnv
             } else if is_hardware_codec_disabled_by_cli() {
                 HardwareCodecGuardState::DisabledByCli
             } else if !configured_pref {
-                // 启动配置显式禁用硬编等价于外部/CLI 锁定，不允许后续重测绕过。
-                HardwareCodecGuardState::DisabledByCli
+                // 启动配置/管理策略与 Env/Cli 分开建模，保留本机另一角色能力。
+                HardwareCodecGuardState::DisabledByPolicy
             } else {
                 HardwareCodecGuardState::DisabledByUser
             };
-            return IsolatedCodecProbeOutcome {
+            return nndesk_media::DeferredCodecProbeOutcome::new(IsolatedCodecProbeOutcome {
                 report: nndesk_media::software_only_codec_probe_report(),
                 guard_state,
                 freshly_tripped_fault: false,
-            };
+            });
         }
         if loopback_only {
-            // 显式重测前清除旧临时探测不可用门控，使本轮重测真正尝试探测；若仍失败会重新置位。
-            nndesk_media::clear_hardware_codec_probe_unavailable();
-            let report = nndesk_media::probe_local_codecs();
+            // 恢复探测忽略旧的临时失败门控，但所有全局副作用仍延后到代次校验后的发布。
+            let report = nndesk_media::probe_local_codecs_unpublished();
             let guard_state = guard_state_from_probe_report(&report);
-            return IsolatedCodecProbeOutcome {
+            return nndesk_media::DeferredCodecProbeOutcome::new(IsolatedCodecProbeOutcome {
                 report,
                 guard_state,
                 freshly_tripped_fault: false,
-            };
+            });
         }
-        nndesk_media::probe_local_codecs_isolated(Some(&root), force_reprobe)
+        nndesk_media::probe_local_codecs_isolated_deferred(Some(&root), force_reprobe)
     })
     .await
     .map_err(|err| format!("后台硬件编解码探测任务异常终止：{err}"))?;
-    publish_hardware_codec_outcome(host, outcome);
+    if !publish_hardware_codec_outcome_if_generation(host, generation, deferred) {
+        tracing::debug!(generation, "丢弃已过期的硬编探测结果");
+    }
     Ok(())
 }
 

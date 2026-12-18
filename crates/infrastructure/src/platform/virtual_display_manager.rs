@@ -230,6 +230,10 @@ impl SystemVirtualDisplayPort {
     pub fn set_preferred_driver(&self, preferred: Option<String>) {
         self.backend.set_preferred_driver(preferred);
     }
+    /// 读取当前首选虚拟显示驱动；`None` 表示自动选择。
+    pub fn preferred_driver(&self) -> Option<String> {
+        self.backend.preferred_driver()
+    }
     /// 执行只读显示适配器探测。
     pub fn probe(&self) -> Result<VirtualDisplayProbeReport, AppError> {
         Ok(probe_from_adapters(&self.backend.enumerate_adapters()?))

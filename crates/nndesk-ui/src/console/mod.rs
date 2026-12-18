@@ -121,6 +121,15 @@ pub fn console_notice_should_expire(current: Option<&ConsoleNotice>, generation:
 }
 
 /// 主控制台窗口根视图，面向 `UiAppBridge` 契约维护设备列表、账号状态、草稿与浮层状态。
+/// 设置同步错误的操作标识；不同操作的成功回执只能清除自己的错误。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettingsSyncOperation {
+    ConfigRevision(u64),
+    EnableHostService,
+    RetryHostService,
+    ReprobeHardwareCodecs,
+}
+
 pub struct MainConsoleView {
     pub(crate) bridge: Arc<dyn UiAppBridge>,
     pub(crate) node_status: LocalNodeStatus,
@@ -162,6 +171,8 @@ pub struct MainConsoleView {
     pub(crate) settings_save_error: Option<String>,
     /// 委派服务同步警告/错误（与本地自动保存失败分离，保存成功时不加「自动保存失败」前缀）。
     pub(crate) settings_sync_error: Option<String>,
+    /// 该错误对应的操作标识；配置错误另受 revision 收敛门禁约束。
+    pub(crate) settings_sync_error_operation: Option<SettingsSyncOperation>,
     pub(crate) settings_status_note: Option<String>,
     pub(crate) settings_tab: settings_view::SettingsTab,
     pub(crate) ui_prefs: UiExtraPreferences,
@@ -172,6 +183,9 @@ pub struct MainConsoleView {
     pub(crate) probed_relay_quic_port: Option<u16>,
     pub(crate) relay_switch_busy: bool,
     pub(crate) unattended_password_input: Entity<InputState>,
+    /// 正在等待最终回执的操作 ID；None 表示没有挂起的密码操作。
+    pub(crate) unattended_password_pending: Option<u64>,
+    pub(crate) next_unattended_password_operation: u64,
     pub(crate) active_nav: ConsoleNav,
     pub(crate) last_non_settings_nav: ConsoleNav,
     pub(crate) my_devices_expanded: bool,
@@ -436,6 +450,7 @@ impl MainConsoleView {
             settings_ui_sync_dirty: false,
             settings_save_error: None,
             settings_sync_error: None,
+            settings_sync_error_operation: None,
             settings_status_note: None,
             settings_tab: settings_view::SettingsTab::General,
             ui_prefs,
@@ -446,6 +461,8 @@ impl MainConsoleView {
             probed_relay_quic_port: None,
             relay_switch_busy: false,
             unattended_password_input,
+            unattended_password_pending: None,
+            next_unattended_password_operation: 1,
             active_nav: initial_nav,
             last_non_settings_nav: fallback_nav,
             my_devices_expanded: true,

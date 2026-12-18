@@ -9,10 +9,12 @@ use nndesk_ui::{
     HardwareCodecMode, HardwareCodecStatusSnapshot, HardwareCodecTone, HostServiceStatusSnapshot,
     bridge::HardwareCodecSource,
     console::{
-        CONSOLE_NOTICE_DURATION, ConsoleNotice, NoticeKind, console_notice_should_expire,
+        CONSOLE_NOTICE_DURATION, ConsoleNotice, NoticeKind, SettingsSyncOperation,
+        console_notice_should_expire,
         settings_hw_codec::{
-            HardwareCodecBusyKind, describe_hardware_codec_outcome_notice,
-            hardware_codec_fault_notice_key, settings_sync_error_recovered,
+            HardwareCodecBusyKind, config_sync_error_is_stale,
+            describe_hardware_codec_outcome_notice, hardware_codec_fault_notice_key,
+            settings_sync_error_cleared_by_operation, settings_sync_error_recovered,
             take_new_hardware_codec_fault_notice,
         },
         settings_view::{SettingsBannerTone, describe_settings_status_banner},
@@ -42,6 +44,8 @@ fn host_service(running: bool, starting: bool, ipc_online: bool) -> HostServiceS
         ipc_online,
         starting,
         ipc_connection_failed: false,
+        desired_config_revision: 0,
+        synced_config_revision: 0,
     }
 }
 
@@ -487,41 +491,112 @@ fn startup_toast_expiration_and_save_vs_sync_banner_are_separated() {
 }
 
 #[test]
-fn settings_sync_error_recovery_requires_online_converged_service() {
-    let active = snapshot(HardwareCodecMode::Active, true, true);
-    assert!(!settings_sync_error_recovered(
-        &host_service(true, false, false),
-        &active,
-        true
+fn settings_sync_error_recovery_requires_failed_revision_to_be_covered() {
+    let mut status = host_service(true, false, true);
+    status.desired_config_revision = 7;
+    status.synced_config_revision = 6;
+    assert!(
+        !settings_sync_error_recovered(&status, 7),
+        "仅服务连通且硬编模式正常，不得清除尚未收敛的设置错误"
+    );
+
+    status.synced_config_revision = 7;
+    assert!(settings_sync_error_recovered(&status, 7));
+    assert!(
+        !settings_sync_error_recovered(&status, 8),
+        "旧 revision 不得清除更新操作的错误"
+    );
+
+    status.desired_config_revision = 8;
+    assert!(
+        !settings_sync_error_recovered(&status, 7),
+        "存在更新的 desired 尚未确认时，不得提前清除旧错误"
+    );
+    status.synced_config_revision = 8;
+    assert!(settings_sync_error_recovered(&status, 7));
+    assert!(settings_sync_error_recovered(&status, 8));
+
+    status.ipc_online = false;
+    assert!(!settings_sync_error_recovered(&status, 8));
+    assert!(!settings_sync_error_recovered(&status, 0));
+}
+
+#[test]
+fn policy_and_local_fault_role_matrix_keep_capability_wording_independent() {
+    let mut policy = snapshot(HardwareCodecMode::DisabledByPolicy, false, true);
+    policy.service_delegated = true;
+    policy.service_connected = true;
+    policy.source = HardwareCodecSource::HostService;
+    let row = describe_hardware_codec_setting(&policy, true, None);
+    assert_eq!(row.status_label, "策略禁用");
+    assert!(row.subtitle.contains("本机硬件解码可用"));
+    assert!(row.subtitle.contains("后台编码受策略禁用"));
+    assert!(!row.subtitle.contains("本机与后台系统服务均"));
+    let (_, notice) = describe_hardware_codec_outcome_notice(&policy);
+    assert!(notice.contains("本机硬件解码可用"));
+    assert!(notice.contains("后台编码受策略禁用"));
+
+    let mut local_fault = snapshot(HardwareCodecMode::DriverFaultFallback, false, false);
+    local_fault.service_delegated = true;
+    local_fault.service_connected = true;
+    local_fault.source = HardwareCodecSource::Local;
+    let row = describe_hardware_codec_setting(&local_fault, true, None);
+    assert!(row.subtitle.contains("本机检测到显卡驱动异常"));
+    assert!(row.subtitle.contains("后台编码暂不可用"));
+    assert!(!row.subtitle.contains("本机与后台系统服务均检测到"));
+}
+
+#[test]
+fn operation_success_never_clears_unrelated_settings_sync_errors() {
+    let mut status = host_service(true, false, true);
+    status.desired_config_revision = 8;
+    status.synced_config_revision = 8;
+    let config_error = Some(SettingsSyncOperation::ConfigRevision(7));
+
+    assert!(
+        !settings_sync_error_cleared_by_operation(
+            config_error,
+            SettingsSyncOperation::ReprobeHardwareCodecs,
+            &status,
+        ),
+        "硬编重测成功不得清除普通配置同步错误"
+    );
+    assert!(
+        !settings_sync_error_cleared_by_operation(
+            Some(SettingsSyncOperation::ReprobeHardwareCodecs),
+            SettingsSyncOperation::ConfigRevision(8),
+            &status,
+        ),
+        "配置成功不得清除独立的硬编重测错误"
+    );
+    assert!(settings_sync_error_cleared_by_operation(
+        config_error,
+        SettingsSyncOperation::RetryHostService,
+        &status,
     ));
-    assert!(!settings_sync_error_recovered(
-        &host_service(true, true, true),
-        &active,
-        true
+    assert!(settings_sync_error_cleared_by_operation(
+        Some(SettingsSyncOperation::ReprobeHardwareCodecs),
+        SettingsSyncOperation::ReprobeHardwareCodecs,
+        &status,
     ));
 
-    let mut connected = snapshot(HardwareCodecMode::Active, true, true);
-    connected.service_delegated = true;
-    connected.service_connected = true;
-    assert!(settings_sync_error_recovered(
-        &host_service(true, false, true),
-        &connected,
-        true
-    ));
+    status.synced_config_revision = 7;
+    assert!(
+        !settings_sync_error_cleared_by_operation(
+            config_error,
+            SettingsSyncOperation::RetryHostService,
+            &status,
+        ),
+        "存在更新的 desired 未确认时，重试成功也不得提前清错"
+    );
+}
 
-    // 用户已关闭但合并快照仍显示 Active 时不得提前判为已收敛
-    assert!(!settings_sync_error_recovered(
-        &host_service(true, false, true),
-        &connected,
-        false
-    ));
-    let mut user_off = connected.clone();
-    user_off.mode = HardwareCodecMode::DisabledByUser;
-    user_off.hw_encoder = false;
-    user_off.hw_decoder = false;
-    assert!(settings_sync_error_recovered(
-        &host_service(true, false, true),
-        &user_off,
-        false
-    ));
+#[test]
+fn converged_revision_filters_stale_async_error_receipts() {
+    let mut status = host_service(true, false, true);
+    status.synced_config_revision = 7;
+    assert!(config_sync_error_is_stale(&status, 7));
+    assert!(config_sync_error_is_stale(&status, 6));
+    assert!(!config_sync_error_is_stale(&status, 8));
+    assert!(!config_sync_error_is_stale(&status, 0));
 }

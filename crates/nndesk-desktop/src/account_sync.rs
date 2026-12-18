@@ -300,11 +300,20 @@ impl AccountSyncManager {
 
     /// 动态开关「允许同账号设备免密直接控制本机」，实时增删被控端信任白名单。
     pub fn set_allow_same_account_control(&self, allow: bool) -> Result<(), String> {
+        self.set_allow_same_account_control_with_service_sync(allow, true)
+    }
+
+    /// 完整偏好保存可跳过内部推送，由外层与其他字段合并为单次 UpdateConfig。
+    pub(crate) fn set_allow_same_account_control_with_service_sync(
+        &self,
+        allow: bool,
+        push_to_service: bool,
+    ) -> Result<(), String> {
         *self
             .allow_same_account
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = allow;
-        if let Some(ref svc) = self.service_host {
+        if push_to_service && let Some(ref svc) = self.service_host {
             svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
                 allow_same_account: Some(allow),
                 ..nndesk_infrastructure::HostServiceConfigPatch::default()

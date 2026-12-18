@@ -245,6 +245,11 @@ pub trait VirtualDisplayDriverBackend: Send + Sync {
     /// 设置用户首选虚拟显示器驱动标识（`None` 或 `"auto"` 表示自动选择，默认无操作）。
     fn set_preferred_driver(&self, _preferred: Option<String>) {}
 
+    /// 读取当前首选驱动；不支持该能力的轻量后端返回 `None`（自动选择）。
+    fn preferred_driver(&self) -> Option<String> {
+        None
+    }
+
     /// 探测其它进程是否持有 MttVDD 跨进程占用锁（启动自愈必须先于任何拆屏/XML/PnP 操作检查）。
     fn mtt_reclamation_busy(&self) -> Result<bool, InfraError> {
         Ok(false)
@@ -555,6 +560,10 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
     /// 更新 IddCx 控制器首选虚拟屏驱动选择器。
     fn set_preferred_driver(&self, preferred: Option<String>) {
         self.idd_controller.set_preferred_driver(preferred);
+    }
+    /// 读取 IddCx 控制器当前首选，`None` 表示恢复自动选择。
+    fn preferred_driver(&self) -> Option<String> {
+        self.idd_controller.preferred_driver()
     }
     /// 真实 MttVDD 跨进程占用探测。
     fn mtt_reclamation_busy(&self) -> Result<bool, InfraError> {

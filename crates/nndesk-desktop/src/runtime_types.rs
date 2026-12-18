@@ -50,6 +50,17 @@ pub enum WindowCommand {
     FocusConsoleWindow,
     OpenConsoleShortcutSettings,
     RefreshConsoleSnapshots,
+    /// 后台配置同步的最终结果，携带本次 desired revision 供 UI 精确恢复错误。
+    ConfigSyncResult {
+        revision: u64,
+        result: Result<(), String>,
+    },
+    /// 无人值守密码后台操作的最终结果；操作 ID 防止旧回执覆盖新输入。
+    UnattendedPasswordResult {
+        operation_id: u64,
+        cleared: bool,
+        result: Result<(), String>,
+    },
     AppEditFailed(String),
     RefreshTransferSnapshots,
     OpenFileTransferWindow {
@@ -221,20 +232,34 @@ impl DesktopRuntime {
         self.allow_file_transfer.store(allow, Ordering::Relaxed);
     }
 
-    /// 热更新宿主机默认首选虚拟显示器与虚拟麦克风驱动偏好，并即时重算内存驱动摘要快照（免重启生效）。
+    /// 热更新首选驱动并独立异步同步服务，供既有单字段调用方使用。
     pub fn apply_preferred_drivers(
         &self,
         preferred_display: Option<String>,
         preferred_audio: Option<String>,
     ) {
+        self.apply_preferred_drivers_with_service_sync(preferred_display, preferred_audio, true);
+    }
+
+    /// 热更新宿主机默认首选驱动；完整偏好保存可禁用内部推送以合并为单次配置提交。
+    pub(crate) fn apply_preferred_drivers_with_service_sync(
+        &self,
+        preferred_display: Option<String>,
+        preferred_audio: Option<String>,
+        push_to_service: bool,
+    ) {
         self.virtual_display
             .set_preferred_driver(preferred_display.clone());
         self.host_service
             .set_preferred_virtual_mic(preferred_audio.clone());
-        if let Some(ref svc) = self.service_host {
+        if push_to_service && let Some(ref svc) = self.service_host {
             svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
-                preferred_virtual_display: Some(preferred_display.clone()),
-                preferred_virtual_audio: Some(preferred_audio.clone()),
+                preferred_virtual_display: nndesk_infrastructure::PatchValue::from_clearable(
+                    preferred_display.clone(),
+                ),
+                preferred_virtual_audio: nndesk_infrastructure::PatchValue::from_clearable(
+                    preferred_audio.clone(),
+                ),
                 ..nndesk_infrastructure::HostServiceConfigPatch::default()
             });
         }

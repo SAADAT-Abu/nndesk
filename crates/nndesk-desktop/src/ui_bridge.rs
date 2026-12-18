@@ -19,6 +19,12 @@ mod incoming;
 mod ports;
 #[path = "ui_bridge_service.rs"]
 mod service;
+#[path = "ui_bridge_service_status.rs"]
+mod service_status;
+#[path = "ui_bridge_settings.rs"]
+mod settings;
+#[path = "ui_bridge_unattended.rs"]
+mod unattended;
 
 use std::sync::Arc;
 
@@ -40,6 +46,7 @@ use nndesk_ui::{
     PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, TransferProgressItem,
     UiAppBridge, UiExtraPreferences, UpdateStatusSnapshot,
 };
+pub use ports::build_service_config_patch_for_ui_preferences;
 pub(crate) use service::{await_off_gui, is_isolated_runtime, schedule_self_relaunch_and_quit};
 pub use service::{map_host_service_state_to_snapshot, probe_host_service_snapshot};
 use uuid::Uuid;
@@ -278,12 +285,21 @@ impl UiAppBridge for DesktopUiBridge {
     fn set_hardware_codec_enabled(
         &self,
         enabled: bool,
-    ) -> Result<nndesk_ui::HardwareCodecStatusSnapshot, String> {
+    ) -> Result<nndesk_ui::HardwareCodecStatusSnapshot, nndesk_ui::bridge::HardwareCodecSettingError>
+    {
         self.set_hardware_codec_enabled_impl(enabled)
     }
 
     fn set_unattended_password(&self, password: &str) -> Result<(), String> {
         self.set_unattended_password_impl(password)
+    }
+
+    fn set_unattended_password_with_operation(
+        &self,
+        operation_id: u64,
+        password: &str,
+    ) -> Result<bool, String> {
+        self.set_unattended_password_tracked_impl(operation_id, password)
     }
 
     fn port_forward_rules(&self) -> Vec<PortForwardRuleView> {

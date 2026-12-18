@@ -3,6 +3,8 @@
 //!
 //! @author kongweiguang
 
+mod control_ipc_wire;
+
 use std::{
     sync::{Arc, LazyLock},
     time::Duration,
@@ -63,7 +65,9 @@ async fn control_ipc_handles_snapshot_rotate_pin_update_config_and_adopt_restart
             device_name: Some("Adopted-Workstation".to_owned()),
             assist_auth_mode: Some(HostAssistAuthModeDto::Both),
             allow_file_transfer: Some(false),
-            unattended_secret_b64: Some(Some(encode_host_secret_b64(b"secret-pass-999"))),
+            unattended_secret_b64: nndesk_infrastructure::PatchValue::Set(encode_host_secret_b64(
+                b"secret-pass-999",
+            )),
             ..HostServiceConfigPatch::default()
         }),
     )
@@ -146,8 +150,10 @@ async fn control_ipc_preserves_security_prefs_across_partial_patches_and_cold_re
             assist_auth_mode: Some(HostAssistAuthModeDto::UnattendedOnly),
             allow_file_transfer: Some(false),
             allow_same_account: Some(false),
-            unattended_secret_b64: Some(Some(encode_host_secret_b64(b"strict-pass-42"))),
-            preferred_virtual_display: Some(Some("mtt_vdd".to_owned())),
+            unattended_secret_b64: nndesk_infrastructure::PatchValue::Set(encode_host_secret_b64(
+                b"strict-pass-42",
+            )),
+            preferred_virtual_display: nndesk_infrastructure::PatchValue::Set("mtt_vdd".to_owned()),
             hardware_codec_enabled: Some(false),
             keep_virtual_displays_on_disconnect: Some(true),
             ..HostServiceConfigPatch::default()
@@ -224,6 +230,34 @@ async fn receive_snapshot(
     match resp {
         HostServiceResponse::Snapshot(snapshot) => *snapshot,
         other => panic!("expected Snapshot, got {other:?}"),
+    }
+}
+
+/// P1-10：确定性轮询等待后台硬编探测完成。
+/// 由于硬编探测已解耦为后台任务（最长 15s），测试不能再假设 UpdateConfig 返回后状态立即可用。
+/// 本函数在快照之间仅 `yield_now`，直到 `predicate` 满足或有界超时，
+/// 不用固定 sleep 猜测后台探测时序，同时允许探测任务在同运行时取得执行权。
+async fn wait_for_codec_state(
+    host: &Arc<HeadlessHostRuntime>,
+    predicate: impl Fn(&nndesk_infrastructure::HostHardwareCodecDto) -> bool,
+    timeout: Duration,
+) -> nndesk_infrastructure::HostHardwareCodecDto {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let snap = receive_snapshot(host).await;
+        if let Some(hw) = snap.hardware_codec.as_ref()
+            && predicate(hw)
+        {
+            return hw.clone();
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let snap = receive_snapshot(host).await;
+            panic!(
+                "等待硬编状态收敛超时（{:?}），最终状态：{:?}",
+                timeout, snap.hardware_codec
+            );
+        }
+        tokio::task::yield_now().await;
     }
 }
 
@@ -319,7 +353,7 @@ async fn control_ipc_publishes_hardware_codec_dto_across_toggle_and_reprobe() {
 }
 
 #[tokio::test]
-async fn control_ipc_preserves_configured_hardware_disable_in_dto_and_reprobe() {
+async fn control_ipc_preserves_configured_policy_disable_in_dto_and_reprobe() {
     let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
     let dir = tempdir().expect("tempdir");
     let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
@@ -337,7 +371,7 @@ async fn control_ipc_preserves_configured_hardware_disable_in_dto_and_reprobe() 
         .await
         .hardware_codec
         .expect("启动快照必须携带 DTO");
-    assert_eq!(startup.mode, HostHardwareCodecModeDto::DisabledByEnvOrCli);
+    assert_eq!(startup.mode, HostHardwareCodecModeDto::DisabledByPolicy);
     assert!(!startup.hw_encoder);
     assert!(startup.user_enabled);
     assert!(!host.effective_session_prefer_hardware_encoder());
@@ -348,7 +382,7 @@ async fn control_ipc_preserves_configured_hardware_disable_in_dto_and_reprobe() 
         .await
         .hardware_codec
         .expect("重测后快照必须携带 DTO");
-    assert_eq!(reprobed.mode, HostHardwareCodecModeDto::DisabledByEnvOrCli);
+    assert_eq!(reprobed.mode, HostHardwareCodecModeDto::DisabledByPolicy);
     assert!(!reprobed.hw_encoder);
     assert!(!host.effective_session_prefer_hardware_encoder());
 
@@ -366,7 +400,7 @@ async fn control_ipc_preserves_configured_hardware_disable_in_dto_and_reprobe() 
         .await
         .hardware_codec
         .expect("关闭后快照必须携带 DTO");
-    assert_eq!(off.mode, HostHardwareCodecModeDto::DisabledByEnvOrCli);
+    assert_eq!(off.mode, HostHardwareCodecModeDto::DisabledByPolicy);
     assert!(!off.user_enabled);
     assert!(!host.effective_session_prefer_hardware_encoder());
 
@@ -383,7 +417,7 @@ async fn control_ipc_preserves_configured_hardware_disable_in_dto_and_reprobe() 
         .await
         .hardware_codec
         .expect("开启后快照必须携带 DTO");
-    assert_eq!(on.mode, HostHardwareCodecModeDto::DisabledByEnvOrCli);
+    assert_eq!(on.mode, HostHardwareCodecModeDto::DisabledByPolicy);
     assert!(on.user_enabled);
     assert!(!host.effective_session_prefer_hardware_encoder());
 
@@ -612,16 +646,14 @@ async fn explicit_enable_on_already_enabled_probe_unavailable_service_triggers_r
     )
     .await;
     assert_eq!(resp, HostServiceResponse::Ok);
-    let recovered_hw = receive_snapshot(&host)
-        .await
-        .hardware_codec
-        .expect("恢复后快照应含硬件状态");
+    // P1-10：恢复探测已解耦为后台任务，确定性轮询等待状态收敛（零固定 sleep）。
+    let recovered_hw = wait_for_codec_state(
+        &host,
+        |hw| hw.mode != HostHardwareCodecModeDto::ProbeUnavailable,
+        Duration::from_secs(20),
+    )
+    .await;
     assert!(recovered_hw.user_enabled);
-    assert_ne!(
-        recovered_hw.mode,
-        HostHardwareCodecModeDto::ProbeUnavailable,
-        "显式开启必须触发恢复探测并刷新已发布状态"
-    );
     assert_eq!(
         host.effective_session_prefer_hardware_encoder(),
         recovered_hw.hw_encoder
@@ -667,14 +699,23 @@ async fn control_ipc_named_pipe_end_to_end_triggers_restart_cancel() {
         async move { run_host_control_pipe_server(&pipe, h, rt_trig, true, c).await }
     });
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let resp = send_host_control_request(
-        &pipe_name,
-        &HostServiceRequest::GetSnapshot,
-        Duration::from_secs(3),
-    )
-    .await
-    .expect("ipc get snapshot");
+    // 以成功的真实 GetSnapshot 作为服务器就绪信号，失败时仅 yield，不用固定 sleep 猜测启动时序。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let resp = loop {
+        match send_host_control_request(
+            &pipe_name,
+            &HostServiceRequest::GetSnapshot,
+            Duration::from_millis(200),
+        )
+        .await
+        {
+            Ok(response) => break response,
+            Err(err) if tokio::time::Instant::now() >= deadline => {
+                panic!("ipc get snapshot: {err}");
+            }
+            Err(_) => tokio::task::yield_now().await,
+        }
+    };
     assert!(matches!(resp, HostServiceResponse::Snapshot(_)));
 
     let adopt_resp = send_host_control_request(

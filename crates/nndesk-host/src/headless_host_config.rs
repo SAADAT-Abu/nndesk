@@ -19,7 +19,13 @@ use nndesk_infrastructure::{
     SqliteDeviceRepository, SystemClipboardPort, SystemControlAdapter, TomlSettingsStore,
     UnattendedPasswordStore, create_sleep_inhibitor,
 };
-use nndesk_media::{has_audio_playback_endpoint, has_paired_virtual_mic_endpoint};
+use nndesk_media::{
+    IsolatedCodecProbeOutcome, has_audio_playback_endpoint, has_paired_virtual_mic_endpoint,
+};
+
+/// 可选编解码探测覆盖；生产为 `None`，测试/诊断可注入受控探针而复用相同发布流程。
+pub type CodecProbeOverride =
+    Arc<dyn Fn(bool) -> IsolatedCodecProbeOutcome + Send + Sync + 'static>;
 use nndesk_protocol::HostPlatformCapabilities;
 use nndesk_transport::IrohTransportEndpoint;
 use tracing::warn;
@@ -151,6 +157,8 @@ pub struct HeadlessHostConfig {
     pub injector_factory: Option<InjectorFactoryFn>,
     /// 可选编码器候选构造覆盖（仅测试/诊断注入使用，生产必须为 `None`）。
     pub encoder_override: Option<nndesk_media::EncoderSelectionOverride>,
+    /// 可选编解码探测覆盖（仅测试/诊断注入使用，生产必须为 `None`）。
+    pub codec_probe_override: Option<CodecProbeOverride>,
 }
 
 impl HeadlessHostConfig {
@@ -178,6 +186,7 @@ impl HeadlessHostConfig {
             capturer_factory: None,
             injector_factory: None,
             encoder_override: None,
+            codec_probe_override: None,
         }
     }
 }
@@ -233,6 +242,21 @@ impl HeadlessHostRuntime {
 
     pub fn virtual_display(&self) -> &Arc<dyn VirtualDisplayPort> {
         &self.virtual_display
+    }
+
+    /// 读取运行时首选虚拟显示驱动，`None` 表示已恢复自动选择。
+    pub fn preferred_virtual_display(&self) -> Option<String> {
+        self.system_virtual_display
+            .as_ref()
+            .and_then(|display| display.preferred_driver())
+    }
+
+    /// 读取运行时首选虚拟麦克风，`None` 表示已恢复自动选择。
+    pub fn preferred_virtual_audio(&self) -> Option<String> {
+        self.preferred_virtual_mic
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn orchestrator(&self) -> &Arc<HostSessionOrchestrator> {

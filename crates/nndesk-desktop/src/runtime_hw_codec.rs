@@ -62,6 +62,19 @@ pub(super) fn map_guard_state_to_ui_snapshot(
             service_legacy_no_codec_dto: false,
             fault_recorded_at_unix: None,
         },
+        HardwareCodecGuardState::DisabledByPolicy => HardwareCodecStatusSnapshot {
+            mode: HardwareCodecMode::DisabledByPolicy,
+            hw_encoder: false,
+            hw_decoder: false,
+            fault_code_hex: None,
+            fault_reason: None,
+            freshly_tripped_fault: false,
+            source: HardwareCodecSource::Local,
+            service_delegated: false,
+            service_connected: false,
+            service_legacy_no_codec_dto: false,
+            fault_recorded_at_unix: None,
+        },
         HardwareCodecGuardState::DisabledByEnv | HardwareCodecGuardState::DisabledByCli => {
             HardwareCodecStatusSnapshot {
                 mode: HardwareCodecMode::DisabledByEnvOrCli,

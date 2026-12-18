@@ -7,12 +7,18 @@ mod config;
 #[path = "headless_host_sessions.rs"]
 mod sessions;
 
-pub use config::{HeadlessHostConfig, detect_host_platform_capabilities, resolve_assist_auth_mode};
+pub use config::{
+    CodecProbeOverride, HeadlessHostConfig, detect_host_platform_capabilities,
+    resolve_assist_auth_mode,
+};
 use config::{format_peer_ticket_summary, spawn_maintenance_tasks};
 use std::sync::RwLock as StdRwLock;
 use std::{
     collections::HashMap,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64},
+    },
     time::Duration,
 };
 
@@ -88,12 +94,15 @@ pub struct HeadlessHostRuntime {
     pub(crate) loopback_only: bool,
     pub(crate) allow_file_transfer: Arc<AtomicBool>,
     pub(crate) prefer_hardware_encoder: Arc<AtomicBool>,
+    /// 硬编偏好单调代次；探测仅在捕获代次仍当前时允许发布任何运行态。
+    pub(crate) codec_pref_generation: AtomicU64,
     /// 启动配置原始硬件编码偏好（不随运行期临时回退变化，供重测时防止误启用）。
     pub(crate) configured_prefer_hardware_encoder: bool,
     /// 最近一次权威探测/热切换发布的硬件编解码状态缓存，供 `GetSnapshot` 0ms 非阻塞克隆。
     pub(crate) hardware_codec_status: Arc<StdRwLock<HostHardwareCodecDto>>,
     /// 串行化全部配置/运行时偏好写入与硬件编解码重测，避免并发修改互相覆盖状态、偏好快照或临时文件。
     pub(crate) codec_mutation_lock: Arc<AsyncMutex<()>>,
+    pub(crate) codec_probe_override: Option<CodecProbeOverride>,
     pub(crate) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
     pub(crate) runtime_prefs: std::sync::Mutex<HostRuntimePrefs>,
     pump_deps: SessionPumpDeps,
@@ -264,6 +273,8 @@ impl HeadlessHostRuntime {
         } else if !effective_hw_pref {
             let guard_state = if !hardware_codec_user_enabled {
                 HardwareCodecGuardState::DisabledByUser
+            } else if !configured_prefer_hw {
+                HardwareCodecGuardState::DisabledByPolicy
             } else {
                 HardwareCodecGuardState::DisabledByCli
             };
@@ -285,6 +296,7 @@ impl HeadlessHostRuntime {
                     | HardwareCodecGuardState::ProbeUnavailable { .. }
                     | HardwareCodecGuardState::DisabledByEnv
                     | HardwareCodecGuardState::DisabledByCli
+                    | HardwareCodecGuardState::DisabledByPolicy
                     | HardwareCodecGuardState::DisabledByUser) => state,
                     _ => HardwareCodecGuardState::SoftwareOnlyNoHardware,
                 }
@@ -518,9 +530,11 @@ impl HeadlessHostRuntime {
             loopback_only: config.loopback_only,
             allow_file_transfer,
             prefer_hardware_encoder,
+            codec_pref_generation: AtomicU64::new(0),
             configured_prefer_hardware_encoder: configured_prefer_hw,
             hardware_codec_status: Arc::new(StdRwLock::new(initial_hardware_codec)),
             codec_mutation_lock: Arc::new(AsyncMutex::new(())),
+            codec_probe_override: config.codec_probe_override.clone(),
             preferred_virtual_mic,
             runtime_prefs: std::sync::Mutex::new(persisted_prefs),
             pump_deps,
@@ -559,6 +573,17 @@ impl HeadlessHostRuntime {
             "NNDesk 无头被控端主机已就绪并开始监听入站连接"
         );
         Ok(host)
+    }
+
+    /// 读取主机当前原始硬编准入标记，不与全局护盾返回值混淆，供诊断和并发回归使用。
+    pub fn prefer_hardware_encoder(&self) -> bool {
+        self.prefer_hardware_encoder
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 等待当前编解码变更及发布完成；不持有锁返回，适用诊断与确定性并发测试。
+    pub async fn wait_for_codec_mutation_idle(&self) {
+        let _guard = self.codec_mutation_lock.lock().await;
     }
 
     /// 返回启动配置中的原始硬件编码偏好（用于重测时约束显式关闭硬编的主机）。

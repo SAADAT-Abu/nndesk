@@ -12,9 +12,16 @@
 //!
 //! @author kongweiguang
 
+#[path = "hw_guard_store.rs"]
+mod store;
+
+pub use store::{
+    clear_driver_fault_record, driver_fault_guard_path, load_driver_fault_record,
+    save_driver_fault_record,
+};
+
 use std::{
-    env, fs,
-    path::{Path, PathBuf},
+    env,
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -23,7 +30,6 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tracing::warn;
 
 /// 显式禁用全部硬件编解码探测与创建的环境变量名（值为 `1`/`true`/`yes`/`on` 时生效）。
 pub const DISABLE_HW_CODEC_ENV_VAR: &str = "NNDESK_DISABLE_HW_CODEC";
@@ -59,6 +65,8 @@ pub enum HardwareCodecGuardState {
     DisabledByEnv,
     /// 通过命令行参数 `--disable-hw-codec` 强制禁用硬件编解码。
     DisabledByCli,
+    /// 通过启动配置或外部管理策略禁用，需与 Env/Cli 分开呈现。
+    DisabledByPolicy,
     /// 用户在设置中主动关闭硬件编解码加速。
     DisabledByUser,
     /// 隔离探针捕获显卡驱动异常，已自动熔断降级至 OpenH264 软件编解码。
@@ -89,7 +97,10 @@ impl HardwareCodecGuardState {
 
     /// 返回是否被启动参数或环境变量外部锁定为禁用（此时设置页开关置灰只读，避免误导）。
     pub fn is_externally_forced_disabled(&self) -> bool {
-        matches!(self, Self::DisabledByEnv | Self::DisabledByCli)
+        matches!(
+            self,
+            Self::DisabledByEnv | Self::DisabledByCli | Self::DisabledByPolicy
+        )
     }
 }
 
@@ -229,6 +240,9 @@ pub fn hardware_codec_block_reason() -> Option<String> {
         HardwareCodecGuardState::DisabledByCli => {
             Some("被控端已通过启动参数（--disable-hw-codec）禁用硬件编解码".to_owned())
         }
+        HardwareCodecGuardState::DisabledByPolicy => {
+            Some("被控端已通过启动配置或外部管理策略禁用硬件编码".to_owned())
+        }
         HardwareCodecGuardState::DisabledByUser => {
             Some("被控端已在「设置 → 常规」关闭硬件编解码加速".to_owned())
         }
@@ -258,6 +272,7 @@ pub fn set_guard_state_snapshot(state: HardwareCodecGuardState) {
     match state {
         HardwareCodecGuardState::DisabledByEnv
         | HardwareCodecGuardState::DisabledByCli
+        | HardwareCodecGuardState::DisabledByPolicy
         | HardwareCodecGuardState::DisabledByUser => {}
         underlying => set_underlying_guard_state(underlying),
     }
@@ -296,11 +311,6 @@ pub fn describe_probe_exit_code(code: i32) -> String {
         0xC000_0409 => format!("{hex}（栈缓冲区安全中止）"),
         _ => format!("退出码 {hex}"),
     }
-}
-
-/// 计算指定数据目录下的显卡驱动异常熔断文件路径。
-pub fn driver_fault_guard_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(HW_CODEC_GUARD_FILENAME)
 }
 
 /// 仅当子进程以原生硬件异常/信号等真实崩溃方式退出时返回 `true`；
@@ -356,46 +366,6 @@ pub fn should_reuse_driver_fault_record(
     let saved = record.gpu_fingerprint.trim();
     let current = current_fingerprint.trim();
     !saved.is_empty() && saved == current
-}
-
-/// 从数据目录读取显卡驱动异常熔断记录；文件不存在或解析损坏时安全返回 `None`。
-pub fn load_driver_fault_record(state_dir: &Path) -> Option<HardwareCodecFaultRecord> {
-    let path = driver_fault_guard_path(state_dir);
-    let raw = fs::read_to_string(&path).ok()?;
-    match serde_json::from_str::<HardwareCodecFaultRecord>(&raw) {
-        Ok(record) => Some(record),
-        Err(err) => {
-            warn!(path = %path.display(), "解析显卡驱动熔断文件失败，忽略旧记录：{err}");
-            None
-        }
-    }
-}
-
-/// 以同目录临时文件原子替换方式持久化显卡驱动异常熔断记录，防止异常断电留下半截 JSON。
-pub fn save_driver_fault_record(
-    state_dir: &Path,
-    record: &HardwareCodecFaultRecord,
-) -> Result<(), String> {
-    let path = driver_fault_guard_path(state_dir);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| format!("创建驱动熔断目录失败：{err}"))?;
-    }
-    let json = serde_json::to_vec_pretty(record)
-        .map_err(|err| format!("序列化驱动熔断记录失败：{err}"))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, &json).map_err(|err| format!("写入驱动熔断临时文件失败：{err}"))?;
-    if let Err(err) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&path);
-        fs::rename(&tmp, &path)
-            .map_err(|err2| format!("原子替换驱动熔断文件失败：{err} / {err2}"))?;
-    }
-    Ok(())
-}
-
-/// 清除数据目录中持久化的显卡驱动异常熔断记录（文件不存在时静默视为成功）。
-pub fn clear_driver_fault_record(state_dir: &Path) {
-    let path = driver_fault_guard_path(state_dir);
-    let _ = fs::remove_file(path);
 }
 
 /// 返回当前 Unix 秒级时间戳（系统时钟回退时安全兜底为 0）。

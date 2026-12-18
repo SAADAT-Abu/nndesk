@@ -138,6 +138,8 @@ pub async fn run_host_control_pipe_server(
 
 #[path = "control_ipc_codec.rs"]
 pub(crate) mod codec;
+#[path = "control_ipc_revision.rs"]
+mod revision;
 pub use codec::apply_hardware_codec_reprobe_report;
 
 /// 执行单条控制面请求，返回响应消息以及是否需要在刷出响应后触发 Worker 优雅重启。
@@ -185,11 +187,17 @@ pub async fn execute_control_request(
                 if let Err(message) = mgr.clear_session().await {
                     return (HostServiceResponse::Error { message }, false);
                 }
-            } else {
-                let _ = host
-                    .vault
-                    .delete_secret(HOST_ACCOUNT_SESSION_VAULT_KEY)
-                    .await;
+            } else if let Err(err) = host
+                .vault
+                .delete_secret(HOST_ACCOUNT_SESSION_VAULT_KEY)
+                .await
+            {
+                return (
+                    HostServiceResponse::Error {
+                        message: format!("清除服务 Vault 云端会话失败：{err}"),
+                    },
+                    false,
+                );
             }
             (HostServiceResponse::Ok, false)
         }
@@ -262,6 +270,8 @@ pub fn build_snapshot(host: &HeadlessHostRuntime) -> HostServiceSnapshot {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
         ),
+        // 新服务即使尚未执行过版本化同步也返回 Some(0)，以区别于旧服务的 None。
+        config_revision: Some(revision::current(host)),
     }
 }
 
@@ -327,9 +337,11 @@ async fn apply_config_patch(
     host: &Arc<HeadlessHostRuntime>,
     patch: HostServiceConfigPatch,
 ) -> Result<(), String> {
-    // 所有配置与运行时偏好写入统一串行，防止无关补丁与硬编补丁并发读-改-写同一偏好快照或争用临时文件；
-    // GetSnapshot 仅读已发布快照缓存，不获取此锁，保持非阻塞。
-    let _mutation_guard = host.codec_mutation_lock.lock().await;
+    // P1-10 解耦：普通配置补丁绝不持有 codec_mutation_lock。
+    // 旧版对所有补丁统一加锁，导致 15s 硬编隔离探测阻塞 2s 超时的普通 UpdateConfig。
+    // 硬编探测已改为在 apply_config_patch_inner 内以独立后台任务执行（该任务自行获取 codec_mutation_lock），
+    // 此处无需也不应持锁，否则后台探测任务会与当前持锁形成锁顺序反转风险。
+    // runtime_prefs 的 std::Mutex 已保证偏好快照读-改-写与原子落盘的线程安全。
     apply_config_patch_inner(host, patch).await
 }
 
@@ -337,6 +349,8 @@ async fn apply_config_patch_inner(
     host: &Arc<HeadlessHostRuntime>,
     patch: HostServiceConfigPatch,
 ) -> Result<(), String> {
+    // 版本化全量同步必须完整且单调；相等修订允许失败后的幂等重试。
+    let config_revision = revision::validate_request(host, &patch)?;
     let mut settings = host
         .settings_store
         .load()
@@ -345,7 +359,7 @@ async fn apply_config_patch_inner(
     let expected_rev = settings.revision;
     let mut settings_dirty = false;
     let relay_patch_present = patch.relay_policy.is_some();
-    let session_patch_present = patch.account_session_json.is_some();
+    let session_patch_present = !patch.account_session_json.is_unchanged();
     let lan_patch_present = patch.enable_lan_discovery.is_some() || patch.device_name.is_some();
 
     if let Some(name) = patch.device_name {
@@ -389,6 +403,7 @@ async fn apply_config_patch_inner(
     // 先在候选快照上暂存全部修改，落盘成功后才提交内存态与外部运行态，避免保存失败后重试误判已持久化。
     let mut prefs_dirty = false;
     let mut hw_pref_changed = false;
+    let mut committed_codec_pref: Option<(u64, bool)> = None;
     let mut pending_allow_file_transfer: Option<bool> = None;
     let mut pending_assist_auth_mode = None;
     let mut pending_preferred_virtual_display: Option<Option<String>> = None;
@@ -417,21 +432,43 @@ async fn apply_config_patch_inner(
             candidate.allow_same_account = allow_same;
             prefs_dirty = true;
         }
-        if let Some(pref_disp) = patch.preferred_virtual_display.clone() {
-            pending_preferred_virtual_display = Some(pref_disp.clone());
-            if candidate.preferred_virtual_display != pref_disp {
-                candidate.preferred_virtual_display = pref_disp;
-                prefs_dirty = true;
+        // 三态驱动偏好：Unchanged 不动；Clear 显式恢复自动（None）；Set(val) 指定驱动。
+        match patch.preferred_virtual_display.clone() {
+            nndesk_infrastructure::PatchValue::Unchanged => {}
+            nndesk_infrastructure::PatchValue::Clear => {
+                pending_preferred_virtual_display = Some(None);
+                if candidate.preferred_virtual_display.is_some() {
+                    candidate.preferred_virtual_display = None;
+                    prefs_dirty = true;
+                }
+            }
+            nndesk_infrastructure::PatchValue::Set(val) => {
+                let normalized = Some(val);
+                pending_preferred_virtual_display = Some(normalized.clone());
+                if candidate.preferred_virtual_display != normalized {
+                    candidate.preferred_virtual_display = normalized;
+                    prefs_dirty = true;
+                }
             }
         }
-        if let Some(pref_audio) = patch.preferred_virtual_audio.clone() {
-            let normalized = pref_audio
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
-            pending_preferred_virtual_audio = Some(normalized.clone());
-            if candidate.preferred_virtual_audio != normalized {
-                candidate.preferred_virtual_audio = normalized;
-                prefs_dirty = true;
+        match patch.preferred_virtual_audio.clone() {
+            nndesk_infrastructure::PatchValue::Unchanged => {}
+            nndesk_infrastructure::PatchValue::Clear => {
+                pending_preferred_virtual_audio = Some(None);
+                if candidate.preferred_virtual_audio.is_some() {
+                    candidate.preferred_virtual_audio = None;
+                    prefs_dirty = true;
+                }
+            }
+            nndesk_infrastructure::PatchValue::Set(val) => {
+                let normalized = Some(val)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+                pending_preferred_virtual_audio = Some(normalized.clone());
+                if candidate.preferred_virtual_audio != normalized {
+                    candidate.preferred_virtual_audio = normalized;
+                    prefs_dirty = true;
+                }
             }
         }
         if let Some(hw_enabled) = patch.hardware_codec_enabled
@@ -451,6 +488,19 @@ async fn apply_config_patch_inner(
         if prefs_dirty {
             candidate.save_atomic(host.layout.root())?;
             *prefs = candidate;
+        }
+        if hw_pref_changed {
+            host.codec_pref_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(hw_enabled) = patch.hardware_codec_enabled {
+            // 偏好值、代次和全局用户门控必须在同一把锁内提交，探测捕获才能形成一致快照。
+            if !host.loopback_only {
+                nndesk_media::set_hardware_codec_user_enabled(hw_enabled);
+            }
+            committed_codec_pref = Some((
+                host.codec_pref_generation.load(Ordering::Acquire),
+                prefs.hardware_codec_enabled,
+            ));
         }
     }
     // 仅在偏好落盘成功后同步外部运行态，确保保存失败时当前运行行为保持不变。
@@ -479,46 +529,39 @@ async fn apply_config_patch_inner(
             let _ = host.reclaim_deferred_headless_display_if_idle();
         }
     }
-    if let Some(hw_enabled) = patch.hardware_codec_enabled {
-        let published = host
-            .hardware_codec_status
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let unpublished_divergence = published.user_enabled != hw_enabled;
-        // 用户显式重新开启时，若已发布状态仍是临时探测不可用，执行一次非强制恢复探测；
-        // 不绕过真实驱动崩溃熔断（DriverFaultFallback 只能由显式 ReprobeHardwareCodecs 强制突破）。
-        let probe_unavailable_recovery = hw_enabled
-            && matches!(
-                published.mode,
-                nndesk_infrastructure::HostHardwareCodecModeDto::ProbeUnavailable
-            );
-        if hw_pref_changed || unpublished_divergence || probe_unavailable_recovery {
-            if !host.loopback_only {
-                nndesk_media::set_hardware_codec_user_enabled(hw_enabled);
-            }
-            codec::reprobe_hardware_codecs_and_refresh(host, false).await?;
-        }
+    if let (Some(hw_enabled), Some((generation, _))) =
+        (patch.hardware_codec_enabled, committed_codec_pref)
+    {
+        codec::apply_hardware_codec_preference(host, hw_enabled, hw_pref_changed, generation);
     }
 
     host.orchestrator.update_host_name(&settings.device_name);
 
-    if let Some(secret_update) = patch.unattended_secret_b64 {
-        match secret_update {
-            Some(b64) if !b64.trim().is_empty() => {
+    // P0-04：无人值守密码三态处理。Clear 必须真正删除 Vault 密钥并立即失效运行时鉴权；
+    // 删除失败必须向上返回明确错误，绝不静默吞错或误报成功（旧版 `let _ = delete_secret` 会静默残留旧密码）。
+    match patch.unattended_secret_b64 {
+        nndesk_infrastructure::PatchValue::Unchanged => {}
+        nndesk_infrastructure::PatchValue::Clear => {
+            host.vault
+                .delete_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
+                .await
+                .map_err(|err| format!("清除服务 Vault 无人值守密钥失败：{err}"))?;
+            host.orchestrator.set_unattended_secret(None);
+        }
+        nndesk_infrastructure::PatchValue::Set(b64) => {
+            if b64.trim().is_empty() {
+                host.vault
+                    .delete_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
+                    .await
+                    .map_err(|err| format!("清除服务 Vault 无人值守密钥失败：{err}"))?;
+                host.orchestrator.set_unattended_secret(None);
+            } else {
                 let raw = decode_host_secret_b64(&b64).map_err(|e| e.to_string())?;
                 host.vault
                     .store_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY, &raw)
                     .await
                     .map_err(|err| format!("持久化服务无人值守密钥失败：{err}"))?;
                 host.orchestrator.set_unattended_secret(Some(raw));
-            }
-            _ => {
-                let _ = host
-                    .vault
-                    .delete_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
-                    .await;
-                host.orchestrator.set_unattended_secret(None);
             }
         }
     }
@@ -536,9 +579,29 @@ async fn apply_config_patch_inner(
     }
 
     let mut session_stored_for_sync = false;
-    if let Some(session_update) = patch.account_session_json {
-        match session_update {
-            Some(json) if !json.trim().is_empty() => {
+    match patch.account_session_json {
+        nndesk_infrastructure::PatchValue::Unchanged => {}
+        nndesk_infrastructure::PatchValue::Clear => {
+            if let Some(ref mgr) = host.cloud_sync {
+                mgr.clear_session().await?;
+            } else {
+                host.vault
+                    .delete_secret(HOST_ACCOUNT_SESSION_VAULT_KEY)
+                    .await
+                    .map_err(|err| format!("清除服务 Vault 云端会话失败：{err}"))?;
+            }
+        }
+        nndesk_infrastructure::PatchValue::Set(json) => {
+            if json.trim().is_empty() {
+                if let Some(ref mgr) = host.cloud_sync {
+                    mgr.clear_session().await?;
+                } else {
+                    host.vault
+                        .delete_secret(HOST_ACCOUNT_SESSION_VAULT_KEY)
+                        .await
+                        .map_err(|err| format!("清除服务 Vault 云端会话失败：{err}"))?;
+                }
+            } else {
                 let parsed: StoredHostAccountSession = serde_json::from_str(&json)
                     .map_err(|err| format!("解析同步云端会话 JSON 失败：{err}"))?;
                 if let Some(ref mgr) = host.cloud_sync {
@@ -550,16 +613,6 @@ async fn apply_config_patch_inner(
                         .store_secret(HOST_ACCOUNT_SESSION_VAULT_KEY, json.as_bytes())
                         .await
                         .map_err(|err| format!("持久化服务云端会话失败：{err}"))?;
-                }
-            }
-            _ => {
-                if let Some(ref mgr) = host.cloud_sync {
-                    mgr.clear_session().await?;
-                } else {
-                    let _ = host
-                        .vault
-                        .delete_secret(HOST_ACCOUNT_SESSION_VAULT_KEY)
-                        .await;
                 }
             }
         }
@@ -596,6 +649,9 @@ async fn apply_config_patch_inner(
     {
         mgr.sync_and_restart_heartbeat().await;
     }
+
+    // 只有整份补丁全部成功后才确认修订；落盘失败仍返回 Error 供客户端重试。
+    revision::confirm_applied(host, config_revision)?;
 
     Ok(())
 }

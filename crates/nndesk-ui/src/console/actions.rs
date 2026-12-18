@@ -15,8 +15,8 @@ use nndesk_domain::{Device, DeviceId};
 pub use super::actions_settings::relay_policy_matches_url;
 use crate::console::{
     CONSOLE_NOTICE_DURATION, ConsoleNav, ConsoleNotice, MainConsoleView, NoticeKind,
-    console_notice_should_expire, controlled_view::reconcile_controlled_nav_transition,
-    modals::ConsoleModal, settings_hw_codec,
+    SettingsSyncOperation, console_notice_should_expire,
+    controlled_view::reconcile_controlled_nav_transition, modals::ConsoleModal, settings_hw_codec,
 };
 
 /// 统一清理主控台切换导航时必须关闭的全部瞬态模态弹层、设备菜单与抽屉标志（纯函数，供测试锁死防残留契约）。
@@ -163,14 +163,15 @@ impl MainConsoleView {
             self.hardware_codec_status = next_hardware_codec;
             ui_changed = true;
         }
-        if self.settings_sync_error.is_some()
+        if let Some(SettingsSyncOperation::ConfigRevision(failed_revision)) =
+            self.settings_sync_error_operation
+            && self.settings_sync_error.is_some()
             && settings_hw_codec::settings_sync_error_recovered(
                 &self.host_service_status,
-                &self.hardware_codec_status,
-                self.ui_prefs.hardware_codec_enabled,
+                failed_revision,
             )
         {
-            self.settings_sync_error = None;
+            self.clear_settings_sync_error();
             ui_changed = true;
         }
         let new_fault_notice = settings_hw_codec::take_new_hardware_codec_fault_notice(

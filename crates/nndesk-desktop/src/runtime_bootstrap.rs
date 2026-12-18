@@ -92,19 +92,24 @@ pub(super) async fn connect_service_host_and_select_seed(
                 assist_auth_mode: Some(map_ui_auth_mode_to_dto(args.ui_prefs.assist_auth_mode)),
                 allow_file_transfer: Some(args.ui_prefs.allow_assist_file_transfer),
                 allow_same_account: Some(args.ui_prefs.allow_same_account_control),
-                unattended_secret_b64: Some(
+                unattended_secret_b64: nndesk_infrastructure::PatchValue::from_clearable(
                     args.saved_unattended_secret
                         .map(|sec| encode_host_secret_b64(sec.as_slice())),
                 ),
-                account_session_json: Some(args.saved_account_session_json),
-                preferred_virtual_display: Some(
+                account_session_json: nndesk_infrastructure::PatchValue::from_clearable(
+                    args.saved_account_session_json.clone(),
+                ),
+                preferred_virtual_display: nndesk_infrastructure::PatchValue::from_clearable(
                     args.ui_prefs.preferred_virtual_display_driver.clone(),
                 ),
-                preferred_virtual_audio: Some(args.ui_prefs.preferred_virtual_audio_driver.clone()),
+                preferred_virtual_audio: nndesk_infrastructure::PatchValue::from_clearable(
+                    args.ui_prefs.preferred_virtual_audio_driver.clone(),
+                ),
                 hardware_codec_enabled: Some(args.ui_prefs.hardware_codec_enabled),
                 keep_virtual_displays_on_disconnect: Some(
                     args.ui_prefs.keep_virtual_displays_on_disconnect,
                 ),
+                config_revision: None,
             };
             Some(
                 ServiceHostClient::connect_and_adopt(
@@ -309,18 +314,25 @@ pub(super) fn build_and_start_host_service(
                 assist_auth_mode: Some(map_ui_auth_mode_to_dto(ui_prefs.assist_auth_mode)),
                 allow_file_transfer: Some(allow_ft.load(Ordering::Relaxed)),
                 allow_same_account: Some(ui_prefs.allow_same_account_control),
-                unattended_secret_b64: Some(
+                unattended_secret_b64: nndesk_infrastructure::PatchValue::from_clearable(
                     saved_unattended_secret
                         .as_ref()
                         .map(|sec| encode_host_secret_b64(sec.as_slice())),
                 ),
-                account_session_json: Some(saved_account_session_json),
-                preferred_virtual_display: Some(ui_prefs.preferred_virtual_display_driver.clone()),
-                preferred_virtual_audio: Some(ui_prefs.preferred_virtual_audio_driver.clone()),
+                account_session_json: nndesk_infrastructure::PatchValue::from_clearable(
+                    saved_account_session_json,
+                ),
+                preferred_virtual_display: nndesk_infrastructure::PatchValue::from_clearable(
+                    ui_prefs.preferred_virtual_display_driver.clone(),
+                ),
+                preferred_virtual_audio: nndesk_infrastructure::PatchValue::from_clearable(
+                    ui_prefs.preferred_virtual_audio_driver.clone(),
+                ),
                 hardware_codec_enabled: Some(ui_prefs.hardware_codec_enabled),
                 keep_virtual_displays_on_disconnect: Some(
                     ui_prefs.keep_virtual_displays_on_disconnect,
                 ),
+                config_revision: None,
             }
         })
     }));

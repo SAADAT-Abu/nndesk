@@ -14,7 +14,11 @@ use crate::codec::probe_admission::{
     AdmittedMfEncoderInfo, admit_validated_hardware_encoders_dedup,
 };
 use crate::codec::{
-    hw_guard::is_hardware_codec_allowed,
+    hw_guard::{
+        is_hardware_codec_allowed, is_hardware_codec_disabled_by_cli,
+        is_hardware_codec_disabled_by_env, is_hardware_codec_driver_fault_tripped,
+        is_hardware_codec_user_enabled,
+    },
     probe_admission::update_admitted_native_nvenc_codecs_from_report,
 };
 
@@ -433,8 +437,35 @@ pub fn probe_local_codecs() -> CodecProbeReport {
     probe_local_codecs_with_stages(|_| {})
 }
 
+/// 恢复探测用的无副作用进程内入口：忽略旧的临时 ProbeUnavailable，但尊重环境、CLI、用户和驱动熔断。
+pub fn probe_local_codecs_unpublished() -> CodecProbeReport {
+    if is_hardware_codec_disabled_by_env()
+        || is_hardware_codec_disabled_by_cli()
+        || !is_hardware_codec_user_enabled()
+        || is_hardware_codec_driver_fault_tripped()
+    {
+        return software_only_codec_probe_report();
+    }
+    probe_local_codecs_with_stages_unpublished(|_| {})
+}
+
+/// 带阶段上报的既有探测入口，保持原有 NVENC 发布语义。
+pub(crate) fn probe_local_codecs_with_stages(on_stage: impl FnMut(&str)) -> CodecProbeReport {
+    probe_local_codecs_with_stages_impl(on_stage, true)
+}
+
+/// 不发布 NVENC 的进程内探测，供代次门控调用方延后提交。
+pub(crate) fn probe_local_codecs_with_stages_unpublished(
+    on_stage: impl FnMut(&str),
+) -> CodecProbeReport {
+    probe_local_codecs_with_stages_impl(on_stage, false)
+}
+
 /// 带阶段上报回调的底层硬件编解码探测实现，供隔离探针子进程精确定位任意原生驱动崩溃阶段。
-pub(crate) fn probe_local_codecs_with_stages(mut on_stage: impl FnMut(&str)) -> CodecProbeReport {
+fn probe_local_codecs_with_stages_impl(
+    mut on_stage: impl FnMut(&str),
+    publish_admission: bool,
+) -> CodecProbeReport {
     let probe_started = Instant::now();
     let mut last_stage_at = probe_started;
     let mut mark_stage = |stage: &str| {
@@ -607,7 +638,9 @@ pub(crate) fn probe_local_codecs_with_stages(mut on_stage: impl FnMut(&str)) -> 
     report.capabilities.audio_output_devices = host_caps.audio_output_devices;
     report.capabilities.audio_input_devices = host_caps.audio_input_devices;
     mark_stage("done");
-    update_admitted_native_nvenc_codecs_from_report(&report);
+    if publish_admission {
+        update_admitted_native_nvenc_codecs_from_report(&report);
+    }
     report
 }
 

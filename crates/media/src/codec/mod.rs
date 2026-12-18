@@ -23,6 +23,8 @@ pub mod probe;
 #[cfg(feature = "desktop")]
 pub mod probe_admission;
 #[cfg(feature = "desktop")]
+pub mod probe_deferred;
+#[cfg(feature = "desktop")]
 pub mod probe_isolated;
 #[cfg(feature = "desktop")]
 pub mod sw_openh264;
@@ -105,7 +107,7 @@ use nndesk_domain::VideoCodecKind;
 pub use probe::{
     CodecBackendKind, CodecDescriptor, CodecProbeReport, PreprobedFormatSupport,
     admit_validated_hardware_encoders, build_capabilities_from_descriptors, probe_local_codecs,
-    software_only_codec_probe_report,
+    probe_local_codecs_unpublished, software_only_codec_probe_report,
 };
 #[cfg(feature = "desktop")]
 pub use probe_admission::{
@@ -117,9 +119,11 @@ pub use probe_admission::{
 #[cfg(feature = "desktop")]
 pub use probe_isolated::{
     CODEC_PROBE_CHILD_ENV_VAR, CODEC_PROBE_CLI_FLAG, CODEC_PROBE_STAGE_PREFIX,
-    DEFAULT_CODEC_PROBE_TIMEOUT, IsolatedCodecProbeOutcome, is_codec_probe_child_args,
-    maybe_run_codec_probe_child_from_args, parse_last_probe_stage, probe_local_codecs_isolated,
-    probe_local_codecs_isolated_with_executable, run_codec_probe_child_and_exit_if_matched,
+    DEFAULT_CODEC_PROBE_TIMEOUT, DeferredCodecProbeOutcome, IsolatedCodecProbeOutcome,
+    is_codec_probe_child_args, maybe_run_codec_probe_child_from_args, parse_last_probe_stage,
+    probe_local_codecs_isolated, probe_local_codecs_isolated_deferred,
+    probe_local_codecs_isolated_with_executable, publish_deferred_codec_probe_outcome,
+    run_codec_probe_child_and_exit_if_matched,
 };
 #[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
 use tracing::info;

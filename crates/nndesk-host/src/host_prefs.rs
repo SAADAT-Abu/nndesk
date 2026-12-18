@@ -15,6 +15,51 @@ use nndesk_infrastructure::HostAssistAuthModeDto;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+/// 将已写入临时文件的新内容原子替换到目标路径，任何失败都保留原有效文件。
+///
+/// P1-10 安全约束：Windows 使用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`
+/// 做真正的原子覆盖替换；非 Windows 使用同目录 `fs::rename` + 父目录 `sync_all`。
+/// **严禁在失败路径先 `remove_file` 删除原有效文件**（旧版先删后 rename 会丢毁原配置）。
+fn atomic_replace_file(tmp_path: &Path, target_path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+
+        let wide_from: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let wide_to: Vec<u16> = target_path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: 两个宽字符串均以 null 结尾且在调用期间保持存活；flags 为合法组合。
+        let result = unsafe {
+            MoveFileExW(
+                wide_from.as_ptr(),
+                wide_to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp_path, target_path)?;
+        if let Some(parent) = target_path.parent()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+}
+
 /// 服务目录内持久化运行时安全与驱动偏好的文件名。
 pub const HOST_RUNTIME_PREFS_FILENAME: &str = "host_runtime_prefs.json";
 
@@ -39,6 +84,9 @@ pub struct HostRuntimePrefs {
     pub hardware_codec_enabled: bool,
     #[serde(default)]
     pub keep_virtual_displays_on_disconnect: bool,
+    /// 最近一次完整配置同步已确认的单调修订号，重启后仍用于拒绝旧请求。
+    #[serde(default)]
+    pub config_revision: u64,
 }
 
 impl Default for HostRuntimePrefs {
@@ -51,6 +99,7 @@ impl Default for HostRuntimePrefs {
             preferred_virtual_audio: None,
             hardware_codec_enabled: true,
             keep_virtual_displays_on_disconnect: false,
+            config_revision: 0,
         }
     }
 }
@@ -76,7 +125,11 @@ impl HostRuntimePrefs {
         }
     }
 
-    /// 通过同目录唯一临时文件写入再替换的方式原子落盘偏好，防止掉电、重启截断与并发写入争用同一临时文件。
+    /// 通过同目录唯一临时文件写入再原子替换的方式落盘偏好，防止掉电、重启截断与并发写入争用。
+    ///
+    /// P1-10 安全约束：Windows 上使用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`
+    /// 做真正的原子覆盖替换；非 Windows 使用同目录 `fs::rename`。**严禁在失败路径先 `remove_file`
+    /// 删除原有效文件**（旧版先删后 rename 的二次失败会直接丢毁原有有效配置）。
     pub fn save_atomic(&self, root: &Path) -> Result<(), String> {
         static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
         let path = Self::file_path(root);
@@ -94,12 +147,10 @@ impl HostRuntimePrefs {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("写入服务偏好临时文件失败：{err}"));
         }
-        if let Err(err) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&path);
-            if let Err(err2) = std::fs::rename(&tmp, &path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("原子替换服务偏好文件失败：{err} / {err2}"));
-            }
+        // 原子替换：任何失败都保留原有效文件并清理临时文件，绝不先删除原文件。
+        if let Err(err) = atomic_replace_file(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("原子替换服务偏好文件失败（原文件已保留）：{err}"));
         }
         Ok(())
     }

@@ -2,12 +2,12 @@
 //!
 //! @author kongweiguang
 
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    time::Duration,
+use std::time::Duration;
+
+#[cfg(windows)]
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use crossbeam_channel::unbounded;
@@ -38,6 +38,7 @@ async fn service_host_client_optimistic_disconnect_and_snapshot_accessors() {
     let peer_ep = EndpointIdentity::parse("d".repeat(64)).expect("peer ep");
     let sid = SessionId::new();
     let snap = HostServiceSnapshot {
+        config_revision: None,
         endpoint_id: host_ep.clone(),
         direct_addrs: vec!["192.168.1.20:51234".to_owned()],
         relay_url: Some("https://relay.example.com".to_owned()),
@@ -95,6 +96,7 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
     let pipe_name = format!(r"\\.\pipe\nndesk-test-desktop-svc-{}", uuid::Uuid::new_v4());
     let host_ep = EndpointIdentity::parse("e".repeat(64)).expect("host ep");
     let initial_snap = HostServiceSnapshot {
+        config_revision: None,
         endpoint_id: host_ep,
         direct_addrs: Vec::new(),
         relay_url: None,
@@ -111,11 +113,18 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
     };
 
     let pipe_for_srv = pipe_name.clone();
+    // P2-04：通过 oneshot 显式等待首个管道创建就绪，消除固定 sleep 竞争。
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut ready_tx = Some(ready_tx);
+    let mut snapshot_for_srv = initial_snap.clone();
     let srv = tokio::spawn(async move {
         let mut received = Vec::new();
-        for expected_idx in 0..3 {
+        for expected_idx in 0..4 {
             let mut server = create_host_control_pipe_server(&pipe_for_srv, expected_idx == 0)
                 .expect("create pipe");
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
             server.connect().await.expect("connect");
             verify_host_control_pipe_client(&server, true).expect("verify client");
             let req: HostServiceRequest = read_host_ipc_frame(&mut server)
@@ -126,9 +135,16 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
                 HostServiceRequest::RotatePin => HostServiceResponse::PinRotated {
                     pin: "998877".to_owned(),
                 },
-                HostServiceRequest::UpdateConfig(_) | HostServiceRequest::ClearCloudSession => {
+                HostServiceRequest::UpdateConfig(patch) => {
+                    if let Some(name) = &patch.device_name {
+                        snapshot_for_srv.host_name = name.clone();
+                    }
                     HostServiceResponse::Ok
                 }
+                HostServiceRequest::GetSnapshot => {
+                    HostServiceResponse::Snapshot(Box::new(snapshot_for_srv.clone()))
+                }
+                HostServiceRequest::ClearCloudSession => HostServiceResponse::Ok,
                 other => panic!("unexpected req #{expected_idx}: {other:?}"),
             };
             received.push(req);
@@ -139,7 +155,7 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
         received
     });
 
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    ready_rx.await.expect("server pipe ready");
     let (tx, _rx) = unbounded();
     let client = ServiceHostClient::from_test_snapshot(
         pipe_name,
@@ -168,7 +184,8 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
     let recorded = srv.await.expect("join server");
     assert!(matches!(recorded[0], HostServiceRequest::RotatePin));
     assert!(matches!(recorded[1], HostServiceRequest::UpdateConfig(_)));
-    assert!(matches!(recorded[2], HostServiceRequest::ClearCloudSession));
+    assert!(matches!(recorded[2], HostServiceRequest::GetSnapshot));
+    assert!(matches!(recorded[3], HostServiceRequest::ClearCloudSession));
 }
 
 #[test]
@@ -214,6 +231,7 @@ fn test_codec_snapshot(
     hw_encoder: bool,
 ) -> HostServiceSnapshot {
     HostServiceSnapshot {
+        config_revision: None,
         endpoint_id: EndpointIdentity::parse("f".repeat(64)).expect("endpoint"),
         direct_addrs: Vec::new(),
         relay_url: None,
@@ -270,11 +288,14 @@ async fn service_host_client_codec_only_snapshot_diff_notifies_console() {
         tx,
     );
 
+    // P2-04：通过 oneshot 显式等待首个管道创建就绪，消除固定 sleep 竞争。
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn({
         let pipe_for_srv = pipe_name.clone();
         let updated_for_srv = updated.clone();
         async move {
             let mut server = create_host_control_pipe_server(&pipe_for_srv, true).expect("pipe");
+            let _ = ready_tx.send(());
             server.connect().await.expect("connect");
             verify_host_control_pipe_client(&server, true).expect("verify");
             let req: HostServiceRequest = read_host_ipc_frame(&mut server)
@@ -290,7 +311,7 @@ async fn service_host_client_codec_only_snapshot_diff_notifies_console() {
             .expect("write");
         }
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    ready_rx.await.expect("server pipe ready");
     assert!(client.refresh_snapshot_now().await);
     server.await.expect("server");
 
@@ -335,11 +356,14 @@ async fn service_host_client_disconnect_and_reconnect_flip_notifications() {
         "断开连接翻转必须通知控制台刷新"
     );
 
+    // P2-04：通过 oneshot 显式等待首个管道创建就绪，消除固定 sleep 竞争。
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn({
         let pipe_for_srv = pipe_name.clone();
         let snap = initial.clone();
         async move {
             let mut server = create_host_control_pipe_server(&pipe_for_srv, true).expect("pipe");
+            let _ = ready_tx.send(());
             server.connect().await.expect("connect");
             verify_host_control_pipe_client(&server, true).expect("verify");
             let req: HostServiceRequest = read_host_ipc_frame(&mut server)
@@ -352,7 +376,7 @@ async fn service_host_client_disconnect_and_reconnect_flip_notifications() {
                 .expect("write");
         }
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    ready_rx.await.expect("server pipe ready");
     assert!(client.refresh_snapshot_now().await);
     assert!(client.is_online());
     server.await.expect("server");
@@ -395,6 +419,9 @@ async fn service_host_client_reprobe_await_refreshes_snapshot_immediately() {
         tx,
     );
     let updated_for_srv = updated.clone();
+    // P2-04：通过 oneshot 显式等待首个管道创建就绪，消除固定 sleep 竞争。
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut ready_tx = Some(ready_tx);
     let server = tokio::spawn({
         let pipe_for_srv = pipe_name.clone();
         async move {
@@ -402,6 +429,9 @@ async fn service_host_client_reprobe_await_refreshes_snapshot_immediately() {
             for idx in 0..2 {
                 let mut server =
                     create_host_control_pipe_server(&pipe_for_srv, idx == 0).expect("pipe");
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
                 server.connect().await.expect("connect");
                 verify_host_control_pipe_client(&server, true).expect("verify");
                 let req: HostServiceRequest = read_host_ipc_frame(&mut server)
@@ -423,7 +453,7 @@ async fn service_host_client_reprobe_await_refreshes_snapshot_immediately() {
             recorded
         }
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    ready_rx.await.expect("server pipe ready");
     let snap = client
         .reprobe_hardware_codecs_await()
         .await
@@ -471,12 +501,18 @@ async fn service_host_client_sync_preference_await_updates_snapshot() {
         tx,
     );
     let updated_for_srv = updated.clone();
+    // P2-04：通过 oneshot 显式等待首个管道创建就绪，消除固定 sleep 竞争。
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut ready_tx = Some(ready_tx);
     let server = tokio::spawn({
         let pipe_for_srv = pipe_name.clone();
         async move {
             for idx in 0..2 {
                 let mut server =
                     create_host_control_pipe_server(&pipe_for_srv, idx == 0).expect("pipe");
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
                 server.connect().await.expect("connect");
                 verify_host_control_pipe_client(&server, true).expect("verify");
                 let req: HostServiceRequest = read_host_ipc_frame(&mut server)
@@ -499,7 +535,7 @@ async fn service_host_client_sync_preference_await_updates_snapshot() {
             }
         }
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    ready_rx.await.expect("server pipe ready");
     let snap = client
         .sync_hardware_codec_preference_await(false)
         .await
@@ -552,6 +588,9 @@ async fn service_host_client_late_connect_reconciles_desired_codec_preference() 
             .any(|cmd| matches!(cmd, WindowCommand::RefreshConsoleSnapshots))
     );
 
+    // P2-04：通过 oneshot 显式等待首个管道创建就绪，消除固定 sleep 竞争。
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut ready_tx = Some(ready_tx);
     let server = tokio::spawn({
         let pipe_for_srv = pipe_name.clone();
         let initial_for_srv = initial.clone();
@@ -561,6 +600,9 @@ async fn service_host_client_late_connect_reconciles_desired_codec_preference() 
             for idx in 0..3 {
                 let mut server =
                     create_host_control_pipe_server(&pipe_for_srv, idx == 0).expect("pipe");
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
                 server.connect().await.expect("connect");
                 verify_host_control_pipe_client(&server, true).expect("verify");
                 let req: HostServiceRequest = read_host_ipc_frame(&mut server)
@@ -588,7 +630,7 @@ async fn service_host_client_late_connect_reconciles_desired_codec_preference() 
             recorded
         }
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    ready_rx.await.expect("server pipe ready");
     assert!(client.refresh_snapshot_now().await);
     let recorded = server.await.expect("server");
     assert!(matches!(recorded[0], HostServiceRequest::GetSnapshot));
@@ -606,6 +648,7 @@ async fn service_host_client_late_connect_reconciles_desired_codec_preference() 
 #[cfg(windows)]
 fn legacy_snapshot() -> HostServiceSnapshot {
     HostServiceSnapshot {
+        config_revision: None,
         endpoint_id: EndpointIdentity::parse("c".repeat(64)).expect("endpoint"),
         direct_addrs: Vec::new(),
         relay_url: None,
@@ -659,7 +702,7 @@ where
                 None => match create_host_control_pipe_server(&pipe_name, false) {
                     Ok(server) => server,
                     Err(_) => {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        tokio::task::yield_now().await;
                         continue;
                     }
                 },
@@ -1060,6 +1103,7 @@ async fn overlapping_retry_and_adopt_are_serialized_and_carry_latest_hardware_pr
     initial.identity_adopted = false;
     let mut updated = test_codec_snapshot(HostHardwareCodecModeDto::DisabledByUser, false, false);
     updated.identity_adopted = true;
+    updated.endpoint_id = initial.endpoint_id.clone();
     updated.current_pin = "343434".to_owned();
 
     let payload = HostServiceAdoptPayload {

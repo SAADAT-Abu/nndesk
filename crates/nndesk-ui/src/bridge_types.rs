@@ -175,6 +175,31 @@ impl Default for UiExtraPreferences {
     }
 }
 
+/// 硬件编解码设置失败；服务同步错误保留原操作 revision，本机落盘错误则明确为 None。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HardwareCodecSettingError {
+    pub message: String,
+    pub config_revision: Option<u64>,
+}
+
+impl HardwareCodecSettingError {
+    /// 构造不属于配置修订链的本机偏好落盘失败。
+    pub fn local(message: String) -> Self {
+        Self {
+            message,
+            config_revision: None,
+        }
+    }
+
+    /// 构造绑定原失败操作的服务配置同步失败，供 UI 按 revision 精确恢复。
+    pub fn service(config_revision: u64, message: String) -> Self {
+        Self {
+            message,
+            config_revision: Some(config_revision),
+        }
+    }
+}
+
 /// 硬件编解码加速当前运行态模式（供「设置 → 常规」诚实呈现就绪、主动关闭或驱动异常自动保护降级态）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum HardwareCodecMode {
@@ -187,6 +212,8 @@ pub enum HardwareCodecMode {
     DisabledByUser,
     /// 外部启动参数或环境变量强制禁用硬件编解码（设置开关置灰只读）。
     DisabledByEnvOrCli,
+    /// 后台服务受启动配置或外部管理策略禁用，本机另一角色能力仍应独立展示。
+    DisabledByPolicy,
     /// 隔离探针捕获显卡驱动异常，已自动熔断降级至 OpenH264 软件编解码。
     DriverFaultFallback,
     /// 隔离探针本次因超时、启动失败或输出异常等临时因素未完成判定，当前临时使用软件编解码。
@@ -359,6 +386,10 @@ pub struct HostServiceStatusSnapshot {
     pub starting: bool,
     /// 委派 IPC 最近一次连接尝试失败，用于区分初始「连接中…」与失败后的「连接异常」。
     pub ipc_connection_failed: bool,
+    /// 客户端当前完整期望配置的单调修订号；旧服务或未跟踪时为 0。
+    pub desired_config_revision: u64,
+    /// 已经由服务确认的完整配置修订号，只有 Ready 状态才会推进到 desired。
+    pub synced_config_revision: u64,
 }
 
 /// 主控台「设置 → 网络」单机网络预检快照（严格区分静态未测态与已完成公网 STUN 实测态）。

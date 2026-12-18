@@ -65,6 +65,8 @@ pub enum HostHardwareCodecModeDto {
     SoftwareOnlyNoHardware,
     DisabledByUser,
     DisabledByEnvOrCli,
+    /// 后台服务被启动配置或外部管理策略禁用，区别于本机环境变量/CLI。
+    DisabledByPolicy,
     DriverFaultFallback,
     ProbeUnavailable,
 }
@@ -113,9 +115,108 @@ pub struct HostServiceSnapshot {
     /// 服务侧权威硬件编解码状态；旧版服务缺失该字段时保持 `None` 由桌面端诚实降级提示。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware_codec: Option<HostHardwareCodecDto>,
+    /// 最近一次完整配置同步的确认修订号；`Some(0)` 表示支持修订协议但尚未同步，
+    /// `None` 表示旧版服务不支持该回读能力。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<u64>,
 }
 
-/// 桌面端增量同步至系统服务被控端的配置补丁（所有字段均为 `Option`，未设置则保持服务侧现值）。
+/// 配置补丁字段的显式三态模型：
+///
+/// - `Unchanged`：字段在 JSON 中完全省略，服务侧保持现值；
+/// - `Clear`：字段显式编码为 `null`，服务侧清除对应持久化值与运行时状态；
+/// - `Set(T)`：字段携带非空值，服务侧更新为该值。
+///
+/// 设计原因：旧版 `Option<Option<T>>` 配合普通 Serde 会把 `Some(None)` 序列化为 `null`，
+/// 反序列化时又回读为外层 `None`，导致「清空」语义静默丢失（P0-04）。本枚举通过自定义
+/// `Serialize`/`Deserialize` 精确区分「字段缺失」「显式 null」「携带值」三种线缆形态：
+///
+/// - 字段缺失 → 由字段级 `#[serde(default)]` 回退为 `Unchanged`；
+/// - 显式 `null` → 精准解码为 `Clear`；
+/// - 非空值 → 精准解码为 `Set(value)`。
+///
+/// 同时保持与旧版 JSON 向后兼容（旧版 `null` 解码为 `Clear`，旧版字符串解码为 `Set`）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PatchValue<T> {
+    /// 字段缺失：不修改服务侧现值（序列化时整字段省略）。
+    #[default]
+    Unchanged,
+    /// 显式 `null`：清除服务侧对应持久化值与运行时状态。
+    Clear,
+    /// 携带非空值：更新服务侧为该值。
+    Set(T),
+}
+
+impl<T> PatchValue<T> {
+    /// 返回是否为「不修改」态，供 `skip_serializing_if` 省略字段。
+    pub fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged)
+    }
+
+    /// 返回是否为「清除」态。
+    pub fn is_clear(&self) -> bool {
+        matches!(self, Self::Clear)
+    }
+
+    /// 若为 `Set(value)` 则返回 `Some(&value)`，否则返回 `None`。
+    pub fn as_set(&self) -> Option<&T> {
+        match self {
+            Self::Set(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// consuming 版本：若为 `Set(value)` 则返回 `Some(value)`，否则返回 `None`。
+    pub fn into_set(self) -> Option<T> {
+        match self {
+            Self::Set(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// 将 `Option<T>` 转换为补丁值：`None` → `Clear`，`Some(v)` → `Set(v)`。
+    /// 供调用方表达「明确清空或设置」语义（区别于 `Unchanged`）。
+    pub fn from_clearable(option: Option<T>) -> Self {
+        match option {
+            Some(value) => Self::Set(value),
+            None => Self::Clear,
+        }
+    }
+}
+
+impl<T> From<Option<T>> for PatchValue<T> {
+    /// 将 `Option<T>` 隐式转换为补丁值；调用方需显式区分 `Unchanged` 与 `Clear` 时请使用构造函数。
+    fn from(option: Option<T>) -> Self {
+        Self::from_clearable(option)
+    }
+}
+
+/// 自定义序列化：`Unchanged` 理论上被字段级 `skip_serializing_if` 拦截不会进入此处；
+/// `Clear` 编码为 JSON `null`；`Set(value)` 编码为值本身，确保线缆格式与旧版完全兼容。
+impl<T: Serialize> Serialize for PatchValue<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Unchanged | Self::Clear => serializer.serialize_none(),
+            Self::Set(value) => value.serialize(serializer),
+        }
+    }
+}
+
+/// 自定义反序列化：JSON `null` 精准解码为 `Clear`，非空值解码为 `Set(value)`；
+/// `Unchanged` 仅由字段缺失时的 `#[serde(default)]` 产生，绝不会从线缆数据解码出来，
+/// 彻底杜绝旧版 `Some(None)` 序列化后回读丢失「清除」语义的 P0 缺陷。
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchValue<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let option = Option::<T>::deserialize(deserializer)?;
+        Ok(match option {
+            None => Self::Clear,
+            Some(value) => Self::Set(value),
+        })
+    }
+}
+
+/// 桌面端增量同步至系统服务被控端的配置补丁。
+/// 普通字段仍为 `Option<T>`（`None` = 不修改）；可清空字段使用 `PatchValue<T>` 显式三态。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostServiceConfigPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,24 +233,46 @@ pub struct HostServiceConfigPatch {
     pub allow_file_transfer: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_same_account: Option<bool>,
-    /// `None` 表示不修改；`Some(None)` 表示清空无人值守密码；`Some(Some(b64))` 表示更新挑战密钥。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unattended_secret_b64: Option<Option<String>>,
-    /// `None` 表示不修改；`Some(None)` 表示清空云端会话；`Some(Some(json))` 表示更新 `StoredHostAccountSession`。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_session_json: Option<Option<String>>,
-    /// `None` 表示不修改；`Some(val)` 表示更新首选虚拟显示器驱动标识。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preferred_virtual_display: Option<Option<String>>,
-    /// `None` 表示不修改；`Some(val)` 表示更新首选虚拟麦克风标识。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preferred_virtual_audio: Option<Option<String>>,
+    /// 三态：`Unchanged` 省略字段；`Clear` 显式 `null` 清空无人值守密码；`Set(b64)` 更新挑战密钥。
+    #[serde(default, skip_serializing_if = "PatchValue::is_unchanged")]
+    pub unattended_secret_b64: PatchValue<String>,
+    /// 三态：`Unchanged` 省略字段；`Clear` 显式 `null` 清空云端会话；`Set(json)` 更新会话。
+    #[serde(default, skip_serializing_if = "PatchValue::is_unchanged")]
+    pub account_session_json: PatchValue<String>,
+    /// 三态：`Unchanged` 省略字段；`Clear` 显式 `null` 恢复自动虚拟显示驱动；`Set(id)` 指定驱动。
+    #[serde(default, skip_serializing_if = "PatchValue::is_unchanged")]
+    pub preferred_virtual_display: PatchValue<String>,
+    /// 三态：`Unchanged` 省略字段；`Clear` 显式 `null` 恢复自动虚拟声卡驱动；`Set(id)` 指定驱动。
+    #[serde(default, skip_serializing_if = "PatchValue::is_unchanged")]
+    pub preferred_virtual_audio: PatchValue<String>,
     /// `None` 表示不修改；`Some(enabled)` 表示同步用户「硬件编解码加速」开关偏好。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware_codec_enabled: Option<bool>,
     /// `None` 表示不修改；`Some(enabled)` 表示同步用户「断开远控后保留虚拟显示器」开关偏好。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_virtual_displays_on_disconnect: Option<bool>,
+    /// 完整配置同步的单调修订号；普通增量补丁保持 `None`，服务端只接受不回退的修订。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<u64>,
+}
+
+impl HostServiceConfigPatch {
+    /// 版本化同步是否包含全部配置字段；局部补丁不得占用或推进全局配置 revision。
+    pub fn is_complete_config_snapshot(&self) -> bool {
+        self.device_name.is_some()
+            && self.relay_policy.is_some()
+            && self.access_policy.is_some()
+            && self.enable_lan_discovery.is_some()
+            && self.assist_auth_mode.is_some()
+            && self.allow_file_transfer.is_some()
+            && self.allow_same_account.is_some()
+            && !self.unattended_secret_b64.is_unchanged()
+            && !self.account_session_json.is_unchanged()
+            && !self.preferred_virtual_display.is_unchanged()
+            && !self.preferred_virtual_audio.is_unchanged()
+            && self.hardware_codec_enabled.is_some()
+            && self.keep_virtual_displays_on_disconnect.is_some()
+    }
 }
 
 /// 首次开启系统服务时的平滑身份移交载荷（保留老用户原 `EndpointId`、云端绑定与全部安全策略）。

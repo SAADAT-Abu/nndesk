@@ -199,6 +199,10 @@ impl AccountSyncManager {
 
     /// 清理本地内存态、加密 Vault 会话、后台心跳与同账号信任白名单。
     pub(super) async fn clear_local_session(&self) -> Result<(), String> {
+        // 在任何 await 前同步清除服务 desired，防止 401/登出期间轮询重新推送旧 Bearer。
+        if let Some(ref svc) = self.service_host {
+            svc.push_account_session_async(None);
+        }
         self.shutdown().await;
         let _ = self.vault.delete_secret(ACCOUNT_SESSION_VAULT_KEY).await;
         {

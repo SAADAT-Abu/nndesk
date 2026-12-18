@@ -32,8 +32,7 @@ use crate::codec::{
         format_exit_code_hex, in_memory_driver_fault_record, is_genuine_native_crash_exit_code,
         is_hardware_codec_disabled_by_cli, is_hardware_codec_disabled_by_env,
         is_hardware_codec_user_enabled, load_driver_fault_record, save_driver_fault_record,
-        set_guard_state_snapshot, set_hardware_codec_driver_fault,
-        set_hardware_codec_probe_unavailable, should_reuse_driver_fault_record,
+        set_hardware_codec_driver_fault, should_reuse_driver_fault_record,
     },
     probe::{CodecProbeReport, probe_local_codecs_with_stages, software_only_codec_probe_report},
     probe_admission::update_admitted_native_nvenc_codecs_from_report,
@@ -60,19 +59,35 @@ pub struct IsolatedCodecProbeOutcome {
     pub freshly_tripped_fault: bool,
 }
 
-/// 统一收口隔离探测结果：同步发布父进程原生 NVENC 准入快照并写入护盾运行态槽，防止遗漏路径造成状态分裂。
+pub use super::probe_deferred::{DeferredCodecProbeOutcome, publish_deferred_codec_probe_outcome};
+
+/// 构造无副作用结果；全局发布统一由 `publish_deferred_codec_probe_outcome` 完成。
 fn finish_outcome(
     report: CodecProbeReport,
     guard_state: HardwareCodecGuardState,
     freshly_tripped_fault: bool,
-) -> IsolatedCodecProbeOutcome {
-    update_admitted_native_nvenc_codecs_from_report(&report);
-    set_guard_state_snapshot(guard_state.clone());
-    IsolatedCodecProbeOutcome {
+) -> DeferredCodecProbeOutcome {
+    DeferredCodecProbeOutcome::new(IsolatedCodecProbeOutcome {
         report,
         guard_state,
         freshly_tripped_fault,
-    }
+    })
+}
+
+/// 成功探测附带“发布时才清除旧熔断”动作，过期结果丢弃时保留既有保护记录。
+fn finish_successful_outcome(
+    report: CodecProbeReport,
+    guard_state: HardwareCodecGuardState,
+    state_dir: Option<&Path>,
+) -> DeferredCodecProbeOutcome {
+    DeferredCodecProbeOutcome::with_clear_on_publish(
+        IsolatedCodecProbeOutcome {
+            report,
+            guard_state,
+            freshly_tripped_fault: false,
+        },
+        state_dir.map(Path::to_path_buf),
+    )
 }
 
 /// 纯函数判断命令行参数是否命中 `<exe> --probe-codecs` 隔离探针子进程入口。
@@ -161,15 +176,26 @@ fn suppress_native_crash_dialogs() {
     }
 }
 
-/// 执行带全局策略裁决、GPU 驱动指纹熔断缓存与 Windows 子进程隔离的本机编解码探测（生产组合根首选入口）。
+/// 执行隔离探测并立即发布，保持既有调用方语义。
 pub fn probe_local_codecs_isolated(
     state_dir: Option<&Path>,
     force_reprobe: bool,
 ) -> IsolatedCodecProbeOutcome {
+    publish_deferred_codec_probe_outcome(probe_local_codecs_isolated_deferred(
+        state_dir,
+        force_reprobe,
+    ))
+}
+
+/// 执行隔离探测但不发布全局状态，供需要代次门控的 Host 组合根使用。
+pub fn probe_local_codecs_isolated_deferred(
+    state_dir: Option<&Path>,
+    force_reprobe: bool,
+) -> DeferredCodecProbeOutcome {
     #[cfg(windows)]
     {
         let current_exe = env::current_exe().ok();
-        probe_local_codecs_isolated_with_executable(
+        probe_local_codecs_isolated_deferred_with_executable(
             current_exe.as_deref(),
             &[CODEC_PROBE_CLI_FLAG],
             state_dir,
@@ -188,18 +214,13 @@ pub fn probe_local_codecs_isolated(
 fn probe_local_codecs_in_process_guarded(
     state_dir: Option<&Path>,
     force_reprobe: bool,
-) -> IsolatedCodecProbeOutcome {
+) -> DeferredCodecProbeOutcome {
     if let Some(early) = evaluate_policy_short_circuit(state_dir, force_reprobe) {
         return early;
     }
-    // 探测成功后才清理旧熔断文件，避免失败时丢失既有保护记录。
     let report = probe_local_codecs_with_stages(|_| {});
-    set_hardware_codec_driver_fault(None);
-    if let Some(dir) = state_dir {
-        clear_driver_fault_record(dir);
-    }
     let guard_state = guard_state_from_report(&report);
-    finish_outcome(report, guard_state, false)
+    finish_successful_outcome(report, guard_state, state_dir)
 }
 
 /// 使用显式指定的探针子进程可执行文件与参数执行完整跨进程隔离探测（供 Windows 生产路径与跨平台故障仿真测试共用）。
@@ -217,6 +238,23 @@ pub fn probe_local_codecs_isolated_with_executable(
     force_reprobe: bool,
     timeout: Duration,
 ) -> IsolatedCodecProbeOutcome {
+    publish_deferred_codec_probe_outcome(probe_local_codecs_isolated_deferred_with_executable(
+        executable,
+        probe_args,
+        state_dir,
+        force_reprobe,
+        timeout,
+    ))
+}
+
+/// 可延迟发布的显式可执行文件探测实现。
+fn probe_local_codecs_isolated_deferred_with_executable(
+    executable: Option<&Path>,
+    probe_args: &[&str],
+    state_dir: Option<&Path>,
+    force_reprobe: bool,
+    timeout: Duration,
+) -> DeferredCodecProbeOutcome {
     if let Some(early) = evaluate_policy_short_circuit(state_dir, force_reprobe) {
         return early;
     }
@@ -260,17 +298,13 @@ pub fn probe_local_codecs_isolated_with_executable(
 
     match probe_result {
         Ok(report) => {
-            set_hardware_codec_driver_fault(None);
-            if let Some(dir) = state_dir {
-                clear_driver_fault_record(dir);
-            }
             let guard_state = guard_state_from_report(&report);
             info!(
                 hw_encoder = report.has_hardware_encoder(),
                 hw_decoder = report.has_hardware_decoder(),
                 "跨进程硬件编解码隔离探针完成"
             );
-            finish_outcome(report, guard_state, false)
+            finish_successful_outcome(report, guard_state, state_dir)
         }
         Err(failure) => {
             if is_genuine_native_crash_exit_code(failure.exit_code) {
@@ -288,11 +322,10 @@ pub fn probe_local_codecs_isolated_with_executable(
                     reason = %fault.reason,
                     "硬件编解码隔离探针真实崩溃，已自动熔断并降级至 OpenH264 软件编解码"
                 );
-                set_hardware_codec_driver_fault(Some(fault.clone()));
                 if let Some(dir) = state_dir
                     && let Err(err) = save_driver_fault_record(dir, &fault)
                 {
-                    warn!("持久化显卡驱动异常熔断记录失败（进程内护盾仍已生效）：{err}");
+                    warn!("持久化显卡驱动异常熔断记录失败：{err}");
                 }
                 finish_outcome(
                     software_only_codec_probe_report(),
@@ -305,7 +338,6 @@ pub fn probe_local_codecs_isolated_with_executable(
                     reason = %failure.reason,
                     "强制重测探针临时失败，保留既有有效显卡驱动崩溃熔断保护"
                 );
-                set_hardware_codec_driver_fault(Some(prior.clone()));
                 finish_outcome(
                     software_only_codec_probe_report(),
                     HardwareCodecGuardState::TrippedByDriverFault(prior),
@@ -317,8 +349,6 @@ pub fn probe_local_codecs_isolated_with_executable(
                     reason = %failure.reason,
                     "硬件编解码隔离探针临时失败，仅进程内降级至 OpenH264 软件编解码（不落盘熔断）"
                 );
-                set_hardware_codec_driver_fault(None);
-                set_hardware_codec_probe_unavailable(failure.stage.clone(), failure.reason.clone());
                 let guard_state = HardwareCodecGuardState::ProbeUnavailable {
                     stage: failure.stage,
                     reason: failure.reason,
@@ -333,7 +363,7 @@ pub fn probe_local_codecs_isolated_with_executable(
 fn evaluate_policy_short_circuit(
     state_dir: Option<&Path>,
     force_reprobe: bool,
-) -> Option<IsolatedCodecProbeOutcome> {
+) -> Option<DeferredCodecProbeOutcome> {
     if is_hardware_codec_disabled_by_env() {
         let guard_state = HardwareCodecGuardState::DisabledByEnv;
         return Some(finish_outcome(
@@ -372,7 +402,6 @@ fn evaluate_policy_short_circuit(
                     stage = %saved.stage,
                     "命中同版本显卡驱动真实崩溃熔断记录，跳过硬件探测并安全使用 OpenH264 软件编解码"
                 );
-                set_hardware_codec_driver_fault(Some(saved.clone()));
                 return Some(finish_outcome(
                     software_only_codec_probe_report(),
                     HardwareCodecGuardState::TrippedByDriverFault(saved),
@@ -385,7 +414,6 @@ fn evaluate_policy_short_circuit(
                 "检测到过期或非原生崩溃的历史熔断记录，自动清理后重新执行隔离硬件编解码探测"
             );
             clear_driver_fault_record(dir);
-            set_hardware_codec_driver_fault(None);
         }
         // 磁盘无记录（如持久化曾失败）时仍复用进程内有效原生崩溃熔断，避免普通重测绕过真实崩溃保护。
         if !disk_record_present
@@ -397,7 +425,6 @@ fn evaluate_policy_short_circuit(
                 stage = %saved.stage,
                 "命中进程内同版本显卡驱动真实崩溃熔断记录，跳过硬件探测并安全使用 OpenH264 软件编解码"
             );
-            set_hardware_codec_driver_fault(Some(saved.clone()));
             return Some(finish_outcome(
                 software_only_codec_probe_report(),
                 HardwareCodecGuardState::TrippedByDriverFault(saved),

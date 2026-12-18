@@ -430,6 +430,36 @@ fn handle_window_command(
                 warn!("显示应用保存错误失败：{err}");
             }
         }
+        WindowCommand::ConfigSyncResult { revision, result } => {
+            let entry = registry.borrow().console.clone();
+            if let Some((handle, weak_console)) = entry {
+                let _ = handle.update(cx, |_, _, cx| {
+                    let _ = weak_console.update(cx, |view, cx| {
+                        view.apply_config_sync_result(revision, result, cx);
+                    });
+                });
+            }
+        }
+        WindowCommand::UnattendedPasswordResult {
+            operation_id,
+            cleared,
+            result,
+        } => {
+            let entry = registry.borrow().console.clone();
+            if let Some((handle, weak_console)) = entry {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = weak_console.update(cx, |view, cx| {
+                        view.finish_unattended_password_operation(
+                            operation_id,
+                            cleared,
+                            result,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            }
+        }
         WindowCommand::RefreshConsoleSnapshots => {
             let entry = registry.borrow().console.clone();
             if let Some((handle, weak_console)) = entry {
