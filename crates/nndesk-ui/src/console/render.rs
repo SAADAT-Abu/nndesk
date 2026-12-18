@@ -30,6 +30,10 @@ impl Render for MainConsoleView {
             self.settings_ui_sync_dirty = false;
             self.sync_settings_ui_with_window(window, cx);
         }
+        if self.unattended_placeholder_dirty {
+            self.unattended_placeholder_dirty = false;
+            settings_view::security_tab::sync_unattended_password_placeholder(self, window, cx);
+        }
         if self.driver_selects_dirty {
             self.driver_selects_dirty = false;
             settings_drivers_actions::sync_driver_select_states(self, window, cx);

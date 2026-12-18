@@ -92,7 +92,7 @@ pub(super) fn init_assist_inputs(
     });
     let credential_input = cx.new(|cx| {
         InputState::new(window, cx)
-            .placeholder("验证码 / PIN")
+            .placeholder("验证码 / 无人值守密码")
             .masked(true)
     });
     let target_sub = cx.subscribe_in(

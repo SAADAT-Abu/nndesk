@@ -1,7 +1,7 @@
 //! 非推流阶段使用固定画布遮罩，安全暂停不展示旧画面或提供越权恢复。
 //! @author kongweiguang
 
-use gpui_kit::{AnyElement, Context, FontWeight, Role, TestSupportExt, div, prelude::*, px};
+use gpui_kit::{AnyElement, Context, FontWeight, Role, TestSupportExt, div, prelude::*};
 
 use super::{
     AppWindowInputBlock, AppWindowPauseReason as Pause, StandaloneAppWindowStatus as Status,
@@ -90,6 +90,11 @@ pub(super) fn soft_pill_copy(
     }
 }
 
+/// 软恢复胶囊按钮外圈焦点环内边距：基于 `theme.metrics.gap_sm` 按比例派生，消除孤立裸像素。
+pub(super) fn soft_action_focus_ring_padding(theme: ThemeTokens) -> gpui_kit::Pixels {
+    theme.metrics.gap_sm / 3.0
+}
+
 /// 底部居中紧凑恢复胶囊：保持实时画面完整可见，仅胶囊本身命中点击。
 pub(super) fn render_soft_pill(
     view: &StandaloneAppWindowView,
@@ -124,7 +129,7 @@ pub(super) fn render_soft_pill(
         let (focus_ring, focus_border) = soft_action_focus_colors(style, selected);
         pill = pill.child(
             div()
-                .p(px(2.0))
+                .p(soft_action_focus_ring_padding(theme))
                 .rounded(theme.radius_ctrl)
                 .bg(focus_ring)
                 .child(

@@ -384,6 +384,8 @@ pub struct HostServiceStatusSnapshot {
     pub ipc_online: bool,
     /// Windows SCM 报告服务处于 `StartPending` 启动过渡态。
     pub starting: bool,
+    /// Windows SCM 报告服务处于 `StopPending` 停用过渡态。
+    pub stopping: bool,
     /// 委派 IPC 最近一次连接尝试失败，用于区分初始「连接中…」与失败后的「连接异常」。
     pub ipc_connection_failed: bool,
     /// 客户端当前完整期望配置的单调修订号；旧服务或未跟踪时为 0。

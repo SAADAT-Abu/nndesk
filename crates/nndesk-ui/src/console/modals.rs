@@ -6,10 +6,10 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, Focusable as _, FontWeight, Hsla, Window,
+    AnyElement, Context, Focusable as _, FontWeight, Hsla, Pixels, SharedString, Window,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::Input,
     },
@@ -57,6 +57,12 @@ pub(crate) enum ConsoleModal {
     /// 居中端口映射管理弹层（支持自定义规则名称与内网跳板）。
     PortForward {
         device_id: Option<DeviceId>,
+    },
+    /// 停用并卸载 Windows 后台系统服务二次确认弹层。
+    ConfirmDisableHostService,
+    /// 清除固定无人值守密码二次确认弹层（处于仅无人值守密码模式时提示将自动回退临时验证码）。
+    ConfirmClearUnattendedPassword {
+        fallback_to_pin_only: bool,
     },
 }
 
@@ -153,6 +159,66 @@ fn render_modal_header(
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.close_modal(cx);
                 })),
+        )
+        .into_any_element()
+}
+
+/// 渲染通用二次确认弹层（删除设备、危险电源动作、停用服务、清除密码共用统一头部与动作栏）。
+#[allow(clippy::too_many_arguments)]
+fn render_confirm_modal(
+    theme: ThemeTokens,
+    width: Pixels,
+    icon_color: Hsla,
+    title: &'static str,
+    body: impl Into<SharedString>,
+    close_id: &'static str,
+    cancel_id: &'static str,
+    confirm_id: &'static str,
+    confirm_label: &'static str,
+    confirm_disabled: bool,
+    on_confirm: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    popup_surface(theme, width)
+        .p(px(18.0))
+        .gap(px(12.0))
+        .child(render_modal_header(
+            theme,
+            IconName::TriangleAlert,
+            icon_color,
+            title,
+            close_id,
+            cx,
+        ))
+        .child(
+            div()
+                .text_size(theme.text_sm)
+                .text_color(theme.muted)
+                .child(body.into()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .pt(px(4.0))
+                .child(
+                    Button::new(cancel_id)
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.close_modal(cx);
+                        })),
+                )
+                .child(
+                    Button::new(confirm_id)
+                        .danger()
+                        .small()
+                        .disabled(confirm_disabled)
+                        .label(confirm_label)
+                        .on_click(on_confirm),
+                ),
         )
         .into_any_element()
 }
@@ -281,67 +347,43 @@ pub fn render_console_modal(
         } => {
             let target_id = *device_id;
             let display_name = device_name.clone();
-            popup_surface(theme, px(384.0))
-                .p(px(18.0))
-                .gap(px(12.0))
-                .child(render_modal_header(
-                    theme,
-                    IconName::TriangleAlert,
-                    theme.danger,
-                    "删除设备",
-                    "modal-del-close",
-                    cx,
-                ))
-                .child(
-                    div()
-                        .text_size(theme.text_sm)
-                        .text_color(theme.muted)
-                        .child(format!(
-                            "确定从设备簿删除「{display_name}」？删除后如需再次远控，需通过协助票据或局域网重新发现连接。"
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .pt(px(4.0))
-                        .child(Button::new("modal-del-cancel").small().label("取消").on_click(
-                            cx.listener(|view, _, _, cx| {
-                                view.close_modal(cx);
-                            }),
-                        ))
-                        .child(
-                            Button::new("modal-del-confirm")
-                                .danger()
-                                .small()
-                                .label("确认删除")
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.close_modal(cx);
-                                    if view.bridge.active_session_count(&target_id) > 0 {
-                                        view.show_notice(
-                                            NoticeKind::Info,
-                                            "该设备正在远控中，请先断开远控后再删除",
-                                            cx,
-                                        );
-                                        return;
-                                    }
-                                    match view.bridge.remove_device(target_id) {
-                                        Ok(()) => {
-                                            view.refresh_snapshots(cx);
-                                            view.show_notice(
-                                                NoticeKind::Info,
-                                                format!("已删除设备「{display_name}」"),
-                                                cx,
-                                            );
-                                        }
-                                        Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                                    }
-                                })),
-                        ),
-                )
-                .into_any_element()
+            render_confirm_modal(
+                theme,
+                px(384.0),
+                theme.danger,
+                "删除设备",
+                format!(
+                    "确定从设备簿删除「{display_name}」？删除后如需再次远控，需通过协助票据或局域网重新发现连接。"
+                ),
+                "modal-del-close",
+                "modal-del-cancel",
+                "modal-del-confirm",
+                "确认删除",
+                false,
+                cx.listener(move |view, _, _, cx| {
+                    view.close_modal(cx);
+                    if view.bridge.active_session_count(&target_id) > 0 {
+                        view.show_notice(
+                            NoticeKind::Info,
+                            "该设备正在远控中，请先断开远控后再删除",
+                            cx,
+                        );
+                        return;
+                    }
+                    match view.bridge.remove_device(target_id) {
+                        Ok(()) => {
+                            view.refresh_snapshots(cx);
+                            view.show_notice(
+                                NoticeKind::Info,
+                                format!("已删除设备「{display_name}」"),
+                                cx,
+                            );
+                        }
+                        Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                    }
+                }),
+                cx,
+            )
         }
         ConsoleModal::ConfirmPowerAction {
             device_id,
@@ -388,55 +430,28 @@ pub fn render_console_modal(
                     "已发送 Ctrl+Alt+Del",
                 ),
             };
-            popup_surface(theme, px(392.0))
-                .p(px(18.0))
-                .gap(px(12.0))
-                .child(render_modal_header(
-                    theme,
-                    IconName::TriangleAlert,
-                    theme.danger,
-                    title,
-                    "modal-power-close",
-                    cx,
-                ))
-                .child(
-                    div()
-                        .text_size(theme.text_sm)
-                        .text_color(theme.muted)
-                        .child(body),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .pt(px(4.0))
-                        .child(
-                            Button::new("modal-power-cancel")
-                                .small()
-                                .label("取消")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.close_modal(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("modal-power-confirm")
-                                .danger()
-                                .small()
-                                .label(confirm_label)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.close_modal(cx);
-                                    match view.bridge.send_power_action(target_id, power_action) {
-                                        Ok(()) => {
-                                            view.show_notice(NoticeKind::Info, done_msg, cx);
-                                        }
-                                        Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                                    }
-                                })),
-                        ),
-                )
-                .into_any_element()
+            render_confirm_modal(
+                theme,
+                px(392.0),
+                theme.danger,
+                title,
+                body,
+                "modal-power-close",
+                "modal-power-cancel",
+                "modal-power-confirm",
+                confirm_label,
+                false,
+                cx.listener(move |view, _, _, cx| {
+                    view.close_modal(cx);
+                    match view.bridge.send_power_action(target_id, power_action) {
+                        Ok(()) => {
+                            view.show_notice(NoticeKind::Info, done_msg, cx);
+                        }
+                        Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                    }
+                }),
+                cx,
+            )
         }
         ConsoleModal::QuickAppManager { device_id } => {
             quick_apps_manage::render(view, *device_id, theme, window, cx)
@@ -446,6 +461,57 @@ pub fn render_console_modal(
         }
         ConsoleModal::PortForward { device_id } => {
             port_forward_drawer::render_port_forward_modal_card(view, *device_id, theme, window, cx)
+        }
+        ConsoleModal::ConfirmDisableHostService => {
+            let body = if view.host_service_status.delegated_active {
+                "停用并卸载 Windows 后台系统服务后，本机将切回普通模式运行。锁屏远程解锁、息屏唤醒与 UAC 管理员窗口控制将不可用，关闭应用后也无法无人值守连接。需要管理员权限确认，完成后应用会自动重启。"
+            } else {
+                "停用并卸载 Windows 后台系统服务后，本机将切回普通模式运行。锁屏远程解锁、息屏唤醒与 UAC 管理员窗口控制将不可用，关闭应用后也无法无人值守连接。需要管理员权限确认。"
+            };
+            render_confirm_modal(
+                theme,
+                px(384.0),
+                theme.warning,
+                "停用后台系统服务？",
+                body,
+                "modal-disable-service-close",
+                "modal-disable-service-cancel",
+                "modal-disable-service-confirm",
+                "停用服务",
+                view.host_service_busy.is_some(),
+                cx.listener(|view, _, window, cx| {
+                    view.close_modal(cx);
+                    view.disable_host_service_async(window, cx);
+                }),
+                cx,
+            )
+        }
+        ConsoleModal::ConfirmClearUnattendedPassword {
+            fallback_to_pin_only,
+        } => {
+            let fallback = *fallback_to_pin_only;
+            let body = if fallback {
+                "当前外部验证方式为「仅无人值守密码」。清除密码后，将自动切换为「仅临时验证码」以防外部设备无法验证连接。"
+            } else {
+                "清除后，外部设备将无法使用固定无人值守密码连接本机。"
+            };
+            render_confirm_modal(
+                theme,
+                px(384.0),
+                theme.warning,
+                "清除无人值守密码？",
+                body,
+                "modal-clear-unattended-close",
+                "modal-clear-unattended-cancel",
+                "modal-clear-unattended-confirm",
+                "清除密码",
+                view.unattended_password_pending.is_some(),
+                cx.listener(move |view, _, window, cx| {
+                    view.close_modal(cx);
+                    view.clear_unattended_password_operation(fallback, window, cx);
+                }),
+                cx,
+            )
         }
     };
 
@@ -466,7 +532,10 @@ pub fn render_console_modal(
                 .when(
                     matches!(
                         modal,
-                        ConsoleModal::QuickAppPicker { .. } | ConsoleModal::QuickAppManager { .. }
+                        ConsoleModal::QuickAppPicker { .. }
+                            | ConsoleModal::QuickAppManager { .. }
+                            | ConsoleModal::ConfirmDisableHostService
+                            | ConsoleModal::ConfirmClearUnattendedPassword { .. }
                     ),
                     |wrapper| {
                         wrapper

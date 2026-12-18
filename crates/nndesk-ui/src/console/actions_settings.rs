@@ -82,7 +82,7 @@ impl MainConsoleView {
         mutator: impl FnOnce(&mut UiExtraPreferences),
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut next = self.ui_prefs.clone();
+        let mut next = self.bridge.ui_preferences();
         mutator(&mut next);
         let ok = match self.bridge.save_ui_preferences(next) {
             Ok(()) => {
@@ -199,8 +199,12 @@ impl MainConsoleView {
                         );
                     }
                     Err(err) => {
-                        view.settings_save_error = Some(err.clone());
                         view.settings_status_note = None;
+                        if is_delegated_service_sync_error(&err) {
+                            view.set_settings_sync_error_for_config(err.clone());
+                        } else {
+                            view.settings_save_error = Some(err.clone());
+                        }
                         view.show_notice(NoticeKind::Error, err, cx);
                     }
                 }
@@ -215,37 +219,76 @@ impl MainConsoleView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.toggle_host_service_async(
+            HostServiceActionKind::Enable,
+            SettingsSyncOperation::EnableHostService,
+            window,
+            cx,
+        );
+    }
+
+    /// 在后台线程执行停用并卸载 Windows 后台系统服务（受控 UAC 提权，完成后切回普通单进程模式）。
+    pub(crate) fn disable_host_service_async(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_host_service_async(
+            HostServiceActionKind::Disable,
+            SettingsSyncOperation::DisableHostService,
+            window,
+            cx,
+        );
+    }
+
+    /// 启用/停用 Windows 后台系统服务的共用后台调度：用户取消 UAC 仅展示温和提示而不写入持久化同步横幅。
+    fn toggle_host_service_async(
+        &mut self,
+        action_kind: HostServiceActionKind,
+        sync_operation: SettingsSyncOperation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.host_service_busy.is_some() {
             return;
         }
-        self.host_service_busy = Some(HostServiceActionKind::Enable);
+        self.host_service_busy = Some(action_kind);
         cx.notify();
 
         let bridge = Arc::clone(&self.bridge);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { bridge.enable_host_service() })
+                .spawn(async move {
+                    match action_kind {
+                        HostServiceActionKind::Enable => bridge.enable_host_service(),
+                        HostServiceActionKind::Disable => bridge.disable_host_service(),
+                        HostServiceActionKind::RetryConnect => {
+                            Err("无效的系统服务切换动作".to_owned())
+                        }
+                    }
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.host_service_busy = None;
+                let restarting = matches!(&result, Ok(msg) if msg.contains("正在重启"));
+                if !restarting {
+                    view.host_service_busy = None;
+                }
                 view.host_service_status = view.bridge.host_service_status();
                 view.hardware_codec_status = view.bridge.hardware_codec_status();
                 match result {
                     Ok(msg) => {
                         view.settings_save_error = None;
-                        view.complete_settings_sync_operation(
-                            SettingsSyncOperation::EnableHostService,
-                        );
+                        view.complete_settings_sync_operation(sync_operation);
                         view.settings_status_note = Some(msg.clone());
                         view.show_notice(NoticeKind::Success, msg, cx);
                     }
+                    Err(err) if err.contains("取消") => {
+                        view.show_notice(NoticeKind::Info, err, cx);
+                    }
                     Err(err) => {
                         view.settings_status_note = None;
-                        view.set_settings_sync_error_for_operation(
-                            err.clone(),
-                            SettingsSyncOperation::EnableHostService,
-                        );
+                        view.set_settings_sync_error_for_operation(err.clone(), sync_operation);
                         view.show_notice(NoticeKind::Error, err, cx);
                     }
                 }

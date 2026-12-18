@@ -17,6 +17,7 @@ use gpui_kit::{
 use nndesk_application::ports::storage::ThemePreference;
 
 use crate::{
+    bridge::HostServiceStatusSnapshot,
     console::{
         MainConsoleView, settings_about, settings_drivers, settings_drivers_actions,
         settings_host_service,
@@ -184,6 +185,8 @@ fn render_tabs_bar(
                     if tab == SettingsTab::General {
                         view.host_service_status = view.bridge.host_service_status();
                         view.hardware_codec_status = view.bridge.hardware_codec_status();
+                    } else if tab == SettingsTab::Security {
+                        view.sync_security_tab_snapshot();
                     } else if tab == SettingsTab::About {
                         view.update_status = view.bridge.update_status();
                         view.update_panel.dismiss(&view.update_status);
@@ -296,6 +299,21 @@ fn render_save_status_banner(view: &MainConsoleView, theme: ThemeTokens) -> AnyE
         .into_any_element()
 }
 
+/// 根据后台系统服务运行态生成「开机自动启动」设置行描述，避免系统服务托管模式下误导用户。
+pub fn auto_start_setting_description(host_service: &HostServiceStatusSnapshot) -> &'static str {
+    if host_service.supported
+        && host_service.installed
+        && host_service.running
+        && !host_service.starting
+        && !host_service.stopping
+        && host_service.delegated_active
+    {
+        "随系统登录自动启动主控台界面（后台被控已由系统服务常驻托管）"
+    } else {
+        "随系统登录自动启动 nnDesk，保持设备在线可连"
+    }
+}
+
 /// 渲染「常规」分页：聚焦「常规与系统集成」卡片（外设与驱动已收归独立「驱动」分页）。
 fn render_general_tab(
     view: &MainConsoleView,
@@ -334,7 +352,7 @@ fn render_general_tab(
                 .child(
                     Button::new("settings-rename-local-device")
                         .small()
-                        .label("修改")
+                        .label("修改…")
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.open_rename_local_modal(window, cx);
                         })),
@@ -406,7 +424,7 @@ fn render_general_tab(
         ))
         .child(setting_row(
             "开机自动启动",
-            "随系统登录自动启动 nnDesk 后台守护，保持设备随时在线可连",
+            auto_start_setting_description(&view.host_service_status),
             true,
             theme,
             Switch::new("settings-launch-startup")

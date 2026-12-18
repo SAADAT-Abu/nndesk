@@ -285,6 +285,10 @@ pub trait UiAppBridge: Send + Sync {
             .map_err(HardwareCodecSettingError::local)?;
         Ok(self.hardware_codec_status())
     }
+    /// 查询本机是否已配置固定无人值守密码（0ms 内存/快照查询；不返回密码明文）。
+    fn unattended_password_configured(&self) -> bool {
+        false
+    }
     /// 安全写入固定无人值守访问密码。
     fn set_unattended_password(&self, _password: &str) -> Result<(), String> {
         Err("当前尚未接入加密 Vault 无人值守密码保存服务".to_owned())
@@ -297,6 +301,14 @@ pub trait UiAppBridge: Send + Sync {
         password: &str,
     ) -> Result<bool, String> {
         self.set_unattended_password(password).map(|_| true)
+    }
+    /// 清除无人值守密码，并在需要时于同一后端事务中将外部验证方式回退为仅临时验证码。
+    fn clear_unattended_password_with_operation(
+        &self,
+        operation_id: u64,
+        _fallback_to_pin_only: bool,
+    ) -> Result<bool, String> {
+        self.set_unattended_password_with_operation(operation_id, "")
     }
     /// 读取当前全部端口映射规则及其本地监听运行态快照。
     fn port_forward_rules(&self) -> Vec<PortForwardRuleView> {

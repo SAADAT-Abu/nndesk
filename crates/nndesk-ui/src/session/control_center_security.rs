@@ -84,6 +84,42 @@ pub fn format_privacy_mode_hint(
     }
 }
 
+/// 在防窥模式处于待对账或恢复未完成态时生成控制中心优先恢复提示，引导用户点击「关闭」完成恢复。
+pub fn format_privacy_recovery_hint(
+    privacy_supported: bool,
+    privacy_pending: bool,
+    reconcile_required: bool,
+    recovery_pending: bool,
+) -> Option<&'static str> {
+    if !privacy_supported || privacy_pending {
+        return None;
+    }
+    if recovery_pending {
+        Some("远端防窥资源恢复未完成，请点击「关闭」重新执行恢复")
+    } else if reconcile_required {
+        Some("上一防窥请求确认超时，实际状态待确认，请点击「关闭」尝试恢复")
+    } else {
+        None
+    }
+}
+
+/// 生成控制中心「锁定远端键鼠」开关行副标题，如实反映等待确认、恢复未完成与待对账态。
+pub fn format_control_center_input_lock_subtitle(
+    pending: bool,
+    reconcile_required: bool,
+    recovery_pending: bool,
+) -> &'static str {
+    if pending {
+        "正在等待被控端确认…"
+    } else if recovery_pending {
+        "恢复未完成，点击重新解锁"
+    } else if reconcile_required {
+        "状态待确认，点击尝试解锁恢复"
+    } else {
+        "屏蔽远端本地物理键鼠输入"
+    }
+}
+
 /// 渲染控制中心「安全」分页：高频隐私三态一步直选，彻底消除飞出子菜单。
 pub(crate) fn render_security_tab(
     view: &RemoteSessionView,
@@ -98,8 +134,12 @@ pub(crate) fn render_security_tab(
 
     let control_ack = view.control_ack_snapshot();
     let privacy_pending = control_ack.pending_privacy_screen.is_some();
+    let privacy_reconcile = control_ack.privacy_reconcile_required();
+    let privacy_recovery_pending = control_ack.privacy_recovery_pending;
     let mute_pending = control_ack.pending_host_mute.is_some();
     let lock_pending = control_ack.pending_remote_input_lock.is_some();
+    let lock_reconcile = control_ack.input_lock_reconcile_required();
+    let lock_recovery_pending = control_ack.input_lock_recovery_pending;
     let privacy_mode = control_ack.privacy_mode;
 
     let privacy_disabled = !privacy_cap.enabled || privacy_pending;
@@ -115,6 +155,10 @@ pub(crate) fn render_security_tab(
         privacy_cap.badge_or_default()
     } else if privacy_pending {
         "确认中…"
+    } else if privacy_recovery_pending {
+        "恢复未完成"
+    } else if privacy_reconcile {
+        "状态待确认"
     } else {
         match privacy_mode {
             PrivacyScreenMode::Off => "未开启",
@@ -137,15 +181,27 @@ pub(crate) fn render_security_tab(
             PrivacyScreenMode::MonitorPowerOff,
         ),
     ] {
-        let reason = privacy_reason.clone();
+        // 待对账或恢复未完成时仅保留「关闭」可点用于安全恢复，其余开启/切屏分段置灰并提示先恢复。
+        let recovery_blocked =
+            (privacy_reconcile || privacy_recovery_pending) && mode != PrivacyScreenMode::Off;
+        let item_disabled = privacy_disabled || recovery_blocked;
+        let reason = if recovery_blocked && !privacy_disabled {
+            if privacy_recovery_pending {
+                "被控端防窥资源恢复未完成，请先点击「关闭」恢复".to_owned()
+            } else {
+                "上一防窥请求状态待确认，请先点击「关闭」恢复".to_owned()
+            }
+        } else {
+            privacy_reason.clone()
+        };
         privacy_trough = privacy_trough.child(apple_segment_item(
             id,
             label,
             privacy_mode == mode,
-            privacy_disabled,
+            item_disabled,
             theme,
             cx.listener(move |view, _, _, cx| {
-                if privacy_disabled {
+                if item_disabled {
                     view.show_banner_with_tone(BannerTone::Info, reason.clone(), cx);
                 } else {
                     view.set_privacy_mode(mode, cx);
@@ -154,14 +210,23 @@ pub(crate) fn render_security_tab(
         ));
     }
 
-    let privacy_hint = format_privacy_mode_hint(
-        privacy_mode,
-        view.snapshot.remote_os,
-        vd_cap.enabled,
+    let privacy_hint = format_privacy_recovery_hint(
         privacy_cap.enabled,
         privacy_pending,
-        privacy_cap.disabled_reason.as_deref(),
-    );
+        privacy_reconcile,
+        privacy_recovery_pending,
+    )
+    .map(str::to_owned)
+    .unwrap_or_else(|| {
+        format_privacy_mode_hint(
+            privacy_mode,
+            view.snapshot.remote_os,
+            vd_cap.enabled,
+            privacy_cap.enabled,
+            privacy_pending,
+            privacy_cap.disabled_reason.as_deref(),
+        )
+    });
 
     let privacy_card = apple_group_card(theme)
         .child(apple_section_header(
@@ -202,11 +267,13 @@ pub(crate) fn render_security_tab(
             AppleSwitchRowSpec {
                 id: "cc-sec-lock-input",
                 label: SharedString::from("锁定远端键鼠"),
-                subtitle: Some(SharedString::from(if lock_pending {
-                    "正在等待被控端确认…"
-                } else {
-                    "屏蔽远端本地物理键鼠输入"
-                })),
+                subtitle: Some(SharedString::from(
+                    format_control_center_input_lock_subtitle(
+                        lock_pending,
+                        lock_reconcile,
+                        lock_recovery_pending,
+                    ),
+                )),
                 checked: control_ack.remote_input_locked,
                 disabled: !lock_cap.enabled || lock_pending,
                 disabled_badge: (!lock_cap.enabled).then(|| lock_cap.badge_or_default()),

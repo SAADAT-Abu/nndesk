@@ -22,6 +22,7 @@ use crate::{
         actions_controls::close_blocking_popovers_for_mini_mode,
         capabilities::{BannerTone, SessionFeature},
         input_bridge::{LocalShortcutAction, format_local_shortcut},
+        security_popover::next_input_lock_toggle_target,
     },
 };
 
@@ -110,12 +111,16 @@ impl RemoteSessionView {
             );
             return;
         }
-        // 回执超时后进入待对账态：仅放行显式 `Off` 作为安全恢复路径，阻断新的开启/切屏盲发。
-        if control_ack.privacy_reconcile_required() && mode != PrivacyScreenMode::Off {
-            self.show_error_banner(
-                "被控端上一防窥请求状态待对账，仅允许显式关闭隐私屏（Off）恢复".to_owned(),
-                cx,
-            );
+        // 回执超时后进入待对账态或恢复未完成态：仅放行显式 `Off` 作为安全恢复路径，阻断新的开启/切屏盲发。
+        if (control_ack.privacy_reconcile_required() || control_ack.privacy_recovery_pending)
+            && mode != PrivacyScreenMode::Off
+        {
+            let msg = if control_ack.privacy_recovery_pending {
+                "被控端防窥资源恢复未完成，仅允许显式关闭隐私屏（Off）恢复"
+            } else {
+                "被控端上一防窥请求状态待对账，仅允许显式关闭隐私屏（Off）恢复"
+            };
+            self.show_error_banner(msg.to_owned(), cx);
             return;
         }
         // 显式 `Off` 始终放行作为远端状态漂移/超时后的安全恢复路径，
@@ -160,13 +165,12 @@ impl RemoteSessionView {
             );
             return;
         }
-        // 回执超时后进入待对账态：禁止继续盲发锁定，自动收敛为显式解锁（false）安全恢复。
-        let reconcile = control_ack.input_lock_reconcile_required();
-        let next = if reconcile {
-            false
-        } else {
-            !control_ack.remote_input_locked
-        };
+        // 回执超时后进入待对账态或恢复未完成态：禁止继续盲发锁定，自动收敛为显式解锁（false）安全恢复。
+        let next = next_input_lock_toggle_target(
+            control_ack.remote_input_locked,
+            control_ack.input_lock_reconcile_required(),
+            control_ack.input_lock_recovery_pending,
+        );
         let tracked = self.bridge.supports_tracked_system_control();
         let (note, request_seq) = self.with_control_ack(|ack| {
             ack.set_tracked_protocol(tracked);

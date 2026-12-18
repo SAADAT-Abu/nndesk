@@ -17,7 +17,7 @@ pub use outcome::describe_hardware_codec_outcome_notice;
 use outcome::external_disable_subtitle;
 
 use gpui_kit::{
-    AnyElement, Context,
+    AnyElement, Context, Hsla,
     component::{
         Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -25,7 +25,6 @@ use gpui_kit::{
     },
     div,
     prelude::*,
-    px,
 };
 
 use crate::{
@@ -33,7 +32,12 @@ use crate::{
         HardwareCodecMode, HardwareCodecSource, HardwareCodecStatusSnapshot,
         HostServiceStatusSnapshot,
     },
-    console::{MainConsoleView, SettingsSyncOperation, settings_tabs::setting_row},
+    console::{
+        MainConsoleView, SettingsSyncOperation,
+        settings_tabs::{
+            SettingStatusTone, setting_row, setting_status_colors, setting_status_indicator,
+        },
+    },
     theme::ThemeTokens,
 };
 
@@ -305,6 +309,9 @@ pub fn describe_hardware_codec_setting(
 }
 
 /// 当本次启动/首份快照刚刚捕获显卡驱动异常并自动降级时，生成主控制台单次非阻塞轻提示文案。
+///
+/// 按 `service_delegated`、`source` 与 `hw_encoder` / `hw_decoder` 真实角色能力分别说明，
+/// 与 `describe_hardware_codec_setting` 保持单一口径（避免后台编码故障但本机硬解仍可用时误报「软件编解码」）。
 pub fn startup_driver_fault_notice_text(status: &HardwareCodecStatusSnapshot) -> Option<String> {
     if !status.freshly_tripped_fault || status.mode != HardwareCodecMode::DriverFaultFallback {
         return None;
@@ -316,20 +323,30 @@ pub fn startup_driver_fault_notice_text(status: &HardwareCodecStatusSnapshot) ->
         .filter(|c| !c.is_empty())
         .map(|c| format!("（{c}）"))
         .unwrap_or_default();
-    if status.service_delegated
-        && matches!(
-            status.source,
-            HardwareCodecSource::HostService | HardwareCodecSource::Both
-        )
-    {
-        Some(format!(
-            "后台系统服务检测到显卡驱动异常{code_clause}，已自动切换软件编解码保障稳定运行，可在「设置 → 常规」查看或重新检测"
-        ))
-    } else {
-        Some(format!(
+    let message = match (status.service_delegated, status.source, status.hw_decoder) {
+        (true, HardwareCodecSource::HostService, true) => format!(
+            "后台系统服务检测到显卡驱动异常{code_clause}，已自动切换软件编码保障稳定运行（本机硬件解码仍可用），可在「设置 → 常规」查看或重新检测"
+        ),
+        (true, HardwareCodecSource::HostService, false) => format!(
+            "后台系统服务检测到显卡驱动异常{code_clause}，已自动切换软件编码保障稳定运行，可在「设置 → 常规」查看或重新检测"
+        ),
+        (true, HardwareCodecSource::Both, true) => format!(
+            "本机与后台系统服务均检测到显卡驱动异常{code_clause}，已自动切换软件编码保障稳定运行（本机硬件解码仍可用），可在「设置 → 常规」查看或重新检测"
+        ),
+        (true, HardwareCodecSource::Both, false) => format!(
+            "本机与后台系统服务均检测到显卡驱动异常{code_clause}，已自动切换软件编解码保障稳定运行，可在「设置 → 常规」查看或重新检测"
+        ),
+        (true, HardwareCodecSource::Local, _) if !status.hw_encoder => format!(
+            "本机检测到显卡驱动异常{code_clause}，本机解码已自动切换软件保障稳定启动（后台编码暂不可用），可在「设置 → 常规」查看或重新检测"
+        ),
+        _ if status.hw_encoder => format!(
+            "本机检测到显卡驱动异常{code_clause}，本机解码已自动回退软件保障稳定启动（后台硬件编码仍可用），可在「设置 → 常规」查看或重新检测"
+        ),
+        _ => format!(
             "检测到显卡驱动异常{code_clause}，已自动切换软件编解码保障稳定启动，可在「设置 → 常规」查看或重新检测"
-        ))
-    }
+        ),
+    };
+    Some(message)
 }
 
 /// 判断异步失败回执是否已过期；更新请求已经确认到该 revision 时不得再弹出旧错误。
@@ -376,6 +393,23 @@ pub fn settings_sync_error_cleared_by_operation(
     }
 }
 
+/// 将硬件编解码状态色调映射为共享设置行指示器语义色调。
+const fn to_setting_status_tone(tone: HardwareCodecTone) -> SettingStatusTone {
+    match tone {
+        HardwareCodecTone::Success => SettingStatusTone::Success,
+        HardwareCodecTone::Warning => SettingStatusTone::Warning,
+        HardwareCodecTone::Muted => SettingStatusTone::Muted,
+    }
+}
+
+/// 返回硬件编解码行状态指示圆点与文字前景色，供视图渲染与外置 WCAG AA 对比度测试共享单一真值。
+pub const fn hardware_codec_status_colors(
+    tone: HardwareCodecTone,
+    theme: ThemeTokens,
+) -> (Hsla, Hsla) {
+    setting_status_colors(to_setting_status_tone(tone), theme)
+}
+
 /// 渲染「设置 → 常规」中的「硬件编解码加速」紧凑设置行（状态圆点 + 可选「重新检测」+ 自动保存开关）。
 pub(crate) fn render_hardware_codec_row(
     view: &MainConsoleView,
@@ -389,27 +423,17 @@ pub(crate) fn render_hardware_codec_row(
         view.ui_prefs.hardware_codec_enabled,
         busy,
     );
-    let dot_color = match presentation.tone {
-        HardwareCodecTone::Success => theme.success,
-        HardwareCodecTone::Warning => theme.warning,
-        HardwareCodecTone::Muted => theme.muted,
-    };
-    let status_text_color = match presentation.tone {
-        HardwareCodecTone::Success => theme.foreground,
-        HardwareCodecTone::Warning => theme.warning,
-        HardwareCodecTone::Muted => theme.muted,
-    };
 
-    let mut controls = div().flex().items_center().gap(px(10.0)).child(
+    let mut controls =
         div()
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .text_size(theme.text_xs)
-            .text_color(status_text_color)
-            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
-            .child(presentation.status_label),
-    );
+            .gap(theme.metrics.gap)
+            .child(setting_status_indicator(
+                presentation.status_label,
+                to_setting_status_tone(presentation.tone),
+                theme,
+            ));
 
     if presentation.show_reprobe_button {
         controls = controls.child(

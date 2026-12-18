@@ -202,6 +202,11 @@ pub fn render(
         view.mini_window_mode,
     );
     let compact_bar = layout_policy.compact_bar;
+    let brand_gap = if view.mini_window_mode {
+        theme.metrics.gap_sm * (2.0 / 3.0)
+    } else {
+        theme.metrics.gap_sm
+    };
     let btn_w = px(if compact_bar { 26.0 } else { 28.0 });
     let cc_shortcut = format_local_shortcut(LocalShortcutAction::ToggleControlCenter);
 
@@ -234,9 +239,9 @@ pub fn render(
                         .items_center()
                         .h_full()
                         .flex_shrink_0()
-                        .gap(px(if view.mini_window_mode { 4.0 } else { 6.0 }))
+                        .gap(brand_gap)
                         // 将原外层间隙合并进品牌拖动区右内边距，扩大 520px 迷你窗品牌命中区。
-                        .pr(px(if view.mini_window_mode { 4.0 } else { 6.0 }))
+                        .pr(brand_gap)
                         .overlay_blocked(overlay_blocked)
                         .when(popover_open, |region| {
                             region.on_press(cx.listener(dismiss_topbar_popover_on_drag))
@@ -246,7 +251,7 @@ pub fn render(
                             brand_drag.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(12.5))
+                                    .text_size(theme.text_sm)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
                                     .truncate()

@@ -21,6 +21,7 @@ use nndesk_domain::{DeviceOs, PrivacyScreenMode};
 use crate::{
     session::{
         RemoteSessionView,
+        ack_tracker::SystemControlAckTracker,
         capabilities::{BannerTone, SessionFeature},
         capture_policy::can_open_session_topbar_popovers,
     },
@@ -50,21 +51,44 @@ pub struct SecurityStatusSummary {
     pub tooltip: &'static str,
 }
 
-/// 按当前已确认防护状态与平台能力解析安全状态单一真值，杜绝顶栏与弹层口径不一致。
-pub const fn resolve_security_status(
-    privacy_enabled: bool,
-    lock_on_disconnect: bool,
-    remote_input_locked: bool,
-    privacy_supported: bool,
-) -> SecurityStatusSummary {
-    if privacy_enabled || lock_on_disconnect || remote_input_locked {
+/// 安全状态解析输入快照，集中表达已确认防护项、平台能力与 ACK 超时/恢复未完成态。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SecurityStatusInput {
+    pub privacy_enabled: bool,
+    pub lock_on_disconnect: bool,
+    pub remote_input_locked: bool,
+    pub privacy_supported: bool,
+    pub privacy_reconcile_required: bool,
+    pub privacy_recovery_pending: bool,
+    pub input_lock_reconcile_required: bool,
+    pub input_lock_recovery_pending: bool,
+}
+
+/// 结合 ACK 待对账与恢复未完成态解析安全状态单一真值：
+/// 只要存在任一未对账或恢复未完成态，最高优先级返回警示态 `Attention`，绝不误显绿色「已防护」。
+pub const fn resolve_security_status_detailed(input: SecurityStatusInput) -> SecurityStatusSummary {
+    if input.privacy_recovery_pending || input.input_lock_recovery_pending {
+        SecurityStatusSummary {
+            level: SecurityStatusLevel::Attention,
+            icon: IconName::ShieldAlert,
+            badge_label: "恢复未完成",
+            tooltip: "安全状态：远端防护恢复未完成，请点击尝试关闭或确认恢复",
+        }
+    } else if input.privacy_reconcile_required || input.input_lock_reconcile_required {
+        SecurityStatusSummary {
+            level: SecurityStatusLevel::Attention,
+            icon: IconName::ShieldAlert,
+            badge_label: "状态待确认",
+            tooltip: "安全状态：上一操作确认超时，状态待确认（点击尝试关闭恢复）",
+        }
+    } else if input.privacy_enabled || input.lock_on_disconnect || input.remote_input_locked {
         SecurityStatusSummary {
             level: SecurityStatusLevel::Protected,
             icon: IconName::ShieldCheck,
             badge_label: "已防护",
             tooltip: "安全状态：已防护（点击管理）",
         }
-    } else if privacy_supported {
+    } else if input.privacy_supported {
         SecurityStatusSummary {
             level: SecurityStatusLevel::Attention,
             icon: IconName::ShieldAlert,
@@ -81,18 +105,156 @@ pub const fn resolve_security_status(
     }
 }
 
+/// 直接从会话 ACK 状态机、断开自动锁屏及防窥能力解析安全状态，供视图与回归测试共用。
+pub const fn resolve_security_status_from_tracker(
+    tracker: &SystemControlAckTracker,
+    lock_on_disconnect: bool,
+    privacy_supported: bool,
+) -> SecurityStatusSummary {
+    resolve_security_status_detailed(SecurityStatusInput {
+        privacy_enabled: tracker.privacy_screen_enabled,
+        lock_on_disconnect,
+        remote_input_locked: tracker.remote_input_locked,
+        privacy_supported,
+        privacy_reconcile_required: tracker.privacy_reconcile_required(),
+        privacy_recovery_pending: tracker.privacy_recovery_pending,
+        input_lock_reconcile_required: tracker.input_lock_reconcile_required(),
+        input_lock_recovery_pending: tracker.input_lock_recovery_pending,
+    })
+}
+
+/// 按当前已确认防护状态与平台能力解析安全状态单一真值，杜绝顶栏与弹层口径不一致。
+pub const fn resolve_security_status(
+    privacy_enabled: bool,
+    lock_on_disconnect: bool,
+    remote_input_locked: bool,
+    privacy_supported: bool,
+) -> SecurityStatusSummary {
+    resolve_security_status_detailed(SecurityStatusInput {
+        privacy_enabled,
+        lock_on_disconnect,
+        remote_input_locked,
+        privacy_supported,
+        privacy_reconcile_required: false,
+        privacy_recovery_pending: false,
+        input_lock_reconcile_required: false,
+        input_lock_recovery_pending: false,
+    })
+}
+
+/// 解析快捷安全弹层中「防窥黑屏」开关点击目标：
+/// 处于待对账或恢复未完成态时强制收敛为 `PrivacyScreenMode::Off` 安全恢复，绝不反向发送开启请求遭拦截。
+pub const fn resolve_privacy_popover_click_target(
+    requested_checked: bool,
+    reconcile_required: bool,
+    recovery_pending: bool,
+) -> PrivacyScreenMode {
+    if reconcile_required || recovery_pending {
+        PrivacyScreenMode::Off
+    } else if requested_checked {
+        PrivacyScreenMode::BlackoutCurtain
+    } else {
+        PrivacyScreenMode::Off
+    }
+}
+
+/// 计算「锁定远端键鼠」快捷开关的下一目标态：处于待对账或恢复未完成时强制收敛为解锁 `false` 安全恢复。
+pub const fn next_input_lock_toggle_target(
+    remote_input_locked: bool,
+    reconcile_required: bool,
+    recovery_pending: bool,
+) -> bool {
+    if reconcile_required || recovery_pending {
+        false
+    } else {
+        !remote_input_locked
+    }
+}
+
+/// 快捷安全弹层「防窥黑屏」副标题解析参数包，避免多布尔参数漂移并满足参数上限约束。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrivacyPopoverSubtitleInput<'a> {
+    pub privacy_supported: bool,
+    pub privacy_pending: bool,
+    pub reconcile_required: bool,
+    pub recovery_pending: bool,
+    pub privacy_mode: PrivacyScreenMode,
+    pub remote_os: Option<DeviceOs>,
+    pub vd_supported: bool,
+    pub disabled_reason: Option<&'a str>,
+}
+
+/// 生成快捷弹层「防窥黑屏」行副标题，如实反映待对账与恢复未完成态。
+pub fn format_privacy_popover_subtitle(input: PrivacyPopoverSubtitleInput<'_>) -> String {
+    if !input.privacy_supported {
+        return input
+            .disabled_reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("远端暂不支持防窥黑屏")
+            .to_owned();
+    }
+    if input.privacy_pending {
+        return "正在等待被控端确认…".to_owned();
+    }
+    if input.recovery_pending {
+        return "恢复未完成，点击重新关闭".to_owned();
+    }
+    if input.reconcile_required {
+        return "状态待确认，点击尝试关闭恢复".to_owned();
+    }
+    match (input.privacy_mode, input.remote_os) {
+        (PrivacyScreenMode::BlackoutCurtain, _) => "已开启隐私黑屏".to_owned(),
+        (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows)) if input.vd_supported => {
+            "已关闭物理屏（虚拟屏接管真熄屏）".to_owned()
+        }
+        (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows)) => {
+            "已开启纯黑幕布（无虚拟屏驱动回退）".to_owned()
+        }
+        (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::MacOs)) => {
+            "已开启全黑 Gamma 真熄屏".to_owned()
+        }
+        (PrivacyScreenMode::MonitorPowerOff, _) => "已关闭物理屏".to_owned(),
+        (PrivacyScreenMode::Off, _) => "未开启，旁人可见远端屏幕".to_owned(),
+    }
+}
+
+/// 生成快捷弹层「锁定键鼠」行副标题，如实反映待对账与恢复未完成态。
+pub fn format_input_lock_popover_subtitle(
+    supported: bool,
+    pending: bool,
+    reconcile_required: bool,
+    recovery_pending: bool,
+    remote_input_locked: bool,
+    disabled_reason: Option<&str>,
+) -> String {
+    if !supported {
+        return disabled_reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("远端暂不支持锁定本地键鼠")
+            .to_owned();
+    }
+    if pending {
+        "正在等待被控端确认…".to_owned()
+    } else if recovery_pending {
+        "恢复未完成，点击重新解锁".to_owned()
+    } else if reconcile_required {
+        "状态待确认，点击尝试解锁恢复".to_owned()
+    } else if remote_input_locked {
+        "已锁定被控端物理键鼠输入".to_owned()
+    } else {
+        "未锁定，被控端可同时操作".to_owned()
+    }
+}
+
 /// 根据当前视图实时状态构造 `SecurityStatusSummary`。
 pub fn current_security_status(view: &RemoteSessionView) -> SecurityStatusSummary {
     let privacy_supported = view
         .feature_capability(SessionFeature::PrivacyScreen)
         .enabled;
     let control_ack = view.control_ack_snapshot();
-    resolve_security_status(
-        control_ack.privacy_screen_enabled,
-        view.lock_on_disconnect,
-        control_ack.remote_input_locked,
-        privacy_supported,
-    )
+    resolve_security_status_from_tracker(&control_ack, view.lock_on_disconnect, privacy_supported)
 }
 
 /// 解析安全盾牌在浅/深双主题下的语义前景色、柔和徽章底色与细描边色（零硬编码色值）。
@@ -242,10 +404,14 @@ pub fn render_security_popover(
     let privacy_enabled = control_ack.privacy_screen_enabled;
     let privacy_mode = control_ack.privacy_mode;
     let privacy_pending = control_ack.pending_privacy_screen.is_some();
+    let privacy_reconcile = control_ack.privacy_reconcile_required();
+    let privacy_recovery_pending = control_ack.privacy_recovery_pending;
     let host_muted = control_ack.host_muted;
     let mute_pending = control_ack.pending_host_mute.is_some();
     let remote_input_locked = control_ack.remote_input_locked;
     let lock_input_pending = control_ack.pending_remote_input_lock.is_some();
+    let input_lock_reconcile = control_ack.input_lock_reconcile_required();
+    let input_lock_recovery_pending = control_ack.input_lock_recovery_pending;
     let privacy_cap = view.feature_capability(SessionFeature::PrivacyScreen);
     let vd_cap = view.feature_capability(SessionFeature::VirtualDisplay);
     let mute_cap = view.feature_capability(SessionFeature::HostMute);
@@ -255,40 +421,29 @@ pub fn render_security_popover(
         .disabled_reason
         .clone()
         .unwrap_or_else(|| "远端暂不支持防窥黑屏".to_owned());
-    let privacy_subtitle = if !privacy_cap.enabled {
-        privacy_reason.clone()
-    } else if privacy_pending {
-        "正在等待被控端确认…".to_owned()
-    } else {
-        match (privacy_mode, view.snapshot.remote_os) {
-            (PrivacyScreenMode::BlackoutCurtain, _) => "已开启隐私黑屏".to_owned(),
-            (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows)) if vd_cap.enabled => {
-                "已关闭物理屏（虚拟屏接管真熄屏）".to_owned()
-            }
-            (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows)) => {
-                "已开启纯黑幕布（无虚拟屏驱动回退）".to_owned()
-            }
-            (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::MacOs)) => {
-                "已开启全黑 Gamma 真熄屏".to_owned()
-            }
-            (PrivacyScreenMode::MonitorPowerOff, _) => "已关闭物理屏".to_owned(),
-            (PrivacyScreenMode::Off, _) => "未开启，旁人可见远端屏幕".to_owned(),
-        }
-    };
+    let privacy_subtitle = format_privacy_popover_subtitle(PrivacyPopoverSubtitleInput {
+        privacy_supported: privacy_cap.enabled,
+        privacy_pending,
+        reconcile_required: privacy_reconcile,
+        recovery_pending: privacy_recovery_pending,
+        privacy_mode,
+        remote_os: view.snapshot.remote_os,
+        vd_supported: vd_cap.enabled,
+        disabled_reason: privacy_cap.disabled_reason.as_deref(),
+    });
 
     let lock_input_reason = lock_input_cap
         .disabled_reason
         .clone()
         .unwrap_or_else(|| "远端暂不支持锁定本地键鼠".to_owned());
-    let lock_input_subtitle = if !lock_input_cap.enabled {
-        lock_input_reason.clone()
-    } else if lock_input_pending {
-        "正在等待被控端确认…".to_owned()
-    } else if remote_input_locked {
-        "已锁定被控端物理键鼠输入".to_owned()
-    } else {
-        "未锁定，被控端可同时操作".to_owned()
-    };
+    let lock_input_subtitle = format_input_lock_popover_subtitle(
+        lock_input_cap.enabled,
+        lock_input_pending,
+        input_lock_reconcile,
+        input_lock_recovery_pending,
+        remote_input_locked,
+        lock_input_cap.disabled_reason.as_deref(),
+    );
 
     let mute_reason = mute_cap
         .disabled_reason
@@ -379,11 +534,12 @@ pub fn render_security_popover(
             },
             theme,
             cx.listener(|view, checked: &bool, _, cx| {
-                let target = if *checked {
-                    PrivacyScreenMode::BlackoutCurtain
-                } else {
-                    PrivacyScreenMode::Off
-                };
+                let ack = view.control_ack_snapshot();
+                let target = resolve_privacy_popover_click_target(
+                    *checked,
+                    ack.privacy_reconcile_required(),
+                    ack.privacy_recovery_pending,
+                );
                 view.set_privacy_mode(target, cx);
             }),
             Some(Box::new(cx.listener(move |view, _, _, cx| {

@@ -110,7 +110,10 @@ fn soft_recovery_pill_colors_meet_wcag_contrast_in_both_themes() {
         );
         assert_eq!(contrast_ratio(idle_ring, style.surface), 1.0);
         assert_eq!(idle_border, style.button_bg);
+        assert_eq!(soft_action_focus_ring_padding(theme), px(2.0));
     }
+    let scaled_theme = ThemeTokens::from_dark(false, px(24.0));
+    assert_eq!(soft_action_focus_ring_padding(scaled_theme), px(3.0));
 }
 
 /// 软阻塞胶囊文案与动作逐类对齐设计规范，Enter/Space 恢复动作保持可访问。

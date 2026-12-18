@@ -5,8 +5,10 @@
 
 use std::time::Duration;
 
+use gpui_kit::px;
 use nndesk_ui::{
     HardwareCodecMode, HardwareCodecStatusSnapshot, HardwareCodecTone, HostServiceStatusSnapshot,
+    ThemeTokens,
     bridge::HardwareCodecSource,
     console::{
         CONSOLE_NOTICE_DURATION, ConsoleNotice, NoticeKind, SettingsSyncOperation,
@@ -14,12 +16,12 @@ use nndesk_ui::{
         settings_hw_codec::{
             HardwareCodecBusyKind, config_sync_error_is_stale,
             describe_hardware_codec_outcome_notice, hardware_codec_fault_notice_key,
-            settings_sync_error_cleared_by_operation, settings_sync_error_recovered,
-            take_new_hardware_codec_fault_notice,
+            hardware_codec_status_colors, settings_sync_error_cleared_by_operation,
+            settings_sync_error_recovered, take_new_hardware_codec_fault_notice,
         },
         settings_view::{SettingsBannerTone, describe_settings_status_banner},
     },
-    describe_hardware_codec_setting, startup_driver_fault_notice_text,
+    contrast_ratio, describe_hardware_codec_setting, startup_driver_fault_notice_text,
 };
 
 fn snapshot(
@@ -43,6 +45,7 @@ fn host_service(running: bool, starting: bool, ipc_online: bool) -> HostServiceS
         delegated_active: true,
         ipc_online,
         starting,
+        stopping: false,
         ipc_connection_failed: false,
         desired_config_revision: 0,
         synced_config_revision: 0,
@@ -244,6 +247,9 @@ fn service_driver_fault_and_timeout_wording_distinguishes_backend_from_local() {
         .expect("服务侧首次驱动故障必须触发启动轻提示");
     assert!(notice.contains("后台系统服务"));
     assert!(notice.contains("0xC0000094"));
+    assert!(notice.contains("软件编码"));
+    assert!(notice.contains("本机硬件解码仍可用"));
+    assert!(!notice.contains("软件编解码"));
     assert!(notice.contains("设置 → 常规"));
 
     let mut service_timeout = snapshot(HardwareCodecMode::ProbeUnavailable, false, true);
@@ -591,6 +597,52 @@ fn operation_success_never_clears_unrelated_settings_sync_errors() {
     );
 }
 
+/// 验证 `DisableHostService` 同步错误与其他设置/服务操作严格隔离，互不误清。
+#[test]
+fn disable_host_service_sync_error_is_isolated_from_unrelated_operations() {
+    let mut status = host_service(true, false, true);
+    status.desired_config_revision = 8;
+    status.synced_config_revision = 8;
+
+    for unrelated_error in [
+        SettingsSyncOperation::ConfigRevision(7),
+        SettingsSyncOperation::EnableHostService,
+        SettingsSyncOperation::RetryHostService,
+        SettingsSyncOperation::ReprobeHardwareCodecs,
+    ] {
+        assert!(
+            !settings_sync_error_cleared_by_operation(
+                Some(unrelated_error),
+                SettingsSyncOperation::DisableHostService,
+                &status,
+            ),
+            "停用服务成功不得误清无关操作 {unrelated_error:?} 的错误"
+        );
+    }
+
+    assert!(settings_sync_error_cleared_by_operation(
+        Some(SettingsSyncOperation::DisableHostService),
+        SettingsSyncOperation::DisableHostService,
+        &status,
+    ));
+
+    for other_success in [
+        SettingsSyncOperation::ConfigRevision(8),
+        SettingsSyncOperation::EnableHostService,
+        SettingsSyncOperation::RetryHostService,
+        SettingsSyncOperation::ReprobeHardwareCodecs,
+    ] {
+        assert!(
+            !settings_sync_error_cleared_by_operation(
+                Some(SettingsSyncOperation::DisableHostService),
+                other_success,
+                &status,
+            ),
+            "其他操作 {other_success:?} 成功不得误清停用服务的同步错误"
+        );
+    }
+}
+
 #[test]
 fn converged_revision_filters_stale_async_error_receipts() {
     let mut status = host_service(true, false, true);
@@ -599,4 +651,55 @@ fn converged_revision_filters_stale_async_error_receipts() {
     assert!(config_sync_error_is_stale(&status, 6));
     assert!(!config_sync_error_is_stale(&status, 8));
     assert!(!config_sync_error_is_stale(&status, 0));
+}
+
+#[test]
+fn role_aware_startup_driver_fault_notice_and_wcag_contrast_stay_accurate() {
+    // 1. 后台服务故障且本机硬解不可用 -> 提示仅切换软件编码（非软件编解码）
+    let mut service_only_sw = snapshot(HardwareCodecMode::DriverFaultFallback, false, false);
+    service_only_sw.service_delegated = true;
+    service_only_sw.service_connected = true;
+    service_only_sw.source = HardwareCodecSource::HostService;
+    service_only_sw.fault_code_hex = Some("0xC0000094".to_owned());
+    service_only_sw.freshly_tripped_fault = true;
+    let msg = startup_driver_fault_notice_text(&service_only_sw).expect("应生成轻提示");
+    assert!(msg.contains("后台系统服务"));
+    assert!(msg.contains("软件编码"));
+    assert!(!msg.contains("本机硬件解码仍可用"));
+    assert!(!msg.contains("软件编解码"));
+
+    // 2. 双侧同时故障且均回退软件 -> 诚实提示软件编解码
+    let mut both_sw = service_only_sw.clone();
+    both_sw.source = HardwareCodecSource::Both;
+    let both_msg = startup_driver_fault_notice_text(&both_sw).expect("应生成轻提示");
+    assert!(both_msg.contains("本机与后台系统服务"));
+    assert!(both_msg.contains("软件编解码"));
+
+    // 3. 本机解码故障但后台硬件编码可用 -> 诚实提示后台硬件编码仍可用
+    let mut local_fault_hw_enc = snapshot(HardwareCodecMode::DriverFaultFallback, true, false);
+    local_fault_hw_enc.service_delegated = true;
+    local_fault_hw_enc.service_connected = true;
+    local_fault_hw_enc.source = HardwareCodecSource::Local;
+    local_fault_hw_enc.freshly_tripped_fault = true;
+    let local_msg = startup_driver_fault_notice_text(&local_fault_hw_enc).expect("应生成轻提示");
+    assert!(local_msg.contains("本机解码"));
+    assert!(local_msg.contains("后台硬件编码仍可用"));
+    assert!(!local_msg.contains("软件编解码"));
+
+    // 4. 浅/深主题下硬件编解码各语义色调文字均满足 WCAG AA（>= 4.5:1）对比度
+    for dark in [false, true] {
+        let theme = ThemeTokens::from_dark(dark, px(16.0));
+        for tone in [
+            HardwareCodecTone::Success,
+            HardwareCodecTone::Warning,
+            HardwareCodecTone::Muted,
+        ] {
+            let (_dot, text) = hardware_codec_status_colors(tone, theme);
+            let ratio = contrast_ratio(text, theme.surface_subtle);
+            assert!(
+                ratio >= 4.5,
+                "dark={dark} tone={tone:?} contrast={ratio:.2} must meet WCAG AA 4.5:1"
+            );
+        }
+    }
 }

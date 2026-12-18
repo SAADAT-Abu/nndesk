@@ -1054,3 +1054,128 @@ fn local_send_failure_withdraws_only_matching_request_sequence() {
     assert!(tracker.pending_privacy_screen.is_none());
     assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
 }
+
+/// B-06 回归：防窥或键鼠锁定处于 ACK 超时待对账 / 恢复未完成态时，
+/// 盾牌必须最高优先级返回警示态（绝不误显绿色「已防护」），且弹层点击始终收敛为 Off/false 安全恢复。
+#[test]
+fn security_shield_and_quick_popover_honor_reconcile_and_recovery_pending_states() {
+    use gpui_kit::assets::IconName;
+    use nndesk_ui::session::security_popover::{
+        PrivacyPopoverSubtitleInput, SecurityStatusLevel, format_input_lock_popover_subtitle,
+        format_privacy_popover_subtitle, next_input_lock_toggle_target,
+        resolve_privacy_popover_click_target, resolve_security_status_from_tracker,
+    };
+
+    // 1. 已开启防窥黑屏且开启断开自动锁屏时，关闭防窥超时 -> 进入待对账态：
+    // 盾牌必须降为 Attention（状态待确认），绝不误显绿色「已防护」。
+    let mut tracker = SystemControlAckTracker::default();
+    tracker.set_tracked_protocol(true);
+    let t0 = Instant::now();
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::BlackoutCurtain, t0);
+    let seq = tracker.pending_privacy_request_seq().expect("应分配序号");
+    let _ = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        request_seq: seq,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::BlackoutCurtain,
+        input_locked: false,
+        recovery_pending: false,
+        detail: None,
+    });
+    assert_eq!(
+        resolve_security_status_from_tracker(&tracker, true, true).level,
+        SecurityStatusLevel::Protected
+    );
+
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::Off, t0 + Duration::from_secs(1));
+    let expired = tracker.expire_stale_pending(t0 + Duration::from_secs(10));
+    assert_eq!(expired.len(), 1);
+    assert!(tracker.privacy_reconcile_required());
+
+    let reconcile_status = resolve_security_status_from_tracker(&tracker, true, true);
+    assert_eq!(reconcile_status.level, SecurityStatusLevel::Attention);
+    assert_eq!(reconcile_status.icon, IconName::ShieldAlert);
+    assert_eq!(reconcile_status.badge_label, "状态待确认");
+    assert!(reconcile_status.tooltip.contains("待确认"));
+    assert_ne!(reconcile_status.badge_label, "已防护");
+
+    // 待对账态下点击快捷弹层防窥开关（即使传入 checked=true），必须强制收敛为 Off 恢复。
+    assert_eq!(
+        resolve_privacy_popover_click_target(true, tracker.privacy_reconcile_required(), false),
+        PrivacyScreenMode::Off
+    );
+    assert_eq!(
+        resolve_privacy_popover_click_target(false, tracker.privacy_reconcile_required(), false),
+        PrivacyScreenMode::Off
+    );
+    let reconcile_sub = format_privacy_popover_subtitle(PrivacyPopoverSubtitleInput {
+        privacy_supported: true,
+        privacy_pending: false,
+        reconcile_required: tracker.privacy_reconcile_required(),
+        recovery_pending: tracker.privacy_recovery_pending,
+        privacy_mode: tracker.privacy_mode,
+        remote_os: Some(DeviceOs::Windows),
+        vd_supported: true,
+        disabled_reason: None,
+    });
+    assert!(reconcile_sub.contains("状态待确认"));
+    assert!(reconcile_sub.contains("关闭恢复"));
+
+    // 2. 被控端声明防窥 recovery_pending（即使本地仍记录有防护项）-> 最高优先级警示「恢复未完成」。
+    let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::Off, t0 + Duration::from_secs(11));
+    let off_seq = tracker.pending_privacy_request_seq().expect("应分配序号");
+    let _ = tracker.apply_tracked_ack(&TrackedSystemControlAck {
+        action: SystemControlKind::PrivacyScreen,
+        request_seq: off_seq,
+        accepted: true,
+        effective_privacy_mode: PrivacyScreenMode::Off,
+        input_locked: false,
+        recovery_pending: true,
+        detail: None,
+    });
+    assert!(tracker.privacy_recovery_pending);
+    let recovery_status = resolve_security_status_from_tracker(&tracker, true, true);
+    assert_eq!(recovery_status.level, SecurityStatusLevel::Attention);
+    assert_eq!(recovery_status.icon, IconName::ShieldAlert);
+    assert_eq!(recovery_status.badge_label, "恢复未完成");
+    assert!(recovery_status.tooltip.contains("恢复未完成"));
+    assert_eq!(
+        resolve_privacy_popover_click_target(true, false, tracker.privacy_recovery_pending),
+        PrivacyScreenMode::Off
+    );
+    let recovery_sub = format_privacy_popover_subtitle(PrivacyPopoverSubtitleInput {
+        privacy_supported: true,
+        privacy_pending: false,
+        reconcile_required: tracker.privacy_reconcile_required(),
+        recovery_pending: tracker.privacy_recovery_pending,
+        privacy_mode: tracker.privacy_mode,
+        remote_os: Some(DeviceOs::Windows),
+        vd_supported: true,
+        disabled_reason: None,
+    });
+    assert!(recovery_sub.contains("恢复未完成"));
+
+    // 3. 键鼠锁定处于待对账或恢复未完成时同样最高优先级警示，且点击始终收敛为 false 解锁。
+    tracker.reset_for_new_session();
+    let _ = tracker.begin_lock_remote_input_at(true, t0);
+    let _ = tracker.expire_stale_pending(t0 + Duration::from_secs(8));
+    let lock_reconcile = resolve_security_status_from_tracker(&tracker, true, false);
+    assert_eq!(lock_reconcile.level, SecurityStatusLevel::Attention);
+    assert_eq!(lock_reconcile.badge_label, "状态待确认");
+    assert!(!next_input_lock_toggle_target(false, true, false));
+    assert!(
+        format_input_lock_popover_subtitle(true, false, true, false, false, None)
+            .contains("状态待确认")
+    );
+
+    tracker.reset_for_new_session();
+    tracker.input_lock_recovery_pending = true;
+    let lock_recovery = resolve_security_status_from_tracker(&tracker, true, false);
+    assert_eq!(lock_recovery.level, SecurityStatusLevel::Attention);
+    assert_eq!(lock_recovery.badge_label, "恢复未完成");
+    assert!(!next_input_lock_toggle_target(false, false, true));
+    assert!(
+        format_input_lock_popover_subtitle(true, false, false, true, false, None)
+            .contains("恢复未完成")
+    );
+}

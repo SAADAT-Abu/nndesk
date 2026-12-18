@@ -11,7 +11,7 @@ use std::{
 };
 
 use gpui_kit::{
-    Context, Entity, FocusHandle, Subscription, Window,
+    Context, Entity, EntityInputHandler as _, FocusHandle, Subscription, Window,
     component::{
         input::{InputEvent, InputState},
         select::SelectState,
@@ -126,8 +126,17 @@ pub fn console_notice_should_expire(current: Option<&ConsoleNotice>, generation:
 pub enum SettingsSyncOperation {
     ConfigRevision(u64),
     EnableHostService,
+    DisableHostService,
     RetryHostService,
     ReprobeHardwareCodecs,
+}
+
+/// 挂起中的无人值守密码操作元数据，用于区分保存/清除意图及回退策略。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PendingUnattendedPasswordOp {
+    pub(crate) operation_id: u64,
+    pub(crate) clearing: bool,
+    pub(crate) fallback_to_pin_only: bool,
 }
 
 pub struct MainConsoleView {
@@ -183,8 +192,11 @@ pub struct MainConsoleView {
     pub(crate) probed_relay_quic_port: Option<u16>,
     pub(crate) relay_switch_busy: bool,
     pub(crate) unattended_password_input: Entity<InputState>,
-    /// 正在等待最终回执的操作 ID；None 表示没有挂起的密码操作。
-    pub(crate) unattended_password_pending: Option<u64>,
+    /// 本机是否已配置固定无人值守密码（0ms 快照投影，不返回密码明文）。
+    pub(crate) unattended_password_configured: bool,
+    /// 正在等待最终回执的操作元数据；`None` 表示没有挂起的密码操作。
+    pub(crate) unattended_password_pending: Option<PendingUnattendedPasswordOp>,
+    pub(crate) unattended_placeholder_dirty: bool,
     pub(crate) next_unattended_password_operation: u64,
     pub(crate) active_nav: ConsoleNav,
     pub(crate) last_non_settings_nav: ConsoleNav,
@@ -264,6 +276,7 @@ impl MainConsoleView {
         let initial_fault_text = initial_fault.map(|(_, text)| text);
         let peripheral_drivers = bridge.peripheral_driver_snapshot();
         let ui_prefs = bridge.ui_preferences();
+        let unattended_password_configured = bridge.unattended_password_configured();
         let committed_revision = settings.revision;
 
         apply_theme_preference(
@@ -311,9 +324,27 @@ impl MainConsoleView {
         });
         let unattended_password_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("输入 6 位以上固定无人值守密码")
+                .placeholder(
+                    settings_view::security_tab::unattended_password_placeholder(
+                        unattended_password_configured,
+                    ),
+                )
                 .masked(true)
         });
+        let unattended_pwd_sub = cx.subscribe_in(
+            &unattended_password_input,
+            window,
+            |view, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && view.unattended_password_pending.is_none()
+                    && !input.update(cx, |state, cx| {
+                        state.marked_text_range(window, cx).is_some()
+                    })
+                {
+                    view.submit_unattended_password_from_input(window, cx);
+                }
+            },
+        );
 
         let editing_custom_relay = matches!(
             settings.relay_policy,
@@ -378,7 +409,12 @@ impl MainConsoleView {
                 }
             },
         );
-        let mut input_subs = vec![account_pwd_sub, rename_sub, quick_app_sub];
+        let mut input_subs = vec![
+            account_pwd_sub,
+            unattended_pwd_sub,
+            rename_sub,
+            quick_app_sub,
+        ];
         input_subs.extend(assist_subs);
         input_subs.extend(pf_subs);
 
@@ -461,7 +497,9 @@ impl MainConsoleView {
             probed_relay_quic_port: None,
             relay_switch_busy: false,
             unattended_password_input,
+            unattended_password_configured,
             unattended_password_pending: None,
+            unattended_placeholder_dirty: false,
             next_unattended_password_operation: 1,
             active_nav: initial_nav,
             last_non_settings_nav: fallback_nav,
@@ -519,5 +557,12 @@ impl MainConsoleView {
             view.show_notice(NoticeKind::Info, text, cx);
         }
         view
+    }
+
+    /// 同步「设置 → 安全」分页快照与密码配置状态，并标记占位提示待刷新。
+    pub(crate) fn sync_security_tab_snapshot(&mut self) {
+        self.ui_prefs = self.bridge.ui_preferences();
+        self.unattended_password_configured = self.bridge.unattended_password_configured();
+        self.unattended_placeholder_dirty = true;
     }
 }

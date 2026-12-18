@@ -84,6 +84,27 @@ impl MainConsoleView {
             self.settings_ui_sync_dirty = true;
             ui_changed = true;
         }
+        let mut next_ui_prefs = self.bridge.ui_preferences();
+        if self.hardware_codec_busy.is_some() {
+            next_ui_prefs.hardware_codec_enabled = self.ui_prefs.hardware_codec_enabled;
+        }
+        if next_ui_prefs != self.ui_prefs {
+            if next_ui_prefs.preferred_virtual_display_driver
+                != self.ui_prefs.preferred_virtual_display_driver
+                || next_ui_prefs.preferred_virtual_audio_driver
+                    != self.ui_prefs.preferred_virtual_audio_driver
+            {
+                self.driver_selects_dirty = true;
+            }
+            self.ui_prefs = next_ui_prefs;
+            ui_changed = true;
+        }
+        let next_unattended_configured = self.bridge.unattended_password_configured();
+        if next_unattended_configured != self.unattended_password_configured {
+            self.unattended_password_configured = next_unattended_configured;
+            self.unattended_placeholder_dirty = true;
+            ui_changed = true;
+        }
         let next_devices = self.bridge.devices();
         if next_devices != self.devices {
             self.devices = next_devices;
@@ -163,16 +184,28 @@ impl MainConsoleView {
             self.hardware_codec_status = next_hardware_codec;
             ui_changed = true;
         }
-        if let Some(SettingsSyncOperation::ConfigRevision(failed_revision)) =
-            self.settings_sync_error_operation
-            && self.settings_sync_error.is_some()
-            && settings_hw_codec::settings_sync_error_recovered(
-                &self.host_service_status,
-                failed_revision,
-            )
-        {
-            self.clear_settings_sync_error();
-            ui_changed = true;
+        if self.settings_sync_error.is_some() {
+            let should_clear = match self.settings_sync_error_operation {
+                Some(SettingsSyncOperation::ConfigRevision(failed_revision)) => {
+                    settings_hw_codec::settings_sync_error_recovered(
+                        &self.host_service_status,
+                        failed_revision,
+                    )
+                }
+                Some(
+                    SettingsSyncOperation::RetryHostService
+                    | SettingsSyncOperation::EnableHostService,
+                ) => self.host_service_status.ipc_online,
+                Some(SettingsSyncOperation::DisableHostService) => {
+                    !self.host_service_status.installed
+                        && !self.host_service_status.delegated_active
+                }
+                Some(SettingsSyncOperation::ReprobeHardwareCodecs) | None => false,
+            };
+            if should_clear {
+                self.clear_settings_sync_error();
+                ui_changed = true;
+            }
         }
         let new_fault_notice = settings_hw_codec::take_new_hardware_codec_fault_notice(
             &self.hardware_codec_status,
@@ -264,11 +297,16 @@ impl MainConsoleView {
         self.active_nav = nav;
         if nav == ConsoleNav::QuickAssist {
             self.permission_state = self.bridge.platform_permission_state();
-        } else if nav == ConsoleNav::Settings && self.peripheral_driver_busy.is_none() {
-            self.peripheral_drivers = self.bridge.peripheral_driver_snapshot();
-            self.driver_selects_dirty = true;
-            if self.settings_tab == crate::console::settings_view::SettingsTab::Drivers {
-                self.pending_driver_silent_refresh = true;
+        } else if nav == ConsoleNav::Settings {
+            if self.settings_tab == crate::console::settings_view::SettingsTab::Security {
+                self.sync_security_tab_snapshot();
+            }
+            if self.peripheral_driver_busy.is_none() {
+                self.peripheral_drivers = self.bridge.peripheral_driver_snapshot();
+                self.driver_selects_dirty = true;
+                if self.settings_tab == crate::console::settings_view::SettingsTab::Drivers {
+                    self.pending_driver_silent_refresh = true;
+                }
             }
         }
         if self.is_viewing_about_settings() && self.update_panel.is_open() {

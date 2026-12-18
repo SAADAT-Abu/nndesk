@@ -17,10 +17,10 @@ use nndesk_domain::{
 use uuid::Uuid;
 
 use super::{
-    AccountSessionSnapshot, DriverChoiceOption, DriverReadiness, FsDirectoryListing,
-    IncomingControllerSession, InstalledAppDescriptor, LocalNodeStatus, PeripheralDriverSnapshot,
-    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, TransferProgressItem,
-    UiAppBridge, UiExtraPreferences,
+    AccountSessionSnapshot, AssistAuthMode, DriverChoiceOption, DriverReadiness,
+    FsDirectoryListing, IncomingControllerSession, InstalledAppDescriptor, LocalNodeStatus,
+    PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
+    TransferProgressItem, UiAppBridge, UiExtraPreferences,
 };
 
 #[path = "bridge_memory_ext.rs"]
@@ -288,13 +288,42 @@ impl UiAppBridge for InMemoryUiBridge {
         })
     }
 
+    fn unattended_password_configured(&self) -> bool {
+        self.read_or_default(|g| g.unattended_password_configured)
+    }
+
+    /// 校验并写入或清空内存态固定无人值守密码（空串清除配置，非空按字符数校验最少 6 位）。
     fn set_unattended_password(&self, password: &str) -> Result<(), String> {
-        if password.len() < 6 {
-            return Err("无人值守密码长度至少为 6 位".to_owned());
+        let trimmed = password.trim();
+        if trimmed.is_empty() {
+            return self.with_mut(|guard| {
+                guard.unattended_password_configured = false;
+                Ok(())
+            });
+        }
+        if trimmed.chars().count() < 6 {
+            return Err("无人值守密码长度至少需要 6 位".to_owned());
         }
         self.with_mut(|guard| {
             guard.unattended_password_configured = true;
             Ok(())
+        })
+    }
+
+    /// 在同一状态锁事务中清除无人值守密码，并按需将外部验证方式回退为仅临时验证码。
+    fn clear_unattended_password_with_operation(
+        &self,
+        _operation_id: u64,
+        fallback_to_pin_only: bool,
+    ) -> Result<bool, String> {
+        self.with_mut(|guard| {
+            guard.unattended_password_configured = false;
+            if fallback_to_pin_only
+                || guard.ui_prefs.assist_auth_mode == AssistAuthMode::UnattendedOnly
+            {
+                guard.ui_prefs.assist_auth_mode = AssistAuthMode::PinOnly;
+            }
+            Ok(true)
         })
     }
 
