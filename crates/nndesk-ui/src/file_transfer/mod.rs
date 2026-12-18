@@ -245,7 +245,8 @@ impl FileTransferView {
 }
 
 /// 渲染独立文件传输窗口的 `40px` 自定义无框标题栏（对齐主控台风格与跨平台红绿灯/三键预算）：
-/// 品牌标题区与中间空白区均接入 `WindowDragRegion`，快捷跳转遮罩打开时阻断拖动防止穿透。
+/// 整条标题栏作为外层 `WindowDragRegion`，品牌、空白与边距均可拖；原生三键各自精确 `.occlude()` 保留点击，
+/// 快捷跳转遮罩打开时通过 `overlay_blocked` 阻断拖动防止穿透。
 fn render_titlebar(view: &FileTransferView, theme: ThemeTokens, window: &Window) -> AnyElement {
     let height = theme.metrics.titlebar_height;
     let overlay_blocked = view.local_quick_jump_open || view.remote_quick_jump_open;
@@ -255,8 +256,8 @@ fn render_titlebar(view: &FileTransferView, theme: ThemeTokens, window: &Window)
         visible_window_control_count(window),
     );
 
-    div()
-        .id("file-transfer-titlebar")
+    WindowDragRegion::new("file-transfer-titlebar")
+        .overlay_blocked(overlay_blocked)
         .h(height)
         .w_full()
         .flex_shrink_0()
@@ -270,13 +271,13 @@ fn render_titlebar(view: &FileTransferView, theme: ThemeTokens, window: &Window)
         .items_center()
         .justify_between()
         .child(
-            WindowDragRegion::new("file-transfer-titlebar-brand")
+            div()
+                .id("file-transfer-titlebar-brand")
                 .flex()
                 .items_center()
                 .gap(px(9.0))
                 .h_full()
                 .flex_shrink_0()
-                .overlay_blocked(overlay_blocked)
                 .child(brand_mark(20.0))
                 .child(
                     div()
@@ -287,11 +288,11 @@ fn render_titlebar(view: &FileTransferView, theme: ThemeTokens, window: &Window)
                 ),
         )
         .child(
-            WindowDragRegion::new("file-transfer-titlebar-drag-space")
+            div()
+                .id("file-transfer-titlebar-drag-space")
                 .flex_1()
                 .min_w(px(48.0))
-                .h_full()
-                .overlay_blocked(overlay_blocked),
+                .h_full(),
         )
         .when(budget.show_right_window_controls, |bar| {
             bar.child(native_window_controls(

@@ -9,6 +9,7 @@ use crate::{
         capabilities::SessionFeature, topbar_popovers::render_display_picker_popover,
     },
     theme::ThemeTokens,
+    window_drag::TitlebarInteractiveExt,
 };
 use gpui_kit::{
     Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, Window, anchored,
@@ -34,6 +35,9 @@ pub(super) use labels::{
 use tab_menu::render_tab_context_menu;
 
 /// 渲染顶栏左侧贴底显示器页签栏及右侧紧跟的 `[+]` 一键新建扩展虚拟屏按钮。
+/// 外层页签与 `[+]`/`[▾]`、副屏合并按钮在自身精确边界上 `.titlebar_occlude()`，使外层整条顶栏
+/// 拖动区在页签间隙与空白处保持可拖且不抢按钮/页签点击；行内分窗/关闭小图标不再嵌套
+/// `BlockMouse`，依靠父页签的命中遮挡排除外层拖动区并保留右键菜单冒泡（仅阻断左键冒泡）。
 ///
 /// 设计约束：`compact_bar`（`520×340` 小窗或 `< 760px` 窄窗）下，非激活页签隐藏内联「分窗 / 关闭」次级小图标
 /// （仍可通过点击激活或右键上下文菜单操作），避免多虚拟屏并存时 `min_w` 内图标互相挤压越界。
@@ -111,6 +115,7 @@ pub fn render_display_tabs_cluster(
                 .child(
                     div()
                         .id(stable_id)
+                        .titlebar_occlude()
                         .min_w(px(tab_min_w))
                         .max_w(px(216.0))
                         .h_full()
@@ -287,6 +292,7 @@ pub fn render_display_tabs_cluster(
         wrapper = wrapper.child(
             div()
                 .id("session-secondary-merge-btn")
+                .titlebar_occlude()
                 .mb(px(3.0))
                 .h(px(24.0))
                 .px(px(8.0))
@@ -327,6 +333,7 @@ pub fn render_display_tabs_cluster(
                 .child(
                     div()
                         .id("session-display-add-trigger")
+                        .titlebar_occlude()
                         .w(px(26.0))
                         .h(px(26.0))
                         .rounded(theme.radius_ctrl)
@@ -358,6 +365,7 @@ pub fn render_display_tabs_cluster(
                 .child(
                     div()
                         .id("session-display-picker-trigger")
+                        .titlebar_occlude()
                         .w(px(16.0))
                         .h(px(26.0))
                         .rounded(theme.radius_sm)

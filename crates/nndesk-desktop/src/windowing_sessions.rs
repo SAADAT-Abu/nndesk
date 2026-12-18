@@ -90,7 +90,7 @@ pub(super) fn open_or_focus_file_transfer_window(
 
     match gpui_kit::open_window(window_options, cx, move |window, cx| {
         let target_handle = window.window_handle();
-        window.on_window_should_close(cx, move |_window, _cx| {
+        nndesk_ui::register_window_should_close(window, cx, move |_window, _cx| {
             let matched = {
                 let mut guard = reg_for_close.borrow_mut();
                 if guard
@@ -243,7 +243,7 @@ pub(super) fn open_remote_session_window(
         let win_target =
             SessionWindowTarget::from_gpui_window(session_id, secondary_display_id, window);
         bridge.attach_window_on_gui_thread(win_target);
-        window.on_window_should_close(cx, move |_window, _cx| {
+        nndesk_ui::register_window_should_close(window, cx, move |_window, _cx| {
             // 在窗口 HWND 销毁前主动清回 `PKEY_AppUserModel_ID = VT_EMPTY`，防止 Shell 属性表残留。
             crate::win_taskbar_identity::clear_session_window_taskbar_identity(&win_target);
             true

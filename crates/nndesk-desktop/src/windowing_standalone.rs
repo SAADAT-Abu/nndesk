@@ -281,7 +281,7 @@ fn open(
         });
         let weak = entity.downgrade();
         let close_view = weak.clone();
-        window.on_window_should_close(cx, move |window, app| {
+        nndesk_ui::register_window_should_close(window, cx, move |window, app| {
             let _ = close_view.update(app, |view, _| view.close(window));
             true
         });

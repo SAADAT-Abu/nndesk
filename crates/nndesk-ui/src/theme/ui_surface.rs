@@ -5,14 +5,14 @@
 use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{
-    AnyElement, Div, FontWeight, Hsla, Image, ImageFormat, ObjectFit, Pixels, SharedString, Window,
+    AnyElement, Div, FontWeight, Hsla, Image, ImageFormat, ObjectFit, SharedString, Window,
     assets::IconName, component::Icon, div, img, prelude::*, px,
 };
-#[cfg(not(target_os = "macos"))]
-use gpui_kit::{Role, WindowControlArea, component::Sizable as _};
 use nndesk_domain::DeviceOs;
 
 use crate::theme::ThemeTokens;
+
+pub use crate::theme::window_controls::native_window_controls;
 
 /// 内嵌的 2B 陶瓷白·苹果蓝高分辨率品牌图标（256×256 透明底 PNG，编译期打入二进制，零运行期路径依赖）。
 const BRAND_LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../../resources/icons/nndesk-256.png");
@@ -385,119 +385,6 @@ pub fn titlebar_separator(theme: ThemeTokens) -> Div {
         .mx(px(4.0))
         .flex_shrink_0()
         .bg(theme.border)
-}
-
-/// 渲染原生无框窗口控制按钮组（最小化 / 最大化还原 / 关闭），命中交给平台 `WindowControlArea`。
-///
-/// macOS 平台由系统原生红绿灯承担窗口控制，此处保持空输出杜绝右侧重复三键。
-pub fn native_window_controls(
-    id_prefix: &'static str,
-    height: Pixels,
-    window: &Window,
-    theme: ThemeTokens,
-) -> AnyElement {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (id_prefix, height, window, theme);
-        div().into_any_element()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let supported = window.window_controls();
-        let mut controls = div()
-            .id((id_prefix, 0u32))
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_shrink_0()
-            .h(height);
-
-        if supported.minimize {
-            controls = controls.child(window_control_button(
-                (id_prefix, 1u32),
-                WindowControlArea::Min,
-                IconName::WindowMinimize,
-                "最小化窗口",
-                height,
-                false,
-                theme,
-            ));
-        }
-
-        if supported.maximize {
-            let (icon, label) = if window.is_maximized() {
-                (IconName::WindowRestore, "还原窗口")
-            } else {
-                (IconName::WindowMaximize, "最大化窗口")
-            };
-            controls = controls.child(window_control_button(
-                (id_prefix, 2u32),
-                WindowControlArea::Max,
-                icon,
-                label,
-                height,
-                false,
-                theme,
-            ));
-        }
-
-        controls
-            .child(window_control_button(
-                (id_prefix, 3u32),
-                WindowControlArea::Close,
-                IconName::WindowClose,
-                "关闭窗口",
-                height,
-                true,
-                theme,
-            ))
-            .into_any_element()
-    }
-}
-
-/// 渲染单个系统窗口控制按钮，关闭按钮悬停采用语义窗口关闭红底配高对比白字。
-#[cfg(not(target_os = "macos"))]
-fn window_control_button(
-    id: (&'static str, u32),
-    area: WindowControlArea,
-    icon: IconName,
-    aria_label: &'static str,
-    height: Pixels,
-    is_close: bool,
-    theme: ThemeTokens,
-) -> AnyElement {
-    let hover_bg: Hsla = if is_close {
-        theme.window_close_hover
-    } else {
-        theme.hover
-    };
-    let active_bg: Hsla = if is_close {
-        theme.window_close_hover.opacity(0.85)
-    } else {
-        theme.selected
-    };
-    let hover_fg: Hsla = if is_close {
-        theme.primary_foreground
-    } else {
-        theme.foreground
-    };
-
-    div()
-        .id(id)
-        .w(theme.metrics.window_control_width)
-        .h(height)
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .text_color(theme.muted)
-        .role(Role::Button)
-        .aria_label(aria_label)
-        .window_control_area(area)
-        .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
-        .active(move |style| style.bg(active_bg).text_color(hover_fg))
-        .child(Icon::new(icon).small())
-        .into_any_element()
 }
 
 /// 渲染全局统一的语义浮层提示胶囊（带语义图标、清晰背景对比度与最大宽度防溢出）。

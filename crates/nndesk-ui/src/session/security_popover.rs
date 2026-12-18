@@ -29,6 +29,7 @@ use crate::{
         ThemeTokens,
         ui_popup::{PopupSwitchRowSpec, popup_surface, popup_switch_row},
     },
+    window_drag::TitlebarInteractiveExt,
 };
 
 /// 远程会话安全状态三态等级（顶栏徽章与安全弹层共享唯一真值）。
@@ -307,7 +308,8 @@ fn render_security_shield_emblem(
         .into_any_element()
 }
 
-/// 渲染顶栏右侧紧邻控制中心的「安全状态」精致盾牌徽章触发器，内置悬停提亮、展开态高亮与会话终态禁用保护。
+/// 渲染顶栏右侧紧邻控制中心的「安全状态」精致盾牌徽章触发器，内置悬停提亮、展开态高亮与会话终态禁用保护；
+/// 精确命中框 `.titlebar_occlude()` 防止外层整条顶栏拖动区抢占点击。
 pub fn render_security_status_trigger(
     view: &RemoteSessionView,
     open: bool,
@@ -347,6 +349,7 @@ pub fn render_security_status_trigger(
 
     div()
         .id("session-security-status-trigger")
+        .titlebar_occlude()
         .w(px(if compact_bar { 26.0 } else { 28.0 }))
         .h(px(26.0))
         .flex_shrink_0()

@@ -25,14 +25,15 @@ use crate::{
             visible_window_control_count,
         },
     },
-    window_drag::WindowDragRegion,
+    window_drag::{TitlebarInteractiveExt, WindowDragRegion},
 };
 
 /// 标题栏右侧常驻工具按钮稳定标识顺序（按需 `[更新]` 图标位于其左侧），供外置测试核验顶栏设置入口契约。
 pub const TITLEBAR_FIXED_TOOL_IDS: [&str; 2] = ["titlebar-account", "titlebar-settings"];
 
-/// 渲染主控制台顶部 `40px` 自定义无框极简标题栏，保证拖动区与可交互按钮互不遮挡，
-/// 并在 macOS 上左侧预留 `76px` 红绿灯安全区、右侧隐藏 Windows 三键。
+/// 渲染主控制台顶部 `40px` 自定义无框极简标题栏：整条标题栏提升为外层 `WindowDragRegion`，
+/// 品牌、空白边距与按钮间隙全部可拖，右侧交互图标与原生三键各自精确 `.occlude()` 防拖动抢占；
+/// 保留左侧 `76px` 红绿灯安全区与右侧 Windows 三键布局预算。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -62,8 +63,8 @@ pub fn render(
         visible_window_control_count(window),
     );
 
-    div()
-        .id("console-titlebar")
+    WindowDragRegion::new("console-titlebar")
+        .overlay_blocked(overlay_blocked)
         .h(height)
         .w_full()
         .flex_shrink_0()
@@ -77,8 +78,8 @@ pub fn render(
         .items_center()
         .justify_between()
         .child(
-            WindowDragRegion::new("console-titlebar-brand")
-                .overlay_blocked(overlay_blocked)
+            div()
+                .id("console-titlebar-brand")
                 .flex()
                 .items_center()
                 .gap(px(9.0))
@@ -94,8 +95,8 @@ pub fn render(
                 ),
         )
         .child(
-            WindowDragRegion::new("console-titlebar-drag-space")
-                .overlay_blocked(overlay_blocked)
+            div()
+                .id("console-titlebar-drag-space")
                 .flex_1()
                 .min_w(px(48.0))
                 .h_full(),
@@ -176,7 +177,8 @@ struct TitlebarIconButtonSpec {
 }
 
 /// 渲染标题栏右侧 `32×30` 图标功能按钮：
-/// 激活态保持清晰的选中底色与语义色，悬停时维持语义前景与柔和强调底色而不退化为中性灰。
+/// 激活态保持清晰的选中底色与语义色，悬停时维持语义前景与柔和强调底色而不退化为中性灰；
+/// 精确命中框通过 `.titlebar_occlude()` 排除外层标题栏拖动区，防止按钮被 Windows 原生 `HTCAPTION` 或显式拖动抢占。
 fn titlebar_icon_button(
     spec: TitlebarIconButtonSpec,
     theme: ThemeTokens,
@@ -188,6 +190,7 @@ fn titlebar_icon_button(
 
     div()
         .id(spec.id)
+        .titlebar_occlude()
         .role(Role::Button)
         .aria_label(spec.tooltip)
         .relative()

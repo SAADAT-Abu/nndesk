@@ -19,6 +19,7 @@ pub mod palette;
 pub mod ui_motion;
 pub mod ui_popup;
 pub mod ui_surface;
+pub mod window_controls;
 
 pub use metrics::UiMetrics;
 pub use palette::{

@@ -34,7 +34,7 @@ use crate::{
             titlebar_separator, visible_window_control_count,
         },
     },
-    window_drag::WindowDragRegion,
+    window_drag::{TitlebarInteractiveExt, WindowDragRegion},
 };
 
 pub use crate::session::{
@@ -143,7 +143,7 @@ pub fn estimate_topbar_left_tabs_budget_px(
     (viewport_width_px - left_fixed - right_items_w - win_ctrl_total).max(0.0)
 }
 
-/// 在顶栏拖动区按下时收起互斥弹层并归还画布捕获与焦点，保证品牌区与空白拖动区均可优雅收起弹层。
+/// 在顶栏拖动区按下时收起互斥弹层并归还画布捕获与焦点，保证品牌区、空白、边距与控件间隙均可优雅收起弹层。
 fn dismiss_topbar_popover_on_drag(
     view: &mut RemoteSessionView,
     _event: &MouseDownEvent,
@@ -154,7 +154,9 @@ fn dismiss_topbar_popover_on_drag(
     view.restore_canvas_capture_state(window, cx);
 }
 
-/// 渲染 `36px` 超薄远程会话顶栏，让 95% 以上窗口面积留给远端画面。
+/// 渲染 `36px` 超薄远程会话顶栏，让 95% 以上窗口面积留给远端画面：
+/// 整条顶栏作为外层 `WindowDragRegion`，所有非按钮像素（含红绿灯避让区、页签间隙与右侧按钮间隙）可拖，
+/// 可交互触发器与页签各自精确 `.occlude()`，避免邻接空白形成拖动死区。
 pub fn render(
     view: &RemoteSessionView,
     theme: ThemeTokens,
@@ -210,8 +212,11 @@ pub fn render(
     let btn_w = px(if compact_bar { 26.0 } else { 28.0 });
     let cc_shortcut = format_local_shortcut(LocalShortcutAction::ToggleControlCenter);
 
-    div()
-        .id("session-topbar")
+    WindowDragRegion::new("session-topbar")
+        .overlay_blocked(overlay_blocked)
+        .when(popover_open, |region| {
+            region.on_press(cx.listener(dismiss_topbar_popover_on_drag))
+        })
         .h(height)
         .w_full()
         .flex_shrink_0()
@@ -234,18 +239,15 @@ pub fn render(
                 .items_center()
                 .h_full()
                 .child(
-                    WindowDragRegion::new("session-topbar-brand-drag")
+                    div()
+                        .id("session-topbar-brand-drag")
                         .flex()
                         .items_center()
                         .h_full()
                         .flex_shrink_0()
                         .gap(brand_gap)
-                        // 将原外层间隙合并进品牌拖动区右内边距，扩大 520px 迷你窗品牌命中区。
+                        // 将原外层间隙合并进品牌区右内边距，扩大 520px 迷你窗可拖命中区。
                         .pr(brand_gap)
-                        .overlay_blocked(overlay_blocked)
-                        .when(popover_open, |region| {
-                            region.on_press(cx.listener(dismiss_topbar_popover_on_drag))
-                        })
                         .child(brand_mark(20.0))
                         .when(layout_policy.show_device_name, |brand_drag| {
                             brand_drag.child(
@@ -277,14 +279,11 @@ pub fn render(
                             cx,
                         ))
                         .child(
-                            WindowDragRegion::new("session-topbar-drag-space")
+                            div()
+                                .id("session-topbar-drag-space")
                                 .flex_1()
                                 .min_w(px(if compact_bar { 4.0 } else { 14.0 }))
-                                .h_full()
-                                .overlay_blocked(overlay_blocked)
-                                .when(popover_open, |region| {
-                                    region.on_press(cx.listener(dismiss_topbar_popover_on_drag))
-                                }),
+                                .h_full(),
                         ),
                 ),
         )
@@ -336,6 +335,7 @@ pub fn render(
                     right.child(
                         div()
                             .id("session-topbar-pf-badge")
+                            .titlebar_occlude()
                             .h(px(20.0))
                             .px(px(6.0))
                             .rounded_full()
@@ -370,6 +370,7 @@ pub fn render(
                     right.child(
                         div()
                             .id("session-mini-restore-btn")
+                            .titlebar_occlude()
                             .h(px(24.0))
                             .px(px(6.0))
                             .rounded(theme.radius_ctrl)
@@ -452,6 +453,7 @@ pub fn render(
                     });
                     div()
                         .id("session-control-center-trigger")
+                        .titlebar_occlude()
                         .h(px(26.0))
                         .when(!show_label, |btn| btn.w(btn_w).justify_center())
                         .when(show_label, |btn| btn.px(px(9.0)).gap(px(5.0)))

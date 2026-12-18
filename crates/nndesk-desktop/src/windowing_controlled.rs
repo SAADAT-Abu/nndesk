@@ -89,7 +89,14 @@ pub(super) fn sync_incoming_host_banner(
         }),
         focus: false,
         show: true,
-        kind: WindowKind::PopUp,
+        // macOS/Windows 继续使用非激活浮窗 `PopUp`；Linux X11 下 `PopUp` 会设置
+        // `override_redirect=1`，导致窗口管理器忽略 `_NET_WM_MOVERESIZE`（`start_window_move()`），
+        // 因此 Linux 改用受窗口管理器接管的 `Floating` 保证被控胶囊可正常拖动。
+        kind: if cfg!(target_os = "linux") {
+            WindowKind::Floating
+        } else {
+            WindowKind::PopUp
+        },
         is_movable: true,
         is_resizable: false,
         is_minimizable: false,

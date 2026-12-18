@@ -23,11 +23,13 @@ use crate::{
         ui_popup::{popup_divider, popup_surface, submenu_group_title, submenu_option_row},
         ui_surface::{native_window_controls, session_topbar_budget, visible_window_control_count},
     },
-    window_drag::WindowDragRegion,
+    window_drag::{TitlebarInteractiveExt, WindowDragRegion},
 };
 
 /// 渲染远程终端窗口顶部 `38px` 页签栏与窗口控制簇：
-/// 中间标题与空白弹性区接入 `WindowDragRegion`，Shell 菜单展开时按下拖动区先收起菜单并允许继续拖动，保护页签、重命名、关闭与粘贴按钮。
+/// 整条顶栏作为外层 `WindowDragRegion`，页签间隙、标题空白区与左右边距均可拖；
+/// 页签、行内重命名/关闭、新建/Shell 菜单与粘贴按钮各自精确 `.occlude()` 防拖动抢占，
+/// Shell 菜单展开时按下外层拖动区先收起菜单并允许继续拖动。
 pub(super) fn render_topbar(
     view: &TerminalView,
     theme: ThemeTokens,
@@ -67,6 +69,7 @@ pub(super) fn render_topbar(
         tabs_row = tabs_row.child(
             div()
                 .id(tab_el_id)
+                .titlebar_occlude()
                 .h(px(31.0))
                 .min_w(px(96.0))
                 .max_w(px(210.0))
@@ -108,6 +111,7 @@ pub(super) fn render_topbar(
                 .child(if is_renaming {
                     div()
                         .id("term-rename-input-host")
+                        .titlebar_occlude()
                         .w(px(108.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, _, cx| cx.stop_propagation())
@@ -129,6 +133,7 @@ pub(super) fn render_topbar(
                     el.child(
                         div()
                             .id(edit_btn_id)
+                            .titlebar_occlude()
                             .w(px(16.0))
                             .h(px(16.0))
                             .rounded(px(4.0))
@@ -150,6 +155,7 @@ pub(super) fn render_topbar(
                 .child(
                     div()
                         .id(close_btn_id)
+                        .titlebar_occlude()
                         .w(px(16.0))
                         .h(px(16.0))
                         .rounded(px(4.0))
@@ -181,6 +187,7 @@ pub(super) fn render_topbar(
             .child(
                 div()
                     .id("term-new-default-btn")
+                    .titlebar_occlude()
                     .w(px(26.0))
                     .h(px(26.0))
                     .rounded(theme.radius_ctrl)
@@ -215,6 +222,7 @@ pub(super) fn render_topbar(
             .child(
                 div()
                     .id("term-shell-menu-btn")
+                    .titlebar_occlude()
                     .w(px(18.0))
                     .h(px(26.0))
                     .rounded(theme.radius_sm)
@@ -255,8 +263,7 @@ pub(super) fn render_topbar(
             }),
     );
 
-    div()
-        .id("nndesk-terminal-topbar")
+    WindowDragRegion::new("nndesk-terminal-topbar")
         .w_full()
         .h(px(38.0))
         .flex_shrink_0()
@@ -268,9 +275,18 @@ pub(super) fn render_topbar(
         .justify_between()
         .pl(px(budget.left_inset_px))
         .when(!budget.show_right_window_controls, |bar| bar.pr(px(10.0)))
+        .when(menu_open, |drag| {
+            drag.on_press(cx.listener(
+                |view: &mut TerminalView, _: &MouseDownEvent, _window, cx| {
+                    view.shell_menu_open = false;
+                    cx.notify();
+                },
+            ))
+        })
         .child(tabs_row)
         .child(
-            WindowDragRegion::new("nndesk-terminal-topbar-drag")
+            div()
+                .id("nndesk-terminal-topbar-drag")
                 .h_full()
                 .flex_1()
                 .min_w(px(28.0))
@@ -278,14 +294,6 @@ pub(super) fn render_topbar(
                 .items_center()
                 .justify_end()
                 .px(px(10.0))
-                .when(menu_open, |drag| {
-                    drag.on_press(cx.listener(
-                        |view: &mut TerminalView, _: &MouseDownEvent, _window, cx| {
-                            view.shell_menu_open = false;
-                            cx.notify();
-                        },
-                    ))
-                })
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -309,6 +317,7 @@ pub(super) fn render_topbar(
                 .child(
                     div()
                         .id("term-paste-btn")
+                        .titlebar_occlude()
                         .h(px(24.0))
                         .px(px(8.0))
                         .rounded(theme.radius_ctrl)

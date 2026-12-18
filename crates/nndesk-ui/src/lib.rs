@@ -83,6 +83,7 @@ pub use theme::{
         MACOS_TRAFFIC_LIGHT_INSET_PX, TitlebarLayoutBudget, console_titlebar_budget,
         control_center_right_offset_px, session_topbar_budget, titlebar_layout_budget,
     },
+    window_controls::{register_window_should_close, request_window_close},
 };
 /// 返回界面层对齐的默认窗口基础标题，供桌面端组合根校验依赖接线与窗口标题。
 pub fn application_title() -> &'static str {

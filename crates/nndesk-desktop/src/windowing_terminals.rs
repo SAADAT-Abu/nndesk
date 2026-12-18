@@ -124,7 +124,7 @@ fn mount_terminal_window(
     match gpui_kit::open_window(window_options, cx, move |window, cx| {
         let target_handle = window.window_handle();
         let appearance = window.appearance();
-        window.on_window_should_close(cx, move |_window, _cx| {
+        nndesk_ui::register_window_should_close(window, cx, move |_window, _cx| {
             bridge_for_close.shutdown();
             let matched = {
                 let mut guard = reg_for_close.borrow_mut();

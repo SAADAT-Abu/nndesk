@@ -18,7 +18,7 @@ use super::StandaloneAppWindowView;
 use crate::{
     ThemeTokens, current_local_os, session_topbar_budget,
     theme::ui_surface::{native_window_controls, visible_window_control_count},
-    window_drag::WindowDragRegion,
+    window_drag::{TitlebarInteractiveExt, WindowDragRegion},
 };
 
 /// 两种窗口图标共用 PNG 限额，避免小型远端元数据触发超大像素分配。
@@ -50,8 +50,9 @@ pub(super) fn icon_image(png: Option<&[u8]>) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
 
-/// 沿用平台标题栏安全区，长标题仅在拖动区域内省略，不挤压窗口控制键；
-/// 应用图标、标题、设备名与空白伸展区统一接入 `WindowDragRegion`，菜单浮层打开时阻断拖动，保护右侧「更多」菜单按钮。
+/// 沿用平台标题栏安全区，长标题仅在拖动区内省略，不挤压窗口控制键；
+/// 整条标题栏作为外层 `WindowDragRegion`，应用图标、标题、设备名、边距与空白伸展区均可拖，
+/// 菜单入口精确 `.titlebar_interactive()` 阻断冒泡与命中抢占，菜单浮层打开时阻断拖动保护右侧菜单按钮。
 pub(super) fn render(
     view: &StandaloneAppWindowView,
     window: &Window,
@@ -75,7 +76,8 @@ pub(super) fn render(
         Some(image) => img(image.clone()).size(edge).into_any_element(),
         None => Icon::new(IconName::AppWindow).size(edge).into_any_element(),
     };
-    div()
+    WindowDragRegion::new("standalone-app-topbar")
+        .overlay_blocked(view.interaction.menu_open)
         .flex()
         .items_center()
         .flex_shrink_0()
@@ -85,7 +87,8 @@ pub(super) fn render(
         .border_b_1()
         .border_color(theme.border)
         .child(
-            WindowDragRegion::new("standalone-app-topbar-drag")
+            div()
+                .id("standalone-app-topbar-drag")
                 .flex()
                 .flex_1()
                 .min_w_0()
@@ -93,7 +96,6 @@ pub(super) fn render(
                 .h_full()
                 .items_center()
                 .gap(metrics.gap_sm)
-                .overlay_blocked(view.interaction.menu_open)
                 .child(div().flex_shrink_0().size(edge).child(icon))
                 .child(
                     div()
@@ -135,6 +137,7 @@ pub(super) fn render(
                         .tooltip(|window, cx| {
                             Tooltip::new("更多操作 (Ctrl+Alt+M)").build(window, cx)
                         })
+                        .titlebar_interactive()
                         .on_click(cx.listener(|view, _, window, cx| view.toggle_menu(window, cx)))
                         .child(Icon::new(IconName::Ellipsis).size(metrics.icon_size)),
                 )

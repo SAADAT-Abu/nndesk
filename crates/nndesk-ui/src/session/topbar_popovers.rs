@@ -27,6 +27,7 @@ use crate::{
             submenu_option_row_disabled_with_badge,
         },
     },
+    window_drag::TitlebarInteractiveExt,
 };
 
 /// 顶栏快捷麦克风按钮点击后的确定性动作。
@@ -124,7 +125,8 @@ pub fn resolve_topbar_mic_button_state(
     }
 }
 
-/// 渲染顶栏右侧 `[🎙 麦克风快捷开关]` 按钮；同时反映虚拟麦克风与语音对讲态，不可用或确认在途时点击同样弹出明确中文状态说明。
+/// 渲染顶栏右侧 `[🎙 麦克风快捷开关]` 按钮；同时反映虚拟麦克风与语音对讲态，不可用或确认在途时点击同样弹出明确中文状态说明；
+/// 精确命中框 `.titlebar_occlude()` 避免被外层整条顶栏拖动区抢占点击或触发错误拖动。
 pub fn render_mic_toggle_button(
     state: TopbarMicButtonState,
     compact_bar: bool,
@@ -136,6 +138,7 @@ pub fn render_mic_toggle_button(
 
     div()
         .id("session-mic-toggle")
+        .titlebar_occlude()
         .w(px(if compact_bar { 26.0 } else { 28.0 }))
         .h(px(26.0))
         .flex_shrink_0()
@@ -178,7 +181,8 @@ pub fn render_mic_toggle_button(
         .into_any_element()
 }
 
-/// 渲染顶栏右侧 `[🔊 本地静音]` 快捷按钮（拆离自 `topbar.rs` 以维持单文件 `<= 500` 行）。
+/// 渲染顶栏右侧 `[🔊 本地静音]` 快捷按钮（拆离自 `topbar.rs` 以维持单文件 `<= 500` 行）；
+/// 精确命中框 `.titlebar_occlude()` 与邻近按钮间隙分隔，保证静音按钮可点且间隙仍可拖。
 pub fn render_audio_toggle_button(
     audio_supported: bool,
     disabled_reason: Option<String>,
@@ -197,6 +201,7 @@ pub fn render_audio_toggle_button(
     });
     div()
         .id("session-audio-toggle")
+        .titlebar_occlude()
         .w(width)
         .h(px(26.0))
         .rounded(theme.radius_ctrl)

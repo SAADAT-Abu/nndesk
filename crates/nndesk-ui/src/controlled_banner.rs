@@ -22,7 +22,7 @@ use nndesk_application::ports::storage::ThemePreference;
 use crate::{
     bridge::{IncomingControllerSession, UiAppBridge},
     theme::{ActiveThemePreferences, ThemeTokens, apply_theme_preference},
-    window_drag::WindowDragRegion,
+    window_drag::{TitlebarInteractiveExt, WindowDragRegion},
 };
 
 /// 格式化秒数为 `HH:MM:SS` 等宽时长文本。
@@ -102,8 +102,9 @@ impl HostControlledBannerView {
 }
 
 impl Render for HostControlledBannerView {
-    /// 渲染被控胶囊摘要与操作按钮：摘要区接入 `WindowDragRegion` 并禁用双击缩放，
-    /// 右侧操作按钮保持在拖动区之外，摘要区通过右内边距吸收间隔避免中部死区。
+    /// 渲染被控胶囊摘要与操作按钮：整条胶囊作为外层 `WindowDragRegion` 并禁用双击缩放，
+    /// 摘要、左右边距、按钮间隙与盾牌图标像素均可拖；「详情」「断开」两个 `Button` 各自
+    /// `.titlebar_interactive()` 仅遮挡自身精确命中框，既保留点击又避免按钮间隙形成拖动死区。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ThemeTokens::current(window, cx);
         let count = self.controllers.len();
@@ -120,8 +121,8 @@ impl Render for HostControlledBannerView {
         };
         let expand_cb = Arc::clone(&self.on_expand_console);
 
-        div()
-            .id("nndesk-host-controlled-banner")
+        WindowDragRegion::new("nndesk-host-controlled-banner")
+            .allow_double_click(false)
             .size_full()
             .px(px(12.0))
             .bg(theme.popup_surface)
@@ -132,7 +133,8 @@ impl Render for HostControlledBannerView {
             .items_center()
             .justify_between()
             .child(
-                WindowDragRegion::new("host-controlled-banner-drag")
+                div()
+                    .id("host-controlled-banner-drag")
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -140,7 +142,6 @@ impl Render for HostControlledBannerView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .allow_double_click(false)
                     .child(
                         div()
                             .w(px(8.0))
@@ -180,6 +181,7 @@ impl Render for HostControlledBannerView {
                             .xsmall()
                             .icon(IconName::Maximize2)
                             .label("详情")
+                            .titlebar_interactive()
                             .on_click(cx.listener(move |_, _, _, _| {
                                 (expand_cb)();
                             })),
@@ -189,6 +191,7 @@ impl Render for HostControlledBannerView {
                             .danger()
                             .xsmall()
                             .label("断开")
+                            .titlebar_interactive()
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let _ = view.bridge.disconnect_all_incoming_controllers();
                                 view.controllers = view.bridge.incoming_controllers();

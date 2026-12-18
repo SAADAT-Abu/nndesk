@@ -38,6 +38,7 @@ use crate::{
         ThemeTokens,
         ui_popup::{PopupSwitchRowSpec, popup_divider, popup_surface, popup_switch_row},
     },
+    window_drag::TitlebarInteractiveExt,
 };
 
 /// 将信号语义色调映射为当前浅/深主题语义色（零硬编码色值）。
@@ -83,7 +84,8 @@ pub fn render_signal_bars(level: u8, active_color: Hsla, theme: ThemeTokens) -> 
         .into_any_element()
 }
 
-/// 渲染顶栏可点击信号格 + 会话计时器触发胶囊：悬停与展开态均有清晰反馈，会话终态时禁用弹层触发。
+/// 渲染顶栏可点击信号格 + 会话计时器触发胶囊：悬停与展开态均有清晰反馈，会话终态时禁用弹层触发；
+/// 精确命中框 `.titlebar_occlude()` 防止该胶囊被外层整条顶栏拖动区抢占点击。
 pub fn render_signal_indicator_trigger(
     telemetry: &TelemetrySnapshot,
     elapsed_text: String,
@@ -104,6 +106,7 @@ pub fn render_signal_indicator_trigger(
 
     div()
         .id("session-net-indicator")
+        .titlebar_occlude()
         .h(px(26.0))
         .px(px(6.0))
         .rounded(theme.radius_ctrl)

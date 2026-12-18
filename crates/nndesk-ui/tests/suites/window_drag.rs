@@ -1,11 +1,11 @@
-//! `WindowDragRegion` 外置单元测试套件：锁死 macOS 窗口级 Capture 拖动状态机、双击门控、
-//! 丢失 MouseUp 自恢复、阻断与多窗口隔离、平台门控以及被控胶囊禁用双击等关键不变量。
+//! `WindowDragRegion` 外置单元测试套件：锁死 macOS/Linux 窗口级 Capture 拖动状态机、双击门控、
+//! 丢失 MouseUp 自恢复、阻断与多窗口隔离、被控胶囊禁用双击。
+//! 真实 GPUI 窗口/派发、激活边沿与 Linux 三键回归位于同目录 `window_drag_lifecycle.rs`、`window_drag_dispatch.rs`。
 //!
 //! @author kongweiguang
 
 use super::*;
 use gpui_kit::{MouseButton, Point, point, px};
-use nndesk_domain::DeviceOs;
 
 /// 统一的拖动区按下原点（模拟迷你窗内 `20px` 窄拖动区的一处落点）。
 fn origin() -> Point<Pixels> {
@@ -260,15 +260,6 @@ fn multiple_windows_keep_drag_state_isolated() {
     assert_eq!(window_b.phase, DragPhase::Idle);
 }
 
-/// 仅 macOS 启用显式拖动；Windows/Linux/未知平台不产生任何应用侧拖动或双击动作。
-#[test]
-fn windows_and_linux_disable_explicit_drag_actions() {
-    for os in [DeviceOs::Windows, DeviceOs::Linux, DeviceOs::Unknown] {
-        assert!(!uses_explicit_drag(os));
-    }
-    assert!(uses_explicit_drag(DeviceOs::MacOs));
-}
-
 /// 被控提示胶囊关闭双击监听，但仍保留 macOS 左键拖动能力。
 #[test]
 fn controlled_banner_disables_double_click_but_keeps_drag() {
@@ -340,34 +331,6 @@ fn cancel_resets_any_phase_to_idle_idempotently() {
     assert_eq!(reused.phase, DragPhase::Pressed { origin: origin() });
 }
 
-/// 失活和遮罩 opening 直接复位所有阶段，重新活跃不会恢复过期按压或双击资格。
-#[test]
-fn deactivation_and_mask_opening_reset_immediately() {
-    let mut deactivated = pressed_state();
-    deactivated.sync_lifecycle(false, false);
-    assert_eq!(deactivated.phase, DragPhase::Idle);
-    deactivated.sync_lifecycle(true, false);
-    assert_eq!(deactivated.phase, DragPhase::Idle);
-    assert_eq!(deactivated.double_click(false), DragAction::None);
-
-    let mut moving = pressed_state();
-    assert_eq!(
-        moving
-            .capture_move(at(30.0, 10.0), Some(MouseButton::Left), false, false)
-            .0,
-        DragAction::StartMove
-    );
-    moving.sync_lifecycle(true, true);
-    assert_eq!(moving.phase, DragPhase::Idle);
-
-    let mut released = pressed_state();
-    released.capture_release(MouseButton::Left, true, false);
-    assert_eq!(released.phase, DragPhase::ReleasedForClick);
-    released.sync_lifecycle(true, true);
-    assert_eq!(released.phase, DragPhase::Idle);
-    assert_eq!(released.double_click(false), DragAction::None);
-}
-
 /// 原生移动接管后立即失效，后续 Capture 移动和抬起不得补触发拖动或双击。
 #[test]
 fn native_move_takeover_resets_before_the_next_mouse_event() {
@@ -388,75 +351,4 @@ fn native_move_takeover_resets_before_the_next_mouse_event() {
     state.capture_release(MouseButton::Left, true, false);
     assert_eq!(state.phase, DragPhase::Idle);
     assert_eq!(state.double_click(false), DragAction::None);
-}
-
-/// 真实 GPUI 窗口失活观察者同步复位，不依赖下一帧绘制或另一次鼠标事件。
-#[gpui_kit::test]
-fn real_window_deactivation_resets_drag_state(cx: &mut gpui_kit::TestAppContext) {
-    struct Harness {
-        state: gpui_kit::Entity<WindowDragState>,
-    }
-    impl gpui_kit::Render for Harness {
-        fn render(
-            &mut self,
-            _: &mut gpui_kit::Window,
-            _: &mut gpui_kit::Context<Self>,
-        ) -> impl gpui_kit::IntoElement {
-            gpui_kit::div()
-        }
-    }
-
-    cx.update(gpui_kit::init);
-    let (view, cx) = cx.add_window_view(|window, cx| Harness {
-        state: cx.new(|cx| WindowDragState::new(window, cx)),
-    });
-    let state = view.read_with(cx, |harness, _| harness.state.clone());
-    cx.update(|window, _| window.activate_window());
-    cx.run_until_parked();
-    assert!(cx.update(|window, _| window.is_window_active()));
-    cx.update(|_, app| {
-        state.update(app, |state, _| {
-            assert!(state.press(origin(), false, false));
-        });
-    });
-    assert_eq!(
-        state.read_with(cx, |state, _| state.phase),
-        DragPhase::Pressed { origin: origin() }
-    );
-
-    cx.deactivate_window();
-    assert_eq!(
-        state.read_with(cx, |state, _| state.phase),
-        DragPhase::Idle,
-        "失活返回时必须已经为 Idle，不得等待下一帧"
-    );
-}
-
-/// 窗口销毁时 keyed state 及其激活观察者一起释放，不会留下悬挂回调。
-#[gpui_kit::test]
-fn window_destruction_releases_drag_state_and_observers(cx: &mut gpui_kit::TestAppContext) {
-    struct Harness {
-        state: gpui_kit::Entity<WindowDragState>,
-    }
-    impl gpui_kit::Render for Harness {
-        fn render(
-            &mut self,
-            _: &mut gpui_kit::Window,
-            _: &mut gpui_kit::Context<Self>,
-        ) -> impl gpui_kit::IntoElement {
-            gpui_kit::div()
-        }
-    }
-
-    cx.update(gpui_kit::init);
-    let (view, cx) = cx.add_window_view(|window, cx| Harness {
-        state: cx.new(|cx| WindowDragState::new(window, cx)),
-    });
-    let state = view.read_with(cx, |harness, _| harness.state.clone());
-    let weak = state.downgrade();
-    drop(state);
-    drop(view);
-    cx.update(|window, _| window.remove_window());
-    cx.run_until_parked();
-    assert!(weak.upgrade().is_none());
 }
