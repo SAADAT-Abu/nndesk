@@ -175,6 +175,8 @@ fn real_gpui_dispatch_occludes_controls_and_keeps_margins_and_gaps_draggable(
 
     cx.update(gpui_kit::init);
     let (view, cx) = cx.add_window_view(|_, _| DragDispatchHarness::default());
+    #[cfg(target_os = "linux")]
+    ensure_client_decorations(cx);
 
     // 1. 左边界空白（无控件）触发外层拖动按压。
     cx.update(|window, cx| {
@@ -288,6 +290,53 @@ fn real_gpui_dispatch_occludes_controls_and_keeps_margins_and_gaps_draggable(
             "Min/Max/Close 必须遮挡外层拖动区，不能触发拖动"
         );
     }
+
+    // 7. Linux SSD（Decorations::Server）由窗口管理器绘制标题栏控制键，
+    //    应用侧必须隐藏自绘三键、控件计数归零且布局预算收回右侧控制区。
+    #[cfg(target_os = "linux")]
+    {
+        use crate::theme::ui_surface::{session_topbar_budget, visible_window_control_count};
+        use nndesk_domain::DeviceOs;
+
+        let handle = cx.windows()[0];
+        cx.cx
+            .simulate_window_decorations_change(handle, gpui_kit::Decorations::Server);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                visible_window_control_count(window),
+                0,
+                "Linux SSD 下应用侧自绘控制键计数必须归零"
+            );
+            for id in [
+                ("test-win-ctrl", 1u32),
+                ("test-win-ctrl", 2u32),
+                ("test-win-ctrl", 3u32),
+            ] {
+                assert!(
+                    window.try_find(id).is_none(),
+                    "Linux SSD 下不得渲染重复控制键 {id:?}"
+                );
+            }
+        });
+        let budget = session_topbar_budget(DeviceOs::Linux, 42.0, 0);
+        assert!(!budget.show_right_window_controls);
+        assert_eq!(budget.right_controls_width_px, 0.0);
+        assert_eq!(budget.right_edge_padding_px, 10.0);
+    }
+}
+
+/// Linux 测试窗口默认处于 `Decorations::Server`；为验证 CSD 下自绘控制键与遮挡派发，
+/// 初始化后显式切换为客户端装饰，与 `tests/suites/window_controls.rs` 的真实窗口配置一致。
+#[cfg(target_os = "linux")]
+fn ensure_client_decorations(vcx: &gpui_kit::VisualTestContext) {
+    let handle = vcx.windows()[0];
+    vcx.cx.simulate_window_decorations_change(
+        handle,
+        gpui_kit::Decorations::Client {
+            tiling: gpui_kit::Tiling::default(),
+        },
+    );
 }
 
 /// 全屏下顶栏拖动被阻断，但轻量 `on_press` 仍必须执行以便收起 Shell 菜单/互斥弹层。

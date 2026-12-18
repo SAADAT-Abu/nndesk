@@ -185,7 +185,7 @@ pub fn render_network_stats_popover(
             local_arch: std::env::consts::ARCH,
             client_version: env!("CARGO_PKG_VERSION"),
         },
-        view.manual_p2p_upgrade_pending.is_some(),
+        view.path_feedback.manual_p2p_upgrade_pending(),
     );
     let signal_color = signal_tone_color(model.signal.tone, theme);
     let rtt_color = match model.signal.tone {

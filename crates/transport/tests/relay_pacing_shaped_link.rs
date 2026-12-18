@@ -572,7 +572,8 @@ fn reference_chain_break_requires_newer_idr_and_preserves_throttled_callback_on_
         Some(Duration::from_millis(50))
     );
 
-    // 旧保留 IDR 在节流待触发期间出队也不得清除断链或取消待触发回调。
+    // 旧保留 IDR 即使已在节流待触发期间出队，也必须直接拒绝丢弃：不得占用新链路带宽，
+    // 也不得错误武装首帧排空保护；断链状态与后续催促回调必须继续保留。
     let t110 = t0 + Duration::from_millis(110);
     let outcome = backlog.lock().expect("backlog").dequeue_for_sender(t110);
     assert!(!outcome.chain_broken);
@@ -587,20 +588,20 @@ fn reference_chain_break_requires_newer_idr_and_preserves_throttled_callback_on_
         &shared_skip_flag,
         &on_idr_needed,
     ) {
-        SenderFrameSelection::Ready {
-            frame,
-            keyframe_repairs_chain,
-            ..
-        } => {
-            assert_eq!(frame.header.frame_seq, 1);
-            assert!(!keyframe_repairs_chain);
-        }
-        other => panic!("旧 IDR 应能出队但不得修复参考链: {other:?}"),
+        SenderFrameSelection::SkippedDelta => {}
+        other => panic!("旧/非修复 IDR 必须直接拒绝丢弃，不得进入 Ready: {other:?}"),
     }
     assert!(recovery.idr_state().is_skipping_deltas());
     assert!(shared_skip_flag.load(Ordering::Acquire));
     assert!(backlog.lock().expect("backlog").is_reference_chain_broken());
     assert_eq!(backlog.lock().expect("backlog").broken_after_seq(), Some(4));
+    assert!(
+        !backlog
+            .lock()
+            .expect("backlog")
+            .is_first_idr_stream_draining(),
+        "被拒绝的旧 IDR 不得武装首帧排空保护"
+    );
     assert_eq!(
         recovery.next_wakeup_delay(t110),
         Some(Duration::from_millis(40))
@@ -774,7 +775,8 @@ fn dequeue_time_expiration_behind_old_idr_preserves_recovery_demand_on_idle_prod
     assert!(recovery.idr_state().is_skipping_deltas());
     assert!(shared_skip_flag.load(Ordering::Acquire));
 
-    // 随后处理旧 IDR 也不能清除跳过态、断链标志或恢复需求。
+    // 随后处理旧 IDR 也必须直接拒绝丢弃：不得占用带宽或武装首帧排空保护，
+    // 同时继续保留跳过态、断链标志与后续恢复催促需求。
     match recovery.handle_dequeued_frame(
         &backlog,
         old_idr,
@@ -783,16 +785,20 @@ fn dequeue_time_expiration_behind_old_idr_preserves_recovery_demand_on_idle_prod
         &shared_skip_flag,
         &on_idr_needed,
     ) {
-        SenderFrameSelection::Ready {
-            keyframe_repairs_chain,
-            ..
-        } => assert!(!keyframe_repairs_chain),
-        other => panic!("旧 IDR 应能出队但不得修复参考链: {other:?}"),
+        SenderFrameSelection::SkippedDelta => {}
+        other => panic!("旧/非修复 IDR 必须直接拒绝丢弃，不得进入 Ready: {other:?}"),
     }
     assert!(recovery.idr_state().is_skipping_deltas());
     assert!(shared_skip_flag.load(Ordering::Acquire));
     assert!(backlog.lock().expect("backlog").is_reference_chain_broken());
     assert_eq!(backlog.lock().expect("backlog").broken_after_seq(), Some(2));
+    assert!(
+        !backlog
+            .lock()
+            .expect("backlog")
+            .is_first_idr_stream_draining(),
+        "被拒绝的旧 IDR 不得武装首帧排空保护"
+    );
 
     // 编码器完全空闲时仍必须按正延迟安排催促回调，而不是丢失恢复需求。
     let reminder_delay = recovery

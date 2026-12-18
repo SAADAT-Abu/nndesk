@@ -1,7 +1,9 @@
 //! 共享窗口控制按钮渲染与跨平台关闭拦截登记：
-//! - 原生三键在 macOS 保持空输出，Windows 交给 `WindowControlArea` 原生命中测试；
+//! - 原生三键在 macOS 保持空输出，Windows 常规态交给 `WindowControlArea` 原生命中测试；
 //! - Linux X11/Wayland 后端忽略 `on_hit_test_window_control`，由客户端点击处理器执行
-//!   最小化/缩放/关闭，关闭动作统一走 `request_window_close` 拦截链；
+//!   最小化/缩放/关闭，且 server-side decorations 下隐藏自绘三键避免与系统标题栏重复；
+//! - Windows 全屏态下原生命中测试被 gpui 短路，改为挂载显式点击动作并由缩放键退出全屏；
+//! - 关闭动作统一走 `request_window_close` 拦截链；
 //! - `WindowCloseRegistry` 按 `WindowId` 保存每窗口关闭回调，并通过应用级 `on_window_closed` 订阅
 //!   在任意真实窗口销毁路径（含程序化 `window.remove_window()`）自动清理，杜绝条目与捕获资源泄漏。
 //!
@@ -9,7 +11,10 @@
 
 use std::{collections::HashMap, rc::Rc};
 
-use gpui_kit::{AnyElement, App, Global, Pixels, Subscription, Window, WindowId, div, prelude::*};
+use gpui_kit::{
+    AnyElement, App, Decorations, Global, Pixels, Subscription, Window, WindowControls, WindowId,
+    div, prelude::*,
+};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::{
     Hsla, MouseButton, Role, TestSupportExt, WindowControlArea,
@@ -17,9 +22,11 @@ use gpui_kit::{
     component::{Icon, Sizable as _},
 };
 
+use nndesk_domain::DeviceOs;
+
 use crate::theme::ThemeTokens;
 #[cfg(not(target_os = "macos"))]
-use crate::window_drag::TitlebarInteractiveExt;
+use crate::{session::input_bridge::current_local_os, window_drag::TitlebarInteractiveExt};
 
 /// 每窗口关闭拦截回调：返回 `true` 允许关闭，`false` 保留窗口并维持后续拦截资格。
 type WindowCloseHandler = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
@@ -116,9 +123,52 @@ pub fn request_window_close(window: &mut Window, cx: &mut App) {
     }
 }
 
-/// 渲染原生无框窗口控制按钮组（最小化 / 最大化还原 / 关闭），命中交给平台 `WindowControlArea`。
+/// 判断指定平台与窗口装饰模式是否由应用侧自绘窗口控制按钮：
+/// - macOS 始终由系统红绿灯承担窗口控制，不绘制右侧三键；
+/// - Linux 仅在客户端装饰（CSD）下自绘三键；`Decorations::Server` 时窗口管理器已托管标题栏
+///   与控制按钮，继续渲染会与系统三键重复，必须隐藏（无边框 Floating/CSD 请求 Client 时仍保留）；
+/// - Windows/未知平台不依赖服务端标题栏，必须保留自绘三键以覆盖隐藏原生标题栏场景。
+pub const fn renders_native_window_controls(platform: DeviceOs, decorations: Decorations) -> bool {
+    match platform {
+        DeviceOs::MacOs => false,
+        DeviceOs::Linux => matches!(decorations, Decorations::Client { .. }),
+        DeviceOs::Windows | DeviceOs::Unknown => true,
+    }
+}
+
+/// 判断窗口控制按钮是否需要客户端显式点击动作：
+/// - Linux X11/Wayland 忽略 `on_hit_test_window_control`，始终需要客户端显式派发动作；
+/// - Windows 非全屏继续走原生 `WM_NCHITTEST` 命中与系统命令，避免重复触发；
+/// - Windows 全屏时 gpui-pre-windows 直接短路命中测试，必须改挂显式动作才能恢复点击；
+/// - 未知平台沿用 Windows 回退策略，macOS 无自绘三键。
+pub const fn uses_explicit_window_controls(platform: DeviceOs, is_fullscreen: bool) -> bool {
+    match platform {
+        DeviceOs::MacOs => false,
+        DeviceOs::Linux => true,
+        DeviceOs::Windows | DeviceOs::Unknown => is_fullscreen,
+    }
+}
+
+/// 统计应用侧实际渲染的右侧系统窗口控制按钮数量：Linux server-side decorations 与 macOS
+/// 不渲染自绘三键，返回 `0` 让标题栏布局预算同步收回按钮宽度与分隔线，避免残留空占位。
+pub const fn visible_window_control_count_for(
+    platform: DeviceOs,
+    decorations: Decorations,
+    controls: WindowControls,
+) -> usize {
+    if !renders_native_window_controls(platform, decorations) {
+        return 0;
+    }
+    let minimize = if controls.minimize { 1 } else { 0 };
+    let maximize = if controls.maximize { 1 } else { 0 };
+    1 + minimize + maximize
+}
+
+/// 渲染原生无框窗口控制按钮组（最小化 / 最大化还原 / 关闭）。
 ///
-/// macOS 平台由系统原生红绿灯承担窗口控制，此处保持空输出杜绝右侧重复三键。
+/// macOS 平台由系统原生红绿灯承担窗口控制，此处保持空输出杜绝右侧重复三键；
+/// Linux `Decorations::Server` 下由窗口管理器绘制标题栏与控制键，同样返回空元素避免重复；
+/// 其余场景命中交给平台 `WindowControlArea`，并在 Linux 或 Windows 全屏态挂载显式点击动作。
 pub fn native_window_controls(
     id_prefix: &'static str,
     height: Pixels,
@@ -132,7 +182,13 @@ pub fn native_window_controls(
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let platform = current_local_os();
+        if !renders_native_window_controls(platform, window.window_decorations()) {
+            return div().into_any_element();
+        }
         let supported = window.window_controls();
+        let is_fullscreen = window.is_fullscreen();
+        let explicit_actions = uses_explicit_window_controls(platform, is_fullscreen);
         let mut controls = div()
             .id((id_prefix, 0u32))
             .flex()
@@ -148,13 +204,15 @@ pub fn native_window_controls(
                 IconName::WindowMinimize,
                 "最小化窗口",
                 height,
-                false,
+                explicit_actions,
                 theme,
             ));
         }
 
         if supported.maximize {
-            let (icon, label) = if window.is_maximized() {
+            let (icon, label) = if is_fullscreen {
+                (IconName::WindowRestore, "退出全屏")
+            } else if window.is_maximized() {
                 (IconName::WindowRestore, "还原窗口")
             } else {
                 (IconName::WindowMaximize, "最大化窗口")
@@ -165,7 +223,7 @@ pub fn native_window_controls(
                 icon,
                 label,
                 height,
-                false,
+                explicit_actions,
                 theme,
             ));
         }
@@ -177,7 +235,7 @@ pub fn native_window_controls(
                 IconName::WindowClose,
                 "关闭窗口",
                 height,
-                true,
+                explicit_actions,
                 theme,
             ))
             .into_any_element()
@@ -187,8 +245,9 @@ pub fn native_window_controls(
 /// 渲染单个系统窗口控制按钮，关闭按钮悬停采用语义窗口关闭红底配高对比白字；
 /// 必须在外层标题栏已提升为拖动区后为自身命中框添加 `.occlude()`，否则 Windows 原生命中检测
 /// 按插入顺序先看到父级 `Drag` 会把最小化/最大化/关闭全部抢成 `HTCAPTION`，导致三键点击失效；
-/// Linux X11/Wayland 后端忽略 `on_hit_test_window_control`，因此额外挂载客户端点击处理并执行
-/// 最小化/缩放/关闭窗口动作，关闭动作必须经 `request_window_close` 保留关闭拦截语义。
+/// `explicit_actions` 仅在 Linux（后端忽略 `on_hit_test_window_control`）与 Windows 全屏
+/// （gpui 短路命中测试）启用，挂载客户端点击处理并执行最小化/缩放/关闭窗口动作，
+/// 非全屏 Windows 保持仅原生命中路径以杜绝系统命令与显式回调双重点击。
 #[cfg(not(target_os = "macos"))]
 fn window_control_button(
     id: (&'static str, u32),
@@ -196,9 +255,10 @@ fn window_control_button(
     icon: IconName,
     aria_label: &'static str,
     height: Pixels,
-    is_close: bool,
+    explicit_actions: bool,
     theme: ThemeTokens,
 ) -> AnyElement {
+    let is_close = matches!(area, WindowControlArea::Close);
     let hover_bg: Hsla = if is_close {
         theme.window_close_hover
     } else {
@@ -230,7 +290,7 @@ fn window_control_button(
         .window_control_area(area)
         .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
         .active(move |style| style.bg(active_bg).text_color(hover_fg))
-        .when(cfg!(target_os = "linux"), |button| {
+        .when(explicit_actions, |button| {
             button
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
@@ -287,9 +347,14 @@ impl WindowControlTarget for Window {
         Window::minimize_window(self);
     }
 
-    /// 代理到平台缩放/最大化切换请求。
+    /// 代理到平台缩放/最大化切换请求；全屏态下该键语义统一为退出全屏，
+    /// 避免 Windows 全屏窗口调用系统最大化命令无效或无法回到窗口态。
     fn zoom_window(&self) {
-        Window::zoom_window(self);
+        if self.is_fullscreen() {
+            self.toggle_fullscreen();
+        } else {
+            Window::zoom_window(self);
+        }
     }
 
     /// 走统一关闭拦截链，保证 Linux 自绘关闭键与系统关闭行为一致。
@@ -312,3 +377,7 @@ pub(crate) fn dispatch_window_control_action<T: WindowControlTarget>(
         None => {}
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/suites/window_controls.rs"]
+mod tests;

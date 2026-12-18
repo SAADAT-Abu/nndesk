@@ -225,7 +225,7 @@ impl AbrController {
         Self::new(AbrConfig::from_profile(profile))
     }
 
-    /// 以真实启动路径与 RTT 构造 ABR 控制器，并立即按该路径有效边界钳位首帧码率。
+    /// 以真实启动路径与 RTT 构造 ABR 控制器，并立即按该路径有效边界钳位首帧码率与帧率。
     ///
     /// 设计原因：宿主在首拍采样前就可能收到画质热切换，必须在构造时保留启动路径与 RTT，
     /// 避免 `reconfigure_from_profile` 退回裸区间而把慢速中继码率抬升至 `min_bitrate_kbps`。
@@ -240,13 +240,39 @@ impl AbrController {
         controller.current_bitrate_kbps = controller
             .current_bitrate_kbps
             .clamp(floor as f32, cap as f32);
+        let (min_fps, max_fps) = controller.config.effective_path_fps_bounds(path, rtt_ms);
+        controller.current_fps = controller.current_fps.clamp(min_fps, max_fps);
         controller
+    }
+
+    /// 清理路径或 QUIC `PathId` 切换前的全部时序与拥塞基线，避免旧链路污染新路径首拍。
+    ///
+    /// 约束：不清除当前码率/帧率及路径标识，由调用方随后按新路径边界钳位；清空 `last_update_at`
+    /// 可保证热切换后的下一条真实观察不会被旧路径的 250ms 节流窗口错误丢弃。
+    pub(crate) fn reset_path_state(&mut self) {
+        self.rtt_window.reset();
+        self.baseline_rtt_ms = None;
+        self.smoothed_rtt_ms = None;
+        self.last_raw_rtt_ms = None;
+        self.smoothed_jitter_ms = 0.0;
+        self.smoothed_loss_pct = 0.0;
+        self.prev_congestion = CongestionLevel::Healthy;
+        self.mild_streak = 0;
+        self.healthy_streak = 0;
+        self.cooldown_ticks = 0;
+        self.oscillation_streak = 0;
+        self.in_idle_hold = false;
+        self.idle_hold_ticks = 0;
+        self.bbr_warmup_ticks = 0;
+        self.last_congestion_at = None;
+        self.last_congestion_bitrate_kbps = None;
+        self.last_update_at = None;
     }
 
     /// 热更新目标 `StreamProfile` 上下限（如控制中心切换画质档位或帧率），不断开连接即刻生效。
     ///
-    /// 码率上下限始终按 `last_path` 与最近 RTT 的 `effective_path_bitrate_bounds` 钳位（无采样时
-    /// 以保守的 `Connecting`/启动路径边界处理），绝不在首拍前退回裸 `min..=max` 跳升中继码率。
+    /// 码率与帧率上下限始终按 `last_path` 与最近 RTT 的共享路径边界钳位（无采样时
+    /// 以保守的 `Connecting`/启动路径边界处理），绝不在首拍前退回裸区间跳升中继码率或把 600ms Relay 留在 60fps。
     pub fn reconfigure_from_profile(&mut self, profile: &StreamProfile) {
         let new_config = AbrConfig::from_profile(profile);
         let max_increased = new_config.max_bitrate_kbps > self.config.max_bitrate_kbps;
@@ -280,10 +306,36 @@ impl AbrController {
         {
             self.current_fps = self.current_fps.max(new_config.max_fps);
         }
-        self.current_fps = self
-            .current_fps
-            .clamp(new_config.min_fps, new_config.max_fps);
         self.config = new_config;
+        let (min_fps, max_fps) = if self.has_known_path {
+            self.config
+                .effective_path_fps_bounds(self.last_path, last_rtt_ms)
+        } else {
+            (self.config.min_fps, self.config.max_fps)
+        };
+        self.current_fps = self.current_fps.clamp(min_fps, max_fps);
+    }
+
+    /// 绑定真实活跃媒体路径与 RTT 后热更新 Profile，统一驱动码率/帧率与路径拥塞基线。
+    ///
+    /// 设计原因：宿主热切画质时必须复用 ABR 泵采样的真实 WebRTC/Iroh 媒体路径，而不是分别读取
+    /// 连接 stats 与 ABR 内部旧路径造成状态分叉；当路径变化时清理旧路径的 RTT/抖动/拥塞基线，
+    /// 避免 LAN 亚毫秒基线污染 600ms Relay（或反向继承慢中继基线），随后由同一
+    /// `effective_path_bitrate_bounds` 与 `effective_path_fps_bounds` 计算本次码率和帧率。
+    pub fn reconfigure_for_path(
+        &mut self,
+        profile: &StreamProfile,
+        path: TransportPathKind,
+        rtt_ms: u32,
+    ) {
+        if self.has_known_path && self.last_path != path {
+            self.reset_path_state();
+            self.last_quic_path_id = None;
+        }
+        self.last_path = path;
+        self.has_known_path = true;
+        self.last_raw_rtt_ms = Some(rtt_ms as f32);
+        self.reconfigure_from_profile(profile);
     }
 
     /// 返回当前生效的平滑推荐码率（kbps）。
@@ -335,7 +387,10 @@ impl AbrController {
         self.observe_internal(sample, Some(activity))
     }
 
-    /// 统一处理单次 ABR 采样更新：执行节流门禁、`path_kind`/`path_id` 切换基线重置、拥塞判定与平滑限幅。
+    /// 统一处理单次 ABR 采样更新：执行节流门禁、路径切换基线重置、拥塞判定与平滑限幅。
+    ///
+    /// 约束：`IdleHold` 只冻结主动帧率爬升，最新路径的 FPS 硬边界仍在每次采样后无条件钳制，
+    /// 避免静帧期间 RTT 恶化却继续沿用旧高帧率。
     fn observe_internal(
         &mut self,
         sample: &AbrSample,
@@ -371,6 +426,9 @@ impl AbrController {
             .saturating_sub(self.last_dropped_frames);
         self.last_dropped_frames = sample.dropped_video_frames;
         self.has_known_path = true;
+        if path_changed || quic_path_id_changed {
+            self.reset_path_state();
+        }
         self.last_update_at = Some(sample.sampled_at);
         if let Some(pid) = incoming_path_id {
             self.last_quic_path_id = Some(pid);
@@ -381,22 +439,6 @@ impl AbrController {
         let prev_path = self.last_path;
         let path_upgraded =
             path_changed && path_tier(sample.stats.path_kind) > path_tier(prev_path);
-        if path_changed || quic_path_id_changed {
-            self.rtt_window.reset();
-            self.baseline_rtt_ms = None;
-            self.smoothed_rtt_ms = None;
-            self.last_raw_rtt_ms = None;
-            self.smoothed_jitter_ms = 0.0;
-            self.mild_streak = 0;
-            self.healthy_streak = 0;
-            self.cooldown_ticks = 0;
-            self.bbr_warmup_ticks = 0;
-            if path_upgraded || quic_path_id_changed {
-                self.oscillation_streak = 0;
-                self.last_congestion_at = None;
-                self.last_congestion_bitrate_kbps = None;
-            }
-        }
         self.last_path = sample.stats.path_kind;
 
         let standing_queue_delay_ms =
@@ -472,6 +514,11 @@ impl AbrController {
                 path_upgraded,
             );
         }
+        // IdleHold 只冻结主动升降帧率，不冻结路径硬边界；RTT 恶化时必须立即收敛，避免静帧继续按旧高帧率发送。
+        let (min_fps, max_fps) = self
+            .config
+            .effective_path_fps_bounds(sample.stats.path_kind, effective_rtt_u32);
+        self.current_fps = self.current_fps.clamp(min_fps, max_fps);
 
         AbrDecision {
             recommended_bitrate_kbps: self.current_bitrate_kbps(),

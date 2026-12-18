@@ -215,3 +215,256 @@ fn optimistic_action_and_path_feedback() {
         assert!(pending.is_none() && !saw);
     }
 }
+
+/// 中间态 `Connecting` 不能丢失真实稳定路径跃迁：
+/// `Relay -> Connecting -> DirectWan` 必须按上一个稳定路径触发一次自动/手动直连提示，
+/// 连续相同落点不得重复弹出，且中间态不得清掉手动在途探测标记。
+#[test]
+fn connecting_intermediate_preserves_relay_to_direct_feedback_once() {
+    use nndesk_ui::session::path_feedback::PathFeedbackState;
+    use std::time::Instant;
+    let now = Instant::now();
+    let relay = TelemetrySnapshot {
+        path_kind: TransportPathKind::Relay,
+        rtt_ms: 80,
+        ..Default::default()
+    };
+    let direct = TelemetrySnapshot {
+        path_kind: TransportPathKind::DirectWan,
+        rtt_ms: 12,
+        ..Default::default()
+    };
+    let connecting = TelemetrySnapshot {
+        path_kind: TransportPathKind::Connecting,
+        ..Default::default()
+    };
+
+    let mut auto = PathFeedbackState::from_telemetry(&relay);
+    assert!(auto.observe(&connecting, false, now).is_none());
+    assert_eq!(
+        auto.observe(&direct, false, now).as_deref(),
+        Some("已自动切换至 P2P 直连（延迟 80ms → 12ms）")
+    );
+    assert!(
+        auto.observe(&direct, false, now).is_none(),
+        "同一稳定路径不得重复弹出"
+    );
+
+    let mut manual = PathFeedbackState::from_telemetry(&relay);
+    manual.begin_manual_p2p_upgrade(now);
+    assert!(manual.observe(&connecting, false, now).is_none());
+    assert!(
+        manual.manual_p2p_upgrade_pending(),
+        "Connecting 中间态不得清除手动探测在途标记"
+    );
+    assert_eq!(
+        manual.observe(&direct, false, now).as_deref(),
+        Some("已切换至 P2P 直连（延迟 80ms → 12ms）")
+    );
+    assert!(!manual.manual_p2p_upgrade_pending());
+    assert!(manual.observe(&direct, false, now).is_none());
+}
+
+/// `DirectWan -> Connecting -> Relay` 仍须提示一次直连回落中继；
+/// 强制中继下不提示但必须更新稳定基线，后续普通采样不得补弹过时回落横幅。
+#[test]
+fn connecting_intermediate_preserves_direct_to_relay_fallback_once() {
+    use nndesk_ui::session::path_feedback::PathFeedbackState;
+    use std::time::Instant;
+    let now = Instant::now();
+    let direct = TelemetrySnapshot {
+        path_kind: TransportPathKind::DirectWan,
+        rtt_ms: 12,
+        ..Default::default()
+    };
+    let relay = TelemetrySnapshot {
+        path_kind: TransportPathKind::Relay,
+        rtt_ms: 80,
+        ..Default::default()
+    };
+    let connecting = TelemetrySnapshot {
+        path_kind: TransportPathKind::Connecting,
+        ..Default::default()
+    };
+
+    let mut state = PathFeedbackState::from_telemetry(&direct);
+    assert!(state.observe(&connecting, false, now).is_none());
+    assert_eq!(
+        state.observe(&relay, false, now).as_deref(),
+        Some("直连链路波动，已无缝切回加密中转")
+    );
+    assert!(
+        state.observe(&relay, false, now).is_none(),
+        "稳定回落中继后不得重复提示"
+    );
+
+    let mut forced = PathFeedbackState::from_telemetry(&direct);
+    assert!(forced.observe(&connecting, false, now).is_none());
+    assert!(forced.observe(&relay, true, now).is_none());
+    assert!(
+        forced.observe(&relay, false, now).is_none(),
+        "强制中继更新基线后不得补弹过时回落横幅"
+    );
+}
+
+/// 手动探测跨过 `Connecting` 中间态后仍保留 `saw_probing` 与超时计时，
+/// 落回 Relay 时仅提示一次失败，不因中间态丢状态或重复弹出。
+#[test]
+fn manual_p2p_probe_survives_connecting_and_reports_fallback_once() {
+    use nndesk_ui::session::path_feedback::PathFeedbackState;
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let relay = TelemetrySnapshot {
+        path_kind: TransportPathKind::Relay,
+        rtt_ms: 80,
+        p2p_upgrade_phase: P2pUpgradePhase::Idle,
+        ..Default::default()
+    };
+    let connecting = TelemetrySnapshot {
+        path_kind: TransportPathKind::Connecting,
+        ..Default::default()
+    };
+    let probing = TelemetrySnapshot {
+        p2p_upgrade_phase: P2pUpgradePhase::Probing,
+        ..relay.clone()
+    };
+
+    let mut state = PathFeedbackState::from_telemetry(&relay);
+    state.begin_manual_p2p_upgrade(now);
+    assert!(state.observe(&connecting, false, now).is_none());
+    assert!(state.observe(&probing, false, now).is_none());
+    assert!(state.observe(&connecting, false, now).is_none());
+    assert_eq!(
+        state
+            .observe(&relay, false, now + Duration::from_secs(1))
+            .as_deref(),
+        Some("本次直连穿透未成功，当前继续使用加密中转")
+    );
+    assert!(
+        state
+            .observe(&relay, false, now + Duration::from_secs(2))
+            .is_none()
+    );
+    assert!(!state.manual_p2p_upgrade_pending());
+
+    let mut timed_out = PathFeedbackState::from_telemetry(&relay);
+    timed_out.begin_manual_p2p_upgrade(now);
+    assert!(timed_out.observe(&connecting, false, now).is_none());
+    assert!(timed_out.observe(&relay, false, now).is_none());
+    assert_eq!(
+        timed_out
+            .observe(&relay, false, now + Duration::from_secs(12))
+            .as_deref(),
+        Some("本次直连穿透未成功，当前继续使用加密中转")
+    );
+}
+
+/// 周期/会话切换后 `reset()` 必须清空旧稳定路径与手动探测状态，
+/// 新周期首次观测只建立基线不跨周期误弹，随后周期内真实跃迁仍正常提示。
+#[test]
+fn reset_clears_stale_settled_path_and_manual_pending() {
+    use nndesk_ui::session::path_feedback::PathFeedbackState;
+    use std::time::Instant;
+    let now = Instant::now();
+    let relay = TelemetrySnapshot {
+        path_kind: TransportPathKind::Relay,
+        rtt_ms: 80,
+        ..Default::default()
+    };
+    let direct = TelemetrySnapshot {
+        path_kind: TransportPathKind::DirectLan,
+        rtt_ms: 4,
+        ..Default::default()
+    };
+
+    let mut state = PathFeedbackState::from_telemetry(&direct);
+    state.begin_manual_p2p_upgrade(now);
+    state.reset();
+    assert!(!state.manual_p2p_upgrade_pending());
+    assert!(
+        state.observe(&relay, false, now).is_none(),
+        "重置后首次观测只建立基线，不得跨周期误弹直连回落"
+    );
+    assert_eq!(
+        state.observe(&direct, false, now).as_deref(),
+        Some("已自动切换至 P2P 直连（延迟 80ms → 4ms）")
+    );
+}
+
+/// `Relay/Idle -> begin_manual_p2p_upgrade -> Connecting/Probing -> Relay/Cooldown`
+/// 必须在 `Connecting` 早退前记录探测阶段，回落到 Relay/Cooldown 时立即结算失败，无需等待 12 秒兜底超时。
+#[test]
+fn manual_p2p_probe_crossing_connecting_settles_immediately_on_relay_cooldown() {
+    use nndesk_ui::session::path_feedback::PathFeedbackState;
+    use std::time::Instant;
+    let now = Instant::now();
+    let relay_idle = TelemetrySnapshot {
+        path_kind: TransportPathKind::Relay,
+        rtt_ms: 80,
+        p2p_upgrade_phase: P2pUpgradePhase::Idle,
+        ..Default::default()
+    };
+    let connecting_probing = TelemetrySnapshot {
+        path_kind: TransportPathKind::Connecting,
+        p2p_upgrade_phase: P2pUpgradePhase::Probing,
+        ..Default::default()
+    };
+    let relay_cooldown = TelemetrySnapshot {
+        path_kind: TransportPathKind::Relay,
+        p2p_upgrade_phase: P2pUpgradePhase::Cooldown,
+        ..relay_idle.clone()
+    };
+
+    let mut state = PathFeedbackState::from_telemetry(&relay_idle);
+    state.begin_manual_p2p_upgrade(now);
+    assert!(state.manual_p2p_upgrade_pending());
+    assert!(state.observe(&connecting_probing, false, now).is_none());
+    assert!(
+        state.manual_p2p_upgrade_pending(),
+        "探测阶段中间采样不得提前清除在途请求"
+    );
+    assert_eq!(
+        state.observe(&relay_cooldown, false, now).as_deref(),
+        Some("本次直连穿透未成功，当前继续使用加密中转"),
+        "回落 Relay/Cooldown 时必须立即结算失败，不等待 12 秒兜底超时"
+    );
+    assert!(!state.manual_p2p_upgrade_pending());
+    assert!(state.observe(&relay_cooldown, false, now).is_none());
+}
+
+/// `forced == true` 表示强制中继策略已生效，必须立即清空在途手动探测上下文，
+/// 后续即使出现 Probing 或超过 12 秒也不得补弹过期超时失败提示。
+#[test]
+fn forced_relay_clears_manual_pending_and_suppresses_late_timeout() {
+    use nndesk_ui::session::path_feedback::PathFeedbackState;
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let relay_idle = TelemetrySnapshot {
+        path_kind: TransportPathKind::Relay,
+        rtt_ms: 80,
+        p2p_upgrade_phase: P2pUpgradePhase::Idle,
+        ..Default::default()
+    };
+    let relay_cooldown = TelemetrySnapshot {
+        p2p_upgrade_phase: P2pUpgradePhase::Cooldown,
+        ..relay_idle.clone()
+    };
+    let relay_probing = TelemetrySnapshot {
+        p2p_upgrade_phase: P2pUpgradePhase::Probing,
+        ..relay_idle.clone()
+    };
+
+    let mut state = PathFeedbackState::from_telemetry(&relay_idle);
+    state.begin_manual_p2p_upgrade(now);
+    assert!(state.manual_p2p_upgrade_pending());
+    assert!(state.observe(&relay_cooldown, true, now).is_none());
+    assert!(!state.manual_p2p_upgrade_pending());
+    assert!(state.observe(&relay_probing, false, now).is_none());
+    assert!(state.observe(&relay_cooldown, false, now).is_none());
+    assert!(
+        state
+            .observe(&relay_cooldown, false, now + Duration::from_secs(12))
+            .is_none(),
+        "强制中继清空 pending 后不得在超时后补弹失败提示"
+    );
+}

@@ -183,6 +183,41 @@ impl AbrConfig {
         self.effective_path_bitrate_bounds(path, rtt_ms).1
     }
 
+    /// 统一计算指定路径与 RTT 下的有效帧率边界 `(min_fps, max_fps)`。
+    ///
+    /// 设计原因：普通 ABR 采样、Profile 热重配与活跃媒体路径切换必须共用同一阶梯，
+    /// 避免评估时限制为 20fps 而热重配仍保留 60/144fps；Relay >=500ms 使用 15fps 紧急下限，
+    /// >=500ms／>=1000ms 分别封顶 20/15fps，且始终保证 `min_fps <= max_fps`。
+    pub fn effective_path_fps_bounds(&self, path: TransportPathKind, rtt_ms: u32) -> (u16, u16) {
+        let min_fps = if matches!(
+            path,
+            TransportPathKind::Relay | TransportPathKind::Connecting
+        ) && rtt_ms >= 500
+        {
+            self.min_fps.min(RELAY_EMERGENCY_MIN_FPS)
+        } else {
+            self.min_fps
+        };
+        let max_fps = match path {
+            TransportPathKind::Relay | TransportPathKind::Connecting => {
+                if rtt_ms >= 1_000 {
+                    self.max_fps.min(15)
+                } else if rtt_ms >= 500 {
+                    self.max_fps.min(20)
+                } else if rtt_ms >= 250 || self.relay_cap_bitrate_kbps < 8_000 {
+                    self.max_fps.min(30)
+                } else if rtt_ms >= 150 {
+                    self.max_fps.min(45)
+                } else {
+                    self.max_fps.min(60)
+                }
+            }
+            TransportPathKind::DirectLan | TransportPathKind::DirectWan => self.max_fps,
+        }
+        .max(min_fps);
+        (min_fps, max_fps)
+    }
+
     /// 计算长时间静止后恢复运动时的 QUIC BBRv3 安全软启动上限（kbps），
     /// 防止画面静置导致拥塞窗口空闲衰减（Idle Restart）后首拍 45~120 Mbps 洪峰冲爆发送队列。
     pub(crate) fn idle_wakeup_safe_cap(&self, path: TransportPathKind, rtt_ms: u32) -> f32 {

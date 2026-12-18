@@ -9,13 +9,116 @@ use crate::error::DomainError;
 /// 串流最低允许码率下限（256 kbps）。
 pub const MIN_STREAM_BITRATE_KBPS: u32 = 256;
 
-/// 按活跃流数均分连接预算；仅极低码率时保留编码下限，零仍表示未设置目标。
+/// 编码器安全最低码率（64 kbps），供多屏极低预算分摊与各平台编码器底层统一使用。
+///
+/// 约束：最大 5 屏时 `5 * 64 = 320 kbps`，仍低于 Relay 紧急保活下限 350 kbps，
+/// 因此中继低预算分给满拓扑多屏时不会因编码器抬升而突破连接总预算。
+pub const MIN_ENCODER_BITRATE_KBPS: u32 = 64;
+
+/// 编码端与传输发送端共同消费的多屏预算权威分配结果。
+///
+/// 一次重配只产生一份该快照：活动列表和暂停列表均不重复，且暂停原因同时覆盖预算不足与重配失败，
+/// 避免编码器继续输出、发送端继续排队两侧对同一块副屏作出不一致决策。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisplayBudgetAssignment {
+    /// 本次分配所依据的连接总码率预算（kbps），不是单屏份额。
+    pub total_bitrate_kbps: u32,
+    /// 真实主屏的 `display_id`；它始终是 `active_display_ids` 的首位。
+    pub primary_display_id: u16,
+    /// 实际允许采集、编码和发送的屏幕列表。
+    ///
+    /// 首位固定为真实主屏 `primary_display_id`，其余活跃副屏按 `display_id` 升序排列，
+    /// 因此列表整体不必按数值排序，但主屏以外的部分具有确定顺序。
+    pub active_display_ids: Vec<u16>,
+    /// 所有因预算不足或重配失败而必须暂停的副屏，按 `display_id` 升序排列且不重复。
+    ///
+    /// 编码端应停止这些屏幕的采集编码，传输发送端应拒绝其新帧入队；两者必须共同消费此列表，
+    /// 不能各自维护可能漂移的暂停集合。
+    pub paused_display_ids: Vec<u16>,
+    /// 分配给真实主屏的码率（kbps）。
+    pub primary_bitrate_kbps: u32,
+    /// 本次计划分配给每个活跃副屏的统一码率（kbps）；没有计划激活副屏时为 0。
+    /// 重配失败的副屏会同时进入 `paused_display_ids`，保留该份额供下轮重试。
+    pub secondary_bitrate_kbps: u32,
+}
+
+/// 多屏连接预算分配结果：主屏始终保留，极低预算下仅激活能够获得编码器最低码率的流。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DisplayBudgetPlan {
+    pub primary_bitrate_kbps: u32,
+    pub secondary_bitrate_kbps: u32,
+    pub primary_fps: u16,
+    pub secondary_fps: u16,
+    /// 实际允许采集编码的副屏数量；其余副屏应暂停以避免编码器下限撑破连接总预算。
+    pub active_secondary_count: usize,
+}
+
+impl DisplayBudgetPlan {
+    /// 返回本次计划实际激活的总流数（含主屏），供发送枢纽与各宿主运行器共用同一拓扑口径。
+    pub fn active_stream_count(&self) -> usize {
+        1 + self.active_secondary_count
+    }
+
+    /// 返回副屏统一使用的 `(bitrate_kbps, target_fps)`；没有活跃副屏时返回 `None`，调用方必须暂停而非编码 0 码率流。
+    ///
+    /// 设计取舍：用 `Option` 显式表达暂停语义，避免把 0 kbps 误传给编码器后被 64 kbps 下限反向抬高。
+    pub fn secondary_display_budget(&self) -> Option<(u32, u16)> {
+        (self.active_secondary_count > 0)
+            .then_some((self.secondary_bitrate_kbps, self.secondary_fps))
+    }
+}
+
+/// 按活跃流数均分连接预算；`total == 0` 返回 0 表示未设置，正预算至少返回 1 kbps。
+///
+/// 约束：当 `total >= streams` 时严格满足 `streams * share <= total`；当 `0 < total < streams`
+/// 时整数均分不足 1 kbps，保留 1 kbps 正数地板以避免 0 被解释为“未设置”，此时总和可能略高于
+/// `total`，仅作为病态极小输入的保护语义。多屏编码器预算统一优先使用 `plan_display_budgets`。
 pub fn display_bitrate_kbps(total: u32, streams: usize) -> u32 {
     if total == 0 {
         return 0;
     }
     let count = u32::try_from(streams.max(1)).unwrap_or(u32::MAX);
-    (total / count).max(MIN_STREAM_BITRATE_KBPS)
+    (total / count).max(1)
+}
+
+/// 统一规划主屏与副屏的码率、帧率及活跃流数量，消除多屏低预算下编码器与发送 pacing 失配。
+///
+/// 设计取舍：
+/// - `total_kbps == 0` 保持“未设置”语义，不暂停任何既有流，主副码率均为 0；
+/// - 正预算按 `max_active = (total_kbps / 64).clamp(1, streams)` 激活流，主屏优先保留，
+///   预算只在活跃流之间整数均分， paused 副屏通过 `secondary_display_budget() == None` 表达；
+/// - 因此 `256/5` 仅激活 4 流且每流 64 kbps，`100/3` 与 `50/5` 仅保留主屏；
+/// - 活跃流总和严格不超过总预算，且每流不低于 64 kbps（总预算本身低于 64 kbps 时主屏保留原值）。
+pub fn plan_display_budgets(total_kbps: u32, streams: usize, target_fps: u16) -> DisplayBudgetPlan {
+    let count = streams.max(1);
+    if total_kbps == 0 {
+        return DisplayBudgetPlan {
+            primary_bitrate_kbps: 0,
+            secondary_bitrate_kbps: 0,
+            primary_fps: target_fps,
+            secondary_fps: target_fps,
+            active_secondary_count: count - 1,
+        };
+    }
+
+    let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+    let max_active = (total_kbps / MIN_ENCODER_BITRATE_KBPS).clamp(1, count_u32);
+    let active_streams = max_active as usize;
+    let active_secondary_count = active_streams - 1;
+    let per_stream = total_kbps / max_active;
+    let secondary_bitrate_kbps = if active_secondary_count == 0 {
+        0
+    } else {
+        per_stream
+    };
+
+    DisplayBudgetPlan {
+        primary_bitrate_kbps: per_stream,
+        secondary_bitrate_kbps,
+        primary_fps: target_fps,
+        secondary_fps: target_fps,
+        active_secondary_count,
+    }
 }
 
 /// 只有全部活跃屏幕都静止才能冻结 ABR，副屏独自运动时仍需跟踪拥塞。

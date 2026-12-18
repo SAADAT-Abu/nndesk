@@ -15,7 +15,7 @@ use crate::{
     },
     abr_config::{
         LAN_MIN_INSTANT_SEVERE_QUEUE_DELAY_MS, LAN_MIN_MILD_QUEUE_DELAY_MS,
-        LAN_MIN_SEVERE_QUEUE_DELAY_MS, RELAY_EMERGENCY_MIN_FPS, step_down_fps, step_up_fps,
+        LAN_MIN_SEVERE_QUEUE_DELAY_MS, step_down_fps, step_up_fps,
     },
 };
 
@@ -416,33 +416,7 @@ impl AbrController {
         rtt_ms: u32,
         path_upgraded: bool,
     ) {
-        let effective_min_fps = if matches!(
-            path,
-            TransportPathKind::Relay | TransportPathKind::Connecting
-        ) && rtt_ms >= 500
-        {
-            self.config.min_fps.min(RELAY_EMERGENCY_MIN_FPS)
-        } else {
-            self.config.min_fps
-        };
-
-        let path_max_fps = match path {
-            TransportPathKind::Relay | TransportPathKind::Connecting => {
-                if rtt_ms >= 1_000 {
-                    self.config.max_fps.min(15)
-                } else if rtt_ms >= 500 {
-                    self.config.max_fps.min(20)
-                } else if rtt_ms >= 250 || self.config.relay_cap_bitrate_kbps < 8_000 {
-                    self.config.max_fps.min(30)
-                } else if rtt_ms >= 150 {
-                    self.config.max_fps.min(45)
-                } else {
-                    self.config.max_fps.min(60)
-                }
-            }
-            TransportPathKind::DirectLan | TransportPathKind::DirectWan => self.config.max_fps,
-        }
-        .max(effective_min_fps);
+        let (effective_min_fps, path_max_fps) = self.config.effective_path_fps_bounds(path, rtt_ms);
 
         match congestion {
             CongestionLevel::Severe => {

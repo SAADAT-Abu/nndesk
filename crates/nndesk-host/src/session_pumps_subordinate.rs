@@ -9,8 +9,8 @@ pub(super) use datagram::{DatagramRxArgs, spawn_datagram_rx_task};
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
 };
 
 use nndesk_application::{
@@ -21,7 +21,7 @@ use nndesk_application::{
 use nndesk_domain::VideoCodecKind;
 use nndesk_media::{
     DEFAULT_FRAME_POOL_MAX_BYTES, EffectiveVideoFormat, EncoderSelectionRequest, FrameBufferPool,
-    HostEncoderRecoveryReceiver, HostMediaConfig, HostMediaRunner,
+    HostEncoderRecoveryReceiver, HostMediaConfig, HostMediaRunner, plan_encoder_candidates,
 };
 use nndesk_transport::IrohPeerTransport;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +60,63 @@ impl InputInjector for NoopInputInjector {
     fn update_displays(&mut self, _displays: Vec<DisplayInfo>) {}
 }
 
+/// 在 entry 提交前阻塞桥接任务；25ms 超时只用于及时观察取消，等待期间不持有拓扑锁。
+/// 只有 `Ok(true)` 放行，`Ok(false)`、发送端断连或会话取消都安全终止，避免未注册任务抢跑转发。
+fn wait_for_entry_registration(
+    registered_rx: &std::sync::mpsc::Receiver<bool>,
+    cancel: &CancellationToken,
+) -> bool {
+    loop {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        match registered_rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(true) => return true,
+            Ok(false) => return false,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
+/// 原地重配或重建尚未提交的完整目标配置；编码配置同时保留码率、帧率、色彩和分辨率。
+#[derive(Clone)]
+struct PendingSubordinateSync {
+    codec: VideoCodecKind,
+    prefer_hw: bool,
+    enc_cfg: EncoderConfig,
+    peer_caps: CodecCapabilities,
+    displays: Vec<nndesk_protocol::DisplayDescriptor>,
+    /// 是否必须构造新编码器；运行期编码故障不得降级成原地 Reconfigure。
+    requires_rebuild: bool,
+}
+
+impl PendingSubordinateSync {
+    /// 封装一次待补偿请求；默认允许同格式原地重试，重建需求必须显式标记，避免运行期故障被降级。
+    fn new(
+        codec: VideoCodecKind,
+        prefer_hw: bool,
+        enc_cfg: EncoderConfig,
+        peer_caps: CodecCapabilities,
+        displays: Vec<nndesk_protocol::DisplayDescriptor>,
+    ) -> Self {
+        Self {
+            codec,
+            prefer_hw,
+            enc_cfg,
+            peer_caps,
+            displays,
+            requires_rebuild: false,
+        }
+    }
+
+    /// 显式标记重建需求，防止后台 rebalance 把 Codec/HW 或编码恢复请求误当成格式补偿。
+    fn with_requires_rebuild(mut self, requires_rebuild: bool) -> Self {
+        self.requires_rebuild = requires_rebuild;
+        self
+    }
+}
+
 struct SubordinateEntry {
     runner: HostMediaRunner,
     /// 用户/主会话请求的编码标准，用于判断是否需要因显式切换重建。
@@ -72,7 +129,16 @@ struct SubordinateEntry {
     effective: EffectiveVideoFormat,
     prefer_hw: bool,
     enc_cfg: EncoderConfig,
+    pending_sync: Option<PendingSubordinateSync>,
     generation: u64,
+    /// 用户配置请求代次，与 runner 替换代次正交；每次显式 sync 递增且旧任务不得回写。
+    config_generation: u64,
+    /// 当前拥有副屏替换权的重建任务；与 runner/configuration 代次共同组成提交三元组。
+    active_rebuild_owner: Option<u64>,
+    /// Codec/HW 重建是否已在执行；同时用于显式重建期间禁止预算临时恢复旧流。
+    rebuild_retry_in_flight: bool,
+    next_rebuild_retry_at: Option<Instant>,
+    rebuild_retry_attempts: u32,
     peer_caps: CodecCapabilities,
     displays: Vec<nndesk_protocol::DisplayDescriptor>,
     cancel: CancellationToken,
@@ -81,6 +147,8 @@ struct SubordinateEntry {
 
 /// 供异步恢复任务读取的从属副屏不可变快照。
 struct SubordinateRecoverySnapshot {
+    pending_sync: Option<PendingSubordinateSync>,
+    config_generation: u64,
     requested_codec: VideoCodecKind,
     requested_chroma: nndesk_domain::ChromaSubsampling,
     requested_color_depth: nndesk_domain::ColorDepth,
@@ -99,34 +167,276 @@ struct SubordinateRecoveryRuntime {
     session_cancel: CancellationToken,
 }
 
+/// 后台重建所需的弱传输绑定；任务启动时才升级 peer，避免 map 与传输形成强引用环。
+#[derive(Clone)]
+struct SubordinateRebuildRuntime {
+    deps: SessionPumpDeps,
+    peer: Weak<IrohPeerTransport>,
+    session_cancel: CancellationToken,
+}
+
+/// 已经在拓扑锁内捕获的重建任务，释放锁后才异步执行，双代次用于提交时二次验真。
+struct SubordinateRebuildJob {
+    display_id: u16,
+    task_id: u64,
+    previous_generation: u64,
+    expected_config_generation: u64,
+    pending: PendingSubordinateSync,
+    runtime: SubordinateRebuildRuntime,
+    peer: Arc<IrohPeerTransport>,
+    entry_cancel: CancellationToken,
+}
+
+/// 统一候选提交结果：配置过期但当前 runner 存活、以及替换/删除必须由调用方区别对待。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CandidateCommitOutcome {
+    Committed,
+    StaleConfigOnly,
+    SupersededOrRemoved,
+}
+
+/// 提交所需的候选、注册屏障和恢复监听上下文，避免三路重建各自实现提交流程。
+struct CandidateSubmission {
+    display_id: u16,
+    expected_runner_generation: u64,
+    expected_config_generation: u64,
+    task_id: u64,
+    replacement: Option<SubordinateEntry>,
+    new_cancel: CancellationToken,
+    reg_tx: std::sync::mpsc::SyncSender<bool>,
+    runtime: SubordinateRecoveryRuntime,
+    recovery_rx: HostEncoderRecoveryReceiver,
+}
+
+/// 编码恢复事件在锁内的所有权裁决结果。
+enum RecoveryClaim {
+    Acquired(Box<SubordinateRecoverySnapshot>, u64),
+    Busy,
+    StaleConfig,
+    Stale,
+}
+
+/// 恢复构造耗尽后的处置；只有仍监听同一故障配置时才允许退避重试。
+enum RecoveryExhaustionAction {
+    Retry(Duration),
+    WaitForChange,
+    Exit,
+}
+
+/// 重建失败按 250ms、500ms、1s、2s 指数退避，避免紧周期 rebalance 形成重建风暴。
+fn rebuild_retry_backoff(attempts: u32) -> Duration {
+    let exponent = attempts.saturating_sub(1).min(3);
+    Duration::from_millis(250u64.saturating_mul(1u64 << exponent))
+}
+
+/// 基础候选链尚未应用 `resume_after`；此处镜像 select_encoder 的裁剪，准确判断恢复后是否仍有候选。
+fn recovery_has_candidates(request: &EncoderSelectionRequest) -> bool {
+    let candidates = plan_encoder_candidates(request);
+    let Some(current) = request.resume_after else {
+        return !candidates.is_empty();
+    };
+    let Some(current_index) = candidates.iter().position(|candidate| {
+        candidate.codec == current.codec
+            && candidate.config.chroma == current.chroma
+            && candidate.config.color_depth == current.color_depth
+            && (candidate.backend == nndesk_media::EncoderBackendChoice::Hardware)
+                == current.hw_accelerated
+    }) else {
+        return !candidates.is_empty();
+    };
+    current_index + 1 < candidates.len()
+}
+
+/// 末位候选或退避重启时从完整候选链恢复，避免 for_recovery 在 OpenH264 末位产生空链。
+/// 重启仍从当前生效编码标准开始，避免跳回已经失败的旧请求编码。
+fn recovery_selection_request(
+    snapshot: &SubordinateRecoverySnapshot,
+    target: &PendingSubordinateSync,
+    restart_full_chain: bool,
+) -> EncoderSelectionRequest {
+    let new_request = || {
+        EncoderSelectionRequest::new(
+            snapshot.effective.codec,
+            target.enc_cfg.clone(),
+            target.prefer_hw,
+            target.peer_caps.supported_codecs.clone(),
+            resolve_h264_profile_hint(&target.peer_caps),
+        )
+    };
+    if restart_full_chain {
+        return new_request();
+    }
+    let request = EncoderSelectionRequest::for_recovery(
+        snapshot.effective,
+        target.enc_cfg.clone(),
+        target.prefer_hw,
+        target.peer_caps.supported_codecs.clone(),
+        resolve_h264_profile_hint(&target.peer_caps),
+    );
+    if !recovery_has_candidates(&request) {
+        new_request()
+    } else {
+        request
+    }
+}
+
+/// 清除后台重试标记；新用户请求和成功提交都从干净状态开始，过期任务无法清理新代次。
+fn reset_rebuild_retry(entry: &mut SubordinateEntry) {
+    entry.rebuild_retry_in_flight = false;
+    entry.next_rebuild_retry_at = None;
+    entry.rebuild_retry_attempts = 0;
+}
+
+/// 选择副屏同步码率：活跃流使用 plan 份额，暂停流固定使用编码器最低待命码率。
+fn secondary_sync_bitrate(
+    active_secondary: bool,
+    plan: &nndesk_domain::stream::DisplayBudgetPlan,
+) -> u32 {
+    if active_secondary {
+        plan.secondary_bitrate_kbps
+    } else {
+        nndesk_domain::stream::MIN_ENCODER_BITRATE_KBPS
+    }
+}
+
+/// 仅补偿未标记 `requires_rebuild` 且 Codec/HW 相同的 pending；运行期故障不得降级成 Reconfigure。
+/// 存在 `active_rebuild_owner` 时直接跳过，避免与在途重建竞态并提前解除故障暂停。
+/// 成功后才提交请求与生效配置，失败则保留 pending，由下方统一暂停并修正权威 assignment。
+fn retry_pending_inplace(
+    entries: &mut HashMap<u16, SubordinateEntry>,
+    active_secondary_ids: &HashSet<u16>,
+    plan: &nndesk_domain::stream::DisplayBudgetPlan,
+) {
+    for (display_id, entry) in entries.iter_mut() {
+        // 重建 owner 已持有替换权时禁止原地补偿，避免清空 in-flight 并提前恢复故障 runner。
+        if entry.active_rebuild_owner.is_some() {
+            continue;
+        }
+        let Some(pending) = entry.pending_sync.clone() else {
+            continue;
+        };
+        if pending.requires_rebuild
+            || pending.codec != entry.requested_codec
+            || pending.prefer_hw != entry.prefer_hw
+        {
+            continue;
+        }
+        let active = active_secondary_ids.contains(display_id);
+        let mut cfg = pending.enc_cfg.clone();
+        cfg.bitrate_kbps = secondary_sync_bitrate(active, plan);
+        cfg.target_fps = plan.secondary_fps;
+        match entry.runner.reconfigure(cfg.clone()) {
+            Ok(()) => {
+                entry.requested_chroma = cfg.chroma;
+                entry.requested_color_depth = cfg.color_depth;
+                entry.effective.chroma = cfg.chroma;
+                entry.effective.color_depth = cfg.color_depth;
+                entry.enc_cfg = cfg;
+                entry.peer_caps = pending.peer_caps;
+                entry.displays = pending.displays;
+                entry.pending_sync = None;
+                reset_rebuild_retry(entry);
+            }
+            Err(err) => {
+                tracing::warn!(%err, display_id, "pending 副屏格式补偿失败，保持暂停待下轮重试");
+            }
+        }
+    }
+}
+
+/// 副屏运行期观察钩子：生产默认不安装，测试无需在源码中保留 `cfg(test)` 分支即可观察行为。
+/// 调用方必须先克隆钩子并释放 `runtime_hook` 锁，再执行回调或等待，避免锁序倒置及跨 await 持锁。
+trait SubordinateRuntimeHook: Send + Sync {
+    /// 观察实际构造的副屏媒体配置。
+    fn on_media_config(&self, config: &HostMediaConfig);
+
+    /// 记录一次恢复所有权裁决。
+    fn on_recovery_claim(&self);
+
+    /// 返回可选的自定义退避等待；返回 `None` 时继续使用生产真实定时器。
+    fn manual_backoff_wait(
+        &self,
+        backoff: Duration,
+    ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>;
+}
+
 /// 单会话内按 `display_id` 去重托管的从属副屏 `HostMediaRunner` 映射表与按屏隔离的视频序号分配器。
 #[derive(Clone)]
 pub(crate) struct SubordinateDisplayMap {
     inner: Arc<Mutex<HashMap<u16, SubordinateEntry>>>,
     budget: Arc<nndesk_media::pipeline::stream_budget::StreamBudget>,
+    total: Arc<Mutex<EncoderConfig>>,
     wire_seqs: Arc<Mutex<HashMap<u16, u64>>>,
     webrtc_bridge: Arc<Mutex<Option<nndesk_transport::WebRtcHostBridge>>>,
+    /// 最近一次 ABR 观测到的真实主屏；默认 0 仅用于尚未取得会话拓扑的启动过渡。
+    primary_display_id: Arc<Mutex<u16>>,
+    /// 会话传输弱绑定，供没有 peer 参数的退订、拔屏及恢复路径同步同一权威快照。
+    peer: Arc<Mutex<Option<Weak<IrohPeerTransport>>>>,
+    rebuild_runtime: Arc<Mutex<Option<SubordinateRebuildRuntime>>>,
     next_generation: Arc<AtomicU64>,
+    next_rebuild_task_id: Arc<AtomicU64>,
+    /// 串行化“快照读取→权威预算发布”；锁序固定为 rebalance_lock → inner → budget。
+    rebalance_lock: Arc<Mutex<()>>,
+    /// 运行期观察与退避钩子；默认 `None`，调用前必须克隆并释放锁。
+    runtime_hook: Arc<Mutex<Option<Arc<dyn SubordinateRuntimeHook>>>>,
 }
 
 impl SubordinateDisplayMap {
     /// 跨控制泵和 ABR 共享连接总量，避免按已分摊的主屏码率再次折半。
+    /// 真实主屏初始为 0 仅覆盖拓扑尚未就绪的过渡；peer 使用弱绑定，避免与 IDR 回调形成引用环。
     pub(crate) fn new(
         primary: Arc<Mutex<Option<HostMediaRunner>>>,
         total: Arc<Mutex<EncoderConfig>>,
     ) -> Self {
         Self {
             budget: Arc::new(nndesk_media::pipeline::stream_budget::StreamBudget::new(
-                primary, total,
+                primary,
+                Arc::clone(&total),
             )),
+            total,
             inner: Arc::new(Mutex::new(HashMap::new())),
             wire_seqs: Arc::new(Mutex::new(HashMap::new())),
             webrtc_bridge: Arc::new(Mutex::new(None)),
+            primary_display_id: Arc::new(Mutex::new(0)),
+            peer: Arc::new(Mutex::new(None)),
+            rebuild_runtime: Arc::new(Mutex::new(None)),
             next_generation: Arc::new(AtomicU64::new(1)),
+            next_rebuild_task_id: Arc::new(AtomicU64::new(1)),
+            rebalance_lock: Arc::new(Mutex::new(())),
+            runtime_hook: Arc::new(Mutex::new(None)),
         }
     }
 
+    /// 四类副屏启动/重建的唯一配置构造点，强制绑定当前屏幕的发送背压 token。
+    /// 运行钩子可观察实际配置；回调前已释放钩子锁，避免回调反向访问映射时死锁。
+    fn subordinate_media_config(
+        &self,
+        display_id: u16,
+        target_fps: u16,
+        peer: &IrohPeerTransport,
+    ) -> HostMediaConfig {
+        let config = HostMediaConfig {
+            initial_display_id: display_id,
+            target_fps,
+            capture_timeout_ms: 16,
+            encoded_queue_depth: 4,
+            cursor_queue_depth: 4,
+            ..HostMediaConfig::default()
+        }
+        .with_backpressure_token(peer.video_send_backpressure_token(display_id));
+        let hook = {
+            let guard = self.runtime_hook.lock().unwrap_or_else(|p| p.into_inner());
+            guard.clone()
+        };
+        if let Some(hook) = hook {
+            hook.on_media_config(&config);
+        }
+        config
+    }
+
     /// 为新建或恢复后的副屏运行器挂载独立编码队列桥接任务。
+    /// 注册结果屏障必须先于 `owns_generation`；等待期间不持有拓扑锁。
+    /// 发送出口按预算代次、最低活跃序号和恢复 IDR 隔离快速暂停/恢复残留帧。
     fn spawn_entry_bridge(
         &self,
         display_id: u16,
@@ -134,11 +444,18 @@ impl SubordinateDisplayMap {
         runner: &HostMediaRunner,
         peer: Arc<IrohPeerTransport>,
         cancel: CancellationToken,
+        registered_rx: std::sync::mpsc::Receiver<bool>,
     ) -> JoinHandle<()> {
         let rx = runner.encoded_receiver().clone();
+        let budget_gate = runner.budget_gate();
         let seq_sender = self.clone();
         let c_bridge = cancel;
         tokio::task::spawn_blocking(move || {
+            if !wait_for_entry_registration(&registered_rx, &c_bridge) {
+                return;
+            }
+            let mut budget_cursor =
+                nndesk_media::pipeline::host_runner::HostBudgetGateCursor::new(&budget_gate);
             while !c_bridge.is_cancelled() {
                 if !seq_sender.owns_generation(display_id, generation) {
                     break;
@@ -147,6 +464,15 @@ impl SubordinateDisplayMap {
                     Ok(mut frame) => {
                         if !seq_sender.owns_generation(display_id, generation) {
                             break;
+                        }
+                        let is_keyframe =
+                            (frame.header.flags & nndesk_protocol::FrameFlags::KEY_FRAME) != 0;
+                        if !budget_cursor.should_forward(
+                            &budget_gate,
+                            frame.header.frame_seq,
+                            is_keyframe,
+                        ) {
+                            continue;
                         }
                         frame.header.display_id = display_id;
                         if seq_sender
@@ -172,30 +498,120 @@ impl SubordinateDisplayMap {
             .is_some_and(|entry| entry.generation == generation)
     }
 
-    /// 取指定代次副屏的恢复快照；代次不匹配时返回 None 以阻止旧恢复任务误替换新实例。
-    fn recovery_snapshot(
+    /// 在锁内为编码恢复事件裁决替换权；退避重试必须匹配配置代次，新事件则读取最新配置。
+    /// 无 owner 但仍 in-flight 的耗尽重试可接管自己的 pending，避免被误判为其他任务而永久 Busy。
+    fn claim_recovery(
         &self,
         display_id: u16,
-        generation: u64,
-    ) -> Option<SubordinateRecoverySnapshot> {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = guard.get(&display_id)?;
-        if entry.generation != generation {
-            return None;
+        watched_generation: u64,
+        expected_config_generation: Option<u64>,
+    ) -> RecoveryClaim {
+        let hook = {
+            let guard = self.runtime_hook.lock().unwrap_or_else(|p| p.into_inner());
+            guard.clone()
+        };
+        if let Some(hook) = hook {
+            hook.on_recovery_claim();
         }
-        Some(SubordinateRecoverySnapshot {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = guard.get_mut(&display_id) else {
+            return RecoveryClaim::Stale;
+        };
+        if entry.generation != watched_generation {
+            return RecoveryClaim::Stale;
+        }
+        if expected_config_generation.is_some_and(|expected| entry.config_generation != expected) {
+            return RecoveryClaim::StaleConfig;
+        }
+        let pending_needs_rebuild = entry.pending_sync.as_ref().is_some_and(|pending| {
+            pending.requires_rebuild
+                || pending.codec != entry.requested_codec
+                || pending.prefer_hw != entry.prefer_hw
+        });
+        let retrying_exhausted_recovery =
+            entry.active_rebuild_owner.is_none() && entry.rebuild_retry_in_flight;
+        if entry.active_rebuild_owner.is_some()
+            || (pending_needs_rebuild && !retrying_exhausted_recovery)
+        {
+            return RecoveryClaim::Busy;
+        }
+        // 接管 inplace pending 前在同一锁内升级为重建需求，后续原地重试不得清除在途状态。
+        if let Some(pending) = entry.pending_sync.as_mut() {
+            pending.requires_rebuild = true;
+        }
+        let task_id = self.next_rebuild_task_id.fetch_add(1, Ordering::AcqRel);
+        entry.active_rebuild_owner = Some(task_id);
+        entry.rebuild_retry_in_flight = true;
+        let snapshot = SubordinateRecoverySnapshot {
             requested_codec: entry.requested_codec,
             requested_chroma: entry.requested_chroma,
             requested_color_depth: entry.requested_color_depth,
             effective: entry.effective,
             prefer_hw: entry.prefer_hw,
             enc_cfg: entry.enc_cfg.clone(),
+            pending_sync: entry.pending_sync.clone(),
+            config_generation: entry.config_generation,
             peer_caps: entry.peer_caps.clone(),
             displays: entry.displays.clone(),
-        })
+        };
+        RecoveryClaim::Acquired(Box::new(snapshot), task_id)
     }
 
-    /// 监听单个副屏持续编码/重配失败，按共享候选链独立恢复并递增代次挂载新监听者。
+    /// 释放耗尽任务的所有权，但不写 pending 或覆盖配置；同配置故障保持 paused 并退避重试。
+    fn complete_recovery_exhaustion(
+        &self,
+        display_id: u16,
+        watched_generation: u64,
+        expected_config_generation: u64,
+        task_id: u64,
+        attempt: u32,
+    ) -> RecoveryExhaustionAction {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = guard.get_mut(&display_id) else {
+            return RecoveryExhaustionAction::Exit;
+        };
+        let owns_task = entry.active_rebuild_owner == Some(task_id);
+        if owns_task {
+            entry.active_rebuild_owner = None;
+        }
+        if entry.generation != watched_generation || entry.cancel.is_cancelled() {
+            if owns_task {
+                entry.rebuild_retry_in_flight = false;
+            }
+            return RecoveryExhaustionAction::Exit;
+        }
+        if entry.config_generation != expected_config_generation {
+            if owns_task {
+                entry.rebuild_retry_in_flight = false;
+            }
+            return RecoveryExhaustionAction::WaitForChange;
+        }
+        if entry.active_rebuild_owner.is_some() {
+            return RecoveryExhaustionAction::WaitForChange;
+        }
+        // 故障 runner 仍是当前实例：保留 in-flight 资格以拒绝预算误恢复，且不写任何新配置。
+        entry.rebuild_retry_in_flight = true;
+        entry.runner.set_budget_paused(true);
+        RecoveryExhaustionAction::Retry(rebuild_retry_backoff(attempt))
+    }
+
+    /// 优先使用钩子提供的精确等待，否则执行生产真实有界退避；等待前已释放钩子锁。
+    async fn wait_recovery_backoff(&self, backoff: Duration) {
+        let hook = {
+            let guard = self.runtime_hook.lock().unwrap_or_else(|p| p.into_inner());
+            guard.clone()
+        };
+        if let Some(wait) = hook.and_then(|hook| hook.manual_backoff_wait(backoff)) {
+            wait.await;
+            return;
+        }
+        tokio::time::sleep(backoff).await;
+    }
+
+    /// 每个 watch 版本只在 loop 顶部消费一次；Busy 或过期提交后只等待 `changed()`，不重放旧故障。
+    /// 退避重试携带配置代次，由 claim_recovery 在 inner 锁内校验；构造耗尽只释放旧 owner。
+    /// 同配置有界退避，配置变化则等待新版本；成功后递增代次挂载新监听者。
+    /// 新 bridge 必须等 generation 匹配的替换及预算提交完成后才转发，失败候选则收到 false 并回收。
     fn spawn_subordinate_recovery_watcher(
         &self,
         display_id: u16,
@@ -207,14 +623,17 @@ impl SubordinateDisplayMap {
         let map = self.clone();
         tokio::spawn(async move {
             let session_cancel = runtime.session_cancel.clone();
+            let mut pending_failure = rx.borrow_and_update().clone();
+            let mut pending_claim_config_generation = None;
+            let mut recovery_retry_attempts = 0u32;
             loop {
                 if entry_cancel.is_cancelled() || session_cancel.is_cancelled() {
                     break;
                 }
-                let failure = if let Some(failure) = rx.borrow_and_update().clone() {
-                    failure
-                } else {
-                    tokio::select! {
+                let claim_config_generation = pending_claim_config_generation.take();
+                let failure = match pending_failure.take() {
+                    Some(failure) => failure,
+                    None => tokio::select! {
                         biased;
                         _ = entry_cancel.cancelled() => break,
                         _ = session_cancel.cancelled() => break,
@@ -222,39 +641,72 @@ impl SubordinateDisplayMap {
                             if changed.is_err() {
                                 break;
                             }
+                            recovery_retry_attempts = 0;
+                            match rx.borrow_and_update().clone() {
+                                Some(failure) => failure,
+                                None => continue,
+                            }
+                        }
+                    },
+                };
+                let (snapshot, task_id) =
+                    match map.claim_recovery(display_id, generation, claim_config_generation) {
+                        RecoveryClaim::Acquired(snapshot, task_id) => (snapshot, task_id),
+                        RecoveryClaim::Busy => {
+                            recovery_retry_attempts = 0;
                             continue;
                         }
-                    }
-                };
-                let Some(snapshot) = map.recovery_snapshot(display_id, generation) else {
-                    break;
-                };
+                        RecoveryClaim::StaleConfig => {
+                            recovery_retry_attempts = 0;
+                            continue;
+                        }
+                        RecoveryClaim::Stale => break,
+                    };
+                let expected_config_generation = snapshot.config_generation;
+                let requested_chroma = snapshot
+                    .pending_sync
+                    .as_ref()
+                    .map_or(snapshot.requested_chroma, |pending| pending.enc_cfg.chroma);
+                let requested_color_depth = snapshot
+                    .pending_sync
+                    .as_ref()
+                    .map_or(snapshot.requested_color_depth, |pending| {
+                        pending.enc_cfg.color_depth
+                    });
+                let target = snapshot
+                    .pending_sync
+                    .clone()
+                    .unwrap_or_else(|| {
+                        PendingSubordinateSync::new(
+                            snapshot.requested_codec,
+                            snapshot.prefer_hw,
+                            snapshot.enc_cfg.clone(),
+                            snapshot.peer_caps.clone(),
+                            snapshot.displays.clone(),
+                        )
+                    })
+                    .with_requires_rebuild(true);
                 tracing::warn!(
                     display_id,
                     codec = ?failure.codec,
                     kind = failure.kind.as_str(),
                     "副屏编码器持续失败，按候选链尝试下一编码器恢复该屏"
                 );
-                let request = EncoderSelectionRequest::for_recovery(
-                    snapshot.effective,
-                    snapshot.enc_cfg.clone(),
-                    snapshot.prefer_hw,
-                    snapshot.peer_caps.supported_codecs.clone(),
-                    resolve_h264_profile_hint(&snapshot.peer_caps),
+                let request = recovery_selection_request(
+                    snapshot.as_ref(),
+                    &target,
+                    recovery_retry_attempts > 0,
                 );
-                let media_config = HostMediaConfig {
-                    initial_display_id: display_id,
-                    target_fps: snapshot.enc_cfg.target_fps,
-                    capture_timeout_ms: 16,
-                    encoded_queue_depth: 4,
-                    cursor_queue_depth: 4,
-                    ..HostMediaConfig::default()
-                };
+                let media_config = map.subordinate_media_config(
+                    display_id,
+                    target.enc_cfg.target_fps,
+                    &runtime.peer,
+                );
                 let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
                 let mut effective_deps = runtime.deps.clone();
-                effective_deps.prefer_hardware_encoder = snapshot.prefer_hw;
+                effective_deps.prefer_hardware_encoder = target.prefer_hw;
                 effective_deps.prefer_vram_zero_copy =
-                    effective_deps.prefer_vram_zero_copy && snapshot.prefer_hw;
+                    effective_deps.prefer_vram_zero_copy && target.prefer_hw;
                 let new_generation = map.next_generation.fetch_add(1, Ordering::AcqRel);
                 let mut started = None;
                 let mut last_err = None;
@@ -281,8 +733,43 @@ impl SubordinateDisplayMap {
                     }
                 }
                 let Some(mut started) = started else {
-                    tracing::warn!(display_id, err = ?last_err, "副屏恢复候选重试耗尽，恢复任务干净终止");
-                    break;
+                    recovery_retry_attempts = recovery_retry_attempts.saturating_add(1);
+                    let action = map.complete_recovery_exhaustion(
+                        display_id,
+                        generation,
+                        expected_config_generation,
+                        task_id,
+                        recovery_retry_attempts,
+                    );
+                    tracing::warn!(display_id, err = ?last_err, "副屏恢复候选构造耗尽，按双代次安排后续恢复");
+                    match action {
+                        RecoveryExhaustionAction::Exit => break,
+                        RecoveryExhaustionAction::WaitForChange => {
+                            recovery_retry_attempts = 0;
+                            map.rebalance();
+                            continue;
+                        }
+                        RecoveryExhaustionAction::Retry(backoff) => {
+                            tokio::select! {
+                                biased;
+                                _ = entry_cancel.cancelled() => break,
+                                _ = session_cancel.cancelled() => break,
+                                changed = rx.changed() => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                    recovery_retry_attempts = 0;
+                                    pending_failure = rx.borrow_and_update().clone();
+                                    pending_claim_config_generation = None;
+                                },
+                                _ = map.wait_recovery_backoff(backoff) => {
+                                    pending_failure = Some(failure);
+                                    pending_claim_config_generation = Some(expected_config_generation);
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 };
                 if entry_cancel.is_cancelled() || session_cancel.is_cancelled() {
                     let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
@@ -290,69 +777,72 @@ impl SubordinateDisplayMap {
                         let _ = started.runner.shutdown(deadline);
                     })
                     .await;
+                    map.clear_rebuild_owner(display_id, task_id);
                     break;
                 }
                 let new_cancel = session_cancel.child_token();
+                started.runner.set_budget_paused(true);
                 let new_recovery_rx = started.runner.encoder_recovery_receiver();
+                let (reg_tx, reg_rx) = std::sync::mpsc::sync_channel::<bool>(1);
                 let bridge_task = map.spawn_entry_bridge(
                     display_id,
                     new_generation,
                     &started.runner,
                     Arc::clone(&runtime.peer),
                     new_cancel.clone(),
+                    reg_rx,
                 );
                 let new_effective = started.effective;
-                let mut replacement = Some(SubordinateEntry {
+                let replacement = Some(SubordinateEntry {
                     runner: started.runner,
-                    requested_codec: snapshot.requested_codec,
-                    requested_chroma: snapshot.requested_chroma,
-                    requested_color_depth: snapshot.requested_color_depth,
+                    requested_codec: target.codec,
+                    requested_chroma,
+                    requested_color_depth,
                     codec: new_effective.codec,
                     effective: new_effective,
-                    prefer_hw: snapshot.prefer_hw,
+                    prefer_hw: target.prefer_hw,
                     enc_cfg: started.encoder_config,
+                    pending_sync: None,
                     generation: new_generation,
-                    peer_caps: snapshot.peer_caps,
-                    displays: snapshot.displays,
+                    config_generation: expected_config_generation,
+                    active_rebuild_owner: None,
+                    rebuild_retry_in_flight: false,
+                    next_rebuild_retry_at: None,
+                    rebuild_retry_attempts: 0,
+                    peer_caps: target.peer_caps,
+                    displays: target.displays,
                     cancel: new_cancel.clone(),
                     tasks: vec![bridge_task],
                 });
-                let old = {
-                    let mut guard = map.inner.lock().unwrap_or_else(|p| p.into_inner());
-                    match guard.get(&display_id) {
-                        Some(existing) if existing.generation == generation => {
-                            guard.insert(display_id, replacement.take().expect("replacement entry"))
-                        }
-                        _ => None,
-                    }
-                };
-                if let Some(old) = old {
-                    map.rebalance();
-                    map.spawn_subordinate_recovery_watcher(
+                let outcome = map
+                    .submit_candidate(CandidateSubmission {
                         display_id,
-                        new_generation,
+                        expected_runner_generation: generation,
+                        expected_config_generation,
+                        task_id,
+                        replacement,
                         new_cancel,
-                        runtime,
-                        new_recovery_rx,
-                    );
-                    tracing::info!(
-                        display_id,
-                        codec = ?new_effective.codec,
-                        hw = new_effective.hw_accelerated,
-                        "副屏运行期编码器恢复成功"
-                    );
-                    stop_entry(old, ShutdownDeadline::from_timeout(Duration::from_secs(2))).await;
-                } else {
-                    new_cancel.cancel();
-                    let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
-                    if let Some(mut new_entry) = replacement {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = new_entry.runner.shutdown(deadline);
-                        })
-                        .await;
+                        reg_tx,
+                        runtime: runtime.clone(),
+                        recovery_rx: new_recovery_rx,
+                    })
+                    .await;
+                match outcome {
+                    CandidateCommitOutcome::StaleConfigOnly => {
+                        recovery_retry_attempts = 0;
+                        continue;
                     }
+                    CandidateCommitOutcome::Committed => {
+                        tracing::info!(
+                            display_id,
+                            codec = ?new_effective.codec,
+                            hw = new_effective.hw_accelerated,
+                            "副屏运行期编码器恢复成功"
+                        );
+                        break;
+                    }
+                    CandidateCommitOutcome::SupersededOrRemoved => break,
                 }
-                break;
             }
         });
     }
@@ -378,11 +868,271 @@ pub(crate) struct SyncSubordinatesRequest<'a> {
 }
 
 impl SubordinateDisplayMap {
-    /// 编码器重建使用当前份额，协商与 ABR 仍保留完整连接预算。
+    /// 仅清理由指定 task_id 拥有的重建标记，旧任务不得清理新所有者。
+    fn clear_rebuild_owner(&self, display_id: u16, task_id: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard.get_mut(&display_id)
+            && entry.active_rebuild_owner == Some(task_id)
+        {
+            entry.active_rebuild_owner = None;
+            entry.rebuild_retry_in_flight = false;
+            entry.next_rebuild_retry_at = None;
+        }
+    }
+
+    /// 构建失败只在所有权仍属于该任务时清理；配置过期不得覆写或暂停较新的健康 runner。
+    fn fail_rebuild_owner(
+        &self,
+        display_id: u16,
+        task_id: u64,
+        expected_config_generation: u64,
+        pending: PendingSubordinateSync,
+    ) {
+        let cleaned = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = guard.get_mut(&display_id)
+                && entry.active_rebuild_owner == Some(task_id)
+            {
+                if entry.config_generation == expected_config_generation {
+                    entry.pending_sync = Some(pending);
+                    entry.rebuild_retry_attempts = entry.rebuild_retry_attempts.saturating_add(1);
+                    entry.next_rebuild_retry_at =
+                        Some(Instant::now() + rebuild_retry_backoff(entry.rebuild_retry_attempts));
+                    entry.runner.set_budget_paused(true);
+                }
+                entry.active_rebuild_owner = None;
+                entry.rebuild_retry_in_flight = false;
+                true
+            } else {
+                false
+            }
+        };
+        if cleaned {
+            // 锁外按最新配置重新发布预算；过期失败只释放所有权，不反向静音新 runner。
+            self.rebalance();
+        }
+    }
+
+    /// 三路重建唯一的候选提交入口，按 runner、配置和任务所有权三元组返回明确结果。
+    /// 提交成功先串行 rebalance 再放行注册屏障；过期候选统一取消并销毁。
+    async fn submit_candidate(&self, submission: CandidateSubmission) -> CandidateCommitOutcome {
+        let CandidateSubmission {
+            display_id,
+            expected_runner_generation,
+            expected_config_generation,
+            task_id,
+            mut replacement,
+            new_cancel,
+            reg_tx,
+            runtime,
+            recovery_rx,
+        } = submission;
+        let new_generation = replacement.as_ref().map_or(0, |entry| entry.generation);
+        let (outcome, old, rebuild_jobs) = {
+            let rebalance_guard = self
+                .rebalance_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut old = None;
+            let outcome = {
+                let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                match guard.get_mut(&display_id) {
+                    None => CandidateCommitOutcome::SupersededOrRemoved,
+                    Some(existing) if existing.generation != expected_runner_generation => {
+                        CandidateCommitOutcome::SupersededOrRemoved
+                    }
+                    Some(existing)
+                        if existing.config_generation != expected_config_generation
+                            || existing.active_rebuild_owner != Some(task_id) =>
+                    {
+                        if existing.active_rebuild_owner == Some(task_id) {
+                            existing.active_rebuild_owner = None;
+                            existing.rebuild_retry_in_flight = false;
+                        }
+                        CandidateCommitOutcome::StaleConfigOnly
+                    }
+                    Some(_) => {
+                        old = guard.insert(
+                            display_id,
+                            replacement.take().expect("candidate replacement"),
+                        );
+                        CandidateCommitOutcome::Committed
+                    }
+                }
+            };
+            let mut rebuild_jobs: Vec<SubordinateRebuildJob> = Vec::new();
+            if outcome == CandidateCommitOutcome::Committed {
+                rebuild_jobs = self.rebalance_inner_locked(
+                    Some(runtime.peer.as_ref()),
+                    None,
+                    &rebalance_guard,
+                );
+                // 预算发布与 bridge 放行处于同一写锁临界区，避免中间插进另一份旧快照。
+                let _ = reg_tx.send(true);
+            }
+            (outcome, old, rebuild_jobs)
+        };
+        for job in rebuild_jobs {
+            self.spawn_rebuild_retry(job);
+        }
+        if outcome == CandidateCommitOutcome::Committed {
+            self.spawn_subordinate_recovery_watcher(
+                display_id,
+                new_generation,
+                new_cancel,
+                runtime,
+                recovery_rx,
+            );
+            if let Some(old) = old {
+                stop_entry(old, ShutdownDeadline::from_timeout(Duration::from_secs(2))).await;
+            }
+        } else {
+            new_cancel.cancel();
+            let _ = reg_tx.send(false);
+            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+            if let Some(mut new_entry) = replacement {
+                let _ =
+                    tokio::task::spawn_blocking(move || new_entry.runner.shutdown(deadline)).await;
+            }
+        }
+        outcome
+    }
+
+    /// 执行一次 Codec/HW 重建，并在提交锁内同时核对 runner 与用户配置代次。
+    /// 成功复用标准注册屏障并先 rebalance 后放行 bridge；过期候选只销毁，不写任何新状态。
+    async fn rebuild_and_replace(
+        &self,
+        job: SubordinateRebuildJob,
+    ) -> Result<CandidateCommitOutcome, AppError> {
+        let SubordinateRebuildJob {
+            display_id,
+            previous_generation,
+            expected_config_generation,
+            task_id,
+            pending: target,
+            runtime: rebuild_runtime,
+            peer,
+            entry_cancel,
+        } = job;
+        let SubordinateRebuildRuntime {
+            deps,
+            session_cancel,
+            ..
+        } = rebuild_runtime;
+        let runtime = SubordinateRecoveryRuntime {
+            deps,
+            peer,
+            session_cancel,
+        };
+        if entry_cancel.is_cancelled() || runtime.session_cancel.is_cancelled() {
+            self.clear_rebuild_owner(display_id, task_id);
+            return Ok(CandidateCommitOutcome::SupersededOrRemoved);
+        }
+        let mut effective_deps = runtime.deps.clone();
+        effective_deps.prefer_hardware_encoder = target.prefer_hw;
+        effective_deps.prefer_vram_zero_copy =
+            effective_deps.prefer_vram_zero_copy && target.prefer_hw;
+        let request = EncoderSelectionRequest::new(
+            target.codec,
+            target.enc_cfg.clone(),
+            target.prefer_hw,
+            target.peer_caps.supported_codecs.clone(),
+            resolve_h264_profile_hint(&target.peer_caps),
+        );
+        let media_config =
+            self.subordinate_media_config(display_id, target.enc_cfg.target_fps, &runtime.peer);
+        let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
+        let started = match start_host_media_runner_with_request(
+            &effective_deps,
+            request,
+            media_config,
+            pool,
+        )
+        .await
+        {
+            Ok(started) => started,
+            Err(err) => {
+                self.fail_rebuild_owner(
+                    display_id,
+                    task_id,
+                    expected_config_generation,
+                    target.clone(),
+                );
+                return Err(err);
+            }
+        };
+        if entry_cancel.is_cancelled() || runtime.session_cancel.is_cancelled() {
+            let mut runner = started.runner;
+            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+            let _ = tokio::task::spawn_blocking(move || runner.shutdown(deadline)).await;
+            self.clear_rebuild_owner(display_id, task_id);
+            return Ok(CandidateCommitOutcome::SupersededOrRemoved);
+        }
+
+        started.runner.set_budget_paused(true);
+        let new_generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
+        let new_cancel = runtime.session_cancel.child_token();
+        let new_recovery_rx = started.runner.encoder_recovery_receiver();
+        let new_effective = started.effective;
+        let (reg_tx, reg_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let bridge_task = self.spawn_entry_bridge(
+            display_id,
+            new_generation,
+            &started.runner,
+            Arc::clone(&runtime.peer),
+            new_cancel.clone(),
+            reg_rx,
+        );
+        let replacement = Some(SubordinateEntry {
+            runner: started.runner,
+            requested_codec: target.codec,
+            requested_chroma: target.enc_cfg.chroma,
+            requested_color_depth: target.enc_cfg.color_depth,
+            codec: new_effective.codec,
+            effective: new_effective,
+            prefer_hw: target.prefer_hw,
+            enc_cfg: started.encoder_config,
+            pending_sync: None,
+            generation: new_generation,
+            config_generation: expected_config_generation,
+            active_rebuild_owner: None,
+            rebuild_retry_in_flight: false,
+            next_rebuild_retry_at: None,
+            rebuild_retry_attempts: 0,
+            peer_caps: target.peer_caps,
+            displays: target.displays,
+            cancel: new_cancel.clone(),
+            tasks: vec![bridge_task],
+        });
+        Ok(self
+            .submit_candidate(CandidateSubmission {
+                display_id,
+                expected_runner_generation: previous_generation,
+                expected_config_generation,
+                task_id,
+                replacement,
+                new_cancel,
+                reg_tx,
+                runtime,
+                recovery_rx: new_recovery_rx,
+            })
+            .await)
+    }
+
+    /// 主屏重建使用领域权威 plan 的主屏码率与帧率，协商和 ABR 仍保留完整连接总量。
+    /// 设计约束：不能退回 legacy 平均分母；例如 300 kbps / 5 屏须得到 75 kbps，而非按 64 kbps 地板反推的 60 kbps。
     pub(crate) fn primary_config(&self, mut cfg: EncoderConfig) -> EncoderConfig {
         let count = self.inner.lock().unwrap_or_else(|p| p.into_inner()).len() + 1;
-        cfg.bitrate_kbps = nndesk_domain::stream::display_bitrate_kbps(cfg.bitrate_kbps, count);
+        let plan =
+            nndesk_domain::stream::plan_display_budgets(cfg.bitrate_kbps, count, cfg.target_fps);
+        cfg.bitrate_kbps = plan.primary_bitrate_kbps;
+        cfg.target_fps = plan.primary_fps;
         cfg
+    }
+
+    /// 主屏运行器替换或配置回写后清除旧实例的已应用缓存，强制下一轮向新实例下发权威份额。
+    pub(crate) fn invalidate_primary_applied(&self) {
+        self.budget.invalidate_applied();
     }
 
     /// 以同一轮拓扑快照判断是否可以冻结 ABR。
@@ -392,14 +1142,193 @@ impl SubordinateDisplayMap {
             .all_idle(entries.values().map(|entry| &entry.runner))
     }
 
-    /// 持锁期间只投递非阻塞命令，防止订阅变更与分配结果交错。
+    /// 绑定当前会话传输，后续没有 peer 参数的拓扑变更也能同步发送端。
+    ///
+    /// 设计取舍：使用 `Weak` 打破 `peer → IDR 回调 → SubordinateDisplayMap → peer`
+    /// 的强引用环；传输已销毁时升级失败，编码重配仍继续，不阻塞会话回收。
+    pub(crate) fn bind_peer(&self, peer: &Arc<IrohPeerTransport>) {
+        let weak = Arc::downgrade(peer);
+        *self.peer.lock().unwrap_or_else(|p| p.into_inner()) = Some(weak.clone());
+        if let Some(runtime) = self
+            .rebuild_runtime
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            runtime.peer = weak;
+        }
+    }
+
+    /// 更新后台重建组合根；无订阅或纯测试 map 没有 runtime 时只跳过自动任务，不影响手动 rebalance。
+    fn bind_rebuild_runtime(
+        &self,
+        deps: &SessionPumpDeps,
+        peer: &Arc<IrohPeerTransport>,
+        session_cancel: &CancellationToken,
+    ) {
+        self.bind_peer(peer);
+        *self
+            .rebuild_runtime
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(SubordinateRebuildRuntime {
+            deps: deps.clone(),
+            peer: Arc::downgrade(peer),
+            session_cancel: session_cancel.clone(),
+        });
+    }
+
+    /// 以 ABR 观测到的真实主屏重配编码端，并把同一结果同步给本次显式传入的传输端。
+    ///
+    /// 设计约束：主屏 ID 只由会话拓扑权威更新，`rebalance_with_primary` 的返回快照原样下发，
+    /// 不在宿主或传输层按槽位到达顺序二次计算。
+    pub(crate) fn rebalance_with_peer(&self, primary_display_id: u16, peer: &IrohPeerTransport) {
+        self.rebalance_inner(Some(peer), Some(primary_display_id));
+    }
+
+    /// 先补偿可原地生效的 pending，再按 pending/in-flight 资格完成预算分配；需要重建的流直接保持 paused。
+    /// 锁序固定为 `rebalance_lock → inner → budget`；发布完成并释放锁后才启动异步重试。
+    fn rebalance_inner(&self, peer: Option<&IrohPeerTransport>, primary_override: Option<u16>) {
+        let rebalance_guard = self
+            .rebalance_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let rebuild_jobs = self.rebalance_inner_locked(peer, primary_override, &rebalance_guard);
+        drop(rebalance_guard);
+        for job in rebuild_jobs {
+            self.spawn_rebuild_retry(job);
+        }
+    }
+
+    /// 在调用方持有 `rebalance_lock` 时同步发布预算，并返回必须在解锁后启动的重建任务。
+    fn rebalance_inner_locked(
+        &self,
+        peer: Option<&IrohPeerTransport>,
+        primary_override: Option<u16>,
+        _rebalance_guard: &std::sync::MutexGuard<'_, ()>,
+    ) -> Vec<SubordinateRebuildJob> {
+        let total = self.total.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let rebuild_runtime = self
+            .rebuild_runtime
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let retry_peer = rebuild_runtime
+            .as_ref()
+            .and_then(|runtime| runtime.peer.upgrade());
+        let can_spawn = tokio::runtime::Handle::try_current().is_ok();
+        let mut rebuild_jobs = Vec::new();
+        let assignment = {
+            let mut entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(primary_display_id) = primary_override {
+                *self
+                    .primary_display_id
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = primary_display_id;
+            }
+            let primary_display_id = *self
+                .primary_display_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let plan = nndesk_domain::stream::plan_display_budgets(
+                total.bitrate_kbps,
+                entries.len() + 1,
+                total.target_fps,
+            );
+            let mut display_ids: Vec<u16> = entries.keys().copied().collect();
+            display_ids.sort_unstable();
+            let mut seen = HashSet::new();
+            seen.insert(primary_display_id);
+            let active_secondary_ids: HashSet<u16> = display_ids
+                .into_iter()
+                .filter(|display_id| seen.insert(*display_id))
+                .take(plan.active_secondary_count)
+                .collect();
+            retry_pending_inplace(&mut entries, &active_secondary_ids, &plan);
+            let assignment = self.budget.rebalance_with_primary_and_eligibility(
+                primary_display_id,
+                entries.iter_mut().map(|(&id, entry)| {
+                    let eligible = entry.pending_sync.is_none() && !entry.rebuild_retry_in_flight;
+                    (id, &entry.runner, &mut entry.enc_cfg, eligible)
+                }),
+            );
+
+            if can_spawn {
+                let now = Instant::now();
+                for (display_id, entry) in entries.iter_mut() {
+                    let Some(pending) = entry.pending_sync.clone() else {
+                        continue;
+                    };
+                    if (pending.codec == entry.requested_codec
+                        && pending.prefer_hw == entry.prefer_hw
+                        && !pending.requires_rebuild)
+                        || entry.rebuild_retry_in_flight
+                        || entry.next_rebuild_retry_at.is_some_and(|at| at > now)
+                        || entry.cancel.is_cancelled()
+                    {
+                        continue;
+                    }
+                    let Some(runtime) = rebuild_runtime.clone() else {
+                        continue;
+                    };
+                    let Some(peer) = retry_peer.clone() else {
+                        continue;
+                    };
+                    if runtime.session_cancel.is_cancelled() {
+                        continue;
+                    }
+                    let task_id = self.next_rebuild_task_id.fetch_add(1, Ordering::AcqRel);
+                    entry.pending_sync = Some(pending.clone());
+                    entry.active_rebuild_owner = Some(task_id);
+                    entry.rebuild_retry_in_flight = true;
+                    entry.next_rebuild_retry_at = None;
+                    rebuild_jobs.push(SubordinateRebuildJob {
+                        display_id: *display_id,
+                        task_id,
+                        previous_generation: entry.generation,
+                        expected_config_generation: entry.config_generation,
+                        pending,
+                        runtime,
+                        peer,
+                        entry_cancel: entry.cancel.clone(),
+                    });
+                }
+            }
+            assignment
+        };
+        if let Some(peer) = peer {
+            peer.apply_video_display_budget(&assignment);
+        }
+        rebuild_jobs
+    }
+
+    /// 启动单个有界后台重建；失败只在双代次仍匹配时记录退避，成功由公共提交函数重新激活副屏。
+    fn spawn_rebuild_retry(&self, job: SubordinateRebuildJob) {
+        let map = self.clone();
+        tokio::spawn(async move {
+            let display_id = job.display_id;
+            let task_id = job.task_id;
+            let entry_cancel = job.entry_cancel.clone();
+            let session_cancel = job.runtime.session_cancel.clone();
+            let result = map.rebuild_and_replace(job).await;
+            if let Err(err) = result {
+                if entry_cancel.is_cancelled() || session_cancel.is_cancelled() {
+                    map.clear_rebuild_owner(display_id, task_id);
+                } else {
+                    tracing::warn!(%err, display_id, "副屏后台重建失败，按退避等待下轮 rebalance");
+                }
+            }
+        });
+    }
+
+    /// 兼容恢复、退订等无显式 peer 参数的入口，复用已绑定传输和最新真实主屏。
     pub(crate) fn rebalance(&self) {
-        let mut entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        self.budget.rebalance(
-            entries
-                .iter_mut()
-                .map(|(&id, entry)| (id, &entry.runner, &mut entry.enc_cfg)),
-        );
+        let peer = self
+            .peer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        self.rebalance_inner(peer.as_deref(), None);
     }
 
     /// 绑定同一会话的直连桥，保证多屏共享传输路径。
@@ -465,7 +1394,8 @@ impl SubordinateDisplayMap {
         }
     }
 
-    /// 按加入后的流数预分配，启动成功才提交拓扑变更。
+    /// 按加入后的流数预分配，启动成功才提交拓扑；bridge 必须等锁内去重/取消检查、锁外权威 rebalance 完成后的 true 才转发。
+    /// 提交前取消会回收新 runner 并返回 `Cancelled`，重复订阅则只保留原 entry 并让新 bridge 收到 false。
     pub(crate) async fn subscribe_display(
         &self,
         deps: &SessionPumpDeps,
@@ -481,6 +1411,7 @@ impl SubordinateDisplayMap {
             displays,
             prefer_hw,
         } = req;
+        self.bind_rebuild_runtime(deps, peer, session_cancel);
         if self.request_idr_for(display_id) {
             return Ok(());
         }
@@ -499,15 +1430,7 @@ impl SubordinateDisplayMap {
         effective_deps.prefer_hardware_encoder = prefer_hw;
         effective_deps.prefer_vram_zero_copy = effective_deps.prefer_vram_zero_copy && prefer_hw;
 
-        let media_config = HostMediaConfig {
-            initial_display_id: display_id,
-            target_fps: enc_cfg.target_fps,
-            capture_timeout_ms: 16,
-            encoded_queue_depth: 4,
-            cursor_queue_depth: 4,
-            ..HostMediaConfig::default()
-        }
-        .with_backpressure_token(peer.video_send_backpressure_token(display_id));
+        let media_config = self.subordinate_media_config(display_id, enc_cfg.target_fps, peer);
         let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
         // 异步构建前先保留唯一代次，任何后续订阅/退订都能以代次拒绝过期发布者。
         let generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
@@ -520,6 +1443,15 @@ impl SubordinateDisplayMap {
             peer_caps,
         )
         .await?;
+        if session_cancel.is_cancelled() {
+            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+            let mut runner = started.runner;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = runner.shutdown(deadline);
+            })
+            .await;
+            return Err(AppError::Cancelled("会话已断开，取消副屏订阅".to_owned()));
+        }
         let effective_codec = started.effective.codec;
         let effective = started.effective;
         let effective_cfg = started.encoder_config;
@@ -527,56 +1459,52 @@ impl SubordinateDisplayMap {
         runner.request_idr();
         let recovery_rx = runner.encoder_recovery_receiver();
         let sub_cancel = session_cancel.child_token();
+        let (reg_tx, reg_rx) = std::sync::mpsc::sync_channel::<bool>(1);
         let bridge_task = self.spawn_entry_bridge(
             display_id,
             generation,
             &runner,
             Arc::clone(peer),
             sub_cancel.clone(),
+            reg_rx,
         );
 
+        let entry = SubordinateEntry {
+            runner,
+            requested_codec: codec,
+            requested_chroma: base_cfg.chroma,
+            requested_color_depth: base_cfg.color_depth,
+            codec: effective_codec,
+            effective,
+            prefer_hw,
+            enc_cfg: effective_cfg,
+            pending_sync: None,
+            generation,
+            config_generation: 1,
+            active_rebuild_owner: None,
+            rebuild_retry_in_flight: false,
+            next_rebuild_retry_at: None,
+            rebuild_retry_attempts: 0,
+            peer_caps: peer_caps.clone(),
+            displays: displays.to_vec(),
+            cancel: sub_cancel.clone(),
+            tasks: vec![bridge_task],
+        };
         let duplicate = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = guard.get(&display_id) {
+            if sub_cancel.is_cancelled() {
+                Some(entry)
+            } else if let Some(existing) = guard.get(&display_id) {
                 existing.runner.request_idr();
-                Some(SubordinateEntry {
-                    runner,
-                    requested_codec: codec,
-                    requested_chroma: base_cfg.chroma,
-                    requested_color_depth: base_cfg.color_depth,
-                    codec: effective_codec,
-                    effective,
-                    prefer_hw,
-                    enc_cfg: effective_cfg,
-                    generation,
-                    peer_caps: peer_caps.clone(),
-                    displays: displays.to_vec(),
-                    cancel: sub_cancel.clone(),
-                    tasks: vec![bridge_task],
-                })
+                Some(entry)
             } else {
-                guard.insert(
-                    display_id,
-                    SubordinateEntry {
-                        runner,
-                        requested_codec: codec,
-                        requested_chroma: base_cfg.chroma,
-                        requested_color_depth: base_cfg.color_depth,
-                        codec: effective_codec,
-                        effective,
-                        prefer_hw,
-                        enc_cfg: effective_cfg,
-                        generation,
-                        peer_caps: peer_caps.clone(),
-                        displays: displays.to_vec(),
-                        cancel: sub_cancel.clone(),
-                        tasks: vec![bridge_task],
-                    },
-                );
+                guard.insert(display_id, entry);
                 None
             }
         };
+        let committed = duplicate.is_none();
         self.rebalance();
+        let _ = reg_tx.send(committed);
         if let Some(dup) = duplicate {
             stop_entry(dup, ShutdownDeadline::from_timeout(Duration::from_secs(2))).await;
         } else {
@@ -596,7 +1524,8 @@ impl SubordinateDisplayMap {
     }
 
     /// 主会话执行 `UpdateProfile` 或 `SetHardwareCodec` 时同步热更新或重建全部活跃从属副屏运行器。
-    /// 热切换时保留各屏尺寸，原地重配与重建均只使用单屏份额。
+    /// 原地重配与重建统一使用权威 plan 的 secondary 码率/帧率；暂停流使用 64 kbps 仅作为静默待命配置。
+    /// 所有副屏都同步 Codec/HW/色彩/分辨率，暂停重建先置 paused，最终仍由权威 rebalance 决定活跃集合。
     pub(crate) async fn sync_all_runners(
         &self,
         deps: &SessionPumpDeps,
@@ -604,168 +1533,238 @@ impl SubordinateDisplayMap {
         session_cancel: &CancellationToken,
         req: SyncSubordinatesRequest<'_>,
     ) {
-        peer.set_video_target_bitrate_kbps(req.base_cfg.bitrate_kbps);
-        self.rebalance();
-        let display_ids: Vec<u16> = self
+        self.bind_rebuild_runtime(deps, peer, session_cancel);
+        let mut display_ids: Vec<u16> = self
             .inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .keys()
             .copied()
             .collect();
-        for display_id in display_ids {
-            let (disp_w, disp_h) = req
-                .displays
+        display_ids.sort_unstable();
+        let plan = nndesk_domain::stream::plan_display_budgets(
+            req.base_cfg.bitrate_kbps,
+            display_ids.len() + 1,
+            req.base_cfg.target_fps,
+        );
+        for (index, display_id) in display_ids.into_iter().enumerate() {
+            let active_secondary = index < plan.active_secondary_count;
+            // 显式用户请求是唯一目标来源；旧 pending 只允许后台重试，不得覆写本次 req。
+            let sync_codec = req.codec;
+            let sync_prefer_hw = req.prefer_hw;
+            let sync_peer_caps = req.peer_caps.clone();
+            let sync_displays = req.displays.to_vec();
+            let mut next_cfg = req.base_cfg.clone();
+            let (disp_w, disp_h) = sync_displays
                 .iter()
-                .find(|d| d.id == display_id)
-                .map_or((req.base_cfg.width, req.base_cfg.height), |d| {
-                    (d.width, d.height)
+                .find(|display| display.id == display_id)
+                .map_or((next_cfg.width, next_cfg.height), |display| {
+                    (display.width, display.height)
                 });
-            let mut next_cfg = self.primary_config(req.base_cfg.clone());
-            next_cfg.width = disp_w.min(req.peer_caps.max_width).max(64);
-            next_cfg.height = disp_h.min(req.peer_caps.max_height).max(64);
+            next_cfg.bitrate_kbps = secondary_sync_bitrate(active_secondary, &plan);
+            next_cfg.target_fps = plan.secondary_fps;
+            next_cfg.width = disp_w.min(sync_peer_caps.max_width).max(64);
+            next_cfg.height = disp_h.min(sync_peer_caps.max_height).max(64);
 
-            let reconfigured = {
+            let (reconfigured_in_place, previous_generation, expected_config_generation, task_id) = {
                 let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(entry) = guard.get_mut(&display_id) {
-                    entry.peer_caps = req.peer_caps.clone();
-                    entry.displays = req.displays.to_vec();
-                    if entry.requested_codec == req.codec && entry.prefer_hw == req.prefer_hw {
+                    let generation = entry.generation;
+                    entry.config_generation += 1;
+                    let expected_config_generation = entry.config_generation;
+                    entry.pending_sync = None;
+                    reset_rebuild_retry(entry);
+                    if entry.requested_codec == sync_codec && entry.prefer_hw == sync_prefer_hw {
                         tracing::trace!(
                             display_id,
                             effective_codec = ?entry.codec,
                             "副屏预算同步保留当前生效编码"
                         );
-                        // 仅预算/帧率/分辨率变化时保留本屏已生效的降级编码与色彩，
-                        // 绝不因主会话例行 ABR 重平衡把降级格式重新算回不可用配置。
                         let mut inplace = next_cfg.clone();
                         let explicit_color_change = entry.requested_chroma != next_cfg.chroma
                             || entry.requested_color_depth != next_cfg.color_depth;
-                        if explicit_color_change {
-                            entry.requested_chroma = next_cfg.chroma;
-                            entry.requested_color_depth = next_cfg.color_depth;
-                        } else {
+                        if !explicit_color_change {
+                            // 例行预算同步保留本屏实际已降级的色彩，不把不可用格式重新算回请求值。
                             inplace.chroma = entry.enc_cfg.chroma;
                             inplace.color_depth = entry.enc_cfg.color_depth;
                         }
-                        let fmt_changed = entry.enc_cfg.chroma != inplace.chroma
+                        let format_changed = entry.enc_cfg.chroma != inplace.chroma
                             || entry.enc_cfg.color_depth != inplace.color_depth;
-                        if let Err(err) = entry.runner.reconfigure(inplace.clone()) {
-                            tracing::warn!(%err, display_id, "副屏重配失败，保留原运行配置待恢复重试");
-                            continue;
+                        let already_satisfied = entry.enc_cfg == inplace
+                            && entry.requested_chroma == inplace.chroma
+                            && entry.requested_color_depth == inplace.color_depth;
+                        if already_satisfied {
+                            entry.peer_caps = sync_peer_caps.clone();
+                            entry.displays = sync_displays.clone();
+                        } else {
+                            if !active_secondary {
+                                entry.runner.set_budget_paused(true);
+                            }
+                            match entry.runner.reconfigure(inplace.clone()) {
+                                Ok(()) => {
+                                    if explicit_color_change {
+                                        entry.requested_chroma = inplace.chroma;
+                                        entry.requested_color_depth = inplace.color_depth;
+                                        entry.effective.chroma = inplace.chroma;
+                                        entry.effective.color_depth = inplace.color_depth;
+                                    }
+                                    entry.peer_caps = sync_peer_caps.clone();
+                                    entry.displays = sync_displays.clone();
+                                    entry.enc_cfg = inplace;
+                                    entry.pending_sync = None;
+                                    reset_rebuild_retry(entry);
+                                    if format_changed && active_secondary {
+                                        entry.runner.request_idr();
+                                    }
+                                }
+                                Err(err) => {
+                                    entry.pending_sync = Some(PendingSubordinateSync::new(
+                                        sync_codec,
+                                        sync_prefer_hw,
+                                        inplace.clone(),
+                                        sync_peer_caps.clone(),
+                                        sync_displays.clone(),
+                                    ));
+                                    entry.rebuild_retry_attempts = 1;
+                                    entry.next_rebuild_retry_at =
+                                        Some(Instant::now() + rebuild_retry_backoff(1));
+                                    tracing::warn!(%err, display_id, "副屏重配失败，完整目标已保存待恢复重试");
+                                }
+                            }
                         }
-                        if explicit_color_change {
-                            entry.effective.chroma = inplace.chroma;
-                            entry.effective.color_depth = inplace.color_depth;
-                        }
-                        if fmt_changed {
-                            entry.runner.request_idr();
-                        }
-                        entry.enc_cfg = inplace;
-                        true
+                        (
+                            true,
+                            Some(generation),
+                            Some(expected_config_generation),
+                            None,
+                        )
                     } else {
-                        false
+                        let desired = PendingSubordinateSync::new(
+                            sync_codec,
+                            sync_prefer_hw,
+                            next_cfg.clone(),
+                            sync_peer_caps.clone(),
+                            sync_displays.clone(),
+                        )
+                        .with_requires_rebuild(true);
+                        entry.pending_sync = Some(desired);
+                        let task_id = self.next_rebuild_task_id.fetch_add(1, Ordering::AcqRel);
+                        entry.active_rebuild_owner = Some(task_id);
+                        entry.rebuild_retry_in_flight = true;
+                        entry.runner.set_budget_paused(true);
+                        (
+                            false,
+                            Some(generation),
+                            Some(expected_config_generation),
+                            Some(task_id),
+                        )
                     }
                 } else {
-                    true
+                    (true, None, None, None)
                 }
             };
-            if reconfigured {
+            if reconfigured_in_place {
                 continue;
             }
+            let Some(previous_generation) = previous_generation else {
+                continue;
+            };
+            let Some(expected_config_generation) = expected_config_generation else {
+                continue;
+            };
+            let Some(task_id) = task_id else {
+                continue;
+            };
             // 显式编码/软硬偏好变更时先构建替代运行器，失败则完整保留原健康副屏，
             // 不再先退订破坏既有画面；成功后再原子切换并回收旧实例。
             let mut effective_deps = deps.clone();
-            effective_deps.prefer_hardware_encoder = req.prefer_hw;
+            effective_deps.prefer_hardware_encoder = sync_prefer_hw;
             effective_deps.prefer_vram_zero_copy =
-                effective_deps.prefer_vram_zero_copy && req.prefer_hw;
+                effective_deps.prefer_vram_zero_copy && sync_prefer_hw;
             let request = EncoderSelectionRequest::new(
-                req.codec,
+                sync_codec,
                 next_cfg.clone(),
-                req.prefer_hw,
-                req.peer_caps.supported_codecs.clone(),
-                resolve_h264_profile_hint(req.peer_caps),
+                sync_prefer_hw,
+                sync_peer_caps.supported_codecs.clone(),
+                resolve_h264_profile_hint(&sync_peer_caps),
             );
-            let media_config = HostMediaConfig {
-                initial_display_id: display_id,
-                target_fps: next_cfg.target_fps,
-                capture_timeout_ms: 16,
-                encoded_queue_depth: 4,
-                cursor_queue_depth: 4,
-                ..HostMediaConfig::default()
-            };
+            let media_config = self.subordinate_media_config(display_id, next_cfg.target_fps, peer);
             let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
             match start_host_media_runner_with_request(&effective_deps, request, media_config, pool)
                 .await
             {
                 Ok(started) => {
+                    started.runner.set_budget_paused(true);
                     let new_generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
                     let new_cancel = session_cancel.child_token();
                     let new_rx = started.runner.encoder_recovery_receiver();
                     let new_effective = started.effective;
+                    let (reg_tx, reg_rx) = std::sync::mpsc::sync_channel::<bool>(1);
                     let bridge_task = self.spawn_entry_bridge(
                         display_id,
                         new_generation,
                         &started.runner,
                         Arc::clone(peer),
                         new_cancel.clone(),
+                        reg_rx,
                     );
-                    let mut replacement = Some(SubordinateEntry {
+                    let replacement = Some(SubordinateEntry {
                         runner: started.runner,
-                        requested_codec: req.codec,
-                        requested_chroma: req.base_cfg.chroma,
-                        requested_color_depth: req.base_cfg.color_depth,
+                        requested_codec: sync_codec,
+                        requested_chroma: next_cfg.chroma,
+                        requested_color_depth: next_cfg.color_depth,
                         codec: new_effective.codec,
                         effective: new_effective,
-                        prefer_hw: req.prefer_hw,
+                        prefer_hw: sync_prefer_hw,
                         enc_cfg: started.encoder_config,
+                        pending_sync: None,
                         generation: new_generation,
-                        peer_caps: req.peer_caps.clone(),
-                        displays: req.displays.to_vec(),
+                        config_generation: expected_config_generation,
+                        active_rebuild_owner: None,
+                        rebuild_retry_in_flight: false,
+                        next_rebuild_retry_at: None,
+                        rebuild_retry_attempts: 0,
+                        peer_caps: sync_peer_caps.clone(),
+                        displays: sync_displays.clone(),
                         cancel: new_cancel.clone(),
                         tasks: vec![bridge_task],
                     });
-                    let old = {
-                        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                        if let std::collections::hash_map::Entry::Occupied(mut entry) =
-                            guard.entry(display_id)
-                        {
-                            Some(entry.insert(replacement.take().expect("replacement entry")))
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(old) = old {
-                        self.rebalance();
-                        self.spawn_subordinate_recovery_watcher(
-                            display_id,
-                            new_generation,
-                            new_cancel,
-                            SubordinateRecoveryRuntime {
-                                deps: deps.clone(),
-                                peer: Arc::clone(peer),
-                                session_cancel: session_cancel.clone(),
-                            },
-                            new_rx,
-                        );
-                        stop_entry(old, ShutdownDeadline::from_timeout(Duration::from_secs(2)))
-                            .await;
-                    } else {
-                        new_cancel.cancel();
-                        let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
-                        if let Some(mut new_entry) = replacement {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = new_entry.runner.shutdown(deadline);
-                            })
-                            .await;
-                        }
-                    }
+                    self.submit_candidate(CandidateSubmission {
+                        display_id,
+                        expected_runner_generation: previous_generation,
+                        expected_config_generation,
+                        task_id,
+                        replacement,
+                        new_cancel,
+                        reg_tx,
+                        runtime: SubordinateRecoveryRuntime {
+                            deps: deps.clone(),
+                            peer: Arc::clone(peer),
+                            session_cancel: session_cancel.clone(),
+                        },
+                        recovery_rx: new_rx,
+                    })
+                    .await;
                 }
                 Err(err) => {
-                    tracing::warn!(%err, display_id, "副屏重建失败，保留原运行中编码器");
+                    self.fail_rebuild_owner(
+                        display_id,
+                        task_id,
+                        expected_config_generation,
+                        PendingSubordinateSync::new(
+                            sync_codec,
+                            sync_prefer_hw,
+                            next_cfg.clone(),
+                            sync_peer_caps.clone(),
+                            sync_displays.clone(),
+                        )
+                        .with_requires_rebuild(true),
+                    );
+                    tracing::warn!(%err, display_id, "副屏重建失败，完整目标已保存并保留原运行中编码器");
                 }
             }
         }
+        self.rebalance();
     }
 
     /// 拔除虚拟屏或恢复物理拓扑后自动清理已移除显示器的从属运行器。
@@ -840,3 +1839,7 @@ async fn stop_entry(mut entry: SubordinateEntry, deadline: ShutdownDeadline) {
         handle.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/units/subordinate_wave5.rs"]
+mod subordinate_wave5_tests;

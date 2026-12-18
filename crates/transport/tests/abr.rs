@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use nndesk_application::ports::transport::PeerConnectionStats;
 use nndesk_domain::{StreamProfile, TransportPathKind};
 use nndesk_transport::{
-    AbrAdjustmentReason, AbrConfig, AbrController, AbrSample, CongestionLevel,
+    AbrAdjustmentReason, AbrConfig, AbrController, AbrLinkActivity, AbrSample, CongestionLevel,
     aggregate_sliding_loss_pct, compute_window_loss_pct, initial_bitrate_for_path,
 };
 
@@ -646,6 +646,114 @@ fn inverted_manual_abr_bounds_are_normalized_without_panic() {
     ));
     abr.reconfigure_from_profile(&StreamProfile::balanced());
     assert!(abr.current_bitrate_kbps() > 0);
+}
+
+/// 验证 `reconfigure_for_path` 在 LAN -> 600ms Relay 热切高画质时重置旧路径基线并统一收敛到 Relay 边界。
+#[test]
+fn reconfigure_for_path_resets_lan_state_and_converges_to_relay_600ms_bounds() {
+    let balanced = StreamProfile::balanced();
+    let mut abr = AbrController::new_for_path(
+        AbrConfig::from_profile(&balanced),
+        TransportPathKind::DirectLan,
+        5,
+    );
+    let t0 = Instant::now();
+    let _ = abr.observe(&sample(TransportPathKind::DirectLan, 5, 0.0, 0, t0));
+    let _ = abr.observe(&sample(
+        TransportPathKind::DirectLan,
+        45,
+        0.0,
+        0,
+        t0 + Duration::from_millis(300),
+    ));
+    assert!(
+        abr.smoothed_jitter_ms() > 0.0,
+        "LAN 不同 RTT 样本应产生非零抖动基线供后续验证重置"
+    );
+
+    let game = StreamProfile::high_refresh_game();
+    abr.reconfigure_for_path(&game, TransportPathKind::Relay, 600);
+    let (floor, cap) =
+        AbrConfig::from_profile(&game).effective_path_bitrate_bounds(TransportPathKind::Relay, 600);
+    assert_eq!((floor, cap), (350, 1_000));
+    assert_eq!(abr.current_bitrate_kbps(), cap);
+    assert!(abr.current_bitrate_kbps() >= floor && abr.current_bitrate_kbps() <= cap);
+    let (min_fps, max_fps) =
+        AbrConfig::from_profile(&game).effective_path_fps_bounds(TransportPathKind::Relay, 600);
+    assert_eq!((min_fps, max_fps), (15, 20));
+    assert_eq!(abr.current_fps(), max_fps);
+    assert_eq!(abr.window_min_rtt_ms(), None);
+    assert_eq!(abr.baseline_rtt_ms(), None);
+    assert_eq!(abr.smoothed_jitter_ms(), 0.0);
+
+    // 热切换清空旧采样时间，随后仅 10ms 的新路径观察也不得被旧 250ms 节流窗口丢弃。
+    let next = abr.observe(&sample(
+        TransportPathKind::Relay,
+        600,
+        0.0,
+        0,
+        t0 + Duration::from_millis(310),
+    ));
+    assert_ne!(next.reason, AbrAdjustmentReason::Throttled);
+    assert!(next.recommended_fps <= 20);
+}
+
+/// 验证 WebRTC Direct 真实媒体路径下 `reconfigure_for_path` 保持 Direct 档位边界而不被旧 Relay 路径压回。
+#[test]
+fn reconfigure_for_path_on_direct_media_path_keeps_direct_bounds() {
+    let balanced = StreamProfile::balanced();
+    let mut abr = AbrController::new_for_path(
+        AbrConfig::from_profile(&balanced),
+        TransportPathKind::Relay,
+        1_200,
+    );
+    assert_eq!(abr.current_bitrate_kbps(), 500);
+
+    let game = StreamProfile::high_refresh_game();
+    abr.reconfigure_for_path(&game, TransportPathKind::DirectLan, 2);
+    let (floor, cap) = AbrConfig::from_profile(&game)
+        .effective_path_bitrate_bounds(TransportPathKind::DirectLan, 2);
+    assert_eq!((floor, cap), (8_000, 120_000));
+    assert_eq!(abr.current_bitrate_kbps(), 64_000);
+    assert!(abr.current_bitrate_kbps() >= floor && abr.current_bitrate_kbps() <= cap);
+    assert_eq!(abr.current_fps(), 144);
+}
+
+/// Relay 静帧 IdleHold 期间 RTT 从 100ms 恶化到 1200ms 时，FPS 必须立即从 30 降至路径上限 15。
+#[test]
+fn idle_hold_relay_rtt_increase_clamps_fps_to_path_ceiling() {
+    let profile = StreamProfile::balanced();
+    let mut abr = AbrController::new_for_path(
+        AbrConfig::from_profile(&profile),
+        TransportPathKind::Relay,
+        100,
+    );
+    let t0 = Instant::now();
+    let initial = abr.observe_with_activity(
+        &sample(TransportPathKind::Relay, 100, 0.0, 0, t0),
+        AbrLinkActivity::idle_or_keepalive(100.0, 0, 1),
+    );
+    assert_eq!(initial.reason, AbrAdjustmentReason::IdleHold);
+    assert_eq!(initial.recommended_fps, 30);
+    assert!(abr.is_in_idle_hold());
+
+    let degraded = abr.observe_with_activity(
+        &sample(
+            TransportPathKind::Relay,
+            1_200,
+            0.0,
+            0,
+            t0 + Duration::from_millis(300),
+        ),
+        AbrLinkActivity::idle_or_keepalive(1_200.0, 0, 1),
+    );
+    assert_eq!(degraded.reason, AbrAdjustmentReason::IdleHold);
+    assert!(
+        degraded.recommended_fps <= 15,
+        "IdleHold 也必须执行最新路径 FPS 硬上限，实际={}",
+        degraded.recommended_fps
+    );
+    assert!(abr.is_in_idle_hold());
 }
 
 /// Relay/Connecting 紧急保活下限常量镜像（350 kbps），避免测试对私有常量直接依赖。

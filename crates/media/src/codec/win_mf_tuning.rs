@@ -53,7 +53,8 @@ use windows::{
 
 use crate::{
     codec::{
-        clamp_encoder_bitrate_bps, encoder_vbv_bytes_for_half_second, resolve_encoder_bitrate_bps,
+        clamp_encoder_bitrate_bps, clamp_encoder_max_bitrate_bps,
+        encoder_vbv_bytes_for_half_second, resolve_encoder_bitrate_bps,
         resolve_encoder_max_bitrate_bps, resolve_encoder_vbv_bytes,
         win_mf_common::{build_video_media_type, codec_to_mf_subtype},
         win_mf_d3d::{codec_api_set_bool, codec_api_set_u32},
@@ -181,14 +182,27 @@ pub fn apply_low_latency_codec_api(
     apply_low_latency_codec_api_with_hint(api, codec, cfg, negotiated, H264ProfileHint::High);
 }
 
-/// 按共享编码器码率契约计算 MF 硬件编码器码率预算三元组 `(mean_bps, max_bps, vbv_bytes)`。
-/// 设计原因：首次建会话与热重配必须共用同一映射，低份额（如 106/51 kbps）不得被抬回 256 kbps。
+/// 兼容旧调用方的 MF 码率预算三元组 `(mean_bps, max_bps, vbv_bytes)`（32 kbps／8 KiB 口径）。
+///
+/// 约束：公共 helper 仅保持存量 API 行为；MF 会话初始化与热重配必须使用
+/// `compute_canonical_mf_rate_control_budget` 的 64 kbps／16 KiB 生产真源。
 pub fn resolve_mf_rate_control_budget(bitrate_kbps: u32) -> (u32, u32, u32) {
     (
         resolve_encoder_bitrate_bps(bitrate_kbps),
         resolve_encoder_max_bitrate_bps(bitrate_kbps),
         resolve_encoder_vbv_bytes(bitrate_kbps),
     )
+}
+
+/// 计算实际 MF 会话使用的平均码率、1.5x 突发上限及 0.5 秒 VBV 字节数。
+///
+/// 设计原因：生产路径与 NVENC 共用 64 kbps／16 KiB canonical 真源，兼容 wrapper
+/// 不得反向把低预算多屏份额抬高；CPU 与 VRAM 热重配均复用此函数。
+pub(crate) fn compute_canonical_mf_rate_control_budget(bitrate_kbps: u32) -> (u32, u32, u32) {
+    let mean_bps = clamp_encoder_bitrate_bps(bitrate_kbps);
+    let max_bps = clamp_encoder_max_bitrate_bps(bitrate_kbps);
+    let vbv_bytes = encoder_vbv_bytes_for_half_second(mean_bps);
+    (mean_bps, max_bps, vbv_bytes)
 }
 
 /// 按给定 `H264ProfileHint` 应用超低延迟 `ICodecAPI` 参数调优（`ConstrainedBaseline` 自动关闭 CABAC）。
@@ -201,11 +215,7 @@ pub fn apply_low_latency_codec_api_with_hint(
 ) {
     let fps = u32::from(cfg.target_fps.clamp(1, 240));
     // 生产路径统一使用 64 kbps / 16 KiB 真源，低码率多屏保留约 0.5~1 秒突发空间。
-    let mean_bps = clamp_encoder_bitrate_bps(cfg.bitrate_kbps);
-    let max_bps = mean_bps
-        .saturating_add(mean_bps / 2)
-        .clamp(mean_bps, 600_000_000);
-    let vbv_bytes = encoder_vbv_bytes_for_half_second(mean_bps);
+    let (mean_bps, max_bps, vbv_bytes) = compute_canonical_mf_rate_control_budget(cfg.bitrate_kbps);
     // 60 秒长 GOP：在按需 `RequestIdr` 保障下避免每 2 秒平白强插大 I 帧制造清晰↔模糊呼吸效应。
     let gop_size = fps.saturating_mul(60).clamp(300, 7_200);
     // `CODECAPI_AVEncCommonQualityVsSpeed` 取值 0(最快/最低延迟)..100(最慢/最高压缩率)：

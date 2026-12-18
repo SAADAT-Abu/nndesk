@@ -303,8 +303,8 @@ impl RemoteSessionView {
             ui_changed = true;
         }
         if gen_changed || left_streaming {
-            self.manual_p2p_upgrade_pending = None;
-            self.manual_p2p_upgrade_saw_probing = false;
+            // 换代或离开推流阶段统一清空路径反馈/手动探测状态，杜绝旧周期横幅或按钮禁用态泄漏。
+            self.path_feedback.reset();
             self.reset_os_input_hooks();
             self.release_input_guard(cx);
             ui_changed = true;
@@ -378,12 +378,9 @@ impl RemoteSessionView {
             ui_changed = true;
         }
         let path_banner = if next.phase == SessionPhase::Streaming && !gen_changed {
-            super::path_feedback::path_banner(
-                &self.snapshot.telemetry,
+            self.path_feedback.observe(
                 &next.telemetry,
                 self.force_relay_enabled || next.force_relay,
-                &mut self.manual_p2p_upgrade_pending,
-                &mut self.manual_p2p_upgrade_saw_probing,
                 Instant::now(),
             )
         } else {
@@ -440,6 +437,10 @@ impl RemoteSessionView {
             )
         };
         self.snapshot = effective_next;
+        if gen_changed {
+            // 新代次以首个快照重建稳定路径基线；该帧跳过横幅比较但保留后续代内跃迁检测。
+            self.path_feedback.seed(&self.snapshot.telemetry);
+        }
         let next_active_id = self.snapshot.active_display_id.unwrap_or(0);
         // 仅当确实存在在途分辨率切换（例如超物理上限自动回退独占虚拟屏产生新 `display_id`）时才迁移旧屏模式，
         // 避免用户普通点击顶栏切到新建扩展虚拟屏时偷走物理屏显式分辨率记录。

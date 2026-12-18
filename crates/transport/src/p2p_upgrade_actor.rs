@@ -8,7 +8,11 @@ use crate::{
     quic_adapter::QuicConn,
     stats::{ConnectionStatsTracker, inspect_active_path_kind},
 };
-use iroh::Watcher as _;
+use futures_core::Stream as _;
+use iroh::{
+    TransportAddr, Watcher as _,
+    endpoint::{PathEvent, PathEventStream},
+};
 use nndesk_application::{
     AppError,
     ports::transport::{PeerConnectionStats, PeerTransport},
@@ -29,6 +33,8 @@ const ROUND_BUDGET: Duration = Duration::from_secs(30);
 const CONTROL_WRITE_BUDGET: Duration = Duration::from_secs(5);
 /// 网络变化最小重试冷却：VPN / 虚拟网卡 / 易变 IPv6 抖动不得反复重置维护进度（审计 P1-08）。
 const NETWORK_CHANGE_MIN_COOLDOWN: Duration = Duration::from_secs(15);
+/// Idle / Cooldown 等待期巡查原生直连接管的最短节拍，确保直连生效后及时清零历史退避预算。
+const NATIVE_DIRECT_WAIT_RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub struct OobUpgradeTimingConfig {
@@ -120,6 +126,54 @@ enum ActivePathClass {
     Connecting,
 }
 
+/// 等待期路径观察结果：区分无变化、原生直连接管与直连回落中继，避免中继状态误报直连接管。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WaitingPathOutcome {
+    Unchanged,
+    NativeDirect,
+    ReturnedToRelay,
+}
+
+impl WaitingPathOutcome {
+    /// 返回该结果对应的准确诊断文案；无变化时不更新诊断，返回中继时绝不使用原生直连接管文案。
+    fn diagnostic(self) -> Option<&'static str> {
+        match self {
+            Self::Unchanged => None,
+            Self::NativeDirect => Some("原生直连接管；等待回退自动维护"),
+            Self::ReturnedToRelay => Some("直连已回退中继；等待自动维护"),
+        }
+    }
+}
+
+/// 等待期路径观察器：记录最后一次稳定观察到的 Relay / Direct，
+/// `Connecting` 瞬态不覆盖历史证据，确保 Direct 快速回落到 Relay 时仍能发现期间发生过原生直连接管。
+#[derive(Clone, Copy, Debug, Default)]
+struct WaitingPathTracker {
+    last_observed: Option<ActivePathClass>,
+}
+
+impl WaitingPathTracker {
+    /// 观察一次等待期路径并返回三态结果：当前 Direct 为原生接管，此前 Direct 且现在 Relay 为回落中继。
+    fn observe(&mut self, active: ActivePathClass) -> WaitingPathOutcome {
+        let previous = self.last_observed;
+        if matches!(active, ActivePathClass::Relay | ActivePathClass::Direct) {
+            self.last_observed = Some(active);
+        }
+        match (previous, active) {
+            (_, ActivePathClass::Direct) => WaitingPathOutcome::NativeDirect,
+            (Some(ActivePathClass::Direct), ActivePathClass::Relay) => {
+                WaitingPathOutcome::ReturnedToRelay
+            }
+            _ => WaitingPathOutcome::Unchanged,
+        }
+    }
+
+    /// 进入探测轮次或新的等待窗口时清空旧证据，避免跨轮次误收敛。
+    fn reset(&mut self) {
+        self.last_observed = None;
+    }
+}
+
 /// 轮次结算后的统一调度结果：驱动失败预算、诊断文案、撤销信令与退避节奏。
 struct RoundSettlement {
     reason: &'static str,
@@ -193,6 +247,89 @@ fn network_change_allowed(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|previous| {
         now.saturating_duration_since(previous) >= NETWORK_CHANGE_MIN_COOLDOWN
     })
+}
+
+/// 等待期重试状态的可变视图：把失败计数、触发文案与下一轮时刻打包，
+/// 避免收敛函数参数膨胀，同时保持 actor 局部变量的所有权不变。
+struct WaitingRetryBudget<'a> {
+    failures: &'a mut usize,
+    trigger: &'a mut &'static str,
+    next: &'a mut Instant,
+}
+
+/// 等待期原生直连接管收敛：清零旧失败预算与退避节拍，将下一轮恢复为自动首试，
+/// 避免未来回退 Relay 时继承历史惩罚；`initial_delay` 至少保留 1ms 防止 `next` 立即过期空转。
+fn converge_waiting_retry_budget(
+    budget: WaitingRetryBudget<'_>,
+    now: Instant,
+    initial_delay: Duration,
+) {
+    *budget.failures = 0;
+    *budget.trigger = "自动首试";
+    *budget.next = now + initial_delay.max(Duration::from_millis(1));
+}
+
+/// 在 Idle / Cooldown 等待期统一观察路径并执行收敛：
+/// 只有等待阶段才消费路径证据；Active round 由 `RoundCompletion::NativeDirect` 结算负责。
+fn reconcile_waiting_path(
+    stage: Stage,
+    tracker: &mut WaitingPathTracker,
+    active: ActivePathClass,
+    budget: WaitingRetryBudget<'_>,
+    now: Instant,
+    initial_delay: Duration,
+) -> WaitingPathOutcome {
+    if !matches!(stage, Stage::Idle | Stage::Cooldown) {
+        return WaitingPathOutcome::Unchanged;
+    }
+    let outcome = tracker.observe(active);
+    if matches!(
+        outcome,
+        WaitingPathOutcome::NativeDirect | WaitingPathOutcome::ReturnedToRelay
+    ) {
+        converge_waiting_retry_budget(budget, now, initial_delay);
+    }
+    outcome
+}
+
+/// 将等待期路径结果写入诊断文案：仅 NativeDirect / ReturnedToRelay 更新，且各自使用准确措辞。
+fn update_waiting_path_diagnostic(diagnostic: &Mutex<String>, outcome: WaitingPathOutcome) {
+    if let Some(message) = outcome.diagnostic() {
+        *diagnostic.lock().unwrap() = message.to_owned();
+    }
+}
+
+/// 将路径事件映射为等待期可观察的活跃路径分类；Selected 事件优先使用事件携带地址,
+/// 避免事件已经回落到 Relay 后再用当前快照丢失刚才发生的 Direct 选路。
+fn classify_path_event(
+    event: &PathEvent,
+    session: &SidecarMux,
+    exercise_relay: bool,
+) -> ActivePathClass {
+    match event {
+        PathEvent::Selected { remote_addr, .. } => {
+            let kind = match remote_addr {
+                TransportAddr::Ip(addr) => crate::stats::classify_ip_path_kind(addr.ip()),
+                TransportAddr::Relay(_) => TransportPathKind::Relay,
+                _ => TransportPathKind::Connecting,
+            };
+            classify_active_path_kind(kind, exercise_relay)
+        }
+        _ => classify_active_path(session, exercise_relay),
+    }
+}
+
+/// 拉取下一条路径事件供 `select!` 竞争；流结束返回 `None`，调用方须关闭该分支避免立即就绪空转。
+async fn next_path_event(stream: &mut std::pin::Pin<Box<PathEventStream>>) -> Option<PathEvent> {
+    std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+}
+
+/// 创建等待期巡检节拍：必须持久持有并设置 `MissedTickBehavior::Delay`，
+/// 防止其他高优先级分支 `continue` 时反复重建 timer 导致巡检饥饿。
+fn waiting_path_reconcile_interval() -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(NATIVE_DIRECT_WAIT_RECONCILE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
 }
 
 /// 原生直连接管：提升撤销代次，令已排队或被占用的切换许可立即失效，
@@ -275,7 +412,7 @@ impl P2pUpgradeController {
             let run = async {
                 let mut failures = 0usize;
                 let mut rounds = 0u64;
-                let mut trigger = "首次自动";
+                let mut trigger: &'static str = "首次自动";
                 let mut next = Instant::now() + timing.initial_delay;
                 let mut previous_policy = *policy_rx.borrow();
                 let mut recent: VecDeque<u64> = VecDeque::new();
@@ -287,6 +424,10 @@ impl P2pUpgradeController {
                 let _ = network_generation.borrow_and_update();
                 let mut watching = true;
                 let mut watching_generation = true;
+                let mut waiting_paths = WaitingPathTracker::default();
+                let mut wait_reconcile = waiting_path_reconcile_interval();
+                let mut path_events = Box::pin(session.primary.path_events());
+                let mut watching_paths = true;
                 loop {
                     let current_policy = *policy_rx.borrow_and_update();
                     if current_policy.enabled()
@@ -304,7 +445,6 @@ impl P2pUpgradeController {
                     previous_policy = current_policy;
 
                     let (offer, reserved_revocation, requested_trigger) = tokio::select! {
-                        biased;
                         changed = addresses.updated(), if watching && initiator && !force => {
                             watching = changed.is_ok();
                             let signature = address_signature(&addresses.get());
@@ -350,18 +490,79 @@ impl P2pUpgradeController {
                             Some((Start::Offer(msg), revocation)) => (Some(msg), Some(revocation), Some("对端发起")),
                             None => break,
                         },
+                        _ = wait_reconcile.tick(), if policy_rx.borrow().enabled() => {
+                            let stage = *actor.stage.lock().unwrap();
+                            let active = classify_active_path(&session, exercise_relay);
+                            let now = Instant::now();
+                            let outcome = reconcile_waiting_path(
+                                stage,
+                                &mut waiting_paths,
+                                active,
+                                WaitingRetryBudget {
+                                    failures: &mut failures,
+                                    trigger: &mut trigger,
+                                    next: &mut next,
+                                },
+                                now,
+                                timing.initial_delay,
+                            );
+                            update_waiting_path_diagnostic(&actor.diagnostic, outcome);
+                            continue;
+                        }
+                        event = next_path_event(&mut path_events), if watching_paths && policy_rx.borrow().enabled() => {
+                            let Some(event) = event else {
+                                watching_paths = false;
+                                continue;
+                            };
+                            let stage = *actor.stage.lock().unwrap();
+                            let active = classify_path_event(&event, &session, exercise_relay);
+                            let now = Instant::now();
+                            let outcome = reconcile_waiting_path(
+                                stage,
+                                &mut waiting_paths,
+                                active,
+                                WaitingRetryBudget {
+                                    failures: &mut failures,
+                                    trigger: &mut trigger,
+                                    next: &mut next,
+                                },
+                                now,
+                                timing.initial_delay,
+                            );
+                            update_waiting_path_diagnostic(&actor.diagnostic, outcome);
+                            continue;
+                        }
                         _ = tokio::time::sleep_until(next), if initiator && policy_rx.borrow().enabled() => {
+                            let now = Instant::now();
                             let mut stage = actor.stage.lock().unwrap();
-                            let relay = is_relayed_now(&session, exercise_relay);
+                            let active = classify_active_path(&session, exercise_relay);
+                            let outcome = reconcile_waiting_path(
+                                *stage,
+                                &mut waiting_paths,
+                                active,
+                                WaitingRetryBudget {
+                                    failures: &mut failures,
+                                    trigger: &mut trigger,
+                                    next: &mut next,
+                                },
+                                now,
+                                timing.initial_delay,
+                            );
+                            if !matches!(outcome, WaitingPathOutcome::Unchanged) {
+                                drop(stage);
+                                update_waiting_path_diagnostic(&actor.diagnostic, outcome);
+                                continue;
+                            }
                             if !policy_rx.borrow().enabled()
                                 || !matches!(*stage, Stage::Idle | Stage::Cooldown)
-                                || !relay
+                                || active != ActivePathClass::Relay
                             {
                                 drop(stage);
-                                next = Instant::now() + Duration::from_millis(250);
+                                next = now + Duration::from_millis(250);
                                 continue;
                             }
                             *stage = Stage::Probing;
+                            waiting_paths.reset();
                             (None, None, Some(if failures == 0 { "自动首试" } else { "维护重试" }))
                         }
                     };
@@ -378,7 +579,25 @@ impl P2pUpgradeController {
                         || recent.contains(&id)
                     {
                         *actor.stage.lock().unwrap() = Stage::Cooldown;
-                        next = Instant::now() + Duration::from_millis(250);
+                        let stage = *actor.stage.lock().unwrap();
+                        let active = classify_active_path(&session, exercise_relay);
+                        let now = Instant::now();
+                        let outcome = reconcile_waiting_path(
+                            stage,
+                            &mut waiting_paths,
+                            active,
+                            WaitingRetryBudget {
+                                failures: &mut failures,
+                                trigger: &mut trigger,
+                                next: &mut next,
+                            },
+                            now,
+                            timing.initial_delay,
+                        );
+                        if matches!(outcome, WaitingPathOutcome::Unchanged) {
+                            next = now + Duration::from_millis(250);
+                        }
+                        update_waiting_path_diagnostic(&actor.diagnostic, outcome);
                         continue;
                     }
                     if let Some(reason) = requested_trigger {

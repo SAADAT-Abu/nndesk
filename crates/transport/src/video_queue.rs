@@ -154,6 +154,8 @@ impl QueuedVideoFrame {
 struct PendingVideoEntry {
     frame: QueuedVideoFrame,
     is_keepalive: bool,
+    /// 入队时所属的路由代次，供路由切换时精准淘汰旧 epoch 待发帧。
+    route_epoch: u64,
 }
 
 /// 严格零积压的视频帧调度队列（纯内存状态机，可在单元与集成测试中确定性验证）。
@@ -177,10 +179,21 @@ pub struct VideoFrameBacklog {
     first_idr_stream_draining: bool,
     /// 首个完整 IDR 流已完全排空（或经确认交付）。
     first_idr_confirmed: bool,
+    /// 当前队列所属的路由代次，初始为 0，随路由切换单调递增。
+    route_epoch: u64,
+    /// 队列曾接收过的最大 `frame_seq`，确保路由切换后的修复 IDR 必须严格超过旧代次已见序号。
+    max_seen_seq: Option<u64>,
+    /// 暂停边界锁定的历史最大序号；恢复武装前不得用恢复后新到帧抬高自己。
+    paused_watermark_seq: Option<u64>,
+    /// 队列当前所属的预算代次，由 hub 或直接 sender 的清理目标单调推进。
+    budget_generation: u64,
+    /// 等待发送协程处理的恢复清理代次；只有完全匹配才能消费，防止旧代次清理新代次状态。
+    resume_cleanup_generation: Option<u64>,
 }
 
 impl VideoFrameBacklog {
     /// 按给定配置创建空视频待发队列，强制上限至少为 1 避免队列失效。
+    /// 暂停水印与恢复清理标记初始化为未武装，避免空队列继承任何历史暂停状态。
     pub fn new(mut config: VideoQueueConfig) -> Self {
         config.max_pending_frames = config.max_pending_frames.max(1);
         config.keyframe_timeout_multiplier = config.keyframe_timeout_multiplier.max(1);
@@ -197,7 +210,17 @@ impl VideoFrameBacklog {
             first_idr_armed: false,
             first_idr_stream_draining: false,
             first_idr_confirmed: false,
+            route_epoch: 0,
+            max_seen_seq: None,
+            paused_watermark_seq: None,
+            budget_generation: 0,
+            resume_cleanup_generation: None,
         }
+    }
+
+    /// 返回队列当前所属的路由代次，供显示槽位入队时标记帧所属 epoch。
+    pub fn route_epoch(&self) -> u64 {
+        self.route_epoch
     }
 
     /// 刷新当前传输链路的实时微秒级 RTT 与路径类型，驱动单帧发送预算自适应伸缩。
@@ -385,6 +408,28 @@ impl VideoFrameBacklog {
         is_keepalive: bool,
         now: Instant,
     ) -> Vec<u64> {
+        let epoch = self.route_epoch;
+        self.push_for_epoch(frame, is_keepalive, epoch, now)
+    }
+
+    /// 按指定路由代次推入视频帧并执行零积压修剪：
+    /// 早于当前队列代次的迟到旧帧直接按淘汰返回，避免旧链路帧在代次切换后重新污染新链路。
+    pub fn push_for_epoch(
+        &mut self,
+        frame: QueuedVideoFrame,
+        is_keepalive: bool,
+        epoch: u64,
+        now: Instant,
+    ) -> Vec<u64> {
+        let frame_seq = frame.header.frame_seq;
+        if epoch < self.route_epoch {
+            self.metrics.enqueued_frames = self.metrics.enqueued_frames.saturating_add(1);
+            return vec![frame_seq];
+        }
+        self.max_seen_seq = Some(
+            self.max_seen_seq
+                .map_or(frame_seq, |seen| seen.max(frame_seq)),
+        );
         let mut evicted = self.prune_expired(now);
         self.metrics.enqueued_frames = self.metrics.enqueued_frames.saturating_add(1);
 
@@ -418,6 +463,7 @@ impl VideoFrameBacklog {
         self.pending.push_back(PendingVideoEntry {
             frame,
             is_keepalive: effective_keepalive,
+            route_epoch: epoch,
         });
 
         let mut dropped_overflow = false;
@@ -458,6 +504,175 @@ impl VideoFrameBacklog {
         }
 
         evicted
+    }
+
+    /// 在暂停边界锁定历史水印，供完整清理与 hub 暂停共用，避免两处水印算法漂移。
+    fn lock_pause_watermark(&mut self) {
+        let watermark = self
+            .paused_watermark_seq
+            .into_iter()
+            .chain(self.max_seen_seq)
+            .max()
+            .unwrap_or(0);
+        self.paused_watermark_seq = Some(watermark);
+    }
+
+    /// 完整清空预算暂停积压并解除首帧排空保护，同时使旧的延迟清理标记失效。
+    ///
+    /// 设计约束：在清理任何恢复帧之前锁定历史水印；空队列使用序号 0，保持首个正序号 IDR 可修复。
+    pub fn clear_for_budget_pause(&mut self) {
+        self.lock_pause_watermark();
+        self.resume_cleanup_generation = None;
+        self.pending.clear();
+        self.abort_first_idr_stream_drain();
+        self.drop_broke_reference_chain = false;
+    }
+
+    /// hub 进入暂停时推进队列代次、锁定水印并清空旧积压。
+    ///
+    /// 设计约束：只清理严格早于本次 generation 的恢复标记；相同或更新标记不得被旧暂停误删。
+    pub fn on_hub_budget_pause(&mut self, generation: u64) {
+        self.budget_generation = self.budget_generation.max(generation);
+        self.lock_pause_watermark();
+        if self
+            .resume_cleanup_generation
+            .is_some_and(|pending| pending < generation)
+        {
+            self.resume_cleanup_generation = None;
+        }
+        self.pending.clear();
+        self.abort_first_idr_stream_drain();
+        self.drop_broke_reference_chain = false;
+    }
+
+    /// hub 恢复时沿用暂停边界武装参考链，并把延迟清理标记绑定到本次 generation。
+    pub fn on_hub_budget_resume(&mut self, generation: u64) {
+        self.budget_generation = self.budget_generation.max(generation);
+        self.arm_resume_reference_chain();
+        self.resume_cleanup_generation = Some(generation);
+    }
+
+    /// 在暂停边界固定参考链水位并武装恢复，避免先到的恢复 IDR 把自己的修复门槛抬高。
+    ///
+    /// 设计约束：水印只消费一次；已有更严格的断链阈值仍取最大值，首帧排空保护必须解除。
+    /// 延迟清理归属由 `on_hub_budget_resume` 显式绑定，不在通用武装中隐式修改。
+    pub fn arm_resume_reference_chain(&mut self) {
+        let watermark = self
+            .paused_watermark_seq
+            .take()
+            .or(self.max_seen_seq)
+            .unwrap_or(0);
+        self.broken_after_seq = Some(
+            self.broken_after_seq
+                .map_or(watermark, |prev| prev.max(watermark)),
+        );
+        self.reference_chain_broken = true;
+        self.drop_broke_reference_chain = true;
+        self.abort_first_idr_stream_drain();
+    }
+
+    /// 记录预算打断导致的活跃流 reset，确保刚出队但未完整送出的修复 IDR 不会丢失恢复需求。
+    ///
+    /// 设计约束：这里只记录一次性需求，不提前改变参考链入队门禁；阈值统一在 prepare 阶段武装，
+    /// 已有 hub 固定阈值必须原样保留，避免恢复后新帧抬高自己的修复门槛。
+    pub(crate) fn mark_budget_pause_reset(&mut self) {
+        self.drop_broke_reference_chain = true;
+    }
+
+    /// 将 reset 需求武装为参考链断链，但严格保留已有修复阈值。
+    ///
+    /// 与普通恢复武装的取舍不同：此路径不读取新到帧抬高已有阈值；仅当阈值完全缺失时才使用
+    /// 暂停水印或当前最大序号，确保早到的待发修复 IDR 不会被二次武装误杀。
+    pub(crate) fn arm_budget_reset_reference_chain(&mut self) {
+        if self.broken_after_seq.is_none() {
+            self.broken_after_seq =
+                Some(self.paused_watermark_seq.or(self.max_seen_seq).unwrap_or(0));
+        }
+        self.reference_chain_broken = true;
+        self.drop_broke_reference_chain = true;
+    }
+
+    /// 返回暂停水印是否尚未被 hub 或 sender 武装消费，用于避免重复武装抬高已经固定的修复阈值。
+    pub(crate) fn has_paused_watermark(&self) -> bool {
+        self.paused_watermark_seq.is_some()
+    }
+
+    /// 返回恢复后是否仍缺少可修复参考链的待发 IDR，供 sender 避免重复请求。
+    pub(crate) fn needs_resume_keyframe(&self) -> bool {
+        self.reference_chain_broken && !self.has_pending_repair_keyframe()
+    }
+
+    /// 仅在队列代次与发送循环期望值完全一致时出队，禁止旧循环消费新代次修复帧。
+    ///
+    /// 设计约束：代次检查与 `dequeue_for_sender` 处于同一个 backlog 临界区，失败时不得弹出帧、
+    /// 修剪过期帧或提前确认参考链恢复。
+    pub fn dequeue_for_sender_if_generation(
+        &mut self,
+        now: Instant,
+        expected_generation: u64,
+    ) -> Option<SenderDequeueOutcome> {
+        if self.budget_generation != expected_generation {
+            return None;
+        }
+        Some(self.dequeue_for_sender(now))
+    }
+
+    /// 按目标 generation 执行延迟清理，拒绝 stale sender 消费更新代次的恢复标记或帧。
+    ///
+    /// 设计取舍：队列已推进到更新代次时直接无操作；恢复标记完全匹配时仅删除固定阈值及以前的
+    /// 旧帧并保留参考链阈值，其他情况回退完整清理。直接 sender 可通过此入口推进队列代次。
+    pub fn cleanup_budget_pause_for_generation(&mut self, generation: u64) {
+        if self.budget_generation > generation {
+            return;
+        }
+        self.budget_generation = self.budget_generation.max(generation);
+        if self.resume_cleanup_generation == Some(generation) {
+            // arm_resume_reference_chain 已把暂停水印转化为固定参考链阈值，此处使用该阈值。
+            let watermark = self
+                .broken_after_seq
+                .or(self.paused_watermark_seq)
+                .unwrap_or(0);
+            self.pending
+                .retain(|entry| entry.frame.header.frame_seq > watermark);
+            self.abort_first_idr_stream_drain();
+            self.resume_cleanup_generation = None;
+        } else {
+            self.clear_for_budget_pause();
+        }
+    }
+
+    /// 路由代次切换时隔离队列：单调更新当前代次，精准淘汰旧 epoch 待发帧并解除旧首帧排空保护。
+    /// 若保留下来的新 epoch 帧中没有关键帧，则标记参考链断裂并抬高修复阈值，确保新链路不会放行无参考链约束的旧帧；
+    /// 同时保留既有 `broken_after_seq` 的严格 `frame_seq >` 判定，待新 epoch 关键帧入队/出队时恢复。
+    pub fn reset_for_route_epoch(&mut self, new_epoch: u64) {
+        if new_epoch <= self.route_epoch {
+            return;
+        }
+        self.route_epoch = new_epoch;
+        let old_pending = std::mem::take(&mut self.pending);
+        let mut retained = VecDeque::with_capacity(old_pending.len());
+        let mut evicted_max_seq: Option<u64> = None;
+        for entry in old_pending {
+            if entry.route_epoch >= new_epoch {
+                retained.push_back(entry);
+            } else {
+                let seq = entry.frame.header.frame_seq;
+                evicted_max_seq = Some(evicted_max_seq.map_or(seq, |seen| seen.max(seq)));
+            }
+        }
+        self.pending = retained;
+        self.abort_first_idr_stream_drain();
+        let retained_has_keyframe = self.pending.iter().any(|entry| entry.frame.is_keyframe());
+        if !retained_has_keyframe {
+            let mut repair_threshold = self.broken_after_seq;
+            for candidate in [evicted_max_seq, self.max_seen_seq].into_iter().flatten() {
+                repair_threshold =
+                    Some(repair_threshold.map_or(candidate, |prev| prev.max(candidate)));
+            }
+            self.reference_chain_broken = true;
+            self.broken_after_seq = repair_threshold;
+            self.drop_broke_reference_chain = true;
+        }
     }
 
     /// 剔除所有超过发送时效预算的陈旧帧，返回被剔除帧的序号集合。
@@ -623,7 +838,8 @@ impl VideoFrameBacklog {
     }
 
     /// 按大体积关键帧字节数与保守链路吞吐下限估算序列化 + Wi-Fi AWDL 重传宽限预算，
-    /// 防止 4K / Retina 高细节 IDR（数百 KiB 至数 MiB）在首拍无线离信道期间被固定短预算腰斩。
+    /// 防止 4K / Retina 高细节 IDR（数百 KiB 至数 MiB）在首拍无线离信道期间被固定短预算腰斩；
+    /// 有效码率底线与 `MIN_ENCODER_BITRATE_KBPS` 对齐，避免多屏低码率分摊时高估吞吐、低估序列化耗时。
     fn large_keyframe_size_budget(&self, frame: &QueuedVideoFrame) -> Duration {
         let frame_bytes = (frame.header.payload_len as usize).max(frame.payload.len());
         if frame_bytes < LARGE_KEYFRAME_THRESHOLD_BYTES {
@@ -649,7 +865,7 @@ impl VideoFrameBacklog {
             .map_or(conservative_kbps, |kbps| {
                 u64::from(kbps).min(conservative_kbps)
             })
-            .max(350);
+            .max(u64::from(nndesk_domain::stream::MIN_ENCODER_BITRATE_KBPS));
         let serialization_ms = ((frame_bytes as u64).saturating_mul(8)) / effective_kbps;
         Duration::from_millis(serialization_ms).saturating_add(margin)
     }

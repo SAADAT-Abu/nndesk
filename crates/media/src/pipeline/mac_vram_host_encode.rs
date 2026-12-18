@@ -3,6 +3,7 @@
 //! @author kongweiguang
 
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -23,6 +24,7 @@ use crate::{
     },
     pipeline::{
         host_recovery::{EncoderFailureKind, HostEncoderFailure},
+        host_runner::HostBudgetGate,
         still_keepalive::{
             PacketDispatchInput, PacketDispatchOutcome, SharedHostCounters, dispatch_encoded_packet,
         },
@@ -41,6 +43,7 @@ pub(super) struct PendingZeroCopySlot {
     pub display_id: u16,
     pub capture_timestamp_us: u64,
     pub is_keepalive: bool,
+    pub encode_budget_gen: u64,
 }
 
 /// 采集线程与独立 JIT 编码线程之间的有界单槽邮箱状态。
@@ -94,6 +97,7 @@ impl ZeroCopyEncodeMailbox {
         capture_timestamp_us: u64,
         force_idr: bool,
         is_keepalive: bool,
+        encode_budget_gen: u64,
     ) {
         if force_idr {
             self.request_idr();
@@ -103,6 +107,7 @@ impl ZeroCopyEncodeMailbox {
             display_id: cached.display_id,
             capture_timestamp_us,
             is_keepalive,
+            encode_budget_gen,
         });
     }
 
@@ -177,14 +182,28 @@ pub(super) struct MacJitEncodeThreadCtx {
     pub encode_disconnected: Arc<AtomicBool>,
     pub backpressure: Option<MacEncodeBackpressureProbe>,
     pub initial_frame_seq: u64,
+    pub budget_gate: HostBudgetGate,
     pub encoder_recovery: tokio::sync::watch::Sender<Option<HostEncoderFailure>>,
 }
 
-/// 独立 JIT 2ms 硬件编码线程主循环：绝不阻塞 SCK 回调，所有延迟窗口均可被新帧、完成回调或停止信号即时取消。
+/// 按提交时的时间戳取出并移除代次，确保每个异步回调只消费一次对应关系。
+fn take_submitted_generation(
+    submitted: &mut VecDeque<(u64, u64)>,
+    capture_timestamp_us: u64,
+) -> Option<u64> {
+    let index = submitted
+        .iter()
+        .position(|(timestamp, _)| *timestamp == capture_timestamp_us)?;
+    submitted.remove(index).map(|(_, generation)| generation)
+}
+
+/// 独立 JIT 2ms 硬件编码线程主循环：绝不阻塞 SCK 回调，延迟窗口可被新帧、完成或停止信号取消。
+/// 异步输出按提交时间戳找回代次，再由 commit_if_generation 原子投递；过期包不推进序号并重新请求 IDR。
 pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
     let mut frame_seq = ctx.initial_frame_seq;
     let mut pending_idr_reencode = false;
     let mut non_kf_attempts: u8 = 0;
+    let mut submitted_generations = VecDeque::new();
     let mut consecutive_errors: u32 = 0;
     let mut local_reset_used = false;
     fn report_persistent(ctx: &MacJitEncodeThreadCtx, errors: u32) {
@@ -201,23 +220,53 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
         for item in ctx.encoder.drain_completed_outputs() {
             match item {
                 Ok(pkt) if !pkt.payload.is_empty() => {
+                    let Some(encode_budget_gen) = take_submitted_generation(
+                        &mut submitted_generations,
+                        pkt.capture_timestamp_us,
+                    ) else {
+                        warn!(
+                            timestamp_us = pkt.capture_timestamp_us,
+                            "macOS 输出缺少编码代次关联，丢弃并重新请求 IDR"
+                        );
+                        ctx.encoder.request_keyframe();
+                        ctx.downstream_needs_idr.store(true, Ordering::Release);
+                        continue;
+                    };
+                    if ctx.budget_gate.is_paused()
+                        || ctx.budget_gate.generation() != encode_budget_gen
+                    {
+                        ctx.encoder.request_keyframe();
+                        ctx.downstream_needs_idr.store(true, Ordering::Release);
+                        continue;
+                    }
                     consecutive_errors = 0;
                     local_reset_used = false;
-                    let outcome = dispatch_encoded_packet(
-                        &mut frame_seq,
-                        &mut pending_idr_reencode,
-                        &mut non_kf_attempts,
-                        PacketDispatchInput {
-                            codec: ctx.encoder.kind(),
-                            display_id: pkt.display_id,
-                            capture_timestamp_us: pkt.capture_timestamp_us,
-                            meta: pkt.meta,
-                            is_keepalive: pkt.is_keepalive,
-                            payload: pkt.payload,
-                            encoded_tx: &ctx.encoded_tx,
-                            counters: &ctx.counters,
-                        },
-                    );
+                    let encoded_tx = ctx.encoded_tx.clone();
+                    let counters = Arc::clone(&ctx.counters);
+                    let input = PacketDispatchInput {
+                        codec: ctx.encoder.kind(),
+                        display_id: pkt.display_id,
+                        capture_timestamp_us: pkt.capture_timestamp_us,
+                        meta: pkt.meta,
+                        is_keepalive: pkt.is_keepalive,
+                        payload: pkt.payload,
+                        encoded_tx: &encoded_tx,
+                        counters: &counters,
+                    };
+                    let budget_gate = ctx.budget_gate.clone();
+                    let outcome = budget_gate.commit_if_generation(encode_budget_gen, || {
+                        dispatch_encoded_packet(
+                            &mut frame_seq,
+                            &mut pending_idr_reencode,
+                            &mut non_kf_attempts,
+                            input,
+                        )
+                    });
+                    let Some(outcome) = outcome else {
+                        ctx.encoder.request_keyframe();
+                        ctx.downstream_needs_idr.store(true, Ordering::Release);
+                        continue;
+                    };
                     match outcome {
                         PacketDispatchOutcome::Sent => {}
                         PacketDispatchOutcome::ChannelFullNeedsIdr => {
@@ -303,34 +352,47 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
         if force_idr {
             ctx.encoder.request_keyframe();
         }
-        if let Some(slot) = job
+        if let Some(slot) = job {
+            if ctx.budget_gate.is_paused() || ctx.budget_gate.generation() != slot.encode_budget_gen
+            {
+                ctx.encoder.request_keyframe();
+                ctx.downstream_needs_idr.store(true, Ordering::Release);
+                continue;
+            }
+            let capture_timestamp_us = slot.capture_timestamp_us;
+            if submitted_generations.len() >= 64 {
+                submitted_generations.pop_front();
+            }
+            submitted_generations.push_back((capture_timestamp_us, slot.encode_budget_gen));
             // SAFETY: `slot.pixel_buffer` 持有有效 `CFRetain` 引用，直至本轮提交完成且 VideoToolbox 自行增持引用计数。
-            && let Err(err) = unsafe {
+            let submit_result = unsafe {
                 ctx.encoder.submit_pixel_buffer(
                     slot.pixel_buffer.as_raw(),
                     slot.display_id,
                     slot.capture_timestamp_us,
                     slot.is_keepalive,
                 )
-            }
-        {
-            consecutive_errors = consecutive_errors.saturating_add(1);
-            warn!(
-                consecutive_errors,
-                "提交零拷贝 CVPixelBuffer 编码失败：{err}"
-            );
-            if consecutive_errors >= MAC_ZERO_COPY_REBUILD_ERROR_THRESHOLD {
-                if local_reset_used {
-                    report_persistent(&ctx, consecutive_errors);
-                    local_reset_used = false;
-                } else {
-                    local_reset_used = true;
-                    let _ = ctx.encoder.rebuild_session();
+            };
+            if let Err(err) = submit_result {
+                let _ = take_submitted_generation(&mut submitted_generations, capture_timestamp_us);
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                warn!(
+                    consecutive_errors,
+                    "提交零拷贝 CVPixelBuffer 编码失败：{err}"
+                );
+                if consecutive_errors >= MAC_ZERO_COPY_REBUILD_ERROR_THRESHOLD {
+                    if local_reset_used {
+                        report_persistent(&ctx, consecutive_errors);
+                        local_reset_used = false;
+                    } else {
+                        local_reset_used = true;
+                        let _ = ctx.encoder.rebuild_session();
+                    }
+                    consecutive_errors = 0;
                 }
-                consecutive_errors = 0;
+                ctx.encoder.request_keyframe();
+                ctx.downstream_needs_idr.store(true, Ordering::Release);
             }
-            ctx.encoder.request_keyframe();
-            ctx.downstream_needs_idr.store(true, Ordering::Release);
         }
     }
 }

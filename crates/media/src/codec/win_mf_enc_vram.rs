@@ -27,7 +27,6 @@ use windows::Win32::{
 };
 
 use crate::codec::{
-    clamp_encoder_bitrate_bps, encoder_vbv_bytes_for_half_second,
     win_d3d11_vp::{
         D3d11VideoColorConverter, create_dxgi_surface_sample,
         readback_texture_to_captured_frame_cached, texture_belongs_to_device,
@@ -37,7 +36,8 @@ use crate::codec::{
     win_mf_enc::MfHardwareEncoder,
     win_mf_tuning::{
         D3d11VideoScalingConverter, VideoScaleSpec, clamp_encode_dimensions,
-        downscale_captured_frame_into, prepare_cpu_input_bytes,
+        compute_canonical_mf_rate_control_budget, downscale_captured_frame_into,
+        prepare_cpu_input_bytes,
     },
     win_nvenc_native::NvencNativeEncoder,
 };
@@ -369,20 +369,33 @@ impl VideoEncoder for MfHardwareEncoder {
         Some(cfg)
     }
 
-    /// 热重配同分辨率/格式会话码率：走共享 MF 码率契约，保留多屏低份额并同步峰值/VBV。
+    /// 热重配同分辨率/格式会话码率：仅在 `codec_api` 存在且 MeanBitRate 原地更新成功时提交新配置。
+    ///
+    /// 根因约束：驱动拒绝原地更新时必须警告并重建会话，绝不能忽略错误后仍更新 `self.config`，
+    /// 否则上层会误以为 64 kbps／16 KiB 生产预算已生效；MaxBitRate/VBV 失败同样走重建恢复路径。
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
         let same_pipeline = self.config.width == cfg.width
             && self.config.height == cfg.height
             && self.config.chroma == cfg.chroma
             && self.config.color_depth == cfg.color_depth;
         if same_pipeline {
-            if let Some(api) = &self.codec_api {
-                let bps = clamp_encoder_bitrate_bps(cfg.bitrate_kbps);
-                let max_bps = bps.saturating_add(bps / 2).clamp(bps, 600_000_000);
-                let vbv_bytes = encoder_vbv_bytes_for_half_second(bps);
-                let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonMeanBitRate, bps);
-                let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonMaxBitRate, max_bps);
-                let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonBufferSize, vbv_bytes);
+            let Some(api) = self.codec_api.clone() else {
+                warn!("MF 同管线热重配缺少 codec_api，改为重建编码会话");
+                return self.rebuild_with_config(cfg.clone());
+            };
+            let (bps, max_bps, vbv_bytes) =
+                compute_canonical_mf_rate_control_budget(cfg.bitrate_kbps);
+            if let Err(err) = codec_api_set_u32(&api, &CODECAPI_AVEncCommonMeanBitRate, bps) {
+                warn!(?err, "MF 原地更新 MeanBitRate 失败，改为重建编码会话");
+                return self.rebuild_with_config(cfg.clone());
+            }
+            if let Err(err) = codec_api_set_u32(&api, &CODECAPI_AVEncCommonMaxBitRate, max_bps) {
+                warn!(?err, "MF 原地更新 MaxBitRate 失败，改为重建编码会话");
+                return self.rebuild_with_config(cfg.clone());
+            }
+            if let Err(err) = codec_api_set_u32(&api, &CODECAPI_AVEncCommonBufferSize, vbv_bytes) {
+                warn!(?err, "MF 原地更新 VBV 失败，改为重建编码会话");
+                return self.rebuild_with_config(cfg.clone());
             }
             self.config = cfg.clone();
             return Ok(());

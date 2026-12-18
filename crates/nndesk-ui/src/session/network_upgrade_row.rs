@@ -59,12 +59,12 @@ pub(super) fn render(
                 .when(!action.button_disabled, |button| {
                     button.on_click(cx.listener(|view, _, _, cx| {
                         cx.stop_propagation();
-                        if view.manual_p2p_upgrade_pending.is_some() {
+                        if view.path_feedback.manual_p2p_upgrade_pending() {
                             return;
                         }
                         let message = if view.bridge.trigger_p2p_upgrade() {
-                            view.manual_p2p_upgrade_pending = Some(std::time::Instant::now());
-                            view.manual_p2p_upgrade_saw_probing = false;
+                            view.path_feedback
+                                .begin_manual_p2p_upgrade(std::time::Instant::now());
                             cx.notify();
                             "已开始尝试切换 P2P 直连…"
                         } else {

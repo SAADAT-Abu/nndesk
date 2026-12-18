@@ -36,8 +36,8 @@ use windows::{
 };
 
 use crate::codec::{
-    clamp_encoder_bitrate_bps, encoder_vbv_bytes_for_half_second, resolve_encoder_bitrate_bps,
-    resolve_encoder_max_bitrate_bps, resolve_encoder_vbv_bits,
+    clamp_encoder_bitrate_bps, clamp_encoder_max_bitrate_bps, encoder_vbv_bytes_for_half_second,
+    resolve_encoder_bitrate_bps, resolve_encoder_max_bitrate_bps, resolve_encoder_vbv_bits,
     win_d3d11_shader::{create_ayuv_render_target_texture, create_ayuv_rtv},
     win_mf_tuning::NegotiatedInputFormat,
     win_nvenc_ffi::{
@@ -411,8 +411,10 @@ pub(crate) fn negotiate_nvenc_format(
 /// NVENC SDK 官方无限 GOP 常量：远控在按需 `RequestIdr` 保障下不插周期大 I 帧，彻底消除每 2 秒呼吸糊屏。
 const NVENC_INFINITE_GOPLENGTH: u32 = 0xFFFF_FFFF;
 
-/// 按共享编码器码率契约计算 NVENC 码率预算三元组 `(mean_bps, max_bps, vbv_bits)`。
-/// 设计原因：初始化与原地热重配必须统一走此函数，低份额（如 106/51 kbps）不得被抬回 256 kbps。
+/// 兼容旧调用方的 NVENC 码率预算三元组 `(mean_bps, max_bps, vbv_bits)`（32 kbps／8 KiB 口径）。
+///
+/// 约束：该公共 helper 仅保持存量 API 行为；实际 NVENC 会话构建必须调用
+/// `compute_canonical_rate_control_budget`，不得把兼容口径混入生产配置。
 pub fn resolve_nvenc_rate_control_budget(bitrate_kbps: u32) -> (u32, u32, u32) {
     (
         resolve_encoder_bitrate_bps(bitrate_kbps),
@@ -421,14 +423,18 @@ pub fn resolve_nvenc_rate_control_budget(bitrate_kbps: u32) -> (u32, u32, u32) {
     )
 }
 
-/// 计算目标平均码率、突发码率上限及 0.5 秒稳态 VBV 缓冲预算（bits）。
+/// 兼容旧测试与存量调用方的 NVENC 预算入口，明确保留 32 kbps／8 KiB 行为。
+pub fn compute_rate_control_budget(cfg: &EncoderConfig) -> (u32, u32, u32) {
+    resolve_nvenc_rate_control_budget(cfg.bitrate_kbps)
+}
+
+/// 计算实际 NVENC 会话使用的平均码率、1.5x 突发上限及 0.5 秒 VBV（bits）。
 ///
-/// 生产路径统一使用 64 kbps / 16 KiB 真源，确保多屏低份额不会被旧兼容接口抬高或放大水库。
-pub(crate) fn compute_rate_control_budget(cfg: &EncoderConfig) -> (u32, u32, u32) {
+/// 设计原因：生产路径统一使用 64 kbps／16 KiB canonical 真源，避免公共兼容 wrapper
+/// 把低预算多屏份额抬高或把 VBV 地板改回 8 KiB；初始化与热重配均只消费此函数。
+pub(crate) fn compute_canonical_rate_control_budget(cfg: &EncoderConfig) -> (u32, u32, u32) {
     let mean_bps = clamp_encoder_bitrate_bps(cfg.bitrate_kbps);
-    let max_bps = mean_bps
-        .saturating_add(mean_bps / 2)
-        .clamp(mean_bps, 600_000_000);
+    let max_bps = clamp_encoder_max_bitrate_bps(cfg.bitrate_kbps);
     let vbv_bits = encoder_vbv_bytes_for_half_second(mean_bps).saturating_mul(8);
     (mean_bps, max_bps, vbv_bits)
 }
@@ -492,7 +498,7 @@ pub(crate) fn build_nvenc_configs(
     };
     let fps = u32::from(cfg.target_fps.clamp(1, 240));
     let gop_length = NVENC_INFINITE_GOPLENGTH;
-    let (mean_bps, max_bps, vbv_bits) = compute_rate_control_budget(cfg);
+    let (mean_bps, max_bps, vbv_bits) = compute_canonical_rate_control_budget(cfg);
 
     enc_cfg.write_guid(4, profile_guid);
     enc_cfg.write_u32(20, gop_length);

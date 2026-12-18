@@ -57,7 +57,7 @@ fn synthetic_bgra_frame(width: u32, height: u32, shade: u8) -> CapturedFrame {
     }
 }
 
-/// 验证 OpenH264 纯策略判定：分辨率/帧率不变时必须同时满足码率变化 ≥25% 且冷却 ≥2s 才重建。
+/// 验证 OpenH264 纯策略判定：形状变化立即重建；冷却满后任意降码率必须收敛，升码率仅在增幅 ≥25% 时重建。
 #[test]
 fn openh264_rebuild_policy_blocks_250ms_abr_thrashing() {
     let cur = sample_encoder_config(1280, 720, 60, 8_000);
@@ -75,11 +75,17 @@ fn openh264_rebuild_policy_blocks_250ms_abr_thrashing() {
         OPENH264_REBUILD_MIN_INTERVAL - Duration::from_millis(1)
     ));
 
-    // 2. 满 2 秒但相对变化不足 25%（例如 24%）不触发重建。
+    // 2. 满 2 秒后，24% 降码率必须收敛；同等幅度的升码率仍受 25% 防抖约束，不得重建。
     let minor_drop = sample_encoder_config(1280, 720, 60, 6_080); // 1920/8000 = 24%
-    assert!(!should_rebuild_openh264(
+    assert!(should_rebuild_openh264(
         &cur,
         &minor_drop,
+        Duration::from_secs(5)
+    ));
+    let minor_rise = sample_encoder_config(1280, 720, 60, 9_920); // 1920/8000 = 24%
+    assert!(!should_rebuild_openh264(
+        &cur,
+        &minor_rise,
         Duration::from_secs(5)
     ));
 

@@ -21,7 +21,7 @@ use crate::{
 pub enum SenderFrameSelection {
     /// 首帧完整 IDR 仍在排空：当前关键帧已存入延迟槽等待后续合并/发送。
     Deferred,
-    /// 当前增量 P 帧因参考链等待 IDR 被跳过，并已按节流状态轮询恢复回调。
+    /// 当前帧因参考链等待 IDR 被跳过（含无法修复断链的旧/非修复关键帧），并已按节流状态轮询恢复回调。
     SkippedDelta,
     /// 帧可进入预算等待与写流阶段，同时携带其是否真正修复了参考链。
     Ready {
@@ -40,6 +40,8 @@ pub enum SenderDeferredOutcome {
     StillDraining,
     /// 队列已出现更新 IDR，旧延迟关键帧按正常替换记账并丢弃。
     Superseded,
+    /// 等待期间参考链再次断裂，延迟关键帧已无法修复当前断链，必须丢弃并维持 IDR 请求。
+    Stale,
     /// 保护已结束，延迟关键帧刷新入队时间后进入发送选择。
     Ready {
         frame: QueuedVideoFrame,
@@ -174,10 +176,44 @@ impl SenderRecoveryCoordinator {
         }
     }
 
-    /// 路径代次切换时标记旧链断裂但不立即触发回调，只同步跳过标志等待后续统一调度。
+    /// 持续断链下拒绝旧/非修复关键帧时维持恢复请求：
+    /// 已处于跳过态则轮询节流尾沿，否则记录一次断链并按既有节流规则触发回调，绝不静默丢失 IDR 需求。
+    pub fn maintain_idr_request_for_stale_keyframe(
+        &mut self,
+        now: Instant,
+        shared_skip_flag: &AtomicBool,
+        on_idr_needed: &IdrNeededCallback,
+    ) {
+        if self.idr_state.is_skipping_deltas() {
+            let _ = self.poll_scheduled_callback(now, shared_skip_flag, on_idr_needed);
+        } else {
+            let _ = self.note_gop_broken(now, shared_skip_flag, on_idr_needed);
+        }
+        shared_skip_flag.store(true, Ordering::Release);
+    }
+
+    /// 路径代次切换时彻底清理旧 epoch 的延迟关键帧与恢复状态：
+    /// 旧链路上缓存的首帧延迟关键帧绝不能再污染新链路首帧，必须丢弃并立即置位新 IDR 需求；
+    /// 同时清除旧节流窗口与排空抑制，让下一次循环立即触发一次干净 IDR 请求并保持跳过标志一致。
     pub fn on_route_epoch_reset(&mut self, now: Instant, shared_skip_flag: &AtomicBool) {
-        let _ = self.idr_state.on_gop_broken(now);
-        shared_skip_flag.store(self.idr_state.is_skipping_deltas(), Ordering::Release);
+        self.deferred_keyframe = None;
+        self.idr_state.reset_for_route_epoch(now);
+        shared_skip_flag.store(true, Ordering::Release);
+    }
+
+    /// 预算暂停时清空延迟关键帧并替换为全新健康 IDR 状态机：旧节流计时、断链跳过和催促回调全部失效，
+    /// 暂停期间即使外部误走一轮门控也不会产生 IDR 回调；共享跳过标志同步清零，避免编码侧继续被旧断链锁定。
+    pub(crate) fn on_budget_paused(&mut self, shared_skip_flag: &AtomicBool) {
+        self.deferred_keyframe = None;
+        self.idr_state = SenderIdrDemandState::new();
+        shared_skip_flag.store(false, Ordering::Release);
+    }
+
+    /// 预算恢复时重新进入断链/跳过增量状态：复用路由代次的干净 IDR 重置语义，
+    /// 让下一轮 `begin_cycle` 只触发一次立即恢复请求，后续仍受既有 150ms 节流与 500ms 催促状态机约束。
+    pub(crate) fn on_budget_resumed(&mut self, now: Instant, shared_skip_flag: &AtomicBool) {
+        self.idr_state.reset_for_route_epoch(now);
+        shared_skip_flag.store(true, Ordering::Release);
     }
 
     /// 关键帧完成出队确认时更新需求状态：只有真正修复参考链的新 IDR 才解除跳过与待触发需求，
@@ -201,8 +237,9 @@ impl SenderRecoveryCoordinator {
         }
     }
 
-    /// 处理刚出队的视频帧：在出队确认后执行首帧排空延迟、参考链修复确认或增量跳过裁决，
-    /// 对可发送帧返回携带修复标记的就绪选择结果。
+    /// 处理刚出队的视频帧：只要队列仍处于持续断链且当前关键帧不够新（`!repairs_chain`），
+    /// 就直接拒绝发送并维持 IDR 请求，与一次性 `drop_broke_reference_chain` 通知是否已消费无关；
+    /// 只有真正修复参考链的关键帧才允许进入首帧排空延迟或普通写入路径。
     pub fn handle_dequeued_frame(
         &mut self,
         backlog: &Arc<StdMutex<VideoFrameBacklog>>,
@@ -221,6 +258,10 @@ impl SenderRecoveryCoordinator {
                 let repairs_chain = guard.acknowledge_reference_chain_keyframe(&frame);
                 (first_idr_draining, repairs_chain)
             };
+            if !repairs_chain {
+                self.maintain_idr_request_for_stale_keyframe(now, shared_skip_flag, on_idr_needed);
+                return SenderFrameSelection::SkippedDelta;
+            }
             if first_idr_draining {
                 self.deferred_keyframe = Some((frame, is_keepalive));
                 return SenderFrameSelection::Deferred;
@@ -287,7 +328,12 @@ impl SenderRecoveryCoordinator {
             guard.record_superseded_by_keyframe();
             return SenderDeferredOutcome::Superseded;
         }
+        // 发布前必须重新确认参考链：等待期间若发生新丢帧，旧 deferred IDR 可能已经不够新。
+        let repairs_chain = guard.acknowledge_reference_chain_keyframe(&frame);
         drop(guard);
+        if !repairs_chain {
+            return SenderDeferredOutcome::Stale;
+        }
         let mut frame = frame;
         // 仅因等待首帧排空而延迟，不应把等待耗时计入宽松关键帧预算导致误弃。
         frame.enqueued_at = now;

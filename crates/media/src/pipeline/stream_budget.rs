@@ -5,18 +5,19 @@
 use std::sync::{Arc, Mutex};
 
 use nndesk_application::ports::media::EncoderConfig;
-use nndesk_domain::stream::{all_displays_idle, display_bitrate_kbps};
+use nndesk_domain::stream::{DisplayBudgetAssignment, all_displays_idle, plan_display_budgets};
 
 use super::HostMediaRunner;
 
 pub struct StreamBudget {
     primary: Arc<Mutex<Option<HostMediaRunner>>>,
     total: Arc<Mutex<EncoderConfig>>,
-    applied: Mutex<EncoderConfig>,
+    applied: Mutex<Option<EncoderConfig>>,
 }
 
 impl StreamBudget {
-    /// 主屏启动时已经应用连接初值，不重复触发首帧重配。
+    /// 主屏启动时已经应用连接初值，故缓存 `Some(initial)` 避免首帧重复重配。
+    /// 主屏运行器替换后必须调用 `invalidate_applied`，不能让旧实例的缓存抑制新实例收预算。
     pub fn new(
         primary: Arc<Mutex<Option<HostMediaRunner>>>,
         total: Arc<Mutex<EncoderConfig>>,
@@ -25,18 +26,30 @@ impl StreamBudget {
         Self {
             primary,
             total,
-            applied: Mutex::new(initial),
+            applied: Mutex::new(Some(initial)),
         }
     }
 
     /// 仅同步速率和帧率，保留副屏本身的分辨率及编码格式。
+    ///
+    /// 设计原因：副屏启动时使用统一 `plan_display_budgets` 的 secondary 份额；没有活跃份额时写入
+    /// 0 kbps 仅作为“待暂停”标记，紧随拓扑提交后的 `rebalance` 会调用运行器的无锁暂停开关。
     pub fn apply_share(&self, cfg: &mut EncoderConfig, streams: usize) {
         let total = self.total.lock().unwrap_or_else(|p| p.into_inner());
-        cfg.bitrate_kbps = display_bitrate_kbps(total.bitrate_kbps, streams);
-        cfg.target_fps = total.target_fps;
+        let plan = plan_display_budgets(total.bitrate_kbps, streams, total.target_fps);
+        if streams <= 1 {
+            cfg.bitrate_kbps = plan.primary_bitrate_kbps;
+            cfg.target_fps = plan.primary_fps;
+        } else if let Some((bitrate_kbps, target_fps)) = plan.secondary_display_budget() {
+            cfg.bitrate_kbps = bitrate_kbps;
+            cfg.target_fps = target_fps;
+        } else {
+            cfg.bitrate_kbps = 0;
+            cfg.target_fps = total.target_fps;
+        }
     }
 
-    /// 任何活跃副屏都应解除空闲冻结，主屏暂时重建时也不冻结。
+    /// 任何活跃副屏都应解除空闲冻结；已按预算暂停的副屏不产生保活帧，不得阻止主屏 IdleHold。
     pub fn all_idle<'a>(&self, others: impl Iterator<Item = &'a HostMediaRunner>) -> bool {
         let idle = self
             .primary
@@ -44,39 +57,149 @@ impl StreamBudget {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .is_some_and(HostMediaRunner::is_in_keepalive);
-        all_displays_idle(idle, others.map(HostMediaRunner::is_in_keepalive))
+        all_displays_idle(
+            idle,
+            others
+                .filter(|runner| !runner.is_budget_paused())
+                .map(HostMediaRunner::is_in_keepalive),
+        )
     }
 
-    /// 调用方保持拓扑稳定；仅在成功投递后记账，遇到队列拥塞时下轮重试。
+    /// 主屏运行器替换或配置回写后失效旧缓存，强制下一轮向权威主屏实例下发当前份额。
+    ///
+    /// 设计约束：只清除“已应用”事实，不修改连接总量；即使新旧配置数值相同也必须重新送达新实例。
+    pub fn invalidate_applied(&self) {
+        *self.applied.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// 兼容旧调用方的预算重配入口，沿用主屏 `display_id = 0` 的历史约定。
     pub fn rebalance<'a>(
         &self,
         others: impl ExactSizeIterator<Item = (u16, &'a HostMediaRunner, &'a mut EncoderConfig)>,
     ) {
-        let mut share = self.total.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        share.bitrate_kbps = display_bitrate_kbps(share.bitrate_kbps, others.len() + 1);
+        let _ = self.rebalance_with_primary(0, others);
+    }
+
+    /// 兼容旧调用方：所有副屏均具备激活资格，行为与原有权威主屏重配一致。
+    pub fn rebalance_with_primary<'a>(
+        &self,
+        primary_display_id: u16,
+        others: impl ExactSizeIterator<Item = (u16, &'a HostMediaRunner, &'a mut EncoderConfig)>,
+    ) -> DisplayBudgetAssignment {
+        self.rebalance_with_primary_and_eligibility(
+            primary_display_id,
+            others.map(|(display_id, runner, current)| (display_id, runner, current, true)),
+        )
+    }
+
+    /// 按真实主屏 ID 和逐副屏资格重配，返回编码端与发送端共用的权威分配快照。
+    ///
+    /// 设计约束：`eligible = false` 的副屏在计算计划前排除，直接暂停且不触发恢复 IDR；
+    /// 活跃名额和码率只分配给其余合格副屏，避免待重建流占槽后再在宿主层回滚暂停状态。
+    pub fn rebalance_with_primary_and_eligibility<'a>(
+        &self,
+        primary_display_id: u16,
+        others: impl ExactSizeIterator<Item = (u16, &'a HostMediaRunner, &'a mut EncoderConfig, bool)>,
+    ) -> DisplayBudgetAssignment {
+        let mut sorted: Vec<_> = others.collect();
+        sorted.sort_by_key(|(display_id, _, _, _)| *display_id);
+        let mut unique: Vec<(u16, &HostMediaRunner, &mut EncoderConfig, bool)> =
+            Vec::with_capacity(sorted.len());
+        for (display_id, runner, current, eligible) in sorted {
+            let duplicate = display_id == primary_display_id
+                || unique
+                    .iter()
+                    .any(|(existing_id, _, _, _)| *existing_id == display_id);
+            if duplicate {
+                runner.set_budget_paused(true);
+                continue;
+            }
+            unique.push((display_id, runner, current, eligible));
+        }
+
+        let mut eligible_others: Vec<(u16, &HostMediaRunner, &mut EncoderConfig)> =
+            Vec::with_capacity(unique.len());
+        let mut paused_display_ids = Vec::new();
+        for (display_id, runner, current, eligible) in unique {
+            if eligible {
+                eligible_others.push((display_id, runner, current));
+            } else {
+                runner.set_budget_paused(true);
+                paused_display_ids.push(display_id);
+            }
+        }
+
+        let total = self.total.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let plan = plan_display_budgets(
+            total.bitrate_kbps,
+            eligible_others.len() + 1,
+            total.target_fps,
+        );
+        let mut assignment = DisplayBudgetAssignment {
+            total_bitrate_kbps: total.bitrate_kbps,
+            primary_display_id,
+            active_display_ids: vec![primary_display_id],
+            paused_display_ids,
+            primary_bitrate_kbps: plan.primary_bitrate_kbps,
+            secondary_bitrate_kbps: plan.secondary_bitrate_kbps,
+        };
+        let mut primary_cfg = total.clone();
+        primary_cfg.bitrate_kbps = plan.primary_bitrate_kbps;
+        primary_cfg.target_fps = plan.primary_fps;
         let mut applied = self.applied.lock().unwrap_or_else(|p| p.into_inner());
-        if *applied != share
+        if applied.as_ref() != Some(&primary_cfg)
             && let Some(primary) = self
                 .primary
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
         {
-            match primary.reconfigure(share.clone()) {
-                Ok(()) => *applied = share.clone(),
+            match primary.reconfigure(primary_cfg.clone()) {
+                Ok(()) => *applied = Some(primary_cfg.clone()),
                 Err(err) => tracing::warn!(%err, "主屏预算更新失败"),
             }
         }
-        for (display_id, runner, current) in others {
-            let mut next = current.clone();
-            next.bitrate_kbps = share.bitrate_kbps;
-            next.target_fps = share.target_fps;
-            if next != *current {
-                match runner.reconfigure(next.clone()) {
-                    Ok(()) => *current = next,
-                    Err(err) => tracing::warn!(%err, display_id, "副屏预算更新失败"),
+
+        for (index, (display_id, runner, current)) in eligible_others.into_iter().enumerate() {
+            let active_budget = if index < plan.active_secondary_count {
+                plan.secondary_display_budget()
+            } else {
+                None
+            };
+            if let Some((bitrate_kbps, target_fps)) = active_budget {
+                let mut next = (*current).clone();
+                next.bitrate_kbps = bitrate_kbps;
+                next.target_fps = target_fps;
+                let reconfigure_failed = if next != *current {
+                    match runner.reconfigure(next.clone()) {
+                        Ok(()) => {
+                            *current = next;
+                            false
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, display_id, "副屏预算更新失败，暂停该流等待下轮重试");
+                            true
+                        }
+                    }
+                } else {
+                    false
+                };
+                if reconfigure_failed {
+                    runner.set_budget_paused(true);
+                    assignment.paused_display_ids.push(display_id);
+                    continue;
                 }
+                runner.set_budget_paused(false);
+                assignment.active_display_ids.push(display_id);
+            } else {
+                runner.set_budget_paused(true);
+                current.bitrate_kbps = 0;
+                current.target_fps = total.target_fps;
+                assignment.paused_display_ids.push(display_id);
             }
         }
+        assignment.paused_display_ids.sort_unstable();
+        assignment.paused_display_ids.dedup();
+        assignment
     }
 }

@@ -23,8 +23,9 @@ use crate::{
     pipeline::{
         host_recovery::{EncoderFailureKind, HostEncoderFailure},
         host_runner::{
-            EncoderPipelineShape, HostPipelineCommand, pin_reconfigure_to_captured_dimensions,
-            target_frame_interval, track_captured_dimensions,
+            EncoderPipelineShape, HostBudgetGate, HostPipelineCommand,
+            pin_reconfigure_to_captured_dimensions, target_frame_interval,
+            track_captured_dimensions,
         },
         still_keepalive::{
             PacketDispatchInput, PacketDispatchOutcome, SharedHostCounters, StillPacingTracker,
@@ -45,6 +46,7 @@ pub(crate) struct VramLoopState {
     pub(crate) encoder: VramEncoderBackend,
     pub(crate) encoded_tx: Sender<EncodedFrame>,
     pub(crate) counters: Arc<SharedHostCounters>,
+    pub(crate) budget_gate: HostBudgetGate,
     pub(crate) frame_seq: u64,
     pub(crate) encoded_scratch: Vec<u8>,
     pub(crate) cursor_tracker: CursorStateTracker,
@@ -105,7 +107,8 @@ impl VramLoopState {
         changed
     }
 
-    /// 对给定 GPU 纹理执行硬编并派发压缩包，连续报错达阈值时自动重置编码会话自愈。
+    /// GPU 产物准备在短锁外完成，提交时由 commit_if_generation 原子核对代次、预留序号并 try_send。
+    /// 跨暂停恢复边界的产物不递增帧序号、不进入输出队列，并重新武装 IDR。
     pub(crate) fn encode_and_dispatch(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -113,33 +116,61 @@ impl VramLoopState {
         capture_timestamp_us: u64,
         is_keepalive: bool,
     ) -> (bool, bool) {
+        if self.budget_gate.is_paused() {
+            return (false, false);
+        }
+        let encode_budget_gen = self.budget_gate.generation();
         let prev_dev_raw = device_raw_addr(self.encoder.d3d11_device());
         let encode_res = self.encoder.encode_d3d11_texture(
             texture,
             capture_timestamp_us,
             &mut self.encoded_scratch,
         );
+        if encode_res.is_ok()
+            && (self.budget_gate.is_paused() || self.budget_gate.generation() != encode_budget_gen)
+        {
+            self.encoded_scratch.clear();
+            self.arm_idr_reencode();
+            return (false, false);
+        }
         let device_changed = self.sync_device_change(prev_dev_raw);
 
         match encode_res {
             Ok(meta) if !self.encoded_scratch.is_empty() => {
                 self.consecutive_encode_errors = 0;
                 self.hardware_reset_used = false;
-                let outcome = dispatch_encoded_packet(
-                    &mut self.frame_seq,
-                    &mut self.pending_idr_reencode,
-                    &mut self.idr_reencode_non_keyframe_attempts,
-                    PacketDispatchInput {
-                        codec: self.encoder.kind(),
-                        display_id,
-                        capture_timestamp_us,
-                        meta,
-                        is_keepalive,
-                        payload: self.encoded_scratch.clone(),
-                        encoded_tx: &self.encoded_tx,
-                        counters: &self.counters,
-                    },
-                );
+                let mut frame_seq = self.frame_seq;
+                let mut pending_idr_reencode = self.pending_idr_reencode;
+                let mut non_kf_attempts = self.idr_reencode_non_keyframe_attempts;
+                let encoded_tx = self.encoded_tx.clone();
+                let counters = Arc::clone(&self.counters);
+                let input = PacketDispatchInput {
+                    codec: self.encoder.kind(),
+                    display_id,
+                    capture_timestamp_us,
+                    meta,
+                    is_keepalive,
+                    payload: self.encoded_scratch.clone(),
+                    encoded_tx: &encoded_tx,
+                    counters: &counters,
+                };
+                let budget_gate = self.budget_gate.clone();
+                let outcome = budget_gate.commit_if_generation(encode_budget_gen, || {
+                    dispatch_encoded_packet(
+                        &mut frame_seq,
+                        &mut pending_idr_reencode,
+                        &mut non_kf_attempts,
+                        input,
+                    )
+                });
+                self.frame_seq = frame_seq;
+                self.pending_idr_reencode = pending_idr_reencode;
+                self.idr_reencode_non_keyframe_attempts = non_kf_attempts;
+                let Some(outcome) = outcome else {
+                    self.encoded_scratch.clear();
+                    self.arm_idr_reencode();
+                    return (false, device_changed);
+                };
                 self.output_starved_since = None;
                 self.accepted_without_output = 0;
                 match outcome {

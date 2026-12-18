@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 use nndesk_domain::DeviceOs;
 
+use crate::session::input_bridge::current_local_os;
 use crate::theme::ThemeTokens;
 
 pub use crate::theme::window_controls::native_window_controls;
@@ -315,12 +316,22 @@ pub fn titlebar_layout_budget(
             right_controls_width_px: 0.0,
         }
     } else {
+        // 无自绘三键时不保留右侧控制区宽度与分隔线，同时补回与 macOS 一致的右缘留白；
+        // 典型场景是 Linux server-side decorations 已托管标题栏控制按钮。
+        let show_controls = control_button_count > 0;
         TitlebarLayoutBudget {
             left_inset_px: default_left_inset_px,
-            right_edge_padding_px: 0.0,
-            show_right_window_controls: true,
-            right_controls_width_px: window_control_width_px.max(0.0)
-                * (control_button_count as f32),
+            right_edge_padding_px: if show_controls {
+                0.0
+            } else {
+                CONTROL_CENTER_RIGHT_MARGIN_PX
+            },
+            show_right_window_controls: show_controls,
+            right_controls_width_px: if show_controls {
+                window_control_width_px.max(0.0) * (control_button_count as f32)
+            } else {
+                0.0
+            },
         }
     }
 }
@@ -371,10 +382,15 @@ pub fn control_center_right_offset_px(
     }
 }
 
-/// 统计当前窗口实际展示的右侧系统控制按钮数量（最小化/最大化/关闭）。
+/// 统计当前窗口实际展示的右侧系统控制按钮数量（最小化/最大化/关闭）：
+/// 与 `native_window_controls` 的可见性判定共用单一真值源，Linux `Decorations::Server`
+/// 与 macOS 下返回 `0`，让标题栏布局预算同步收起控制区与分隔线。
 pub fn visible_window_control_count(window: &Window) -> usize {
-    let supported = window.window_controls();
-    1 + usize::from(supported.minimize) + usize::from(supported.maximize)
+    crate::theme::window_controls::visible_window_control_count_for(
+        current_local_os(),
+        window.window_decorations(),
+        window.window_controls(),
+    )
 }
 
 /// 渲染顶栏右侧细竖分隔线。

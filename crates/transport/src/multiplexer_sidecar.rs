@@ -96,17 +96,79 @@ async fn watch_direct(
     }
 }
 
+/// 路由代次等待竞争的统一结果：区分被代次切换中断的操作与正常完成的操作。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RouteEpochOutcome<T> {
+    Completed(T),
+    RouteChanged,
+}
+
 #[derive(Clone)]
-pub(crate) struct MediaRoute(Arc<RwLock<(u64, QuicConn)>>);
+pub(crate) struct MediaRoute {
+    state: Arc<RwLock<(u64, QuicConn)>>,
+    epoch_tx: Arc<tokio::sync::watch::Sender<u64>>,
+}
 
 impl MediaRoute {
     /// 初次绑定使用零代次，之后每次路径变更都单调递增。
     pub(crate) fn new(conn: Connection) -> Self {
-        Self(Arc::new(RwLock::new((0, QuicConn::Iroh(conn)))))
+        let (epoch_tx, _) = tokio::sync::watch::channel(0);
+        Self {
+            state: Arc::new(RwLock::new((0, QuicConn::Iroh(conn)))),
+            epoch_tx: Arc::new(epoch_tx),
+        }
     }
     /// 快照在任何网络等待前释放锁。
     pub(crate) fn snapshot(&self) -> (u64, QuicConn) {
-        self.0.read().unwrap().clone()
+        self.state.read().unwrap().clone()
+    }
+    /// 仅读取当前路由代次，供显示槽位入队时在不克隆连接的前提下标记帧所属 epoch。
+    pub(crate) fn epoch(&self) -> u64 {
+        self.state.read().unwrap().0
+    }
+    /// 在同一写锁内发布新路由与代次并广播 watch 信号，确保 `snapshot` 与代次等待者观察顺序一致，
+    /// 避免先观察到新代次后等待旧代次而空转的竞态。
+    pub(crate) fn publish(&self, conn: QuicConn) -> u64 {
+        let mut state = self.state.write().unwrap();
+        let epoch = state.0 + 1;
+        *state = (epoch, conn);
+        self.epoch_tx.send_replace(epoch);
+        epoch
+    }
+    /// 等待路由代次相对 `known_epoch` 发生变化；若调用时已经变化则立即返回，
+    /// 供阻塞中的视频打开流、预算等待和写入统一用 `select!` 竞争中断。
+    pub(crate) async fn wait_epoch_change(&self, known_epoch: u64) {
+        let mut rx = self.epoch_tx.subscribe();
+        if *rx.borrow_and_update() != known_epoch {
+            return;
+        }
+        loop {
+            if rx.changed().await.is_err() {
+                return;
+            }
+            if *rx.borrow_and_update() != known_epoch {
+                return;
+            }
+        }
+    }
+}
+
+/// 在路由代次变化时立即丢弃阻塞操作并返回 `RouteChanged`。
+/// 设计原因：旧链路 QUIC 拥塞会让 `open_uni`、发送预算等待或受守卫写入长时间挂起，
+/// 单纯依赖内部轮询或超时会延迟路径切换；统一竞争 watch 代次信号可在 epoch 变化瞬间恢复发送循环。
+pub(crate) async fn run_until_route_epoch<T, F>(
+    route: &MediaRoute,
+    known_epoch: u64,
+    fut: F,
+) -> RouteEpochOutcome<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    tokio::select! {
+        biased;
+        _ = route.wait_epoch_change(known_epoch) => RouteEpochOutcome::RouteChanged,
+        output = &mut fut => RouteEpochOutcome::Completed(output),
     }
 }
 
@@ -131,17 +193,16 @@ pub(crate) struct SidecarMux {
 }
 
 impl SidecarMux {
-    /// 先发布新代次再唤醒编码器，避免同步回调生成的 IDR 被送回旧连接。
+    /// 发布新路由代次并同步隔离全部活跃显示队列，再唤醒发送协程。
+    /// 设计取舍：即时 IDR 回调完全收归发送循环的 `SenderIdrDemandState::begin_cycle`，
+    /// 因为 route watch 会让阻塞中的 open_uni/budget/write 微秒级回到循环顶部；
+    /// 这里不再重复 `callbacks.fire`，避免与发送循环 epoch reset 双发 IDR 请求。
     pub(crate) fn switch(&self, conn: QuicConn) -> u64 {
-        let epoch = {
-            let mut route = self.route.0.write().unwrap();
-            let epoch = route.0 + 1;
-            *route = (epoch, conn);
-            epoch
-        };
-        for display in self.video.active_displays() {
-            self.callbacks.fire(display);
-        }
+        // 回调槽位由 VideoSendHub 的发送协程持有并在 begin_cycle 触发；
+        // SidecarMux 保留该字段以兼容组合根构造，但 switch 不再直接 fire。
+        let _ = &self.callbacks;
+        let epoch = self.route.publish(conn);
+        self.video.reset_backlogs_for_epoch(epoch);
         self.video.wake_all();
         epoch
     }

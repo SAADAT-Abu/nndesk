@@ -11,7 +11,7 @@ mod state;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -37,7 +37,7 @@ use crate::{
         HighResTimerGuard, elevate_current_thread_priority,
         host_recovery::HostEncoderFailure,
         host_runner::{
-            HostLoopContext, HostMediaConfig, HostMediaRunner, HostPipelineCommand,
+            HostBudgetGate, HostLoopContext, HostMediaConfig, HostMediaRunner, HostPipelineCommand,
             is_degradable_dxgi_capture_failure, run_host_loop, sleep_for_frame_pacing,
             target_frame_interval, track_captured_dimensions,
         },
@@ -75,6 +75,7 @@ impl HostMediaRunner {
 }
 
 /// 统一启动 MF 或原生 NVENC 显存零拷贝被控端采集与编码工作线程并等待 DXGI 初始化就绪。
+/// 实际显示器 ID 与 runner 共享，只有真实 GPU 采集帧才能确认并发布新 ID。
 fn spawn_vram_runner(
     encoder: VramEncoderBackend,
     config: HostMediaConfig,
@@ -85,6 +86,11 @@ fn spawn_vram_runner(
     let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let pending_idr = Arc::new(AtomicBool::new(false));
+    let budget_paused = Arc::new(AtomicBool::new(false));
+    let budget_generation = Arc::new(AtomicU64::new(0));
+    let min_active_seq = Arc::new(AtomicU64::new(0));
+    let active_display_id = Arc::new(AtomicU16::new(config.initial_display_id));
+    let active_display_id_for_thread = Arc::clone(&active_display_id);
     let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
     let capture_backend_label = Arc::new(Mutex::new(Some("DXGI")));
     let capture_backend_label_for_thread = Arc::clone(&capture_backend_label);
@@ -94,6 +100,9 @@ fn spawn_vram_runner(
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), AppError>>(1);
     let stop_for_thread = Arc::clone(&stop_flag);
     let pending_idr_for_thread = Arc::clone(&pending_idr);
+    let budget_paused_for_thread = Arc::clone(&budget_paused);
+    let budget_generation_for_thread = Arc::clone(&budget_generation);
+    let min_active_seq_for_thread = Arc::clone(&min_active_seq);
     let counters_for_thread = Arc::clone(&counters);
 
     let join_handle = thread::Builder::new()
@@ -127,6 +136,10 @@ fn spawn_vram_runner(
                 cursor_tx,
                 stop_flag: stop_for_thread,
                 pending_idr: pending_idr_for_thread,
+                budget_paused: budget_paused_for_thread,
+                budget_generation: budget_generation_for_thread,
+                min_active_seq: min_active_seq_for_thread,
+                active_display_id: active_display_id_for_thread,
                 counters: counters_for_thread,
                 capture_backend_label: capture_backend_label_for_thread,
                 fatal_exit: fatal_exit_tx,
@@ -150,6 +163,10 @@ fn spawn_vram_runner(
             cursor_rx,
             stop_flag,
             pending_idr,
+            budget_paused,
+            budget_generation,
+            min_active_seq,
+            active_display_id,
             counters,
             capture_backend_label,
             fatal_exit_rx,
@@ -168,6 +185,10 @@ struct VramHostLoopContext {
     cursor_tx: Sender<CursorInfo>,
     stop_flag: Arc<AtomicBool>,
     pending_idr: Arc<AtomicBool>,
+    budget_paused: Arc<AtomicBool>,
+    budget_generation: Arc<AtomicU64>,
+    min_active_seq: Arc<AtomicU64>,
+    active_display_id: Arc<AtomicU16>,
     counters: Arc<SharedHostCounters>,
     capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     fatal_exit: watch::Sender<Option<String>>,
@@ -219,7 +240,13 @@ fn try_degrade_vram_capture_failure<T>(
     }
 }
 
+/// 将真实 GPU 采集帧的显示器 ID 发布给 runner；切屏候选和 capturer 查询都不具备确认语义。
+fn publish_captured_display_id(display_id: u16, active: &AtomicU16) {
+    active.store(display_id, Ordering::Release);
+}
+
 /// Windows VRAM 零拷贝被控端主循环：串接 4 槽环形纹理采集、背压抑制、静帧保活与硬编输出。
+/// 每轮命令只改变局部采集意图，共享实际 ID 仅在真实 `GpuCaptureOutcome::Frame` 分支更新。
 fn run_vram_host_loop(ctx: VramHostLoopContext) {
     let mut state = VramLoopState {
         capturer: ctx.capturer,
@@ -231,6 +258,11 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         cursor_tracker: CursorStateTracker::new(),
         frame_interval: target_frame_interval(ctx.config.target_fps),
         captured_dimensions: None,
+        budget_gate: HostBudgetGate {
+            paused: Arc::clone(&ctx.budget_paused),
+            generation: Arc::clone(&ctx.budget_generation),
+            min_active_seq: Arc::clone(&ctx.min_active_seq),
+        },
         last_pipeline_shape: None,
         still_cache: None,
         still_pacing: StillPacingTracker::new(ctx.config.keepalive_interval, Instant::now()),
@@ -244,14 +276,29 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
     };
     // 新会话首帧必须为 IDR，确保即使首个外部 RequestIdr 丢失或首帧静止也立即出画。
     state.arm_idr_reencode();
+    let mut was_budget_paused = false;
 
     while !ctx.stop_flag.load(Ordering::Acquire) {
-        if state.drain_commands(&ctx.cmd_rx) {
+        let should_stop = state.drain_commands(&ctx.cmd_rx);
+        if should_stop {
             break;
         }
         if ctx.pending_idr.swap(false, Ordering::AcqRel) {
             state.arm_idr_reencode();
         }
+        if ctx.budget_paused.load(Ordering::Acquire) {
+            if !was_budget_paused {
+                state.clear_still_cache();
+                state.arm_idr_reencode();
+            }
+            was_budget_paused = true;
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        if was_budget_paused {
+            state.arm_idr_reencode();
+        }
+        was_budget_paused = false;
         let tick_start = Instant::now();
         let backpressured = ctx.config.is_backpressured();
         match state
@@ -279,6 +326,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(GpuCaptureOutcome::Frame(frame)) => {
+                publish_captured_display_id(frame.display_id, ctx.active_display_id.as_ref());
                 state.counters.record_capture_healthy();
                 state
                     .counters
@@ -363,6 +411,10 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                     cursor_tx: ctx.cursor_tx,
                     stop_flag: ctx.stop_flag,
                     pending_idr: ctx.pending_idr,
+                    budget_paused: ctx.budget_paused,
+                    budget_generation: ctx.budget_generation,
+                    min_active_seq: ctx.min_active_seq,
+                    active_display_id: ctx.active_display_id,
                     counters: state.counters,
                     capture_backend_label: ctx.capture_backend_label,
                     fatal_exit: ctx.fatal_exit,

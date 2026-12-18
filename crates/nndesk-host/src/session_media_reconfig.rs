@@ -22,7 +22,9 @@ use nndesk_application::{
     AppError, ControlMessage, ShutdownDeadline, negotiate_stream_for_display,
     ports::media::EncoderConfig, resolve_h264_profile_hint,
 };
-use nndesk_domain::{ChromaSubsampling, ColorDepth, StreamProfile, VideoCodecKind};
+use nndesk_domain::{
+    ChromaSubsampling, ColorDepth, StreamProfile, TransportPathKind, VideoCodecKind,
+};
 use nndesk_media::{
     EffectiveVideoFormat, EncoderSelectionRequest, FrameBufferPool, HostEncoderRecoveryReceiver,
     HostMediaConfig, HostMediaRunner,
@@ -38,6 +40,21 @@ use crate::{
         start_host_media_runner_with_request,
     },
 };
+
+/// 将热切换 Profile 与真实活跃媒体路径绑定到同一 ABR 状态机，返回编码器应提交的码率与帧率。
+///
+/// 设计原因：WebRTC 桥活跃时真实媒体路径由 `sample_abr_inputs` 给出（可能为 Direct），
+/// 而 Iroh 路径可能仍为 Relay；必须复用 ABR 泵同一采样源并调用 `reconfigure_for_path`，
+/// 确保 ABR 当前值与编码器配置完全一致且路径切换会清理旧基线，保持无头与桌面宿主语义一致。
+fn reconfigure_hot_profile_abr(
+    abr: &mut nndesk_transport::AbrController,
+    profile: &StreamProfile,
+    path: TransportPathKind,
+    rtt_ms: u32,
+) -> (u32, u16) {
+    abr.reconfigure_for_path(profile, path, rtt_ms);
+    (abr.current_bitrate_kbps(), abr.current_fps())
+}
 
 /// 提交已通过替代运行器验证的非运行器共享配置；失败路径绝不会调用本函数。
 fn commit_profile_non_runner_state(
@@ -354,20 +371,23 @@ async fn apply_hot_profile_update(ctx: &Arc<ControlContext>, profile: &StreamPro
     clamped_profile.color_depth = clamped.color_depth;
     clamped_profile.audio_enabled = next_audio;
 
+    let (sample, _) = ctx.webrtc_slot.sample_abr_inputs(&ctx.peer, false);
     let (prev_codec, prev_chroma, prev_depth, next_cfg, next_abr) = {
         let mut next_abr = ctx.abr.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        next_abr.reconfigure_from_profile(&clamped_profile);
+        let (bitrate_kbps, fps) = reconfigure_hot_profile_abr(
+            &mut next_abr,
+            &clamped_profile,
+            sample.stats.path_kind,
+            sample.stats.rtt_ms,
+        );
         let cfg = ctx.active_enc_cfg.lock().unwrap_or_else(|p| p.into_inner());
         let prev_chroma = cfg.chroma;
         let prev_depth = cfg.color_depth;
         let mut next_cfg = cfg.clone();
         next_cfg.width = clamped.width;
         next_cfg.height = clamped.height;
-        next_cfg.target_fps = clamped.target_fps;
-        next_cfg.bitrate_kbps = next_abr.current_bitrate_kbps().clamp(
-            clamped_profile.min_bitrate_kbps,
-            clamped_profile.max_bitrate_kbps,
-        );
+        next_cfg.target_fps = fps.min(clamped.target_fps.max(1));
+        next_cfg.bitrate_kbps = bitrate_kbps;
         next_cfg.chroma = clamped.chroma;
         next_cfg.color_depth = clamped.color_depth;
         let prev_codec = *ctx.active_codec.lock().unwrap_or_else(|p| p.into_inner());
@@ -488,6 +508,7 @@ async fn rebuild_media_runner(
 }
 
 /// 按完整候选请求重建主屏运行器，并提交实际生效配置作为唯一协商真值。
+/// 新运行器写回共享槽位后立即失效旧 applied 缓存，避免旧实例的配置比较阻止新主屏收预算。
 async fn rebuild_media_runner_with_request(
     ctx: &Arc<ControlContext>,
     mut request: EncoderSelectionRequest,
@@ -600,6 +621,7 @@ async fn rebuild_media_runner_with_request(
         active_bridge_cancel,
     );
     *ctx.media_runner.lock().unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
+    ctx.subordinate_runners.invalidate_primary_applied();
     let generation = ctx
         .primary_runner_generation
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -755,3 +777,7 @@ pub(crate) fn spawn_primary_encoder_recovery_watcher(
         }
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/units/hot_profile_relay.rs"]
+mod hot_profile_relay_tests;

@@ -7,7 +7,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -31,6 +31,138 @@ pub(crate) use crate::pipeline::still_keepalive::{
     target_frame_interval, track_captured_dimensions,
 };
 
+/// 进程内单调递增的 runner 实例 ID，热替换后可为切屏重试建立独立预算。
+static NEXT_RUNNER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 按 gate 标识分片的短锁，避免公开构造字面量增加字段，同时界定暂停与提交的原子临界区。
+static BUDGET_TRANSITION_LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+
+/// 跨媒体线程与发送 bridge 共享的预算代次门控；序号水位用于隔离快速暂停/恢复前的旧帧。
+#[derive(Clone)]
+pub struct HostBudgetGate {
+    pub paused: Arc<AtomicBool>,
+    pub generation: Arc<AtomicU64>,
+    pub min_active_seq: Arc<AtomicU64>,
+}
+
+impl HostBudgetGate {
+    /// 读取当前是否暂停，供编码提交前做最后一道失败关闭检查。
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// 读取当前预算代次，供编码前后比较是否跨越暂停/恢复边界。
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// 按 paused Arc 的稳定标识选择短锁；同一 runner 的控制面与编码面必然落到同一分片。
+    fn transition_lock(&self) -> &'static Mutex<()> {
+        let identity = Arc::as_ptr(&self.paused) as usize;
+        &BUDGET_TRANSITION_LOCKS[(identity >> 4) % BUDGET_TRANSITION_LOCKS.len()]
+    }
+
+    /// 在短锁内验证代次并执行非阻塞提交，暂停转换无法穿插进序号预留和 try_send 之间。
+    /// Payload 克隆与编码准备必须由调用方放在闭包外；此方法公开以便集成回归直接验证返回值。
+    pub fn commit_if_generation<R>(
+        &self,
+        expected_generation: u64,
+        dispatch: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let _transition = self
+            .transition_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.is_paused() || self.generation() != expected_generation {
+            return None;
+        }
+        Some(dispatch())
+    }
+
+    /// 在转换短锁内更新暂停、代次和序号水位；序号读取及恢复 IDR 回调也处于同一临界区。
+    pub fn set_paused(
+        &self,
+        paused: bool,
+        next_frame_seq: impl FnOnce() -> u64,
+        on_resume: impl FnOnce(),
+    ) {
+        let _transition = self
+            .transition_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let was_paused = self.is_paused();
+        if was_paused == paused {
+            return;
+        }
+        self.min_active_seq
+            .store(next_frame_seq(), Ordering::Release);
+        if paused {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        self.paused.store(paused, Ordering::Release);
+        if was_paused && !paused {
+            on_resume();
+        }
+    }
+
+    /// 双读代次与序号水位，避免 bridge 在暂停/恢复写入之间取得撕裂快照而漏放恢复 IDR。
+    pub fn snapshot(&self) -> (bool, u64, u64) {
+        loop {
+            let generation_before = self.generation.load(Ordering::Acquire);
+            let min_before = self.min_active_seq.load(Ordering::Acquire);
+            let paused = self.paused.load(Ordering::Acquire);
+            let min_after = self.min_active_seq.load(Ordering::Acquire);
+            let generation_after = self.generation.load(Ordering::Acquire);
+            if generation_before == generation_after && min_before == min_after {
+                return (paused, generation_after, min_after);
+            }
+        }
+    }
+}
+
+/// 单个发送 bridge 的预算代次游标；恢复后必须等序号达标的 IDR 才允许重新分流。
+pub struct HostBudgetGateCursor {
+    last_seen_gen: u64,
+    awaiting_resume_idr: bool,
+}
+
+impl HostBudgetGateCursor {
+    /// 新 bridge 从首帧 IDR 开始放行，避免启动队列中的旧 P 帧先进入 WebRTC/Iroh。
+    pub fn new(gate: &HostBudgetGate) -> Self {
+        Self {
+            last_seen_gen: gate.generation.load(Ordering::Acquire),
+            awaiting_resume_idr: true,
+        }
+    }
+
+    /// 暂停帧、旧代次序号和恢复前非 IDR 全部消费丢弃；只有新代次 IDR 能打开分流。
+    pub fn should_forward(
+        &mut self,
+        gate: &HostBudgetGate,
+        frame_seq: u64,
+        is_keyframe: bool,
+    ) -> bool {
+        let (paused, generation, min_active_seq) = gate.snapshot();
+        if paused {
+            return false;
+        }
+        if generation != self.last_seen_gen {
+            self.last_seen_gen = generation;
+            self.awaiting_resume_idr = true;
+        }
+        if frame_seq < min_active_seq {
+            return false;
+        }
+        if self.awaiting_resume_idr {
+            if !is_keyframe {
+                return false;
+            }
+            self.awaiting_resume_idr = false;
+        }
+        true
+    }
+}
+
 /// `HostMediaRunner` 构造部件包：避免多参数构造函数触发 clippy 参数上限，
 /// 同时把通道、原子状态与线程句柄的归属一次性封口为可审计结构体。
 pub(crate) struct HostRunnerParts {
@@ -39,6 +171,12 @@ pub(crate) struct HostRunnerParts {
     pub(crate) cursor_rx: Receiver<CursorInfo>,
     pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) pending_idr: Arc<AtomicBool>,
+    /// 与运行器共享的极低预算暂停标志；采集线程无锁读取，控制线程可在队列拥塞时仍可靠切换。
+    pub(crate) budget_paused: Arc<AtomicBool>,
+    pub(crate) budget_generation: Arc<AtomicU64>,
+    pub(crate) min_active_seq: Arc<AtomicU64>,
+    /// 采集线程根据确认切屏和真实帧发布的实际显示器 ID，供主屏白名单确认使用。
+    pub(crate) active_display_id: Arc<AtomicU16>,
     pub(crate) counters: Arc<SharedHostCounters>,
     pub(crate) capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     pub(crate) fatal_exit_rx: HostFatalExitReceiver,
@@ -65,12 +203,18 @@ use crate::{
 
 /// 被控端独立 OS 线程媒体管线运行器。
 pub struct HostMediaRunner {
+    instance_id: u64,
     cmd_tx: Sender<HostPipelineCommand>,
     encoded_rx: Receiver<EncodedFrame>,
     cursor_rx: Receiver<CursorInfo>,
     stop_flag: Arc<AtomicBool>,
     /// 无锁合并的待发 IDR 标志：命令通道满或被阻塞时仍保证 100% 送达下一轮采集/编码迭代。
     pending_idr: Arc<AtomicBool>,
+    budget_paused: Arc<AtomicBool>,
+    budget_generation: Arc<AtomicU64>,
+    min_active_seq: Arc<AtomicU64>,
+    /// 采集线程根据确认切屏和真实帧更新的实际显示器 ID。
+    active_display_id: Arc<AtomicU16>,
     counters: Arc<SharedHostCounters>,
     /// 采集线程与 `HostMediaRunner` 共享的后端标签槽，运行期 DXGI 降级 GDI 后必须同步更新。
     capture_backend_label: Arc<Mutex<Option<&'static str>>>,
@@ -129,6 +273,9 @@ impl HostMediaRunner {
         Self::spawn_internal(capturer_builder, encoder, config, recycle_pool, false)
     }
 
+    /// 在专用 OS 线程内隔离采集、编码及 Windows 桌面状态，避免阻塞 UI 或异步运行时线程。
+    /// 停止、IDR、预算暂停与实际采集显示器 ID 由调用方和线程共享，命令队列只负责唤醒。
+    /// `wait_validated_output` 只决定是否等待首帧启动验证，不改变上述线程与原子状态的所有权边界。
     fn spawn_internal<F>(
         capturer_builder: F,
         encoder: Box<dyn VideoEncoder>,
@@ -144,6 +291,11 @@ impl HostMediaRunner {
         let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let pending_idr = Arc::new(AtomicBool::new(false));
+        let budget_paused = Arc::new(AtomicBool::new(false));
+        let budget_generation = Arc::new(AtomicU64::new(0));
+        let min_active_seq = Arc::new(AtomicU64::new(0));
+        let active_display_id = Arc::new(AtomicU16::new(config.initial_display_id));
+        let active_display_id_for_thread = Arc::clone(&active_display_id);
         let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
         let capture_backend_label = Arc::new(Mutex::new(None));
         let capture_backend_label_for_thread = Arc::clone(&capture_backend_label);
@@ -155,6 +307,9 @@ impl HostMediaRunner {
             std::sync::mpsc::sync_channel::<Result<Option<&'static str>, AppError>>(1);
         let stop_for_thread = Arc::clone(&stop_flag);
         let pending_idr_for_thread = Arc::clone(&pending_idr);
+        let budget_paused_for_thread = Arc::clone(&budget_paused);
+        let budget_generation_for_thread = Arc::clone(&budget_generation);
+        let min_active_seq_for_thread = Arc::clone(&min_active_seq);
         let counters_for_thread = Arc::clone(&counters);
 
         let join_handle = thread::Builder::new()
@@ -199,6 +354,10 @@ impl HostMediaRunner {
                     cursor_tx,
                     stop_flag: stop_for_thread,
                     pending_idr: pending_idr_for_thread,
+                    budget_paused: budget_paused_for_thread,
+                    budget_generation: budget_generation_for_thread,
+                    min_active_seq: min_active_seq_for_thread,
+                    active_display_id: active_display_id_for_thread,
                     counters: counters_for_thread,
                     // 仅 Windows 运行期 DXGI→GDI 降级需要回写共享标签；非 Windows 初始标签仍由启动分支写入。
                     #[cfg(windows)]
@@ -217,6 +376,10 @@ impl HostMediaRunner {
                 cursor_rx,
                 stop_flag,
                 pending_idr,
+                budget_paused,
+                budget_generation,
+                min_active_seq,
+                active_display_id,
                 counters,
                 capture_backend_label,
                 fatal_exit_rx,
@@ -236,13 +399,20 @@ impl HostMediaRunner {
         }
     }
 
+    /// 将同一次启动产生的通道、原子标志和线程句柄组装为运行器，统一后续停止与 Drop 路径。
+    /// 调用方必须保证各字段来自同一 `spawn_internal` 实例，避免控制标志或实际显示器 ID 跨实例错配。
     pub(crate) fn from_parts(parts: HostRunnerParts) -> Self {
         Self {
+            instance_id: NEXT_RUNNER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             cmd_tx: parts.cmd_tx,
             encoded_rx: parts.encoded_rx,
             cursor_rx: parts.cursor_rx,
             stop_flag: parts.stop_flag,
             pending_idr: parts.pending_idr,
+            budget_paused: parts.budget_paused,
+            budget_generation: parts.budget_generation,
+            min_active_seq: parts.min_active_seq,
+            active_display_id: parts.active_display_id,
             counters: parts.counters,
             capture_backend_label: parts.capture_backend_label,
             fatal_exit_rx: parts.fatal_exit_rx,
@@ -290,11 +460,51 @@ impl HostMediaRunner {
         let _ = self.cmd_tx.try_send(HostPipelineCommand::RequestIdr);
     }
 
+    /// 以短锁串行化暂停或恢复预算内采集编码；每个暂停边界推进代次并抬高旧帧序号水位。
+    ///
+    /// 约束：转换与 commit_if_generation 共用同一分片锁，恢复 IDR 在边界内请求，队列满也不阻塞。
+    pub fn set_budget_paused(&self, paused: bool) {
+        let gate = self.budget_gate();
+        gate.set_paused(paused, || self.next_frame_seq(), || self.request_idr());
+    }
+
+    /// 返回当前是否因连接预算不足而暂停采集编码，供空闲聚合忽略无保活输出的 paused 副屏。
+    pub fn is_budget_paused(&self) -> bool {
+        self.budget_paused.load(Ordering::Acquire)
+    }
+
+    /// 克隆共享暂停标志，供副屏 bridge 在 WebRTC/Iroh 分流前丢弃残留帧。
+    /// 使用同一个原子避免桥接线程与采集线程对暂停状态出现两份真值。
+    pub fn budget_paused_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.budget_paused)
+    }
+
+    /// 克隆完整预算门控，供副屏 bridge 按代次、序号水位和恢复 IDR 隔离残留帧。
+    pub fn budget_gate(&self) -> HostBudgetGate {
+        HostBudgetGate {
+            paused: Arc::clone(&self.budget_paused),
+            generation: Arc::clone(&self.budget_generation),
+            min_active_seq: Arc::clone(&self.min_active_seq),
+        }
+    }
+
     /// 非阻塞热重配编码器码率、帧率或分辨率。
     pub fn reconfigure(&self, cfg: EncoderConfig) -> Result<(), AppError> {
         self.cmd_tx
             .try_send(HostPipelineCommand::Reconfigure(cfg))
             .map_err(|err| AppError::Media(format!("下发编码器重配指令失败：{err}")))
+    }
+
+    /// 返回进程内单调递增的运行器实例 ID，供主屏热替换后独立计算切屏重试预算。
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    /// 返回采集线程最近真实帧确认的显示器 ID；切屏候选和 `select_display` 成功都不会提前发布。
+    ///
+    /// 使用 `Acquire` 与真实 `CaptureOutcome::Frame` 的 `Release` 配对，供 ABR 白名单读取实际拓扑。
+    pub fn active_display_id(&self) -> u16 {
+        self.active_display_id.load(Ordering::Acquire)
     }
 
     /// 非阻塞切换目标采集显示器，并自动触发下一帧 IDR 同步。
@@ -368,6 +578,10 @@ pub(crate) struct HostLoopContext {
     pub(crate) cursor_tx: Sender<CursorInfo>,
     pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) pending_idr: Arc<AtomicBool>,
+    pub(crate) budget_paused: Arc<AtomicBool>,
+    pub(crate) budget_generation: Arc<AtomicU64>,
+    pub(crate) min_active_seq: Arc<AtomicU64>,
+    pub(crate) active_display_id: Arc<AtomicU16>,
     pub(crate) counters: Arc<SharedHostCounters>,
     /// 运行期 DXGI→GDI 降级时需同步更新共享后端标签，因此只在 Windows 主循环中持有。
     #[cfg(windows)]
@@ -388,6 +602,16 @@ pub(crate) fn is_degradable_dxgi_capture_failure(err: &AppError) -> bool {
     is_dxgi_failure && crate::capture::should_fallback_windows_dxgi_to_gdi(err)
 }
 
+/// 检查 `select_display` 成功后的目标是否仍存在于采集器拓扑中。
+/// 空列表无法反证目标，按既有语义放行；查询失败则返回错误，由调用方 fail-closed 保留旧 ID。
+pub(crate) fn capturer_display_confirmed(
+    capturer: &dyn ScreenCapturer,
+    display_id: u16,
+) -> Result<bool, AppError> {
+    let displays = capturer.displays()?;
+    Ok(displays.is_empty() || displays.iter().any(|display| display.id == display_id))
+}
+
 struct HostLoopState {
     startup_gate: Option<StartupValidationGate>,
     startup_failures: u32,
@@ -400,6 +624,8 @@ struct HostLoopState {
     #[cfg(windows)]
     capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     active_display_id: u16,
+    shared_active_display_id: Arc<AtomicU16>,
+    budget_gate: HostBudgetGate,
     frame_seq: u64,
     encoded_scratch: Vec<u8>,
     cursor_tracker: CursorStateTracker,
@@ -435,8 +661,22 @@ impl HostLoopState {
         self.counters.in_keepalive.store(false, Ordering::Release);
     }
 
+    /// 编码前记录代次，再由 commit_if_generation 原子完成检查、序号预留和 try_send。
+    /// payload 准备在短锁外完成；跨暂停边界的产物直接丢弃并重新武装 IDR。
     fn encode_and_dispatch(&mut self, frame: &CapturedFrame, is_keepalive: bool) -> bool {
-        match self.encoder.encode(frame, &mut self.encoded_scratch) {
+        if self.budget_gate.is_paused() {
+            return false;
+        }
+        let encode_budget_gen = self.budget_gate.generation();
+        let encode_result = self.encoder.encode(frame, &mut self.encoded_scratch);
+        if encode_result.is_ok()
+            && (self.budget_gate.is_paused() || self.budget_gate.generation() != encode_budget_gen)
+        {
+            self.encoded_scratch.clear();
+            self.arm_idr_reencode();
+            return false;
+        }
+        match encode_result {
             Ok(meta) if !self.encoded_scratch.is_empty() => {
                 if self.startup_gate.is_some() {
                     if !crate::codec::annex_b::is_complete_random_access_unit(
@@ -463,21 +703,38 @@ impl HostLoopState {
                 self.encoder_failure_tracker.on_encode_success();
                 self.output_starved_since = None;
                 self.accepted_without_output = 0;
-                let outcome = dispatch_encoded_packet(
-                    &mut self.frame_seq,
-                    &mut self.pending_idr_reencode,
-                    &mut self.idr_reencode_non_keyframe_attempts,
-                    PacketDispatchInput {
-                        codec: self.encoder.kind(),
-                        display_id: frame.display_id,
-                        capture_timestamp_us: frame.capture_timestamp_us,
-                        meta,
-                        is_keepalive,
-                        payload: self.encoded_scratch.clone(),
-                        encoded_tx: &self.encoded_tx,
-                        counters: &self.counters,
-                    },
-                );
+                let mut frame_seq = self.frame_seq;
+                let mut pending_idr_reencode = self.pending_idr_reencode;
+                let mut non_kf_attempts = self.idr_reencode_non_keyframe_attempts;
+                let encoded_tx = self.encoded_tx.clone();
+                let counters = Arc::clone(&self.counters);
+                let input = PacketDispatchInput {
+                    codec: self.encoder.kind(),
+                    display_id: frame.display_id,
+                    capture_timestamp_us: frame.capture_timestamp_us,
+                    meta,
+                    is_keepalive,
+                    payload: self.encoded_scratch.clone(),
+                    encoded_tx: &encoded_tx,
+                    counters: &counters,
+                };
+                let budget_gate = self.budget_gate.clone();
+                let outcome = budget_gate.commit_if_generation(encode_budget_gen, || {
+                    dispatch_encoded_packet(
+                        &mut frame_seq,
+                        &mut pending_idr_reencode,
+                        &mut non_kf_attempts,
+                        input,
+                    )
+                });
+                self.frame_seq = frame_seq;
+                self.pending_idr_reencode = pending_idr_reencode;
+                self.idr_reencode_non_keyframe_attempts = non_kf_attempts;
+                let Some(outcome) = outcome else {
+                    self.encoded_scratch.clear();
+                    self.arm_idr_reencode();
+                    return false;
+                };
                 match outcome {
                     PacketDispatchOutcome::Sent => false,
                     PacketDispatchOutcome::ChannelFullNeedsIdr => {
@@ -668,6 +925,8 @@ impl HostLoopState {
         false
     }
 
+    /// 排空控制命令；切屏成功只更新局部采集意图，共享实际 ID 留待真实采集帧确认。
+    /// 色彩/位深变化保留兼容的真实 BGRA 静帧，只有捕获尺寸变化才回收原像素缓存。
     fn drain_commands(&mut self, cmd_rx: &Receiver<HostPipelineCommand>) -> bool {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
@@ -677,10 +936,15 @@ impl HostLoopState {
                 HostPipelineCommand::Reconfigure(mut cfg) => {
                     pin_reconfigure_to_captured_dimensions(&mut cfg, self.captured_dimensions);
                     self.frame_interval = target_frame_interval(cfg.target_fps);
+                    let previous_shape = self.last_pipeline_shape;
                     let next_shape = EncoderPipelineShape::from_config(&cfg);
-                    let shape_changed = self
-                        .last_pipeline_shape
-                        .is_some_and(|prev| prev != next_shape);
+                    let dimensions_changed = previous_shape.is_some_and(|prev| {
+                        prev.width != next_shape.width || prev.height != next_shape.height
+                    });
+                    let color_format_changed = previous_shape.is_some_and(|prev| {
+                        prev.chroma != next_shape.chroma
+                            || prev.color_depth != next_shape.color_depth
+                    });
                     self.last_pipeline_shape = Some(next_shape);
                     if let Err(err) = self.encoder.reconfigure(&cfg) {
                         warn!("热重配编码器失败：{err}");
@@ -697,20 +961,38 @@ impl HostLoopState {
                             let _ = self.encoder_recovery.send_replace(Some(failure));
                         }
                     }
-                    if shape_changed {
+                    if dimensions_changed {
+                        self.clear_still_frame();
+                        self.arm_idr_reencode();
+                    } else if color_format_changed {
+                        self.still_pacing.on_reset();
+                        self.counters.in_keepalive.store(false, Ordering::Release);
                         self.arm_idr_reencode();
                     }
                 }
                 HostPipelineCommand::SwitchDisplay(display_id) => {
-                    if let Err(err) = self.capturer.select_display(display_id) {
-                        warn!("切换采集显示器 #{display_id} 失败：{err}");
-                    } else {
-                        self.active_display_id = display_id;
-                        self.captured_dimensions = None;
-                        self.counters.clear_captured_dimensions();
-                        self.clear_still_frame();
-                        self.cursor_tracker.reset();
-                        self.arm_idr_reencode();
+                    match self.capturer.select_display(display_id) {
+                        Err(err) => warn!("切换采集显示器 #{display_id} 失败：{err}"),
+                        Ok(()) => {
+                            match capturer_display_confirmed(self.capturer.as_ref(), display_id) {
+                                Ok(true) => {
+                                    self.active_display_id = display_id;
+                                    self.captured_dimensions = None;
+                                    self.counters.clear_captured_dimensions();
+                                    self.clear_still_frame();
+                                    self.cursor_tracker.reset();
+                                    self.arm_idr_reencode();
+                                }
+                                Ok(false) => {
+                                    warn!("采集器未确认显示器 #{display_id}，保留原实际采集 ID");
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        "确认采集显示器 #{display_id} 拓扑失败，保留原实际 ID：{err}"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 HostPipelineCommand::Stop => return true,
@@ -720,6 +1002,8 @@ impl HostLoopState {
     }
 }
 
+/// 运行通用采集编码主循环；预算暂停时仍排空命令但跳过采集、静帧补编与保活，恢复后强制 IDR。
+/// 暂停保留最后一张真实桌面静帧；只有实际切屏、访问丢失或捕获尺寸变化才清缓存，色彩变化仍重编原像素。
 pub(crate) fn run_host_loop(ctx: HostLoopContext) {
     let mut state = HostLoopState {
         startup_gate: ctx.startup_gate,
@@ -732,6 +1016,12 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         #[cfg(windows)]
         capture_backend_label: ctx.capture_backend_label,
         active_display_id: ctx.config.initial_display_id,
+        shared_active_display_id: ctx.active_display_id,
+        budget_gate: HostBudgetGate {
+            paused: Arc::clone(&ctx.budget_paused),
+            generation: Arc::clone(&ctx.budget_generation),
+            min_active_seq: Arc::clone(&ctx.min_active_seq),
+        },
         frame_seq: ctx.config.initial_frame_seq.max(1),
         encoded_scratch: Vec::with_capacity(256 * 1024),
         cursor_tracker: CursorStateTracker::new(),
@@ -749,6 +1039,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
     };
     // 新会话首帧必须为 IDR，即使外部启动补发请求在调度前丢失或首帧恰逢静止。
     state.arm_idr_reencode();
+    let mut was_budget_paused = false;
 
     while !ctx.stop_flag.load(Ordering::Acquire) {
         if let Some(gate) = &state.startup_gate
@@ -767,6 +1058,18 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         if ctx.pending_idr.swap(false, Ordering::AcqRel) {
             state.arm_idr_reencode();
         }
+        if ctx.budget_paused.load(Ordering::Acquire) {
+            if !was_budget_paused {
+                state.arm_idr_reencode();
+            }
+            was_budget_paused = true;
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        if was_budget_paused {
+            state.arm_idr_reencode();
+        }
+        was_budget_paused = false;
         let tick_start = Instant::now();
         match state.capturer.capture_next(ctx.config.capture_timeout_ms) {
             Ok(CaptureOutcome::Unchanged) => {
@@ -793,6 +1096,18 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(CaptureOutcome::Frame(mut frame)) => {
+                let display_changed = state.active_display_id != frame.display_id;
+                state.active_display_id = frame.display_id;
+                state
+                    .shared_active_display_id
+                    .store(frame.display_id, Ordering::Release);
+                if display_changed {
+                    state.captured_dimensions = None;
+                    state.counters.clear_captured_dimensions();
+                    state.clear_still_frame();
+                    state.cursor_tracker.reset();
+                    state.arm_idr_reencode();
+                }
                 state.counters.record_capture_healthy();
                 state
                     .counters

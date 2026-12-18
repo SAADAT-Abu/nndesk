@@ -33,14 +33,15 @@ use crate::{
 
 /// OpenH264 仅码率变化时触发重建的最小时间冷却窗口（2 秒），防止 250ms ABR 轮询引发 IDR 风暴。
 pub const OPENH264_REBUILD_MIN_INTERVAL: Duration = Duration::from_secs(2);
-/// OpenH264 仅码率变化时触发重建的相对码率变化阈值（25%）。
+/// OpenH264 仅码率变化时触发重建的相对码率增加阈值（25%），抑制 ABR 上探造成的 IDR 风暴。
 pub const OPENH264_REBUILD_BITRATE_RATIO_PERCENT: u64 = 25;
 
 /// 判断 OpenH264 软编码器在给定新配置与距上次重建耗时下是否应当重建底层实例：
 /// - 分辨率或帧率变化时必须立即重建；
-/// - 分辨率与帧率不变时，仅当码率相对变化 ≥25% 且距上次重建 ≥2s 才重建，根治 ABR 每 250ms 抖动重建。
+/// - 冷却未满时不因码率变化重建；冷却满后，任意归一化降码率都必须收敛；
+/// - 升码率仍要求相对增幅 ≥25%，码率不变则不重建，避免 ABR 上探造成 IDR 风暴。
 ///
-/// 约束：比较前先按共享码率契约归一双方 kbps，避免 0/越界配置误判相对变化。
+/// 约束：比较前先按生产码率契约归一双方 kbps，避免 0/越界配置误判相对变化。
 pub fn should_rebuild_openh264(
     current: &EncoderConfig,
     next: &EncoderConfig,
@@ -57,8 +58,27 @@ pub fn should_rebuild_openh264(
     }
     let cur_kbps = u64::from(clamp_encoder_bitrate_kbps(current.bitrate_kbps));
     let next_kbps = u64::from(clamp_encoder_bitrate_kbps(next.bitrate_kbps));
-    let diff_kbps = cur_kbps.abs_diff(next_kbps);
-    diff_kbps.saturating_mul(100) >= cur_kbps.saturating_mul(OPENH264_REBUILD_BITRATE_RATIO_PERCENT)
+    if next_kbps < cur_kbps {
+        return true;
+    }
+    if next_kbps > cur_kbps {
+        let diff_kbps = next_kbps - cur_kbps;
+        return diff_kbps.saturating_mul(100)
+            >= cur_kbps.saturating_mul(OPENH264_REBUILD_BITRATE_RATIO_PERCENT);
+    }
+    false
+}
+
+/// 判断两个配置在 OpenH264 实际消费的维度上是否已经等价。
+///
+/// 只比较分辨率、帧率和归一化码率，忽略该后端不消费的色度等字段；用于在不重建时安全清理
+/// 已无意义的 pending，同时避免 0/32/64 kbps 等同地板配置反复触发无效重建。
+fn openh264_configs_equivalent(current: &EncoderConfig, next: &EncoderConfig) -> bool {
+    current.width == next.width
+        && current.height == next.height
+        && current.target_fps == next.target_fps
+        && clamp_encoder_bitrate_kbps(current.bitrate_kbps)
+            == clamp_encoder_bitrate_kbps(next.bitrate_kbps)
 }
 
 /// 基于 OpenH264 的低延迟软件 H.264 编码器，复用内部 I420 暂存缓冲以消除稳态每帧堆分配。
@@ -72,6 +92,8 @@ pub struct OpenH264Encoder {
     param_cache: ParameterSetCache,
     last_rebuild_at: Instant,
     rebuild_count: u64,
+    /// 冷却窗口内最新的码率配置；编码循环满 2s 后统一冲刷，避免降码率请求被直接丢弃。
+    pending_config: Option<EncoderConfig>,
 }
 
 impl OpenH264Encoder {
@@ -88,6 +110,7 @@ impl OpenH264Encoder {
             param_cache: ParameterSetCache::new(),
             last_rebuild_at: Instant::now(),
             rebuild_count: 1,
+            pending_config: None,
         })
     }
 
@@ -106,19 +129,56 @@ impl OpenH264Encoder {
         self.rebuild_count
     }
 
-    /// 在指定单调时间戳 `now` 下执行防抖重配：若命中阈值并完成重建返回 `Ok(true)`，跳过重建返回 `Ok(false)`。
+    /// 返回冷却窗口内等待生效的最新配置；没有延期请求时返回 `None`。
+    pub fn pending_config(&self) -> Option<&EncoderConfig> {
+        self.pending_config.as_ref()
+    }
+
+    /// 在指定单调时间戳 `now` 下执行防抖重配：形状变化立即重建，码率变化在冷却内仅登记最新值。
+    ///
+    /// 设计取舍：跳过重建、升码率防抖拒绝及底层构建失败都保留最新 pending，确保降码率请求最终收敛；
+    /// 只有实际重建成功，或新配置按 OpenH264 消费维度归一化后已与当前配置等价时才清除 pending。
     pub fn reconfigure_at(&mut self, cfg: &EncoderConfig, now: Instant) -> Result<bool, AppError> {
         let elapsed = now.saturating_duration_since(self.last_rebuild_at);
-        if !should_rebuild_openh264(&self.config, cfg, elapsed) {
+        let shape_changed = self.config.width != cfg.width
+            || self.config.height != cfg.height
+            || self.config.target_fps != cfg.target_fps;
+        if openh264_configs_equivalent(&self.config, cfg) {
+            self.pending_config = None;
             return Ok(false);
         }
-        self.encoder = build_openh264_encoder(cfg)?;
+        if !shape_changed && elapsed < OPENH264_REBUILD_MIN_INTERVAL {
+            self.pending_config = Some(cfg.clone());
+            return Ok(false);
+        }
+        if !should_rebuild_openh264(&self.config, cfg, elapsed) {
+            self.pending_config = Some(cfg.clone());
+            return Ok(false);
+        }
+        self.pending_config = Some(cfg.clone());
+        let encoder = build_openh264_encoder(cfg)?;
+        self.encoder = encoder;
         self.config = cfg.clone();
+        self.pending_config = None;
         self.force_next_keyframe = true;
         self.param_cache.clear();
         self.last_rebuild_at = now;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
         Ok(true)
+    }
+
+    /// 在编码线程的单调时间戳下冲刷延期配置；冷却未满时保留 pending，满 2s 后重新评估最新值。
+    ///
+    /// 约束：克隆而非提前 take pending，配合 `reconfigure_at` 的保留语义，使防抖拒绝和构建失败
+    /// 都不会丢失请求；成功重建或归一化等价时才由该函数清除 pending。
+    pub fn flush_pending_reconfigure_at(&mut self, now: Instant) -> Result<bool, AppError> {
+        if now.saturating_duration_since(self.last_rebuild_at) < OPENH264_REBUILD_MIN_INTERVAL {
+            return Ok(false);
+        }
+        let Some(cfg) = self.pending_config.clone() else {
+            return Ok(false);
+        };
+        self.reconfigure_at(&cfg, now)
     }
 
     /// 构造复用内部 `i420_scratch` 缓冲的 `YUVSlices` 输入视图（支持奇数采集分辨率零拷贝向偶数对齐裁剪）。
@@ -197,12 +257,14 @@ impl VideoEncoder for OpenH264Encoder {
         self.force_next_keyframe = true;
     }
 
+    /// 编码前冲刷已到期的延期重配，再按当前帧尺寸执行常规输入转换与编码。
     fn encode(
         &mut self,
         frame: &CapturedFrame,
         out: &mut Vec<u8>,
     ) -> Result<EncodedPacketMeta, AppError> {
         let started = Instant::now();
+        self.flush_pending_reconfigure_at(started)?;
         if frame.width < 2 || frame.height < 2 {
             return Err(AppError::Media(format!(
                 "OpenH264 输入帧分辨率过小：{}x{}",
@@ -212,11 +274,15 @@ impl VideoEncoder for OpenH264Encoder {
         let target_w = frame.width & !1;
         let target_h = frame.height & !1;
         if target_w != self.config.width || target_h != self.config.height {
-            let mut next_cfg = self.config.clone();
+            // 分辨率重建必须继承尚未生效的 pending 码率，避免用旧 config 覆盖已经请求的降码率。
+            let mut next_cfg = self.pending_config.as_ref().unwrap_or(&self.config).clone();
             next_cfg.width = target_w;
             next_cfg.height = target_h;
-            self.encoder = build_openh264_encoder(&next_cfg)?;
+            self.pending_config = Some(next_cfg.clone());
+            let encoder = build_openh264_encoder(&next_cfg)?;
+            self.encoder = encoder;
             self.config = next_cfg;
+            self.pending_config = None;
             self.param_cache.clear();
             self.force_next_keyframe = true;
             self.last_rebuild_at = started;
@@ -350,7 +416,7 @@ impl VideoDecoder for OpenH264Decoder {
 ///
 /// 采用 60 秒长 GOP（配合按需 `RequestIdr`）消除旧 2 秒周期 I 帧呼吸糊屏，并提升至 `Complexity::Medium`
 /// 改善桌面文字锐度；`ScreenContentRealTime` 模式不支持 `adaptive_quantization`，保持关闭避免驱动告警。
-/// 码率统一经共享契约 `clamp_encoder_bitrate_bps` 归一，尊重多屏共享低于 256 kbps 的分摊预算。
+/// 码率统一经生产契约 `clamp_encoder_bitrate_bps` 归一，尊重多屏共享低于 256 kbps 的分摊预算。
 fn build_openh264_encoder(cfg: &EncoderConfig) -> Result<Encoder, AppError> {
     let bps = clamp_encoder_bitrate_bps(cfg.bitrate_kbps);
     let fps = f32::from(cfg.target_fps.clamp(1, 240));

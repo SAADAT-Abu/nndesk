@@ -263,6 +263,88 @@ pub(super) struct TopologyDriftSync {
     pub allow_live_enumerate: bool,
 }
 
+/// 同一目标连续下发切屏命令的上限；达到上限后仍以实际采集 ID 为准，不再刷无效重试。
+pub(super) const MAX_DISPLAY_SWITCH_RETRIES: u8 = 8;
+
+/// 切屏待办的单步决策，将“已确认”“可重发”和“停止无效重试”显式分开。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DisplaySwitchAction {
+    Send,
+    Confirmed,
+    Exhausted,
+}
+
+/// 优先确认实际采集 ID；只有尚未达到目标且重试未耗尽时才允许继续下发命令。
+pub(super) const fn display_switch_action(
+    active_display_id: u16,
+    target_display_id: u16,
+    retries: u8,
+) -> DisplaySwitchAction {
+    if active_display_id == target_display_id {
+        DisplaySwitchAction::Confirmed
+    } else if retries >= MAX_DISPLAY_SWITCH_RETRIES {
+        DisplaySwitchAction::Exhausted
+    } else {
+        DisplaySwitchAction::Send
+    }
+}
+
+/// 收敛切屏决策：确认只清待办而不补满预算，真实帧纠偏可继续使用剩余额度；耗尽状态保持锁存。
+pub(super) fn settle_display_switch(
+    action: DisplaySwitchAction,
+    pending_display_switch: &mut Option<u16>,
+    _display_switch_retries: &mut u8,
+) {
+    if action != DisplaySwitchAction::Send {
+        *pending_display_switch = None;
+    }
+}
+
+/// 将 pending 切屏状态绑定到当前 runner 实例；新实例获得独立重试预算，同实例耗尽不会被重置。
+/// runner 缺失时只清除待办，保留实例身份和耗尽锁存，避免同一实例短暂离开后重新获得预算。
+pub(super) fn sync_runner_switch_state(
+    last_runner_instance_id: &mut Option<u64>,
+    pending_display_switch: &mut Option<u16>,
+    display_switch_retries: &mut u8,
+    current_runner: Option<(u64, u16)>,
+    desired_display_id: Option<u16>,
+) {
+    match current_runner {
+        Some((instance_id, active_display_id)) if *last_runner_instance_id != Some(instance_id) => {
+            *last_runner_instance_id = Some(instance_id);
+            *display_switch_retries = 0;
+            *pending_display_switch =
+                desired_display_id.filter(|target| *target != active_display_id);
+        }
+        Some((_, active_display_id)) => {
+            if *display_switch_retries < MAX_DISPLAY_SWITCH_RETRIES
+                && let Some(target) = desired_display_id
+                && (active_display_id != target || pending_display_switch.is_some())
+            {
+                *pending_display_switch = Some(target);
+            }
+        }
+        None => {
+            *pending_display_switch = None;
+        }
+    }
+}
+
+/// 读取权威主屏 ID：有 runner 时只信采集线程确认值；fallback 惰性求值，仅无 runner 时读取编排器。
+pub(super) fn effective_primary_display_id(
+    runner: &Mutex<Option<HostMediaRunner>>,
+    fallback: impl FnOnce() -> Option<u16>,
+) -> u16 {
+    runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map_or_else(
+            || fallback().unwrap_or(0),
+            HostMediaRunner::active_display_id,
+        )
+}
+
 /// 无头被控端 250ms ABR 循环与运行期拓扑漂移同步参数包。
 pub(super) struct AbrTaskArgs {
     pub peer: Arc<IrohPeerTransport>,
@@ -277,8 +359,9 @@ pub(super) struct AbrTaskArgs {
 
 /// 复用 250ms ABR 循环重试拓扑探测，保留漂移设备身份，避免旧帧阻塞拔屏后的输入恢复。
 ///
-/// 设计约束：启动瞬间及每次码率决策落地后，同步调用 `IrohPeerTransport::set_video_target_bitrate_kbps`，
-/// 使传输层发送槽位按真实目标码率动态放宽大体积 4K IDR 传输预算，与桌面内嵌被控端组合根保持对称。
+/// 设计约束：启动、切屏及每次码率决策落地后，均通过 `rebalance_with_peer` 将编码端
+/// 本轮权威分配快照同步到传输层，不再另用旧主屏约定独立调整发送槽位。
+/// 切屏命令入队不视为完成；只有实际 ID 确认才换白名单，同一目标最多重试 8 次。
 pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let AbrTaskArgs {
@@ -291,33 +374,109 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
             drift_sync,
             cancel,
         } = args;
-        let initial_kbps = active_enc_cfg
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .bitrate_kbps;
-        peer.set_video_target_bitrate_kbps(initial_kbps);
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut last_abr_idr_at: Option<Instant> = None;
         let mut sync_state = SessionTopologySyncState::for_startup();
         let mut last_active_display = drift_sync
             .orchestrator
             .active_display_id(drift_sync.session_id);
+        streams.bind_peer(&peer);
+        let initial_primary_id = effective_primary_display_id(&media_runner, || {
+            drift_sync
+                .orchestrator
+                .active_display_id(drift_sync.session_id)
+        });
+        streams.rebalance_with_peer(initial_primary_id, &peer);
         let mut pending_display_switch: Option<u16> = None;
+        let mut display_switch_retries = 0u8;
+        let mut last_runner_instance_id: Option<u64> = None;
+        let mut request_primary_idr_next_tick = false;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = interval.tick() => {
                     let is_keepalive = streams.all_idle();
-                    let (is_deferred_recovery, captured_dims) = media_runner
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
-                        .map_or((false, None), |runner| {
-                            (
-                                runner.is_in_deferred_recovery(),
-                                runner.captured_display_dimensions(),
-                            )
-                        });
+                    // 每拍只持有一次主运行器锁：采集统计、切屏状态转换和命令调用共用同一短作用域。
+                    let current_active = drift_sync
+                        .orchestrator
+                        .active_display_id(drift_sync.session_id);
+                    if current_active != last_active_display {
+                        last_active_display = current_active;
+                        if pending_display_switch != current_active {
+                            pending_display_switch = current_active;
+                        }
+                    }
+                    let (is_deferred_recovery, captured_dims, effective_primary_id) = {
+                        let runner_guard = media_runner.lock().unwrap_or_else(|p| p.into_inner());
+                        let current_runner = runner_guard
+                            .as_ref()
+                            .map(|runner| (runner.instance_id(), runner.active_display_id()));
+                        sync_runner_switch_state(
+                            &mut last_runner_instance_id,
+                            &mut pending_display_switch,
+                            &mut display_switch_retries,
+                            current_runner,
+                            current_active,
+                        );
+                        if let Some(target_display) = pending_display_switch
+                            && let Some(runner) = runner_guard.as_ref()
+                        {
+                            let action = display_switch_action(
+                                runner.active_display_id(),
+                                target_display,
+                                display_switch_retries,
+                            );
+                            match action {
+                                DisplaySwitchAction::Confirmed => runner.request_idr(),
+                                DisplaySwitchAction::Exhausted => {
+                                    tracing::warn!(
+                                        session_id = %drift_sync.session_id,
+                                        display_id = target_display,
+                                        actual_display_id = runner.active_display_id(),
+                                        max_retries = MAX_DISPLAY_SWITCH_RETRIES,
+                                        "无头被控端切屏重试耗尽仍未确认，保留实际主屏并停止重发"
+                                    );
+                                }
+                                DisplaySwitchAction::Send => {
+                                    display_switch_retries =
+                                        display_switch_retries.saturating_add(1);
+                                    if let Err(err) = runner.switch_display(target_display) {
+                                        tracing::warn!(
+                                            session_id = %drift_sync.session_id,
+                                            display_id = target_display,
+                                            attempt = display_switch_retries,
+                                            max_retries = MAX_DISPLAY_SWITCH_RETRIES,
+                                            "无头被控端活跃屏重排后下发切屏失败，保留待确认状态：{err}"
+                                        );
+                                    }
+                                }
+                            }
+                            settle_display_switch(
+                                action,
+                                &mut pending_display_switch,
+                                &mut display_switch_retries,
+                            );
+                        }
+                        if request_primary_idr_next_tick {
+                            if let Some(runner) = runner_guard.as_ref() {
+                                runner.request_idr();
+                            }
+                            request_primary_idr_next_tick = false;
+                        }
+                        let effective_primary_id = runner_guard.as_ref().map_or_else(
+                            || current_active.unwrap_or(0),
+                            HostMediaRunner::active_display_id,
+                        );
+                        let (is_deferred_recovery, captured_dims) = runner_guard
+                            .as_ref()
+                            .map_or((false, None), |runner| {
+                                (
+                                    runner.is_in_deferred_recovery(),
+                                    runner.captured_display_dimensions(),
+                                )
+                            });
+                        (is_deferred_recovery, captured_dims, effective_primary_id)
+                    };
                     let resync_requested = drift_sync
                         .injector
                         .lock()
@@ -382,40 +541,9 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                             sync_state.mark_delivered(cur_gen);
                         }
                     }
-                    // 拓扑提交或 PnP 重启可能重排活跃屏编号：立即通知媒体线程切屏并请求 IDR，
-                    // 避免继续采集旧编号或错位显示器；命令通道繁忙时保留待发目标下轮重试。
-                    let current_active = drift_sync
-                        .orchestrator
-                        .active_display_id(drift_sync.session_id);
-                    if current_active != last_active_display {
-                        last_active_display = current_active;
-                        if let Some(new_active) = current_active {
-                            pending_display_switch = Some(new_active);
-                        }
-                    }
-                    if let Some(target_display) = pending_display_switch {
-                        let runner_guard = media_runner
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        if let Some(runner) = runner_guard.as_ref() {
-                            match runner.switch_display(target_display) {
-                                Ok(()) => {
-                                    runner.request_idr();
-                                    pending_display_switch = None;
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        session_id = %drift_sync.session_id,
-                                        display_id = target_display,
-                                        "无头被控端活跃屏重排后下发切屏失败，下轮重试：{err}"
-                                    );
-                                }
-                            }
-                        }
-                    }
                     if is_deferred_recovery {
                         // 锁屏/息屏延迟恢复期没有真实采集帧，暂停 ABR 采样避免把过渡态零吞吐误判为拥塞降码率。
-                        streams.rebalance();
+                        streams.rebalance_with_peer(effective_primary_id, &peer);
                         continue;
                     }
                     let (sample, activity) = webrtc_slot.sample_abr_inputs(&peer, is_keepalive);
@@ -423,32 +551,24 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                         let mut guard = abr.lock().unwrap_or_else(|p| p.into_inner());
                         guard.observe_with_activity(&sample, activity)
                     };
-                    let maybe_cfg = {
+                    {
                         let mut cfg = active_enc_cfg.lock().unwrap_or_else(|p| p.into_inner());
                         let diff = cfg.bitrate_kbps.abs_diff(decision.recommended_bitrate_kbps);
                         let min_diff = (cfg.bitrate_kbps / 12).clamp(250, 1_500);
                         if decision.recommended_bitrate_kbps < cfg.bitrate_kbps || diff >= min_diff || cfg.target_fps != decision.recommended_fps {
                             cfg.bitrate_kbps = decision.recommended_bitrate_kbps;
                             cfg.target_fps = decision.recommended_fps;
-                            Some(cfg.clone())
-                        } else {
-                            None
                         }
-                    };
-                    if let Some(ref new_cfg) = maybe_cfg {
-                        peer.set_video_target_bitrate_kbps(new_cfg.bitrate_kbps);
                     }
                     let trigger_idr = decision.should_request_idr
                         && last_abr_idr_at.is_none_or(|prev| {
                             prev.elapsed() >= Duration::from_millis(1_500)
                         });
-                    streams.rebalance();
+                    streams.rebalance_with_peer(effective_primary_id, &peer);
                     if trigger_idr {
                         last_abr_idr_at = Some(Instant::now());
                         streams.request_idr_all();
-                        if let Some(runner) = media_runner.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-                            runner.request_idr();
-                        }
+                        request_primary_idr_next_tick = true;
                     }
                 }
             }

@@ -395,6 +395,17 @@ impl SenderIdrDemandState {
         }
     }
 
+    /// 路径代次切换时彻底重置旧 epoch 的恢复计时与回调节流：
+    /// 立即重新要求新链路发送干净 IDR，并把待触发回调置为可立即执行，
+    /// 避免旧 epoch 的 `last_callback_at` 节流窗口或首帧排空抑制吞掉新链路的恢复请求。
+    pub fn reset_for_route_epoch(&mut self, now: Instant) {
+        self.skip_deltas_until_idr = true;
+        self.skip_since = Some(now);
+        self.last_callback_at = None;
+        self.pending_throttled_fire = true;
+        self.recovery_suppressed = false;
+    }
+
     /// 当出队一帧新的 IDR 关键帧准备发送时调用：暂时解除 P 帧拦截，
     /// 但若该关键帧随后写出失败/超时 Reset，发送循环会再次调用 `on_gop_broken` 重新锁死拦截。
     pub fn on_keyframe_dequeued(&mut self) {

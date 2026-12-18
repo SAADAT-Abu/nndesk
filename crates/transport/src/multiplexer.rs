@@ -316,6 +316,17 @@ impl IrohPeerTransport {
         self.video_hub.set_target_bitrate_kbps(bitrate_kbps);
     }
 
+    /// 将编码端本轮权威多屏分配原样交给发送枢纽，保证两侧启停同一批显示器。
+    ///
+    /// 设计约束：调用方必须使用 `StreamBudget` 本次重配返回的同一个快照，不能在传输层
+    /// 再按到达顺序推算主屏；新建槽位也会继承该快照直至下一次权威重配。
+    pub fn apply_video_display_budget(
+        &self,
+        assignment: &nndesk_domain::stream::DisplayBudgetAssignment,
+    ) {
+        self.video_hub.apply_display_budget(assignment);
+    }
+
     /// 返回当前已同步的视频目标码率（kbps，未显式设置时为 `0`，由发送协程按实时 QUIC `cwnd/srtt` 自动驱动）。
     pub fn video_target_bitrate_kbps(&self) -> u32 {
         self.video_hub.target_bitrate_kbps()
