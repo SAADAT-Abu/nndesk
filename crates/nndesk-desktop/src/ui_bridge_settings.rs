@@ -23,8 +23,9 @@ impl DesktopUiBridge {
     ///
     /// 设计约束（O-01 根治）：GUI 线程在检查修订与更新乐观缓存的同时同步将任务按 FIFO 压入
     /// `settings_save_queue`，后台任务在 `settings_save_lock` 串行锁保护下按序落盘；
-    /// 仅当 `saved.revision >= cached.revision` 时回写缓存，写入失败则从磁盘重读权威配置自愈，
-    /// 彻底消除并发 `spawn` 乱序竞争造成的静默丢配置与假 revision 死锁。
+    /// 仅当 `saved.revision >= cached.revision` 时回写缓存并推进已确认快照，写入失败则优先从磁盘重读
+    /// 权威配置自愈，双失败时按 `last_confirmed` 原子回滚完整缓存与运行期投影，彻底消除并发 `spawn`
+    /// 乱序竞争造成的静默丢配置、假 revision 死锁与未提交草稿泄漏。
     pub(super) fn save_settings_impl(
         &self,
         mut draft: AppSettings,
@@ -61,6 +62,7 @@ impl DesktopUiBridge {
                 }
                 cached.clone()
             };
+            self.runtime.ensure_confirmed_settings_baseline();
             self.runtime
                 .account_sync
                 .update_base_policy_and_name_with_service_sync(

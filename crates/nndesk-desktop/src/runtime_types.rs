@@ -3,7 +3,7 @@
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, OnceLock, Weak, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -33,6 +33,20 @@ pub(crate) struct PendingSettingsSave {
     pub(crate) draft: AppSettings,
     pub(crate) expected_revision: u64,
     pub(crate) prev_launch_on_startup: bool,
+}
+
+/// `last_confirmed` 快照登记项：以弱引用绑定缓存实例，运行期销毁后可自动清理而不污染后续运行时。
+struct ConfirmedSettingsEntry {
+    cache: Weak<Mutex<AppSettings>>,
+    settings: AppSettings,
+}
+
+/// 全局已确认落盘设置快照表；不侵入 `DesktopRuntime` 字段布局即可覆盖全部保存协调路径。
+static CONFIRMED_SETTINGS: OnceLock<Mutex<Vec<ConfirmedSettingsEntry>>> = OnceLock::new();
+
+/// 获取 `last_confirmed` 全局登记表（中毒时恢复内部锁，保证回滚路径永不因历史 panic 失效）。
+fn confirmed_settings_registry() -> &'static Mutex<Vec<ConfirmedSettingsEntry>> {
+    CONFIRMED_SETTINGS.get_or_init(|| Mutex::new(Vec::new()))
 }
 pub enum WindowCommand {
     Standalone(Box<crate::windowing::StandaloneCommand>),
@@ -227,23 +241,130 @@ impl DesktopRuntime {
             .clone()
     }
 
-    /// 原子更新内存缓存的应用设置快照。
-    pub fn update_cached_settings(&self, settings: AppSettings) {
-        *self
+    /// 首次进入保存流程前以当前缓存补齐 `last_confirmed` 基线；
+    /// 设计约束：必须发生在任何乐观覆盖之前，否则首笔保存失败时会把未落盘草稿误当权威快照。
+    pub(crate) fn ensure_confirmed_settings_baseline(&self) {
+        let current = self
             .cached_settings
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = settings;
-    }
-
-    /// 仅在已落盘设置修订不低于当前缓存修订时回写内存缓存，防止旧异步任务覆盖新乐观状态。
-    pub(crate) fn update_cached_settings_if_not_stale(&self, saved: &AppSettings) {
-        let mut cached = self
-            .cached_settings
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let cache = Arc::downgrade(&self.cached_settings);
+        let cache_ptr = cache.as_ptr();
+        let mut registry = confirmed_settings_registry()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if saved.revision >= cached.revision {
-            *cached = saved.clone();
+        registry.retain(|entry| entry.cache.strong_count() > 0);
+        if !registry
+            .iter()
+            .any(|entry| entry.cache.as_ptr() == cache_ptr)
+        {
+            registry.push(ConfirmedSettingsEntry {
+                cache,
+                settings: current,
+            });
         }
+    }
+
+    /// 读取该运行时最近一次确认落盘的完整设置快照；供写盘与重读双失败时执行确定性全量回滚。
+    pub(crate) fn last_confirmed_settings(&self) -> AppSettings {
+        self.ensure_confirmed_settings_baseline();
+        let cache_ptr = Arc::as_ptr(&self.cached_settings);
+        let registry = confirmed_settings_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        registry
+            .iter()
+            .find(|entry| entry.cache.as_ptr() == cache_ptr && entry.cache.strong_count() > 0)
+            .map(|entry| entry.settings.clone())
+            .unwrap_or_else(|| {
+                self.cached_settings
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+            })
+    }
+
+    /// 仅在磁盘持久化或权威重读真正成功后推进 `last_confirmed`；
+    /// 普通落盘回执受修订单调约束保护，权威重读/回滚则 `force` 全量替换以避免外部降版后快照永久漂移。
+    fn record_confirmed_settings(&self, settings: &AppSettings, force: bool) {
+        let cache = Arc::downgrade(&self.cached_settings);
+        let cache_ptr = cache.as_ptr();
+        let mut registry = confirmed_settings_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        registry.retain(|entry| entry.cache.strong_count() > 0);
+        if let Some(entry) = registry
+            .iter_mut()
+            .find(|entry| entry.cache.as_ptr() == cache_ptr)
+        {
+            if force || settings.revision >= entry.settings.revision {
+                entry.settings = settings.clone();
+            }
+        } else {
+            registry.push(ConfirmedSettingsEntry {
+                cache,
+                settings: settings.clone(),
+            });
+        }
+    }
+
+    /// 原子更新内存缓存与已确认快照；仅用于磁盘权威状态已确认的提交或恢复路径。
+    pub fn update_cached_settings(&self, settings: AppSettings) {
+        {
+            *self
+                .cached_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = settings.clone();
+        }
+        self.record_confirmed_settings(&settings, true);
+    }
+
+    /// 仅在已落盘设置修订不低于当前缓存修订时回写内存缓存，防止旧异步任务覆盖新乐观状态；
+    /// 同时无条件推进 `last_confirmed`（调用方保证 `saved` 已成功落盘），使后续失败回滚锚定真实磁盘状态。
+    pub(crate) fn update_cached_settings_if_not_stale(&self, saved: &AppSettings) {
+        {
+            let mut cached = self
+                .cached_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if saved.revision >= cached.revision {
+                *cached = saved.clone();
+            }
+        }
+        self.record_confirmed_settings(saved, false);
+    }
+
+    /// 以单一原子回滚事务清空建立在失败草稿之上的全部后代修订、还原缓存与 `last_confirmed`，
+    /// 并确定性重投影被控编排器策略、设备名与主题；持有队列锁可阻止 GUI 线程在回滚中途继续入队。
+    fn restore_confirmed_settings_transaction(&self, confirmed: AppSettings) {
+        let mut queue = self
+            .settings_save_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        queue.clear();
+        {
+            let mut cached = self
+                .cached_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *cached = confirmed.clone();
+        }
+        self.record_confirmed_settings(&confirmed, true);
+        self.host_orchestrator
+            .update_host_name(&confirmed.device_name);
+        if let Err(err) = self
+            .account_sync
+            .update_base_policy_and_name_with_service_sync(
+                confirmed.access_policy.clone(),
+                confirmed.device_name.clone(),
+                false,
+            )
+        {
+            warn!("设置保存失败回滚被控端策略与设备名失败：{err}");
+        }
+        self.notify_theme_changed(confirmed.theme, confirmed.reduce_motion);
+        drop(queue);
     }
 
     /// 获取串行落盘锁并按 FIFO 顺序排空全部待落盘设置；用于 GUI 异步落盘任务及测试显式等待。
@@ -254,7 +375,8 @@ impl DesktopRuntime {
 
     /// 在持有 `settings_save_lock` 时按提交先后依次落盘设置；
     /// 先同步 OS 开机自启再写入 `settings.toml`（失败不占掉下一笔 revision），
-    /// 若任意步骤失败则清空过期队列、恢复本次修改过的 OS 自启（未修改时绝不碰 OS 自启）并无条件从磁盘权威配置恢复全部内存态。
+    /// 若任意步骤失败则原子清空过期队列、恢复本次修改过的 OS 自启（未修改时绝不碰 OS 自启），
+    /// 并优先从磁盘权威配置自愈；磁盘重读也失败时按 `last_confirmed` 全量还原缓存与运行期投影。
     pub(crate) async fn drain_settings_save_queue_locked(&self) {
         loop {
             let job = {
@@ -340,10 +462,6 @@ impl DesktopRuntime {
                 Err(err) => {
                     warn!("后台异步落盘设置失败：{err}");
                     let user_err = err.clone();
-                    self.settings_save_queue
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clear();
                     match self.settings_store.load().await {
                         Ok(mut authoritative) => {
                             if !self.isolated_env
@@ -351,30 +469,12 @@ impl DesktopRuntime {
                             {
                                 authoritative.launch_on_startup = actual;
                             }
-                            self.update_cached_settings(authoritative.clone());
-                            self.host_orchestrator
-                                .update_host_name(&authoritative.device_name);
-                            let _ = self
-                                .account_sync
-                                .update_base_policy_and_name_with_service_sync(
-                                    authoritative.access_policy.clone(),
-                                    authoritative.device_name.clone(),
-                                    false,
-                                );
-                            self.notify_theme_changed(
-                                authoritative.theme,
-                                authoritative.reduce_motion,
-                            );
+                            self.restore_confirmed_settings_transaction(authoritative);
                         }
                         Err(load_err) => {
                             warn!("设置落盘失败后从磁盘重读权威配置失败：{load_err}");
-                            let mut cached = self
-                                .cached_settings
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner());
-                            if cached.revision > job.expected_revision {
-                                cached.revision = job.expected_revision;
-                            }
+                            let confirmed = self.last_confirmed_settings();
+                            self.restore_confirmed_settings_transaction(confirmed);
                         }
                     }
                     let _ = self

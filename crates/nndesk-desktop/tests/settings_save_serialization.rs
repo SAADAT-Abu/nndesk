@@ -1127,3 +1127,156 @@ async fn auto_apply_advertised_relay_drains_queued_gui_saves_before_cas_save() {
         .await
         .expect("shutdown desktop runtime");
 }
+
+/// P1 回归：磁盘写入失败且权威重读也失败时，缓存完整 `AppSettings`、有效被控策略、设备名、
+/// 主题与修订号必须全部回滚到 `last_confirmed`，且后续保存不得携带失败草稿的脏修改。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn double_persistence_failure_rolls_back_cache_and_runtime_to_last_confirmed() {
+    let _gui_guard = GuiThreadTestGuard::acquire();
+    let temp = TempDir::new().expect("temp dir");
+    let layout = DataDirLayout::from_root(temp.path().to_path_buf()).expect("layout");
+    let rt = DesktopRuntime::start(tokio::runtime::Handle::current(), layout.clone(), true)
+        .await
+        .expect("start desktop runtime");
+    let cmd_rx = rt.take_window_command_receiver().expect("window cmd rx");
+    let bridge = rt.ui_bridge();
+
+    // 1. 在非 GUI 线程建立已确认落盘的权威基线（rev = 1）。
+    assert!(!is_real_gui_thread(), "基线建立必须在非 GUI 线程执行");
+    let mut base = rt.cached_settings();
+    base.device_name = "Confirmed-Host".to_owned();
+    base.access_policy.allow_incoming = false;
+    base.theme = ThemePreference::Light;
+    base.launch_on_startup = false;
+    let base_saved = bridge
+        .save_settings(base, 0)
+        .expect("baseline save succeeds");
+    assert_eq!(base_saved.revision, 1);
+    let confirmed = rt.cached_settings();
+    assert_eq!(confirmed.revision, 1);
+    assert_eq!(confirmed.device_name, "Confirmed-Host");
+    assert!(!confirmed.access_policy.allow_incoming);
+    assert_eq!(confirmed.theme, ThemePreference::Light);
+    assert_eq!(rt.host_orchestrator.host_name(), "Confirmed-Host");
+    assert!(!rt.host_orchestrator.access_policy().allow_incoming);
+    while cmd_rx.try_recv().is_ok() {}
+
+    // 2. 用门控失败的 autostart 占住 settings_save_lock，确保能先观察 GUI 乐观状态再触发后台失败。
+    let (auto_start, entered_rx, release_tx) = ControlledFailingAutoStart::fail_after_gate();
+    rt.prefs.set_auto_start_for_test(Arc::new(auto_start));
+    let bridge_blocker = Arc::clone(&bridge);
+    let mut blocker_draft = rt.cached_settings();
+    blocker_draft.launch_on_startup = true;
+    let blocker_thread = std::thread::spawn(move || {
+        assert!(!is_real_gui_thread());
+        bridge_blocker.save_settings(blocker_draft, 1)
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("off-GUI blocker holds settings_save_lock");
+
+    // 将 settings.toml 临时替换为目录，使后续写盘与权威重读同时发生 I/O 异常。
+    let settings_path = layout.settings_path();
+    let backup_toml = std::fs::read(&settings_path).expect("backup settings.toml");
+    std::fs::remove_file(&settings_path).expect("remove settings.toml");
+    std::fs::create_dir(&settings_path).expect("block settings.toml with dir");
+
+    // 3. GUI 线程提交一笔修改策略、设备名与主题的乐观保存（rev 1 -> 2）。
+    let rt_gui = Arc::clone(&rt);
+    let bridge_gui = Arc::clone(&bridge);
+    std::thread::spawn(move || {
+        record_gui_thread();
+        assert!(is_real_gui_thread(), "失败回滚测试必须走 GUI 路径");
+        let mut draft = rt_gui.cached_settings();
+        draft.device_name = "Failed-Draft-Host".to_owned();
+        draft.access_policy.allow_incoming = true;
+        draft.theme = ThemePreference::Dark;
+        let optimistic = bridge_gui
+            .save_settings(draft, 1)
+            .expect("optimistic GUI save enqueues");
+        assert_eq!(optimistic.revision, 2);
+    })
+    .join()
+    .expect("join GUI enqueue thread");
+
+    // 乐观阶段确认草稿已进入缓存与被控编排器，随后放行 blocker 触发真实失败路径。
+    assert_eq!(rt.cached_settings().revision, 2);
+    assert_eq!(rt.cached_settings().device_name, "Failed-Draft-Host");
+    assert!(rt.cached_settings().access_policy.allow_incoming);
+    assert!(rt.host_orchestrator.access_policy().allow_incoming);
+    assert_eq!(rt.host_orchestrator.host_name(), "Failed-Draft-Host");
+
+    release_tx.send(()).expect("release blocker autostart gate");
+    let blocker_res = blocker_thread.join().expect("join blocker");
+    assert!(blocker_res.is_err(), "blocker autostart 失败应返回错误");
+
+    rt.wait_for_settings_saves_idle().await;
+
+    // 4. 写盘与重读同时失败后，必须完整回滚到 last_confirmed（而非仅改 revision）。
+    let rolled_back = rt.cached_settings();
+    assert_eq!(
+        rolled_back, confirmed,
+        "缓存 AppSettings 必须完整回滚到 last_confirmed"
+    );
+    assert_eq!(rolled_back.revision, 1);
+    assert_eq!(rolled_back.device_name, "Confirmed-Host");
+    assert!(!rolled_back.access_policy.allow_incoming);
+    assert_eq!(rolled_back.theme, ThemePreference::Light);
+    assert_eq!(rt.host_orchestrator.host_name(), "Confirmed-Host");
+    assert!(
+        !rt.host_orchestrator.access_policy().allow_incoming,
+        "有效被控策略必须回滚为拒绝入站"
+    );
+
+    let cmds: Vec<_> = cmd_rx.try_iter().collect();
+    assert!(
+        cmds.iter().any(|cmd| matches!(
+            cmd,
+            WindowCommand::RefreshAllThemes {
+                preference: ThemePreference::Light,
+                reduce_motion: false,
+            }
+        )),
+        "双失败回滚后必须广播 last_confirmed 的 Light 主题"
+    );
+    assert!(
+        cmds.iter()
+            .any(|cmd| matches!(cmd, WindowCommand::RefreshConsoleSnapshots)),
+        "双失败回滚后必须通知 UI 刷新快照"
+    );
+    assert!(
+        cmds.iter()
+            .any(|cmd| matches!(cmd, WindowCommand::SettingsSaveFailed(_))),
+        "双失败回滚后必须向控制台报告真实保存失败原因"
+    );
+
+    // 解除磁盘阻塞并恢复权威 settings.toml（rev = 1）。
+    std::fs::remove_dir(&settings_path).expect("remove blocking dir");
+    std::fs::write(&settings_path, &backup_toml).expect("restore settings.toml");
+
+    // 5. 后续保存只能基于 last_confirmed，不得混入 Failed-Draft-Host / allow_incoming = true。
+    assert!(
+        !is_real_gui_thread(),
+        "磁盘恢复后的后续保存必须在非 GUI 线程执行"
+    );
+    let mut next = rt.cached_settings();
+    assert_eq!(next.revision, 1);
+    next.theme = ThemePreference::Dark;
+    let after_failure = bridge
+        .save_settings(next, 1)
+        .expect("subsequent save succeeds after full rollback");
+    assert_eq!(after_failure.revision, 2);
+    assert_eq!(after_failure.device_name, "Confirmed-Host");
+    assert!(!after_failure.access_policy.allow_incoming);
+    assert_eq!(after_failure.theme, ThemePreference::Dark);
+    assert!(!rt.host_orchestrator.access_policy().allow_incoming);
+    assert_eq!(rt.host_orchestrator.host_name(), "Confirmed-Host");
+
+    let disk_final = rt.settings_store.load().await.expect("load final settings");
+    assert_eq!(disk_final, after_failure);
+
+    drop(bridge);
+    rt.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5)))
+        .await
+        .expect("shutdown desktop runtime");
+}
