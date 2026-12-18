@@ -193,8 +193,9 @@ pub struct RemoteSessionView {
     pub(crate) cached_audio_input_devices: Vec<AudioDeviceItem>,
     pub(crate) force_relay_enabled: bool,
     pub(crate) force_relay_pending: Option<bool>,
-    pub(crate) manual_p2p_upgrade_pending: Option<Instant>,
-    pub(crate) manual_p2p_upgrade_saw_probing: bool,
+    /// 会话本地路径反馈状态：记录上一个稳定路径与手动 P2P 探测上下文，
+    /// 使中间态 `Connecting` 不丢失切换/回落横幅且换代时显式清理。
+    pub(crate) path_feedback: path_feedback::PathFeedbackState,
     pub(crate) preferred_desktop_cursor_mode: CursorMode,
     pub(crate) always_on_top: bool,
     pub(crate) pre_mini_always_on_top: Option<bool>,
@@ -363,9 +364,10 @@ impl RemoteSessionView {
             subs.push(cx.subscribe_in(
                 pf_input,
                 window,
-                |view, _, event: &InputEvent, window, cx| {
+                |view, input, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. })
                         && view.port_forward_modal_open
+                        && !crate::is_ime_composing(input, window, cx)
                     {
                         view.submit_session_port_forward(window, cx);
                     }
@@ -432,6 +434,7 @@ impl RemoteSessionView {
         });
 
         let granted_access_mode = snapshot.access_mode;
+        let path_feedback = path_feedback::PathFeedbackState::from_telemetry(&snapshot.telemetry);
         let mut input_bridge = InputBridge::new();
         input_bridge.set_capturing(granted_access_mode == AccessMode::FullControl);
         input_bridge.set_remote_os(snapshot.remote_os);
@@ -478,8 +481,7 @@ impl RemoteSessionView {
             cached_audio_input_devices: Vec::new(),
             force_relay_enabled,
             force_relay_pending: None,
-            manual_p2p_upgrade_pending: None,
-            manual_p2p_upgrade_saw_probing: false,
+            path_feedback,
             preferred_desktop_cursor_mode,
             always_on_top: false,
             pre_mini_always_on_top: None,

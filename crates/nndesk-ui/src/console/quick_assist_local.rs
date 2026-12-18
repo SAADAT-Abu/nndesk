@@ -44,7 +44,7 @@ struct AlertBannerSpec {
     px_pad: f32,
     border_color: Hsla,
     icon: IconName,
-    pub icon_color: Hsla,
+    icon_color: Hsla,
     text: SharedString,
     text_color: Hsla,
     action_button: Option<AnyElement>,
@@ -253,7 +253,7 @@ fn render_status_pill(
         (
             theme.warning.opacity(if dark { 0.42 } else { 0.32 }),
             theme.warning.opacity(if dark { 0.18 } else { 0.12 }),
-            theme.warning,
+            theme.warning_text,
         )
     } else {
         (theme.border, theme.background, theme.muted)
@@ -430,9 +430,9 @@ fn render_ticket_block(
         .gap(px(5.0))
         .text_size(theme.text_xs)
         .text_color(if relay_ready {
-            theme.subtle
+            theme.muted
         } else {
-            theme.warning
+            theme.warning_text
         })
         .child(status_dot(theme, relay_ready))
         .child(status_summary)
@@ -753,9 +753,9 @@ fn toggle_allow_incoming_assist(
         view.show_notice(NoticeKind::Info, msg, cx);
     } else {
         let err = view
-            .settings_save_error
-            .clone()
-            .unwrap_or_else(|| "保存设置失败".to_owned());
+            .last_settings_error()
+            .unwrap_or("保存设置失败")
+            .to_owned();
         view.settings_draft.access_policy.allow_incoming =
             view.bridge.settings().access_policy.allow_incoming;
         view.show_notice(NoticeKind::Error, format!("切换失败：{err}"), cx);

@@ -88,7 +88,8 @@ pub(crate) fn render_network_tab(
                             if view.commit_ui_prefs_change(|p| p.server_url = url.clone(), cx) {
                                 view.account_snapshot.server_url = url;
                                 view.show_notice(NoticeKind::Success, "已保存自建服务器地址", cx);
-                            } else if let Some(err) = view.settings_save_error.clone() {
+                            } else if let Some(err) = view.last_settings_error().map(str::to_owned)
+                            {
                                 view.show_notice(NoticeKind::Error, format!("保存失败：{err}"), cx);
                             }
                         })),
@@ -242,6 +243,7 @@ pub(crate) fn render_network_tab(
             theme,
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
                 .child(choice_button(
@@ -432,9 +434,11 @@ pub(crate) fn setting_row_with_desc(
 ) -> AnyElement {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(16.0))
+        .gap_x(px(16.0))
+        .gap_y(px(8.0))
         .pb(if show_divider { px(12.0) } else { px(0.0) })
         .when(show_divider, |row| {
             row.border_b_1().border_color(theme.border)
@@ -445,7 +449,7 @@ pub(crate) fn setting_row_with_desc(
                 .flex_1()
                 .flex_col()
                 .gap(px(2.0))
-                .min_w_0()
+                .min_w(px(200.0))
                 .child(
                     div()
                         .text_size(theme.text_sm)
@@ -455,7 +459,7 @@ pub(crate) fn setting_row_with_desc(
                 )
                 .child(desc),
         )
-        .child(div().flex_shrink_0().child(control))
+        .child(div().flex_shrink_0().max_w_full().child(control))
         .into_any_element()
 }
 

@@ -49,8 +49,9 @@ pub(super) fn init_port_forward_inputs(
         subs.push(cx.subscribe_in(
             pf_input,
             window,
-            |view, _, event: &InputEvent, window, cx| {
+            |view, input, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. })
+                    && !crate::is_ime_composing(input, window, cx)
                     && let Some(modals::ConsoleModal::PortForward { device_id }) = view.active_modal
                 {
                     let target = device_id

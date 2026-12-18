@@ -251,6 +251,9 @@ impl RemoteSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !crate::session::capture_policy::can_open_session_topbar_popovers(self.snapshot.phase) {
+            return;
+        }
         self.close_control_center(cx);
         self.close_topbar_popovers();
         self.release_input_guard(cx);

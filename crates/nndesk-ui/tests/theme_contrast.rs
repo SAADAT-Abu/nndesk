@@ -456,3 +456,56 @@ fn close_button_active_and_semantic_toast_contrast_are_legible_in_both_themes() 
         );
     }
 }
+
+/// 回归测试：浅/深双模式下语义成功/警告/危险与次级提示文字在底色和半透明状态胶囊上均达到 WCAG AA (>= 4.5)。
+#[test]
+fn semantic_text_tokens_meet_wcag_aa_on_surfaces_and_tinted_pills() {
+    use gpui_kit::Rgba;
+
+    for dark in [false, true] {
+        let tokens = ThemeTokens::from_dark(dark, px(16.0));
+        let mode = if dark { "dark" } else { "light" };
+        for (label, fg) in [
+            ("success_text", tokens.success_text),
+            ("warning_text", tokens.warning_text),
+            ("danger", tokens.danger),
+            ("muted", tokens.muted),
+        ] {
+            for (bg_label, bg) in [
+                ("background", tokens.background),
+                ("surface", tokens.surface),
+                ("surface_subtle", tokens.surface_subtle),
+            ] {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{mode}: {label} on {bg_label} contrast {ratio:.2} < 4.5"
+                );
+            }
+        }
+        let warn_pill_bg: gpui_kit::Hsla = Rgba::from(tokens.surface)
+            .blend(Rgba::from(tokens.warning.opacity(if dark {
+                0.18
+            } else {
+                0.12
+            })))
+            .into();
+        let warn_pill_ratio = contrast_ratio(tokens.warning_text, warn_pill_bg);
+        assert!(
+            warn_pill_ratio >= 4.5,
+            "{mode}: warning_text on warning pill contrast {warn_pill_ratio:.2} < 4.5"
+        );
+        let ok_pill_bg: gpui_kit::Hsla = Rgba::from(tokens.surface)
+            .blend(Rgba::from(tokens.success.opacity(if dark {
+                0.16
+            } else {
+                0.10
+            })))
+            .into();
+        let ok_pill_ratio = contrast_ratio(tokens.success_text, ok_pill_bg);
+        assert!(
+            ok_pill_ratio >= 4.5,
+            "{mode}: success_text on success pill contrast {ok_pill_ratio:.2} < 4.5"
+        );
+    }
+}

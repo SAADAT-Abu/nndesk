@@ -294,7 +294,7 @@ pub fn describe_hardware_codec_setting(
                 tone: HardwareCodecTone::Success,
                 switch_checked: user_enabled,
                 switch_disabled: false,
-                show_reprobe_button: user_enabled && !status.hw_encoder,
+                show_reprobe_button: user_enabled,
             },
             (false, false) => HardwareCodecRowPresentation {
                 subtitle: "未检测到可用 GPU 硬件编解码器，当前使用软件编解码".to_owned(),

@@ -225,11 +225,14 @@ fn render_clear_password_button(
         } else {
             "清除…"
         })
-        .on_click(cx.listener(move |view, _, _, cx| {
-            view.active_modal = Some(ConsoleModal::ConfirmClearUnattendedPassword {
-                fallback_to_pin_only: auth_mode == AssistAuthMode::UnattendedOnly,
-            });
-            cx.notify();
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.open_confirm_modal(
+                ConsoleModal::ConfirmClearUnattendedPassword {
+                    fallback_to_pin_only: auth_mode == AssistAuthMode::UnattendedOnly,
+                },
+                window,
+                cx,
+            );
         }))
         .into_any_element()
 }
@@ -414,7 +417,7 @@ pub(super) fn render_security_tab(
                     ) {
                         view.settings_draft.access_policy.allow_incoming =
                             view.bridge.settings().access_policy.allow_incoming;
-                        if let Some(err) = view.settings_save_error.clone() {
+                        if let Some(err) = view.last_settings_error().map(str::to_owned) {
                             view.show_notice(NoticeKind::Error, format!("切换失败：{err}"), cx);
                         }
                     }

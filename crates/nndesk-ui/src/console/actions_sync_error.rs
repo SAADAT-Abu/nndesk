@@ -7,6 +7,14 @@ use gpui_kit::Context;
 use crate::console::{MainConsoleView, NoticeKind, SettingsSyncOperation, settings_hw_codec};
 
 impl MainConsoleView {
+    /// 统一按「本地保存错误 > 后台同步错误」优先级读取最近一次设置错误，避免回滚路径丢弃异步错误上下文。
+    pub(crate) fn last_settings_error(&self) -> Option<&str> {
+        crate::console::settings_view::resolve_last_settings_error(
+            self.settings_save_error.as_deref(),
+            self.settings_sync_error.as_deref(),
+        )
+    }
+
     /// 记录与完整配置修订绑定的同步错误，只有对应 revision 收敛后才允许自动清除。
     pub(crate) fn set_settings_sync_error_for_config(&mut self, error: String) {
         let revision = self.bridge.host_service_status().desired_config_revision;

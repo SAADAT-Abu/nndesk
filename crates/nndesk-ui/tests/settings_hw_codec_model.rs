@@ -19,7 +19,9 @@ use nndesk_ui::{
             hardware_codec_status_colors, settings_sync_error_cleared_by_operation,
             settings_sync_error_recovered, take_new_hardware_codec_fault_notice,
         },
-        settings_view::{SettingsBannerTone, describe_settings_status_banner},
+        settings_view::{
+            SettingsBannerTone, describe_settings_status_banner, resolve_last_settings_error,
+        },
     },
     contrast_ratio, describe_hardware_codec_setting, startup_driver_fault_notice_text,
 };
@@ -702,4 +704,18 @@ fn role_aware_startup_driver_fault_notice_and_wcag_contrast_stay_accurate() {
             );
         }
     }
+}
+
+/// 回归测试：设置错误提示统一按「本地保存错误 > 后台同步错误」优先级读取，避免回滚分支丢失异步错误。
+#[test]
+fn resolve_last_settings_error_prefers_save_error_then_sync_error() {
+    assert_eq!(
+        resolve_last_settings_error(Some("本地保存失败"), Some("后台同步失败")),
+        Some("本地保存失败")
+    );
+    assert_eq!(
+        resolve_last_settings_error(None, Some("后台同步失败")),
+        Some("后台同步失败")
+    );
+    assert_eq!(resolve_last_settings_error(None, None), None);
 }

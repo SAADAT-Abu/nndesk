@@ -101,8 +101,10 @@ impl FileTransferView {
         let local_mkdir_sub = cx.subscribe_in(
             &local_new_folder_input,
             window,
-            |view, _, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |view, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && !crate::is_ime_composing(input, window, cx)
+                {
                     view.submit_new_folder(FilePaneSide::Local, cx);
                 }
             },
@@ -110,8 +112,10 @@ impl FileTransferView {
         let remote_mkdir_sub = cx.subscribe_in(
             &remote_new_folder_input,
             window,
-            |view, _, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |view, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && !crate::is_ime_composing(input, window, cx)
+                {
                     view.submit_new_folder(FilePaneSide::Remote, cx);
                 }
             },

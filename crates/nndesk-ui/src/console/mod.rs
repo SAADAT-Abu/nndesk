@@ -11,7 +11,7 @@ use std::{
 };
 
 use gpui_kit::{
-    Context, Entity, EntityInputHandler as _, FocusHandle, Subscription, Window,
+    Context, Entity, FocusHandle, Subscription, Window,
     component::{
         input::{InputEvent, InputState},
         select::SelectState,
@@ -305,8 +305,11 @@ impl MainConsoleView {
         let account_pwd_sub = cx.subscribe_in(
             &account_password_input,
             window,
-            |view, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |view, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && view.active_modal.is_none()
+                    && !crate::is_ime_composing(input, window, cx)
+                {
                     account_view::submit_account_auth(view, window, cx);
                 }
             },
@@ -336,10 +339,9 @@ impl MainConsoleView {
             window,
             |view, input, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. })
+                    && view.active_modal.is_none()
                     && view.unattended_password_pending.is_none()
-                    && !input.update(cx, |state, cx| {
-                        state.marked_text_range(window, cx).is_some()
-                    })
+                    && !crate::is_ime_composing(input, window, cx)
                 {
                     view.submit_unattended_password_from_input(window, cx);
                 }
@@ -395,8 +397,10 @@ impl MainConsoleView {
         let rename_sub = cx.subscribe_in(
             &rename_device_input,
             window,
-            |view, _, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |view, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && !crate::is_ime_composing(input, window, cx)
+                {
                     match view.active_modal {
                         Some(modals::ConsoleModal::RenameDevice { device_id }) => {
                             view.submit_rename_device(device_id, cx);

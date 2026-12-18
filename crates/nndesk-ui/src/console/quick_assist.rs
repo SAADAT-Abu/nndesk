@@ -115,15 +115,22 @@ pub(super) fn init_assist_inputs(
                     view.show_notice(NoticeKind::Info, "已自动识别分享口令中的票据与验证码", cx);
                 }
             }
-            InputEvent::PressEnter { .. } => submit_assist_connection(view, window, cx),
+            InputEvent::PressEnter { .. }
+                if view.active_modal.is_none() && !crate::is_ime_composing(input, window, cx) =>
+            {
+                submit_assist_connection(view, window, cx)
+            }
             _ => {}
         },
     );
     let cred_sub = cx.subscribe_in(
         &credential_input,
         window,
-        |view, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
+        |view, input, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. })
+                && view.active_modal.is_none()
+                && !crate::is_ime_composing(input, window, cx)
+            {
                 submit_assist_connection(view, window, cx);
             }
         },

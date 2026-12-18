@@ -66,7 +66,32 @@ pub(crate) enum ConsoleModal {
     },
 }
 
+/// 判断模态框是否为高危动作二次确认弹窗，复用统一对话框焦点围栏与 Escape 焦点归还路径。
+pub(crate) fn is_confirm_modal(modal: &ConsoleModal) -> bool {
+    matches!(
+        modal,
+        ConsoleModal::ConfirmDeleteDevice { .. }
+            | ConsoleModal::ConfirmPowerAction { .. }
+            | ConsoleModal::ConfirmDisableHostService
+            | ConsoleModal::ConfirmClearUnattendedPassword { .. }
+    )
+}
+
 impl MainConsoleView {
+    /// 打开高危二次确认弹层：保存触发前焦点供取消/确认/Esc 归还，并将键盘焦点迁入弹层焦点作用域。
+    pub(crate) fn open_confirm_modal(
+        &mut self,
+        modal: ConsoleModal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_root_focus = false;
+        self.app_return_focus = window.focused(cx);
+        self.active_modal = Some(modal);
+        window.focus(&self.app_modal_focus, cx);
+        cx.notify();
+    }
+
     /// 打开设备重命名弹层，预填当前设备名称并全选文本以便直接键入替换，同时立即将焦点切入重命名输入框。
     pub(crate) fn open_rename_modal(
         &mut self,
@@ -532,11 +557,8 @@ pub fn render_console_modal(
                 .when(
                     matches!(
                         modal,
-                        ConsoleModal::QuickAppPicker { .. }
-                            | ConsoleModal::QuickAppManager { .. }
-                            | ConsoleModal::ConfirmDisableHostService
-                            | ConsoleModal::ConfirmClearUnattendedPassword { .. }
-                    ),
+                        ConsoleModal::QuickAppPicker { .. } | ConsoleModal::QuickAppManager { .. }
+                    ) || is_confirm_modal(modal),
                     |wrapper| {
                         wrapper
                             .track_focus(&view.app_modal_focus)
@@ -544,7 +566,10 @@ pub fn render_console_modal(
                             .role(gpui_kit::Role::Dialog)
                     },
                 )
-                .child(card),
+                .child(card)
+                .when(is_confirm_modal(modal), |wrapper| {
+                    wrapper.child(div().absolute().track_focus(&view.app_modal_end))
+                }),
         )
         .into_any_element()
 }

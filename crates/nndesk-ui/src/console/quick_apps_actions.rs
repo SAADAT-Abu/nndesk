@@ -1,8 +1,6 @@
 //! 选择器输入、异步目录与写事务；弹窗代次阻断迟到的回调。@author kongweiguang
 
-use gpui_kit::{
-    Context, EntityInputHandler as _, Focusable as _, KeyDownEvent, ScrollStrategy, Window,
-};
+use gpui_kit::{Context, Focusable as _, KeyDownEvent, ScrollStrategy, Window};
 use nndesk_domain::{Device, DeviceId, QuickAppLaunchMode, QuickLaunchApp};
 use uuid::Uuid;
 
@@ -75,33 +73,36 @@ impl MainConsoleView {
         .detach();
     }
 
-    /// 在输入控件消费方向键前处理列表操作，组字与按钮自身的快捷键保持原生行为。
+    /// 在输入控件消费方向键前处理列表操作与弹层焦点环绕，组字与按钮自身的快捷键保持原生行为。
     pub(super) fn app_keys(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(
-            ConsoleModal::QuickAppPicker { device_id }
-            | ConsoleModal::QuickAppManager { device_id },
-        ) = self.active_modal
-        else {
+        let Some(modal) = self.active_modal.as_ref() else {
             return;
         };
+        let is_confirm = super::modals::is_confirm_modal(modal);
+        let quick_app_device = match modal {
+            ConsoleModal::QuickAppPicker { device_id }
+            | ConsoleModal::QuickAppManager { device_id } => Some(*device_id),
+            _ if is_confirm => None,
+            _ => return,
+        };
         let key = event.keystroke.key.as_str();
-        let input = [
-            &self.quick_app_search,
-            &self.quick_app_name_input,
-            &self.quick_app_path_input,
-        ]
-        .into_iter()
-        .find(|input| input.read(cx).focus_handle(cx).is_focused(window));
-        if input.is_some_and(|input| {
-            input.update(cx, |state, cx| {
-                state.marked_text_range(window, cx).is_some()
-            })
-        }) {
+        let input = if quick_app_device.is_some() {
+            [
+                &self.quick_app_search,
+                &self.quick_app_name_input,
+                &self.quick_app_path_input,
+            ]
+            .into_iter()
+            .find(|input| input.read(cx).focus_handle(cx).is_focused(window))
+        } else {
+            None
+        };
+        if input.is_some_and(|input| crate::is_ime_composing(input, window, cx)) {
             return;
         }
         if key == "tab" {
@@ -124,6 +125,17 @@ impl MainConsoleView {
             cx.stop_propagation();
             return;
         }
+        if is_confirm {
+            if matches!(key, "escape" | "esc") {
+                self.close_modal(cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let Some(device_id) = quick_app_device else {
+            return;
+        };
         if matches!(
             self.active_modal,
             Some(ConsoleModal::QuickAppManager { .. })

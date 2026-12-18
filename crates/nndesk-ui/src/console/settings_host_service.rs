@@ -241,8 +241,7 @@ fn render_host_service_action_button(
         HostServiceActionKind::Disable => button
             .on_click(cx.listener(|view, _, window, cx| {
                 if view.host_service_status.installed {
-                    view.active_modal = Some(ConsoleModal::ConfirmDisableHostService);
-                    cx.notify();
+                    view.open_confirm_modal(ConsoleModal::ConfirmDisableHostService, window, cx);
                 } else {
                     view.disable_host_service_async(window, cx);
                 }

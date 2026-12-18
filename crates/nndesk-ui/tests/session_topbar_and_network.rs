@@ -432,3 +432,21 @@ fn passive_session_link_diag_model_never_fabricates_remote_peer_or_cgnat_warning
     assert!(model.headline.contains("加密中继"));
     assert!(!model.headline.contains("大内网"));
 }
+
+/// 回归测试：终态阶段（`Failed` / `Closed`）严禁通过顶栏角标或门禁入口打开端口映射管理模态框。
+#[test]
+fn topbar_popovers_and_port_forward_modal_block_terminal_phases() {
+    use nndesk_domain::SessionPhase;
+    use nndesk_ui::session::capture_policy::can_open_session_topbar_popovers;
+
+    assert!(can_open_session_topbar_popovers(SessionPhase::Streaming));
+    assert!(can_open_session_topbar_popovers(
+        SessionPhase::ConnectingTransport
+    ));
+    for phase in [SessionPhase::Failed, SessionPhase::Closed] {
+        assert!(
+            !can_open_session_topbar_popovers(phase),
+            "terminal phase {phase:?} must not allow opening topbar popovers or port-forward modal"
+        );
+    }
+}

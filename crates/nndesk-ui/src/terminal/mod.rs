@@ -123,8 +123,13 @@ impl TerminalView {
         let rename_sub = cx.subscribe_in(
             &rename_input,
             window,
-            |view, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+            |view, input, event: &InputEvent, window, cx| {
+                let should_commit = match event {
+                    InputEvent::PressEnter { .. } => !crate::is_ime_composing(input, window, cx),
+                    InputEvent::Blur => true,
+                    _ => false,
+                };
+                if should_commit {
                     view.commit_or_cancel_rename(window, cx);
                 }
             },

@@ -329,9 +329,11 @@ pub fn render(
                 })
                 // 2. 按需呈现：端口映射活跃角标 / 只读观看模式徽章
                 .when(active_pf_count > 0 && !view.mini_window_mode, |right| {
-                    let pf_tip = SharedString::from(format!(
-                        "当前有 {active_pf_count} 条活跃端口映射隧道（点击管理）"
-                    ));
+                    let pf_tip = SharedString::from(if popovers_allowed {
+                        format!("当前有 {active_pf_count} 条活跃端口映射隧道（点击管理）")
+                    } else {
+                        "会话已结束，暂不可打开端口映射管理".to_owned()
+                    });
                     right.child(
                         div()
                             .id("session-topbar-pf-badge")
@@ -346,18 +348,22 @@ pub fn render(
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .cursor_pointer()
                             .font_family(ThemeTokens::mono_font_family())
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.accent)
-                            .hover(move |s| s.bg(theme.selected))
+                            .when(popovers_allowed, |badge| {
+                                badge.cursor_pointer().hover(move |s| s.bg(theme.selected))
+                            })
+                            .when(!popovers_allowed, |badge| badge.opacity(0.45))
                             .tooltip(move |w, cx| Tooltip::new(pf_tip.clone()).build(w, cx))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.open_session_port_forward_modal(window, cx);
-                                cx.stop_propagation();
-                            }))
+                            .when(popovers_allowed, |badge| {
+                                badge.on_click(cx.listener(|view, _, window, cx| {
+                                    view.open_session_port_forward_modal(window, cx);
+                                    cx.stop_propagation();
+                                }))
+                            })
                             .child(Icon::new(IconName::Link).size(px(11.0)))
                             .child(format!("{active_pf_count}")),
                     )

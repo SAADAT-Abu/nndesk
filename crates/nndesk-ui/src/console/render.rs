@@ -67,10 +67,13 @@ impl Render for MainConsoleView {
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.to_ascii_lowercase();
                 if matches!(key.as_str(), "escape" | "esc") {
-                    if matches!(
-                        view.active_modal,
-                        Some(modals::ConsoleModal::QuickAppPicker { .. })
-                    ) {
+                    if view.active_modal.as_ref().is_some_and(|modal| {
+                        matches!(
+                            modal,
+                            modals::ConsoleModal::QuickAppPicker { .. }
+                                | modals::ConsoleModal::QuickAppManager { .. }
+                        ) || modals::is_confirm_modal(modal)
+                    }) {
                         return;
                     }
                     let mut handled = false;

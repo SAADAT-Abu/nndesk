@@ -8,8 +8,8 @@
 pub mod security_tab;
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight,
-    component::{Sizable as _, button::Button, switch::Switch},
+    AnyElement, Context, FontWeight, SharedString,
+    component::{Sizable as _, button::Button, switch::Switch, tooltip::Tooltip},
     div,
     prelude::*,
     px,
@@ -127,6 +127,7 @@ pub fn render(
                         .gap(px(12.0))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(theme.text_title)
                                 .font_weight(FontWeight::BOLD)
                                 .child("设置"),
@@ -235,6 +236,14 @@ pub struct SettingsStatusBanner {
     pub text: String,
 }
 
+/// 统一按「本地保存错误 > 后台同步错误」优先级解析最近一次设置错误文本。
+pub fn resolve_last_settings_error<'a>(
+    save_error: Option<&'a str>,
+    sync_error: Option<&'a str>,
+) -> Option<&'a str> {
+    save_error.or(sync_error)
+}
+
 /// 纯函数：区分本地自动保存失败（带「已保留草稿」）与委派服务同步警告/错误。
 ///
 /// 优先级：本地保存失败 > 委派服务同步异常 > 最近操作成功提示 > 修订号默认占位。
@@ -284,18 +293,24 @@ fn render_save_status_banner(view: &MainConsoleView, theme: ThemeTokens) -> AnyE
     );
     let color = match banner.tone {
         SettingsBannerTone::Danger => theme.danger,
-        SettingsBannerTone::Warning => theme.warning,
-        SettingsBannerTone::Success => theme.success,
-        SettingsBannerTone::Subtle => theme.subtle,
+        SettingsBannerTone::Warning => theme.warning_text,
+        SettingsBannerTone::Success => theme.success_text,
+        SettingsBannerTone::Subtle => theme.muted,
     };
+    let tooltip_text = SharedString::from(banner.text.clone());
 
     div()
+        .id("settings-save-status-banner")
+        .flex_1()
+        .min_w_0()
         .h(px(20.0))
         .flex()
         .items_center()
+        .justify_end()
         .text_size(theme.text_xs)
         .text_color(color)
-        .child(banner.text)
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        .child(div().min_w_0().truncate().child(banner.text))
         .into_any_element()
 }
 

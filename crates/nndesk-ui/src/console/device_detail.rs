@@ -186,12 +186,14 @@ pub(crate) fn render_device_context_menu(
                                 cx,
                             );
                         } else {
-                            view.active_modal = Some(ConsoleModal::ConfirmDeleteDevice {
-                                device_id,
-                                device_name: device_name.clone(),
-                            });
-                            window.focus(&view.focus_handle, cx);
-                            cx.notify();
+                            view.open_confirm_modal(
+                                ConsoleModal::ConfirmDeleteDevice {
+                                    device_id,
+                                    device_name: device_name.clone(),
+                                },
+                                window,
+                                cx,
+                            );
                         }
                     })),
                 ),
@@ -269,13 +271,15 @@ pub(crate) fn render_more_actions_popover(
                             );
                             return;
                         }
-                        view.active_modal = Some(ConsoleModal::ConfirmPowerAction {
-                            device_id,
-                            device_name: restart_name.clone(),
-                            action: RemotePowerAction::Restart,
-                        });
-                        window.focus(&view.focus_handle, cx);
-                        cx.notify();
+                        view.open_confirm_modal(
+                            ConsoleModal::ConfirmPowerAction {
+                                device_id,
+                                device_name: restart_name.clone(),
+                                action: RemotePowerAction::Restart,
+                            },
+                            window,
+                            cx,
+                        );
                     })),
                 )
                 .child(
@@ -299,13 +303,15 @@ pub(crate) fn render_more_actions_popover(
                             );
                             return;
                         }
-                        view.active_modal = Some(ConsoleModal::ConfirmPowerAction {
-                            device_id,
-                            device_name: device_name.clone(),
-                            action: RemotePowerAction::Shutdown,
-                        });
-                        window.focus(&view.focus_handle, cx);
-                        cx.notify();
+                        view.open_confirm_modal(
+                            ConsoleModal::ConfirmPowerAction {
+                                device_id,
+                                device_name: device_name.clone(),
+                                action: RemotePowerAction::Shutdown,
+                            },
+                            window,
+                            cx,
+                        );
                     })),
                 ),
         )

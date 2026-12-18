@@ -258,17 +258,17 @@ pub fn current_security_status(view: &RemoteSessionView) -> SecurityStatusSummar
     resolve_security_status_from_tracker(&control_ack, view.lock_on_disconnect, privacy_supported)
 }
 
-/// 解析安全盾牌在浅/深双主题下的语义前景色、柔和徽章底色与细描边色（零硬编码色值）。
+/// 解析安全盾牌在浅/深双主题下的语义文字前景色、柔和徽章底色与细描边色（文字严格满足 WCAG AA，零硬编码色值）。
 fn security_badge_colors(level: SecurityStatusLevel, theme: ThemeTokens) -> (Hsla, Hsla, Hsla) {
     let dark = theme.is_dark();
     match level {
         SecurityStatusLevel::Protected => (
-            theme.success,
+            theme.success_text,
             theme.success.opacity(if dark { 0.16 } else { 0.10 }),
             theme.success.opacity(if dark { 0.36 } else { 0.26 }),
         ),
         SecurityStatusLevel::Attention => (
-            theme.warning,
+            theme.warning_text,
             theme.warning.opacity(if dark { 0.16 } else { 0.10 }),
             theme.warning.opacity(if dark { 0.36 } else { 0.26 }),
         ),

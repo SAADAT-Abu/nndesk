@@ -85,6 +85,19 @@ pub use theme::{
     },
     window_controls::{register_window_should_close, request_window_close},
 };
+/// 判断指定文本输入框是否正处于系统输入法组字（preedit/marked text）阶段，供所有 `PressEnter` 订阅共用以避免截断候选上屏。
+pub(crate) fn is_ime_composing<T: 'static>(
+    input: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::Context<T>,
+) -> bool {
+    use gpui_kit::EntityInputHandler as _;
+
+    input.update(cx, |state, cx| {
+        state.marked_text_range(window, cx).is_some()
+    })
+}
+
 /// 返回界面层对齐的默认窗口基础标题，供桌面端组合根校验依赖接线与窗口标题。
 pub fn application_title() -> &'static str {
     "nnDesk"
