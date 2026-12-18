@@ -11,6 +11,7 @@ use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 use tracing::{debug, info, warn};
 
 use crate::codec::{
+    clamp_encoder_bitrate_bps, clamp_encoder_bitrate_kbps,
     mac_vt_ffi::{
         CM_TIME_INVALID, CfDictBuilder, CfTypeRef, K_CF_ALLOCATOR_DEFAULT, K_CF_BOOLEAN_FALSE,
         K_CF_BOOLEAN_TRUE, K_VT_COMP_PROP_ALLOW_FRAME_REORDERING, K_VT_COMP_PROP_ALLOW_OPEN_GOP,
@@ -388,6 +389,8 @@ fn configure_session_properties(
 }
 
 /// 应用或热更新码率（含 `0.5s / 1.35x` `DataRateLimits` 升降序保护）与 Level 5.2 封顶帧率。
+/// 约束：平均码率 kbps 与 `AverageBitRate` bps 统一经共享编码器码率契约归一，保留 51/106 kbps 多屏低份额；
+/// `DataRateLimits` 维持既有的 `0.5s / 1.35x` 突发策略，但必须使用同一归一 kbps，避免独立下限抬高预算。
 pub(crate) fn apply_vt_rate_and_fps(
     raw: VtCompressionSessionRef,
     codec: VideoCodecKind,
@@ -395,11 +398,13 @@ pub(crate) fn apply_vt_rate_and_fps(
     prev_bitrate_kbps: Option<u32>,
     low_latency: bool,
 ) {
-    let clamped_kbps = config.bitrate_kbps.max(100);
-    let bitrate_bps = clamped_kbps.saturating_mul(1000).min(i32::MAX as u32) as i32;
+    let clamped_kbps = clamp_encoder_bitrate_kbps(config.bitrate_kbps);
+    // 上限 500_000 kbps -> 500_000_000 bps，正值且小于 i32::MAX，显式钳制保证转换绝对安全。
+    let bitrate_bps = clamp_encoder_bitrate_bps(config.bitrate_kbps).min(i32::MAX as u32) as i32;
     let limit = compute_data_rate_limit(clamped_kbps);
     let apply_limits = should_apply_data_rate_limits(low_latency);
-    let lowering = prev_bitrate_kbps.is_some_and(|prev| clamped_kbps < prev);
+    let lowering =
+        prev_bitrate_kbps.is_some_and(|prev| clamped_kbps < clamp_encoder_bitrate_kbps(prev));
 
     let expected_fps =
         cap_expected_fps(codec, config.width, config.height, config.target_fps.max(1));

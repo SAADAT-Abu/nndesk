@@ -27,6 +27,7 @@ use windows::Win32::{
 };
 
 use crate::codec::{
+    clamp_encoder_bitrate_bps, encoder_vbv_bytes_for_half_second,
     win_d3d11_vp::{
         D3d11VideoColorConverter, create_dxgi_surface_sample,
         readback_texture_to_captured_frame_cached, texture_belongs_to_device,
@@ -368,6 +369,7 @@ impl VideoEncoder for MfHardwareEncoder {
         Some(cfg)
     }
 
+    /// 热重配同分辨率/格式会话码率：走共享 MF 码率契约，保留多屏低份额并同步峰值/VBV。
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
         let same_pipeline = self.config.width == cfg.width
             && self.config.height == cfg.height
@@ -375,12 +377,9 @@ impl VideoEncoder for MfHardwareEncoder {
             && self.config.color_depth == cfg.color_depth;
         if same_pipeline {
             if let Some(api) = &self.codec_api {
-                let bps = cfg
-                    .bitrate_kbps
-                    .saturating_mul(1000)
-                    .clamp(256_000, 500_000_000);
+                let bps = clamp_encoder_bitrate_bps(cfg.bitrate_kbps);
                 let max_bps = bps.saturating_add(bps / 2).clamp(bps, 600_000_000);
-                let vbv_bytes = ((bps / 8) / 2).clamp(65_536, 16_000_000);
+                let vbv_bytes = encoder_vbv_bytes_for_half_second(bps);
                 let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonMeanBitRate, bps);
                 let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonMaxBitRate, max_bps);
                 let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonBufferSize, vbv_bytes);

@@ -24,7 +24,7 @@ use openh264::{
 };
 
 use crate::{
-    codec::annex_b::ParameterSetCache,
+    codec::{annex_b::ParameterSetCache, clamp_encoder_bitrate_bps, clamp_encoder_bitrate_kbps},
     color::{
         ColorSpace, I420Layout, Nv12Layout, bgra_to_i420_into, i420_planes_to_bgra_into,
         nv12_to_i420_into,
@@ -39,6 +39,8 @@ pub const OPENH264_REBUILD_BITRATE_RATIO_PERCENT: u64 = 25;
 /// 判断 OpenH264 软编码器在给定新配置与距上次重建耗时下是否应当重建底层实例：
 /// - 分辨率或帧率变化时必须立即重建；
 /// - 分辨率与帧率不变时，仅当码率相对变化 ≥25% 且距上次重建 ≥2s 才重建，根治 ABR 每 250ms 抖动重建。
+///
+/// 约束：比较前先按共享码率契约归一双方 kbps，避免 0/越界配置误判相对变化。
 pub fn should_rebuild_openh264(
     current: &EncoderConfig,
     next: &EncoderConfig,
@@ -53,8 +55,9 @@ pub fn should_rebuild_openh264(
     if elapsed_since_rebuild < OPENH264_REBUILD_MIN_INTERVAL {
         return false;
     }
-    let cur_kbps = u64::from(current.bitrate_kbps.max(1));
-    let diff_kbps = u64::from(current.bitrate_kbps.abs_diff(next.bitrate_kbps));
+    let cur_kbps = u64::from(clamp_encoder_bitrate_kbps(current.bitrate_kbps));
+    let next_kbps = u64::from(clamp_encoder_bitrate_kbps(next.bitrate_kbps));
+    let diff_kbps = cur_kbps.abs_diff(next_kbps);
     diff_kbps.saturating_mul(100) >= cur_kbps.saturating_mul(OPENH264_REBUILD_BITRATE_RATIO_PERCENT)
 }
 
@@ -347,11 +350,9 @@ impl VideoDecoder for OpenH264Decoder {
 ///
 /// 采用 60 秒长 GOP（配合按需 `RequestIdr`）消除旧 2 秒周期 I 帧呼吸糊屏，并提升至 `Complexity::Medium`
 /// 改善桌面文字锐度；`ScreenContentRealTime` 模式不支持 `adaptive_quantization`，保持关闭避免驱动告警。
+/// 码率统一经共享契约 `clamp_encoder_bitrate_bps` 归一，尊重多屏共享低于 256 kbps 的分摊预算。
 fn build_openh264_encoder(cfg: &EncoderConfig) -> Result<Encoder, AppError> {
-    let bps = cfg
-        .bitrate_kbps
-        .saturating_mul(1000)
-        .clamp(256_000, 500_000_000);
+    let bps = clamp_encoder_bitrate_bps(cfg.bitrate_kbps);
     let fps = f32::from(cfg.target_fps.clamp(1, 240));
     let oh_cfg = Oh264Config::new()
         .bitrate(BitRate::from_bps(bps))

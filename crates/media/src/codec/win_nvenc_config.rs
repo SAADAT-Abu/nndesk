@@ -36,6 +36,8 @@ use windows::{
 };
 
 use crate::codec::{
+    clamp_encoder_bitrate_bps, encoder_vbv_bytes_for_half_second, resolve_encoder_bitrate_bps,
+    resolve_encoder_max_bitrate_bps, resolve_encoder_vbv_bits,
     win_d3d11_shader::{create_ayuv_render_target_texture, create_ayuv_rtv},
     win_mf_tuning::NegotiatedInputFormat,
     win_nvenc_ffi::{
@@ -409,19 +411,25 @@ pub(crate) fn negotiate_nvenc_format(
 /// NVENC SDK 官方无限 GOP 常量：远控在按需 `RequestIdr` 保障下不插周期大 I 帧，彻底消除每 2 秒呼吸糊屏。
 const NVENC_INFINITE_GOPLENGTH: u32 = 0xFFFF_FFFF;
 
+/// 按共享编码器码率契约计算 NVENC 码率预算三元组 `(mean_bps, max_bps, vbv_bits)`。
+/// 设计原因：初始化与原地热重配必须统一走此函数，低份额（如 106/51 kbps）不得被抬回 256 kbps。
+pub fn resolve_nvenc_rate_control_budget(bitrate_kbps: u32) -> (u32, u32, u32) {
+    (
+        resolve_encoder_bitrate_bps(bitrate_kbps),
+        resolve_encoder_max_bitrate_bps(bitrate_kbps),
+        resolve_encoder_vbv_bits(bitrate_kbps),
+    )
+}
+
 /// 计算目标平均码率、突发码率上限及 0.5 秒稳态 VBV 缓冲预算（bits）。
 ///
-/// 采用 0.5 秒（最低 512 Kbits = 64 KiB）VBV 水库而非旧 2 帧极小缓冲（12.5 KiB），
-/// 确保滚屏、切窗与按需 IDR 关键帧不会瞬间打穿 VBV 导致 QP 暴涨糊成马赛克。
+/// 生产路径统一使用 64 kbps / 16 KiB 真源，确保多屏低份额不会被旧兼容接口抬高或放大水库。
 pub(crate) fn compute_rate_control_budget(cfg: &EncoderConfig) -> (u32, u32, u32) {
-    let mean_bps = cfg
-        .bitrate_kbps
-        .saturating_mul(1000)
-        .clamp(256_000, 500_000_000);
+    let mean_bps = clamp_encoder_bitrate_bps(cfg.bitrate_kbps);
     let max_bps = mean_bps
         .saturating_add(mean_bps / 2)
         .clamp(mean_bps, 600_000_000);
-    let vbv_bits = (mean_bps / 2).clamp(524_288, 128_000_000);
+    let vbv_bits = encoder_vbv_bytes_for_half_second(mean_bps).saturating_mul(8);
     (mean_bps, max_bps, vbv_bits)
 }
 

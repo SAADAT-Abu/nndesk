@@ -53,6 +53,8 @@ use windows::{
 
 use crate::{
     codec::{
+        clamp_encoder_bitrate_bps, encoder_vbv_bytes_for_half_second, resolve_encoder_bitrate_bps,
+        resolve_encoder_max_bitrate_bps, resolve_encoder_vbv_bytes,
         win_mf_common::{build_video_media_type, codec_to_mf_subtype},
         win_mf_d3d::{codec_api_set_bool, codec_api_set_u32},
     },
@@ -179,6 +181,16 @@ pub fn apply_low_latency_codec_api(
     apply_low_latency_codec_api_with_hint(api, codec, cfg, negotiated, H264ProfileHint::High);
 }
 
+/// 按共享编码器码率契约计算 MF 硬件编码器码率预算三元组 `(mean_bps, max_bps, vbv_bytes)`。
+/// 设计原因：首次建会话与热重配必须共用同一映射，低份额（如 106/51 kbps）不得被抬回 256 kbps。
+pub fn resolve_mf_rate_control_budget(bitrate_kbps: u32) -> (u32, u32, u32) {
+    (
+        resolve_encoder_bitrate_bps(bitrate_kbps),
+        resolve_encoder_max_bitrate_bps(bitrate_kbps),
+        resolve_encoder_vbv_bytes(bitrate_kbps),
+    )
+}
+
 /// 按给定 `H264ProfileHint` 应用超低延迟 `ICodecAPI` 参数调优（`ConstrainedBaseline` 自动关闭 CABAC）。
 pub fn apply_low_latency_codec_api_with_hint(
     api: &ICodecAPI,
@@ -188,16 +200,12 @@ pub fn apply_low_latency_codec_api_with_hint(
     h264_profile_hint: H264ProfileHint,
 ) {
     let fps = u32::from(cfg.target_fps.clamp(1, 240));
-    let mean_bps = cfg
-        .bitrate_kbps
-        .saturating_mul(1000)
-        .clamp(256_000, 500_000_000);
-    // 允许 1.5x 瞬时突发码率以保证静态画面切入高速运动或高细节文字滚屏时不糊屏（兼容 500Mbps 自定义码率）。
+    // 生产路径统一使用 64 kbps / 16 KiB 真源，低码率多屏保留约 0.5~1 秒突发空间。
+    let mean_bps = clamp_encoder_bitrate_bps(cfg.bitrate_kbps);
     let max_bps = mean_bps
         .saturating_add(mean_bps / 2)
         .clamp(mean_bps, 600_000_000);
-    // 0.5 秒稳态 VBV 缓冲（最低 64 KiB），避免滚屏或按需 IDR 瞬间打穿 2 帧小缓冲造成 QP 暴涨糊屏。
-    let vbv_bytes = ((mean_bps / 8) / 2).clamp(65_536, 16_000_000);
+    let vbv_bytes = encoder_vbv_bytes_for_half_second(mean_bps);
     // 60 秒长 GOP：在按需 `RequestIdr` 保障下避免每 2 秒平白强插大 I 帧制造清晰↔模糊呼吸效应。
     let gop_size = fps.saturating_mul(60).clamp(300, 7_200);
     // `CODECAPI_AVEncCommonQualityVsSpeed` 取值 0(最快/最低延迟)..100(最慢/最高压缩率)：
@@ -276,10 +284,7 @@ pub fn configure_encoder_types_with_hint(
 ) -> Result<NegotiatedInputFormat, AppError> {
     let subtype = codec_to_mf_subtype(codec)?;
     let fps = u32::from(cfg.target_fps.clamp(1, 240));
-    let bps = cfg
-        .bitrate_kbps
-        .saturating_mul(1000)
-        .clamp(256_000, 500_000_000);
+    let bps = clamp_encoder_bitrate_bps(cfg.bitrate_kbps);
     let h264_settings = resolve_mf_h264_profile_settings(h264_profile_hint);
 
     // 1. 尝试 10-bit HEVC（Main10 + P010）；若驱动或平台 MFT 拒绝则自动回退至 8-bit 路径。

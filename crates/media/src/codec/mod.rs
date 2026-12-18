@@ -64,6 +64,98 @@ pub mod win_nvenc_native;
 #[cfg(all(feature = "desktop", windows))]
 mod win_nvenc_surface;
 
+/// 编码器允许接收的最低目标码率下限（kbps）。
+/// 设计原因：多屏共享低总预算时单屏份额可能远低于串流配置下限 256 kbps（如 320/3=106、256/5=51），
+/// 编码器必须保留该低份额而非强行抬高到 256 kbps，否则实际编码码率会超出发送队列按预算施加的节流；
+/// 32 kbps 仅作为 0 或极小非法输入的防零地板。
+pub const MIN_ENCODER_BITRATE_KBPS: u32 = 32;
+
+/// 编码器允许接收的最高目标码率上限（kbps），与领域层串流 500 Mbps 上限共享单一真值源。
+pub const MAX_ENCODER_BITRATE_KBPS: u32 = nndesk_domain::stream::MAX_STREAM_BITRATE_KBPS;
+
+/// 编码器 1.5x 突发码率上限（bps）：兼容 500 Mbps 自定义码率并封顶 600 Mbps。
+const MAX_ENCODER_MAX_BITRATE_BPS: u32 = 600_000_000;
+/// 编码器 0.5 秒稳态 VBV 缓冲字节下限（8 KiB），避免极低份额被 64 KiB 地板反向放大超 1 秒视频。
+const MIN_ENCODER_VBV_BYTES: u32 = 8_192;
+/// 编码器 VBV 缓冲字节上限（16 MiB）。
+const MAX_ENCODER_VBV_BYTES: u32 = 16_000_000;
+/// 编码器 VBV 缓冲 bit 下限（65536 bits = 8 KiB），与字节口径严格对齐。
+const MIN_ENCODER_VBV_BITS: u32 = 65_536;
+/// 编码器 VBV 缓冲 bit 上限（128 Mbits = 16 MiB）。
+const MAX_ENCODER_VBV_BITS: u32 = 128_000_000;
+
+/// 将任意目标码率（kbps）归一到编码器共享合法区间 `[MIN_ENCODER_BITRATE_KBPS, MAX_ENCODER_BITRATE_KBPS]`。
+/// 约束：仅校正 0 与越界输入，绝不把多屏分摊后的 51/106 kbps 抬回 256 kbps，避免编码目标超过连接预算。
+pub fn resolve_encoder_bitrate_kbps(bitrate_kbps: u32) -> u32 {
+    bitrate_kbps.clamp(MIN_ENCODER_BITRATE_KBPS, MAX_ENCODER_BITRATE_KBPS)
+}
+
+/// 将目标码率（kbps）转换为编码器共享 bps 口径（已做上下界归一），供 OpenH264/MF/NVENC/VideoToolbox 统一使用。
+/// 约束：上限 500000 kbps × 1000 = 500000000 bps，完全落在 u32 与 i32 正数范围内。
+pub fn resolve_encoder_bitrate_bps(bitrate_kbps: u32) -> u32 {
+    resolve_encoder_bitrate_kbps(bitrate_kbps).saturating_mul(1_000)
+}
+
+/// 计算编码器 1.5x 瞬时突发码率上限（bps），并封顶 600 Mbps。
+/// 设计原因：低码率份额下峰值必须随平均码率同步收缩，避免固定峰值把多屏预算放大后打爆发送队列。
+pub fn resolve_encoder_max_bitrate_bps(bitrate_kbps: u32) -> u32 {
+    let mean_bps = resolve_encoder_bitrate_bps(bitrate_kbps);
+    mean_bps
+        .saturating_add(mean_bps / 2)
+        .clamp(mean_bps, MAX_ENCODER_MAX_BITRATE_BPS)
+}
+
+/// 计算 0.5 秒稳态 VBV 缓冲大小（字节），低份额采用 8 KiB 比例化地板而非旧 64 KiB 硬地板。
+/// 约束：与 `resolve_encoder_vbv_bits` 保持严格 8 倍换算关系，避免字节与 bit 两套口径漂移。
+pub fn resolve_encoder_vbv_bytes(bitrate_kbps: u32) -> u32 {
+    let mean_bps = resolve_encoder_bitrate_bps(bitrate_kbps);
+    (mean_bps / 16).clamp(MIN_ENCODER_VBV_BYTES, MAX_ENCODER_VBV_BYTES)
+}
+
+/// 计算与 `resolve_encoder_vbv_bytes` 同口径的 0.5 秒 VBV 缓冲大小（bits），供 NVENC 码控配置使用。
+pub fn resolve_encoder_vbv_bits(bitrate_kbps: u32) -> u32 {
+    let mean_bps = resolve_encoder_bitrate_bps(bitrate_kbps);
+    (mean_bps / 2).clamp(MIN_ENCODER_VBV_BITS, MAX_ENCODER_VBV_BITS)
+}
+
+/// 生产编码路径统一使用的 0.5 秒 VBV 最小字节数（16 KiB = 131,072 bits）。
+///
+/// 设计原因：旧 `resolve_encoder_*` 兼容接口仍保留 32 kbps/8 KiB 旧口径供存量调用方，
+/// 但本任务要求的生产真源必须为 64 kbps/16 KiB，故使用独立名称避免与兼容常量冲突，
+/// 并确保所有实际编码器入口只消费下列 `clamp_encoder_*` / `encoder_vbv_*` 函数。
+#[cfg(feature = "desktop")]
+pub(crate) const MIN_CANONICAL_ENCODER_VBV_BYTES: u32 = 16 * 1024;
+/// 生产编码路径统一使用的 0.5 秒 VBV 最大字节数（16 MB）。
+#[cfg(feature = "desktop")]
+const MAX_CANONICAL_ENCODER_VBV_BYTES: u32 = 16_000_000;
+
+/// 将编码器码率钳位到领域统一安全区间 `64..=500_000 kbps`。
+///
+/// 约束：底层编码器不得各自硬编码 100/256 kbps 抬高多屏低预算；单流配置与 UI 的
+/// 256 kbps 下限仍由领域 `StreamProfile` 校验负责。
+#[cfg(feature = "desktop")]
+pub(crate) fn clamp_encoder_bitrate_kbps(bitrate_kbps: u32) -> u32 {
+    bitrate_kbps.clamp(
+        nndesk_domain::stream::MIN_ENCODER_BITRATE_KBPS,
+        nndesk_domain::stream::MAX_STREAM_BITRATE_KBPS,
+    )
+}
+
+/// 将编码器目标码率从 kbps 换算为统一钳位后的 bps（`64_000..=500_000_000`）。
+#[cfg(feature = "desktop")]
+pub(crate) fn clamp_encoder_bitrate_bps(bitrate_kbps: u32) -> u32 {
+    clamp_encoder_bitrate_kbps(bitrate_kbps).saturating_mul(1_000)
+}
+
+/// 按 `0.5s` 比例计算生产编码器 VBV 缓冲字节数，并钳位到 `16 KiB..=16 MB`。
+#[cfg(feature = "desktop")]
+pub(crate) fn encoder_vbv_bytes_for_half_second(bitrate_bps: u32) -> u32 {
+    (bitrate_bps / 16).clamp(
+        MIN_CANONICAL_ENCODER_VBV_BYTES,
+        MAX_CANONICAL_ENCODER_VBV_BYTES,
+    )
+}
+
 pub use annex_b::{
     ANNEX_B_START_CODE, AccessUnitSummary, AnnexBNal, ParameterSetCache, ParameterSetUpdate,
     is_complete_random_access_unit,
@@ -355,3 +447,7 @@ impl DecoderFactory {
         }
     }
 }
+
+#[cfg(all(test, feature = "desktop"))]
+#[path = "../../tests/unit/encoder_bitrate_budget.rs"]
+mod encoder_bitrate_budget_tests;
