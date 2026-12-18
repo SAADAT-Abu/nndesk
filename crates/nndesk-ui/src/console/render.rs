@@ -4,7 +4,9 @@
 //!
 //! @author kongweiguang
 
-use gpui_kit::{Context, IntoElement, KeyDownEvent, Render, Window, div, prelude::*, px};
+use gpui_kit::{
+    Context, Focusable as _, IntoElement, KeyDownEvent, Render, Window, div, prelude::*, px,
+};
 
 use crate::{
     console::{
@@ -20,11 +22,20 @@ impl Render for MainConsoleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_root_focus {
             self.pending_root_focus = false;
-            let target = self
-                .app_return_focus
-                .take()
-                .unwrap_or_else(|| self.focus_handle.clone());
-            window.focus(&target, cx);
+            if matches!(
+                self.active_modal,
+                Some(modals::ConsoleModal::PortForward { .. })
+            ) {
+                // 端口映射入口暂无 Window 参数，在首帧渲染前捕获触发前焦点并迁入规则名输入框，而非归还根节点。
+                let modal_focus = self.pf_rule_name_input.read(cx).focus_handle(cx);
+                self.begin_modal_focus(&modal_focus, window, cx);
+            } else {
+                let target = self
+                    .app_return_focus
+                    .take()
+                    .unwrap_or_else(|| self.focus_handle.clone());
+                window.focus(&target, cx);
+            }
         }
         if self.settings_ui_sync_dirty {
             self.settings_ui_sync_dirty = false;
@@ -67,20 +78,12 @@ impl Render for MainConsoleView {
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.to_ascii_lowercase();
                 if matches!(key.as_str(), "escape" | "esc") {
-                    if view.active_modal.as_ref().is_some_and(|modal| {
-                        matches!(
-                            modal,
-                            modals::ConsoleModal::QuickAppPicker { .. }
-                                | modals::ConsoleModal::QuickAppManager { .. }
-                        ) || modals::is_confirm_modal(modal)
-                    }) {
+                    // 活动模态弹层的 Escape 统一由捕获阶段 `app_keys` 处理（含 IME 组字守卫与焦点归还），此处不再兑底。
+                    if view.active_modal.is_some() {
                         return;
                     }
                     let mut handled = false;
-                    if view.active_modal.is_some() {
-                        view.close_modal(cx);
-                        handled = true;
-                    } else if view.confirming_cancel_transfer.take().is_some() {
+                    if view.confirming_cancel_transfer.take().is_some() {
                         cx.notify();
                         handled = true;
                     } else if view.file_drawer_open {

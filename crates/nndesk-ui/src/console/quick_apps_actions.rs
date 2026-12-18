@@ -4,7 +4,10 @@ use gpui_kit::{Context, Focusable as _, KeyDownEvent, ScrollStrategy, Window};
 use nndesk_domain::{Device, DeviceId, QuickAppLaunchMode, QuickLaunchApp};
 use uuid::Uuid;
 
-use super::{MainConsoleView, NoticeKind, modals::ConsoleModal};
+use super::{
+    MainConsoleView, NoticeKind,
+    modals::{ConsoleModal, ModalInputScope, modal_focus_policy, modal_input_scope},
+};
 use crate::bridge::UiAppBridge;
 
 impl MainConsoleView {
@@ -73,39 +76,56 @@ impl MainConsoleView {
         .detach();
     }
 
-    /// 在输入控件消费方向键前处理列表操作与弹层焦点环绕，组字与按钮自身的快捷键保持原生行为。
+    /// 对所有模态弹层统一执行 Tab/Shift+Tab 焦点围栏、IME 组字守卫与 Esc 关闭并归还焦点，
+    /// 同时将 Up/Down/Space/Enter 列表选择快捷键严格限定在快速启动选择器弹层内。
     pub(super) fn app_keys(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(modal) = self.active_modal.as_ref() else {
-            return;
+        let (scope, policy, picker_device_id) = {
+            let Some(modal) = self.active_modal.as_ref() else {
+                return;
+            };
+            let picker_device_id = match modal {
+                ConsoleModal::QuickAppPicker { device_id } => Some(*device_id),
+                _ => None,
+            };
+            (
+                modal_input_scope(modal),
+                modal_focus_policy(modal),
+                picker_device_id,
+            )
         };
-        let is_confirm = super::modals::is_confirm_modal(modal);
-        let quick_app_device = match modal {
-            ConsoleModal::QuickAppPicker { device_id }
-            | ConsoleModal::QuickAppManager { device_id } => Some(*device_id),
-            _ if is_confirm => None,
-            _ => return,
-        };
-        let key = event.keystroke.key.as_str();
-        let input = if quick_app_device.is_some() {
-            [
+        let active_input = match scope {
+            ModalInputScope::QuickApps => [
                 &self.quick_app_search,
                 &self.quick_app_name_input,
                 &self.quick_app_path_input,
             ]
             .into_iter()
-            .find(|input| input.read(cx).focus_handle(cx).is_focused(window))
-        } else {
-            None
+            .find(|input| input.read(cx).focus_handle(cx).is_focused(window)),
+            ModalInputScope::Rename => [&self.rename_device_input]
+                .into_iter()
+                .find(|input| input.read(cx).focus_handle(cx).is_focused(window)),
+            ModalInputScope::PortForward => [
+                &self.pf_rule_name_input,
+                &self.pf_local_port_input,
+                &self.pf_remote_host_input,
+                &self.pf_remote_port_input,
+            ]
+            .into_iter()
+            .find(|input| input.read(cx).focus_handle(cx).is_focused(window)),
+            ModalInputScope::None => None,
         };
-        if input.is_some_and(|input| crate::is_ime_composing(input, window, cx)) {
+        if policy.guards_escape_ime()
+            && active_input.is_some_and(|input| crate::is_ime_composing(input, window, cx))
+        {
             return;
         }
-        if key == "tab" {
+        let key = event.keystroke.key.as_str();
+        if key == "tab" && policy.contains_tab_focus() {
             let advance = if event.keystroke.modifiers.shift {
                 Window::focus_prev
             } else {
@@ -125,33 +145,26 @@ impl MainConsoleView {
             cx.stop_propagation();
             return;
         }
-        if is_confirm {
-            if matches!(key, "escape" | "esc") {
-                self.close_modal(cx);
-                window.prevent_default();
-                cx.stop_propagation();
-            }
+        if matches!(key, "escape" | "esc") && policy.closes_on_escape() {
+            self.close_modal(cx);
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
-        let Some(device_id) = quick_app_device else {
+        if !policy.uses_picker_shortcuts() {
+            return;
+        }
+        let Some(device_id) = picker_device_id else {
             return;
         };
-        if matches!(
-            self.active_modal,
-            Some(ConsoleModal::QuickAppManager { .. })
-        ) && !matches!(key, "escape" | "esc")
-        {
-            return;
-        }
         let list = !self.picker.manual
             && !self.picker.loading
             && self.picker.load_error.is_none()
             && self.apps_online(device_id);
         let count = self.picker.visible.len();
         match key {
-            "escape" | "esc" => self.close_modal(cx),
             _ if self.picker.saving
-                || (input.is_none() && !self.app_modal_focus.is_focused(window)) =>
+                || (active_input.is_none() && !self.app_modal_focus.is_focused(window)) =>
             {
                 return;
             }

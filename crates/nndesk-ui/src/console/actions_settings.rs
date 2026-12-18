@@ -347,17 +347,17 @@ impl MainConsoleView {
         .detach();
     }
 
-    /// 打开修改本机名称弹层，预填当前本机设备名并全选以便直接键入替换。
+    /// 打开修改本机名称弹层，预填当前本机设备名并全选以便直接键入替换，同时保存触发前焦点供关闭归还。
     pub(crate) fn open_rename_local_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let initial = self.settings_draft.device_name.clone();
         self.rename_device_input.update(cx, |state, cx| {
             state.set_value(initial, window, cx);
             state.select_all(window, cx);
         });
-        let input_focus = self.rename_device_input.read(cx).focus_handle(cx);
-        window.focus(&input_focus, cx);
         self.rename_error = None;
         self.active_modal = Some(ConsoleModal::RenameLocalDevice);
+        let input_focus = self.rename_device_input.read(cx).focus_handle(cx);
+        self.begin_modal_focus(&input_focus, window, cx);
         cx.notify();
     }
 
@@ -413,7 +413,7 @@ impl MainConsoleView {
         self.active_modal = Some(ConsoleModal::PortForward {
             device_id: resolved,
         });
-        self.pending_root_focus = true;
+        self.defer_port_forward_modal_focus();
         self.port_forward_error = None;
         self.refresh_port_forward_rules_for(resolved);
         cx.notify();
