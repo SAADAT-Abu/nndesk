@@ -8,8 +8,10 @@ use std::sync::Arc;
 use nndesk_application::ports::media::{EncoderConfig, H264ProfileHint};
 use nndesk_domain::VideoCodecKind;
 #[cfg(any(windows, target_os = "macos"))]
+use nndesk_media::EffectiveVideoFormat;
+#[cfg(any(windows, target_os = "macos"))]
 use nndesk_media::HostMediaRunner;
-use nndesk_media::{EffectiveVideoFormat, FrameBufferPool, HostMediaConfig};
+use nndesk_media::{FrameBufferPool, HostMediaConfig};
 #[cfg(any(windows, target_os = "macos"))]
 use tracing::{info, warn};
 

@@ -675,7 +675,9 @@ fn run_probe_subprocess(
             }
         }
     };
-    // 先关闭 Job 句柄（KILL_ON_JOB_CLOSE 清理任何残留后代），再在统一短宽限内收取管道，避免死等。
+    // Windows 下先关闭 Job 句柄（KILL_ON_JOB_CLOSE 清理任何残留后代），再在统一短宽限内收取管道，避免死等；
+    // 非 Windows 无 Job 句柄，空守卫无需提前 drop。
+    #[cfg(windows)]
     drop(child_job);
     let drain_deadline = Instant::now() + PROBE_PIPE_DRAIN_GRACE;
     let stdout_bytes = recv_pipe_until(&stdout_rx, drain_deadline);
@@ -700,7 +702,7 @@ fn run_probe_subprocess(
             #[cfg(unix)]
             {
                 use std::os::unix::process::ExitStatusExt;
-                raw.or_else(|| status.signal().map(|signal| -(signal as i32)))
+                raw.or_else(|| status.signal().map(|signal| -signal))
             }
             #[cfg(not(unix))]
             {

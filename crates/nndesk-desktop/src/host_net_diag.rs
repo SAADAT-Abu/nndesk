@@ -123,6 +123,7 @@ pub fn default_platform_capture_backend_label() -> &'static str {
 }
 
 /// 主控端握手期能力决定软暂停是否走原地预览恢复，避免支持新版的主控端被误判为旧版而重建流。
+#[cfg(windows)]
 pub(crate) fn peer_supports_live_preview(
     caps: Option<&nndesk_protocol::PeerCapabilitiesExtInfo>,
 ) -> bool {

@@ -76,6 +76,20 @@ impl Default for SystemControlAdapter {
     }
 }
 
+/// 将平台提交后的锁状态归并到账本：Windows 解除锁定时以全局物理输入锁账本是否仍持有为准，其他平台直接采用提交结果。
+fn resolved_input_locked_ledger_state(locked: bool) -> bool {
+    #[cfg(windows)]
+    {
+        locked
+            || crate::platform::physical_input_lock::global_physical_input_lock_ledger()
+                .has_active_lock()
+    }
+    #[cfg(not(windows))]
+    {
+        locked
+    }
+}
+
 impl SystemControlAdapter {
     /// 构造绑定真实 Win32 系统的生产控制适配器，并连接物理 `Ctrl+Alt+P` 紧急退出状态回调。
     pub fn system() -> Self {
@@ -189,19 +203,7 @@ impl SystemControlAdapter {
         self.backend
             .set_remote_input_locked_for_owner(locked, owner)?;
         let mut state = self.lock_state()?;
-        state.input_locked = if locked {
-            true
-        } else {
-            #[cfg(windows)]
-            {
-                crate::platform::physical_input_lock::global_physical_input_lock_ledger()
-                    .has_active_lock()
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
-        };
+        state.input_locked = resolved_input_locked_ledger_state(locked);
         drop(state);
         let still_held = self.is_remote_input_locked();
         if locked || !still_held {
@@ -224,19 +226,7 @@ impl SystemControlAdapter {
         self.backend
             .set_remote_input_locked_for_owner_with_ticket(locked, owner, ticket)?;
         let mut state = self.lock_state()?;
-        state.input_locked = if locked {
-            true
-        } else {
-            #[cfg(windows)]
-            {
-                crate::platform::physical_input_lock::global_physical_input_lock_ledger()
-                    .has_active_lock()
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
-        };
+        state.input_locked = resolved_input_locked_ledger_state(locked);
         drop(state);
         let still_held = self.is_remote_input_locked();
         ticket.note_effect_committed();
