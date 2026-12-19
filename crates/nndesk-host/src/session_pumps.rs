@@ -12,12 +12,14 @@ mod fatal;
 mod media;
 #[path = "session_pumps_running.rs"]
 mod running;
+#[path = "../../nndesk-desktop/src/host_cursor.rs"]
+pub(crate) mod session_cursor;
 #[path = "session_pumps_subordinate.rs"]
 pub(crate) mod subordinate;
 
 pub(crate) use fatal::spawn_host_media_fatal_watcher;
 use media::{
-    AbrTaskArgs, TopologyDriftSync, spawn_abr_task, spawn_audio_tx_task, spawn_cursor_shape_tx_task,
+    AbrTaskArgs, TopologyDriftSync, spawn_abr_task, spawn_audio_tx_task, spawn_cursor_publisher,
 };
 pub use media::{build_negotiated_abr_controller, build_negotiated_stream_profile};
 pub(crate) use media::{
@@ -44,13 +46,14 @@ use nndesk_application::{
     },
     tools::VirtualClipboardShelf,
 };
-use nndesk_domain::{AccessMode, StreamProfile};
+use nndesk_domain::{AccessMode, PrivacyScreenMode, StreamProfile};
 use nndesk_infrastructure::SystemClipboardPort;
 use nndesk_media::{FrameBufferPool, HostMediaConfig};
 use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport, initial_bitrate_for_path};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
+use session_cursor::PrimaryCursorConfig;
 use subordinate::{
     DatagramRxArgs, NoopInputInjector, SubordinateDisplayMap, spawn_datagram_rx_task,
 };
@@ -156,7 +159,6 @@ pub async fn spawn_session_pumps(
         intra_refresh: true,
     };
 
-    let (cursor_tx, cursor_rx) = mpsc::channel(16);
     let initial_bridge_cancel = session_cancel.child_token();
     let (webrtc_slot, webrtc_ctrl_rx, webrtc_dgram_rx) = WebRtcSessionSlot::new();
     let media_runner = Arc::new(Mutex::new(None));
@@ -164,9 +166,20 @@ pub async fn spawn_session_pumps(
     let mut subordinate_runners =
         SubordinateDisplayMap::new(Arc::clone(&media_runner), Arc::clone(&active_enc_cfg));
     subordinate_runners.attach_webrtc_bridge_slot(webrtc_slot.bridge_arc());
-    let mut tasks = Vec::new();
+    let (cursor_publisher, cursor_publisher_task) = spawn_cursor_publisher(
+        Arc::clone(&peer),
+        webrtc_slot.clone(),
+        session_cancel.clone(),
+    );
+    subordinate_runners.attach_cursor_publisher(cursor_publisher);
+    let mut tasks = vec![cursor_publisher_task];
     let requested_negotiation = record.negotiated.clone();
     let mut primary_recovery_rx = None;
+    let push_initial_ext = interactive
+        || deps
+            .orchestrator
+            .peer_capabilities_ext(record.session_id)
+            .is_some();
 
     let (injector, initial_hw_encode, capture_backend) = if video_free {
         (
@@ -177,6 +190,20 @@ pub async fn spawn_session_pumps(
             default_platform_capture_backend_label(),
         )
     } else {
+        let planned_cursor_mode =
+            subordinate_runners.configure_primary_cursor(PrimaryCursorConfig {
+                display_id: record.negotiated.display_id,
+                binding_generation: record.session_generation,
+                requested_mode: record.current_profile.cursor_mode,
+                backend_label: default_platform_capture_backend_label(),
+                view_only: record.granted_mode == AccessMode::ViewOnly,
+                peer_supported: deps
+                    .orchestrator
+                    .peer_capabilities_ext(record.session_id)
+                    .is_some_and(|caps| caps.supports(nndesk_protocol::FEAT_CURSOR_PRESENTATION)),
+                privacy_active: deps.system_control.effective_privacy_mode()
+                    != PrivacyScreenMode::Off,
+            });
         let pool = FrameBufferPool::new(4, nndesk_media::DEFAULT_FRAME_POOL_MAX_BYTES);
         let media_config = HostMediaConfig {
             initial_display_id: record.negotiated.display_id,
@@ -186,6 +213,7 @@ pub async fn spawn_session_pumps(
             cursor_queue_depth: 16,
             ..HostMediaConfig::default()
         }
+        .with_cursor_capture_mode(planned_cursor_mode)
         .with_backpressure_token(peer.video_send_backpressure_token(record.negotiated.display_id));
         let started = start_host_media_runner_with_meta(
             deps,
@@ -196,6 +224,9 @@ pub async fn spawn_session_pumps(
             &record.peer_capabilities,
         )
         .await?;
+        let primary_generation = subordinate_runners
+            .attach_primary_runner(&started.runner, record.negotiated.display_id)
+            .ok_or_else(|| AppError::InvalidState("主屏光标 runner 挂载失败".to_owned()))?;
         let effective = started.effective;
         let encoder_config = started.encoder_config.clone();
         let next_negotiation = nndesk_media::apply_effective_format_to_negotiation(
@@ -223,6 +254,15 @@ pub async fn spawn_session_pumps(
                 .send_control(&ControlMessage::NegotiateStream(next_negotiation))
                 .await;
         }
+        // 能力必须先于 IDR、视频桥和光标泵发布，避免首帧抢先暴露未协商的光标语义。
+        if push_initial_ext && !session_cancel.is_cancelled() {
+            let _ = peer
+                .send_control(&build_host_peer_capabilities_ext(
+                    started.hw_encode,
+                    started.capture_backend,
+                ))
+                .await;
+        }
         primary_recovery_rx = Some(started.runner.encoder_recovery_receiver());
         started.runner.request_idr();
         tasks.push(spawn_host_media_fatal_watcher(
@@ -232,29 +272,34 @@ pub async fn spawn_session_pumps(
             record.session_id,
             session_cancel.clone(),
         ));
-        let (video_bridge, cursor_bridge) = spawn_runner_bridges(
-            &started.runner,
-            Arc::clone(&peer),
-            subordinate_runners.clone(),
-            cursor_tx.clone(),
-            initial_bridge_cancel.clone(),
-        );
+        *media_runner.lock().unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
+        let current_privacy =
+            deps.system_control.effective_privacy_mode() != PrivacyScreenMode::Off;
+        let _ = subordinate_runners.set_cursor_privacy_active(current_privacy);
+        subordinate_runners.reconcile_cursor_capture_modes().await;
+        let video_bridge = {
+            let runner_guard = media_runner.lock().unwrap_or_else(|p| p.into_inner());
+            let runner = runner_guard.as_ref().expect("startup runner stored");
+            spawn_runner_bridges(
+                runner,
+                Arc::clone(&peer),
+                subordinate_runners.clone(),
+                initial_bridge_cancel.clone(),
+                primary_generation,
+            )
+        };
         tasks.push(video_bridge);
-        tasks.push(cursor_bridge);
+        if let Some(task) = subordinate_runners.spawn_primary_cursor_pump(&initial_bridge_cancel) {
+            tasks.push(task);
+        }
         let mut injector = (deps.injector_factory)(deps.displays.clone())?;
         injector.set_input_owner_session(record.session_id, record.session_generation);
         let inj = Arc::new(Mutex::new(injector));
-        *media_runner.lock().unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
         (inj, started.hw_encode, started.capture_backend)
     };
 
     let active_hw_encode = Arc::new(AtomicBool::new(initial_hw_encode));
-    let push_initial_ext = interactive
-        || deps
-            .orchestrator
-            .peer_capabilities_ext(record.session_id)
-            .is_some();
-    if push_initial_ext && !session_cancel.is_cancelled() {
+    if video_free && push_initial_ext && !session_cancel.is_cancelled() {
         let _ = peer
             .send_control(&build_host_peer_capabilities_ext(
                 initial_hw_encode,
@@ -323,15 +368,6 @@ pub async fn spawn_session_pumps(
     let mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>> = Arc::new(Mutex::new(None));
     let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
 
-    if !video_free {
-        tasks.push(spawn_cursor_shape_tx_task(
-            Arc::clone(&peer),
-            webrtc_slot.clone(),
-            cursor_rx,
-            session_cancel.clone(),
-        ));
-    }
-
     let voice_op_lock = Arc::new(AsyncMutex::new(()));
     let input_uipi_blocked = Arc::new(AtomicBool::new(false));
     let virtual_clip_shelf = Arc::new(VirtualClipboardShelf::new());
@@ -391,7 +427,6 @@ pub async fn spawn_session_pumps(
         media_runner: Arc::clone(&media_runner),
         subordinate_runners: subordinate_runners.clone(),
         runner_bridge_cancel,
-        cursor_tx,
         injector: Arc::clone(&injector),
         abr: Arc::clone(&abr),
         active_enc_cfg: Arc::clone(&active_enc_cfg),

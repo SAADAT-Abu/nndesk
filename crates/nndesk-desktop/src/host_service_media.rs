@@ -75,6 +75,7 @@ pub(crate) async fn start_host_media_runner_with_request(
     let enc_cfg = request.config.clone();
     let encoder_override = deps.encoder_override.clone();
     let use_paired = pair_injector && deps.use_paired_capture_and_input;
+    let use_default_capture_factory = deps.use_paired_capture_and_input;
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (
         &prefer_vram,
@@ -238,9 +239,10 @@ pub(crate) async fn start_host_media_runner_with_request(
         let hw_encode = effective.hw_accelerated;
         let encoder = selected.encoder;
         if use_paired && !cfg!(windows) {
-            let paired = CaptureFactory::create_host_capture_and_input(
+            let paired = CaptureFactory::create_host_capture_and_input_with_cursor_mode(
                 Some(media_config.initial_display_id),
                 pool.clone(),
+                media_config.cursor_capture_mode,
             )?;
             let capture_backend = capture_backend_short_label(paired.backend);
             let runner = HostMediaRunner::spawn_validated(
@@ -259,13 +261,32 @@ pub(crate) async fn start_host_media_runner_with_request(
             })
         } else {
             let display_id = media_config.initial_display_id;
-            let pool_for_cap = pool.clone();
-            let runner = HostMediaRunner::spawn_validated_with_capturer_builder(
-                move || (capturer_builder)(display_id, pool_for_cap),
-                encoder,
-                media_config,
-                Some(pool),
-            )?;
+            let requested_cursor_mode = media_config.cursor_capture_mode;
+            let runner = if use_default_capture_factory {
+                let (_, capturer) = CaptureFactory::create_with_cursor_mode(
+                    Some(display_id),
+                    pool.clone(),
+                    requested_cursor_mode,
+                )?;
+                HostMediaRunner::spawn_validated(
+                    capturer,
+                    encoder,
+                    media_config,
+                    Some(pool),
+                )?
+            } else {
+                let pool_for_cap = pool.clone();
+                HostMediaRunner::spawn_validated_with_capturer_builder(
+                    move || {
+                        let mut capturer = (capturer_builder)(display_id, pool_for_cap)?;
+                        capturer.set_cursor_capture_mode(requested_cursor_mode)?;
+                        Ok(capturer)
+                    },
+                    encoder,
+                    media_config,
+                    Some(pool),
+                )?
+            };
             let capture_backend = runner
                 .capture_backend_label()
                 .unwrap_or_else(default_platform_capture_backend_label);

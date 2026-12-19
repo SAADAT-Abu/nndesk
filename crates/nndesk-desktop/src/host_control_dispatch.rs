@@ -5,8 +5,8 @@
 use std::sync::{Arc, atomic::Ordering};
 
 use nndesk_application::{
-    ControlMessage, SystemControlKind, ports::system::HostPowerControlPort,
-    ports::transport::PeerTransport,
+    ControlMessage, HostMediaProfileTransaction, SystemControlKind,
+    ports::system::HostPowerControlPort, ports::transport::PeerTransport,
 };
 use nndesk_domain::AccessMode;
 use nndesk_transport::IrohPeerTransport;
@@ -158,7 +158,12 @@ pub(super) fn dispatch_authorized_side_effects(
     ctx: &Arc<ControlRxContext>,
     clip_writer: Option<&LatestClipboardWriter>,
     msg: ControlMessage,
+    media_profile_transaction: Option<HostMediaProfileTransaction>,
 ) {
+    if let ControlMessage::PeerCapabilitiesExt { feature_bits, .. } = &msg {
+        ctx.subordinate_runners
+            .handle_peer_capabilities(*feature_bits);
+    }
     if let ControlMessage::GetAppIcons { paths } = msg {
         crate::host_ext_handlers::spawn_icons(
             ctx.peer_ctrl.clone(),
@@ -212,25 +217,27 @@ pub(super) fn dispatch_authorized_side_effects(
                 runner.request_idr();
             }
         }
-        ControlMessage::UpdateProfile(profile) if !ctx.video_free && profile.validate().is_ok() => {
-            // 剪贴板归属释放随热重配事务提交，避免替代运行器验证失败后丢失旧会话归属。
-            spawn_hot_profile_update_op(Arc::clone(ctx), profile);
+        ControlMessage::UpdateProfile(_) if !ctx.video_free => {
+            let Some(tx) = media_profile_transaction else {
+                tracing::error!(session_id = %ctx.session_id, "Profile 更新缺少原子事务");
+                return;
+            };
+            spawn_hot_profile_update_op(Arc::clone(ctx), tx);
         }
         ControlMessage::SwitchDisplay { display_id } if !ctx.video_free => {
             let c_switch = Arc::clone(ctx);
             tokio::spawn(async move {
+                let _runner_guard = c_switch.runner_op_lock.lock().await;
                 c_switch
                     .subordinate_runners
                     .unsubscribe_display(display_id)
                     .await;
-                if let Some(runner) = c_switch
-                    .runner_for_ctrl
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .as_ref()
+                if let Err(err) = c_switch
+                    .subordinate_runners
+                    .confirm_primary_display_switch(display_id, c_switch.capture_backend)
+                    .await
                 {
-                    let _ = runner.switch_display(display_id);
-                    runner.request_idr();
+                    tracing::warn!(%err, display_id, "确认主屏切屏失败，保留旧绑定");
                 }
             });
         }

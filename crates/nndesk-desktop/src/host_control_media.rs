@@ -10,6 +10,8 @@
 #[path = "host_control_mic.rs"]
 mod mic_ops;
 
+include!("../../nndesk-host/src/session_profile_commit.rs");
+
 pub use mic_ops::{
     cleanup_voice_state_on_disconnect, format_voice_intercom_opened_detail,
     open_paired_virtual_mic_with,
@@ -24,11 +26,11 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError, ControlMessage, ShutdownDeadline, SystemControlKind, negotiate_stream_for_display,
-    ports::media::EncoderConfig, resolve_h264_profile_hint,
+    AppError, ControlMessage, HostMediaProfileTransaction, ShutdownDeadline, SystemControlKind,
+    negotiate_stream_for_display, ports::media::EncoderConfig, resolve_h264_profile_hint,
 };
 use nndesk_domain::{
-    ChromaSubsampling, ColorDepth, StreamProfile, TransportPathKind, VideoCodecKind,
+    ChromaSubsampling, ColorDepth, CursorMode, StreamProfile, TransportPathKind, VideoCodecKind,
 };
 use nndesk_media::{
     DEFAULT_FRAME_POOL_MAX_BYTES, EffectiveVideoFormat, EncoderSelectionRequest, FrameBufferPool,
@@ -50,7 +52,7 @@ use crate::{
 pub(super) fn spawn_subscribe_display_op(
     ctx: Arc<ControlRxContext>,
     display_id: u16,
-    _profile: StreamProfile,
+    profile: StreamProfile,
 ) {
     tokio::spawn(async move {
         let _runner_guard = ctx.runner_op_lock.lock().await;
@@ -58,6 +60,17 @@ pub(super) fn spawn_subscribe_display_op(
             return;
         }
         let active_primary = ctx.orchestrator.active_display_id(ctx.session_id);
+        let mut cursor_registration = ctx.subordinate_runners.provisional_cursor_guard(display_id);
+        let cursor_existed = active_primary == Some(display_id)
+            || ctx.subordinate_runners.contains_subordinate(display_id);
+        let (_, cursor_changed) = ctx.subordinate_runners.prepare_subordinate_cursor(
+            display_id,
+            profile.cursor_mode,
+            ctx.capture_backend,
+        );
+        if cursor_existed && cursor_changed {
+            ctx.subordinate_runners.apply_cursor_capture_modes().await;
+        }
         if active_primary == Some(display_id) {
             if let Some(runner) = ctx
                 .runner_for_ctrl
@@ -67,6 +80,7 @@ pub(super) fn spawn_subscribe_display_op(
             {
                 runner.request_idr();
             }
+            cursor_registration.commit();
             return;
         }
         let codec = *ctx.active_codec.lock().unwrap_or_else(|p| p.into_inner());
@@ -77,7 +91,7 @@ pub(super) fn spawn_subscribe_display_op(
             .clone();
         let displays = ctx.orchestrator.displays();
         let prefer_hw = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
-        if let Err(err) = ctx
+        match ctx
             .subordinate_runners
             .subscribe_display(
                 &ctx.deps,
@@ -94,7 +108,10 @@ pub(super) fn spawn_subscribe_display_op(
             )
             .await
         {
-            warn!(session_id = %ctx.session_id, display_id, "启动从属副屏编码管线失败：{err}");
+            Ok(()) => cursor_registration.commit(),
+            Err(err) => {
+                warn!(session_id = %ctx.session_id, display_id, "启动从属副屏编码管线失败：{err}");
+            }
         }
     });
 }
@@ -217,7 +234,15 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
             .orchestrator
             .set_session_hardware_codec(ctx.session_id, enabled);
 
-        match rebuild_desktop_media_runner(&ctx, target_codec, target_cfg.clone(), display_id).await
+        match rebuild_desktop_media_runner(
+            &ctx,
+            target_codec,
+            target_cfg.clone(),
+            display_id,
+            None,
+            None,
+        )
+        .await
         {
             Ok(effective_neg) => {
                 let effective_cfg = ctx
@@ -316,16 +341,63 @@ fn commit_profile_non_runner_state(
     }
 }
 
+/// 按候选前完整快照回滚，同时恢复 effective_fallback、协商和保留光标呈现。
+async fn rollback_failed_profile_update(ctx: &ControlRxContext, update: &HostProfileUpdate) {
+    if !rollback_profile_update(&ctx.orchestrator, ctx.session_id, update) {
+        return;
+    }
+    ctx.subordinate_runners
+        .rollback_cursor_requested_mode(update.tx.snapshot.profile.cursor_mode);
+    let restored = ctx
+        .orchestrator
+        .active_sessions()
+        .into_iter()
+        .find(|record| record.session_id == ctx.session_id)
+        .map(|record| record.negotiated);
+    if let Some(restored) = restored {
+        let _ = ctx
+            .webrtc_slot
+            .send_control_prefer_p2p(&ctx.peer_ctrl, &ControlMessage::NegotiateStream(restored))
+            .await;
+        // 协商恢复后才重发保留呈现；发布器已直发的消息不会在这里重复发送。
+        for message in ctx.subordinate_runners.reannounce_cursor_presentations() {
+            let _ = ctx
+                .webrtc_slot
+                .send_control_prefer_p2p(&ctx.peer_ctrl, &message)
+                .await;
+        }
+    }
+    ctx.subordinate_runners.apply_cursor_capture_modes().await;
+}
+
 /// 异步串行执行 `UpdateProfile` 能力交集钳制热重配，严格遵守软编偏好并同步主/副屏运行器与权威 `NegotiateStream`。
 ///
 /// 事务边界：ABR 上下限/当前码率、音频、剪贴板与保存的硬编格式均先在本地快照上计算，
 /// 仅当同编码热切无需重建或替代运行器构造并通过启动验证后才提交；任何失败均保持旧值不变。
-pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: StreamProfile) {
+pub(super) fn spawn_hot_profile_update_op(
+    ctx: Arc<ControlRxContext>,
+    tx: HostMediaProfileTransaction,
+) {
+    let Some(generation) = ctx
+        .orchestrator
+        .active_sessions()
+        .into_iter()
+        .find(|record| record.session_id == ctx.session_id)
+        .map(|record| record.session_generation)
+    else {
+        warn!(session_id = %ctx.session_id, "Profile 候选对应的会话已退出");
+        return;
+    };
+    let update = HostProfileUpdate::new(generation, tx);
     tokio::spawn(async move {
         let _runner_guard = ctx.runner_op_lock.lock().await;
         if ctx.cancel_ctrl.is_cancelled() {
             return;
         }
+        let profile = &update.tx.candidate_profile;
+        let cursor_change_requested = ctx
+            .subordinate_runners
+            .cursor_requested_mode_changed(profile.cursor_mode);
         let prefer_hw = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
         let next_clipboard_sync = profile.clipboard_sync;
         let prev_saved_hw_format = *ctx
@@ -343,30 +415,14 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
             prev_saved_hw_format
         };
 
-        let displays = ctx.orchestrator.displays();
-        let mut clamped = ctx
-            .orchestrator
-            .active_sessions()
-            .into_iter()
-            .find(|r| r.session_id == ctx.session_id)
-            .map(|r| r.negotiated)
-            .unwrap_or_else(|| {
-                let host_caps = ctx.orchestrator.host_capabilities();
-                let active_id = ctx.orchestrator.active_display_id(ctx.session_id);
-                negotiate_stream_for_display(
-                    &profile,
-                    None,
-                    &ctx.peer_capabilities,
-                    &host_caps,
-                    &displays,
-                    active_id,
-                )
-            });
+        // B 的编码决策必须使用安装事务时冻结的候选，不能读取被 A 恢复改写的活动协商。
+        let mut clamped = update.tx.candidate_negotiation.clone();
         enforce_software_codec_clamp(&mut clamped, prefer_hw);
+        let displays = ctx.orchestrator.displays();
 
         let prev_audio = ctx.audio_enabled.load(Ordering::Relaxed);
         let next_audio = clamped.audio_enabled && ctx.deps.enable_audio_capture;
-        let clamped_profile = build_clamped_stream_profile(&profile, &clamped);
+        let clamped_profile = build_clamped_stream_profile(profile, &clamped);
 
         let (sample, _) = ctx.webrtc_slot.sample_abr_inputs(&ctx.peer_ctrl, false);
         let (prev_codec, prev_chroma, prev_depth, next_cfg, next_abr) = {
@@ -399,10 +455,17 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
                 clamped.selected_codec,
                 next_cfg.clone(),
                 clamped.display_id,
+                cursor_change_requested.then_some(profile.cursor_mode),
+                Some(update.clone()),
             )
             .await
             {
                 Ok(effective_neg) => {
+                    if cursor_change_requested {
+                        ctx.subordinate_runners
+                            .set_cursor_requested_mode(profile.cursor_mode);
+                        ctx.subordinate_runners.apply_cursor_capture_modes().await;
+                    }
                     commit_profile_non_runner_state(
                         &ctx,
                         next_clipboard_sync,
@@ -445,12 +508,31 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
                         .await;
                 }
                 Err(err) => {
-                    warn!(session_id = %ctx.session_id, "热切编码器失败，保留原运行器且不提交任何局部配置：{err}");
+                    warn!(session_id = %ctx.session_id, "热切编码器失败，保留原运行器且回滚未提交配置：{err}");
+                    rollback_failed_profile_update(&ctx, &update).await;
                 }
             }
             return;
         }
 
+        let committed = match commit_profile_negotiation(
+            &ctx.orchestrator,
+            ctx.session_id,
+            &update,
+            clamped.clone(),
+        ) {
+            Ok(committed) => committed,
+            Err(err) => {
+                warn!(session_id = %ctx.session_id, "桌面被控端同编码热更新提交失败：{err}");
+                rollback_failed_profile_update(&ctx, &update).await;
+                return;
+            }
+        };
+        if cursor_change_requested {
+            ctx.subordinate_runners
+                .set_cursor_requested_mode(profile.cursor_mode);
+            ctx.subordinate_runners.apply_cursor_capture_modes().await;
+        }
         commit_profile_non_runner_state(
             &ctx,
             next_clipboard_sync,
@@ -476,7 +558,7 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
                 &ctx.peer_ctrl,
                 &ctx.cancel_ctrl,
                 SyncSubordinatesRequest {
-                    codec: clamped.selected_codec,
+                    codec: committed.selected_codec,
                     base_cfg: &next_cfg,
                     peer_caps: &ctx.peer_capabilities,
                     displays: &displays,
@@ -486,7 +568,7 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
             .await;
         let _ = ctx
             .webrtc_slot
-            .send_control_prefer_p2p(&ctx.peer_ctrl, &ControlMessage::NegotiateStream(clamped))
+            .send_control_prefer_p2p(&ctx.peer_ctrl, &ControlMessage::NegotiateStream(committed))
             .await;
     });
 }
@@ -497,6 +579,8 @@ async fn rebuild_desktop_media_runner(
     codec: VideoCodecKind,
     next_cfg: EncoderConfig,
     display_id: u16,
+    cursor_mode: Option<CursorMode>,
+    profile_fence: Option<HostProfileUpdate>,
 ) -> Result<nndesk_application::StreamNegotiation, AppError> {
     let prefer_hw = ctx.prefer_hardware_codec.load(Ordering::SeqCst);
     let request = EncoderSelectionRequest::new(
@@ -506,7 +590,15 @@ async fn rebuild_desktop_media_runner(
         ctx.peer_capabilities.supported_codecs.clone(),
         resolve_h264_profile_hint(&ctx.peer_capabilities),
     );
-    rebuild_desktop_media_runner_with_request(ctx, request, display_id, false).await
+    rebuild_desktop_media_runner_with_request(
+        ctx,
+        request,
+        display_id,
+        false,
+        cursor_mode,
+        profile_fence,
+    )
+    .await
 }
 
 /// 按完整候选请求重建桌面主屏运行器，并提交实际生效配置作为唯一协商真值。
@@ -516,6 +608,8 @@ async fn rebuild_desktop_media_runner_with_request(
     mut request: EncoderSelectionRequest,
     display_id: u16,
     runtime_recovered: bool,
+    cursor_mode: Option<CursorMode>,
+    profile_fence: Option<HostProfileUpdate>,
 ) -> Result<nndesk_application::StreamNegotiation, AppError> {
     // 先构建替代运行器，失败时保留原健康媒体管线可直接继续出帧；
     // carry_seq 仅读取旧运行器当前序列，真正切换前不关闭旧编码器。
@@ -540,6 +634,10 @@ async fn rebuild_desktop_media_runner_with_request(
     effective_deps.prefer_hardware_encoder = prefer_hw;
     effective_deps.prefer_vram_zero_copy = effective_deps.prefer_vram_zero_copy && prefer_hw;
     request.config = ctx.subordinate_runners.primary_config(request.config);
+    let cursor_capture_mode = cursor_mode.map_or_else(
+        || ctx.subordinate_runners.primary_cursor_capture_mode(),
+        |mode| ctx.subordinate_runners.plan_primary_cursor_mode_for(mode),
+    );
 
     let media_config = HostMediaConfig {
         initial_display_id: display_id,
@@ -550,6 +648,7 @@ async fn rebuild_desktop_media_runner_with_request(
         ..HostMediaConfig::default()
     }
     .with_initial_frame_seq(carry_seq)
+    .with_cursor_capture_mode(cursor_capture_mode)
     .with_backpressure_token(ctx.peer_ctrl.video_send_backpressure_token(display_id));
     let fallback_record = ctx
         .orchestrator
@@ -557,6 +656,13 @@ async fn rebuild_desktop_media_runner_with_request(
         .into_iter()
         .find(|r| r.session_id == ctx.session_id)
         .ok_or_else(|| AppError::NotFound(format!("未找到会话 {}", ctx.session_id)))?;
+    // 硬件切换与运行期恢复必须在启动前固定已提交 Profile，pending B 不得被提升。
+    let expected_committed_profile = ctx
+        .orchestrator
+        .committed_host_media_profile(ctx.session_id)
+        .map(|snapshot| snapshot.profile)
+        .ok_or_else(|| AppError::NotFound(format!("未找到会话 {}", ctx.session_id)))?;
+    let expected_session_generation = fallback_record.session_generation;
     let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
     let mut started =
         start_host_media_runner_with_request(&effective_deps, request, media_config, pool, false)
@@ -571,6 +677,77 @@ async fn rebuild_desktop_media_runner_with_request(
             "会话已断开，回收刚创建的媒体管线".to_owned(),
         ));
     }
+    // 在任何共享 runner、Profile 或 cursor 状态变化前提交权威流配置；失败只回收候选。
+    let record = if profile_fence.is_some() {
+        // Profile 候选必须基于自己派遣时的协商快照，不能读取后到候选 C 的状态。
+        fallback_record.clone()
+    } else {
+        ctx.orchestrator
+            .active_sessions()
+            .into_iter()
+            .find(|r| r.session_id == ctx.session_id)
+            .unwrap_or(fallback_record)
+    };
+    if record.session_generation != expected_session_generation {
+        let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = started.runner.shutdown(stop_deadline);
+        })
+        .await;
+        return Err(AppError::Conflict("重建期间会话代次已变化".to_owned()));
+    }
+    if !ctx
+        .subordinate_runners
+        .can_attach_primary_runner(display_id)
+    {
+        let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = started.runner.shutdown(stop_deadline);
+        })
+        .await;
+        return Err(AppError::Conflict(
+            "主屏光标初始呈现槽仍被上一替换占用，拒绝提前提交替换配置".to_owned(),
+        ));
+    }
+    let effective = started.effective;
+    let negotiation = nndesk_media::apply_effective_format_to_negotiation(
+        &record.negotiated,
+        requested_codec,
+        requested_chroma,
+        requested_depth,
+        &effective,
+        runtime_recovered,
+    );
+    let commit_result = match profile_fence.as_ref() {
+        Some(update) => {
+            commit_profile_negotiation(&ctx.orchestrator, ctx.session_id, update, negotiation)
+        }
+        None => commit_recovery_negotiation(
+            &ctx.orchestrator,
+            ctx.session_id,
+            expected_session_generation,
+            &expected_committed_profile,
+            negotiation,
+        ),
+    };
+    let negotiation = match commit_result {
+        Ok(committed) => committed,
+        Err(err) => {
+            let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = started.runner.shutdown(stop_deadline);
+            })
+            .await;
+            return Err(err);
+        }
+    };
+    if let Some(mode) = cursor_mode {
+        ctx.subordinate_runners.set_cursor_requested_mode(mode);
+    }
+    let primary_generation = ctx
+        .subordinate_runners
+        .attach_primary_runner(&started.runner, display_id)
+        .ok_or_else(|| AppError::Conflict("主屏 runner 在提交时已过期".to_owned()))?;
     drop(crate::host_pumps::spawn_host_media_fatal_watcher(
         started.runner.fatal_exit_receiver(),
         Arc::clone(&ctx.peer_ctrl),
@@ -579,7 +756,6 @@ async fn rebuild_desktop_media_runner_with_request(
         ctx.cancel_ctrl.clone(),
     ));
     let recovery_rx = started.runner.encoder_recovery_receiver();
-    let effective = started.effective;
     *ctx.active_codec.lock().unwrap_or_else(|p| p.into_inner()) = effective.codec;
     let mut committed_cfg = started.encoder_config.clone();
     committed_cfg.bitrate_kbps = connection_cfg.bitrate_kbps;
@@ -587,19 +763,22 @@ async fn rebuild_desktop_media_runner_with_request(
     ctx.active_hw_encode
         .store(effective.hw_accelerated, Ordering::Release);
     started.runner.request_idr();
-    let _ = ctx
-        .webrtc_slot
-        .send_control_prefer_p2p(
-            &ctx.peer_ctrl,
-            &build_host_peer_capabilities_ext(effective.hw_accelerated, started.capture_backend),
-        )
-        .await;
-
     let old_runner = ctx
         .runner_for_ctrl
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .take();
+    let encoded_receiver = started.runner.encoded_receiver().clone();
+    // 先发布可被协调重放命中的新运行器，再暴露接收端，最后才等待能力回包与关闭旧实例。
+    *ctx.runner_for_ctrl
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
+    ctx.subordinate_runners
+        .reconcile_cursor_capture_modes()
+        .await;
+    *ctx.encoded_rx_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = (encoded_receiver, primary_generation);
     if let Some(mut runner) = old_runner {
         let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
         let _ = tokio::task::spawn_blocking(move || {
@@ -607,19 +786,19 @@ async fn rebuild_desktop_media_runner_with_request(
         })
         .await;
     }
-    *ctx.encoded_rx_slot
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = started.runner.encoded_receiver().clone();
-    *ctx.cursor_rx_slot.lock().unwrap_or_else(|p| p.into_inner()) =
-        started.runner.cursor_receiver().clone();
-    *ctx.runner_for_ctrl
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
+    let _ = ctx
+        .webrtc_slot
+        .send_control_prefer_p2p(
+            &ctx.peer_ctrl,
+            &build_host_peer_capabilities_ext(effective.hw_accelerated, started.capture_backend),
+        )
+        .await;
+    drop(
+        ctx.subordinate_runners
+            .spawn_primary_cursor_pump(&ctx.cancel_ctrl),
+    );
     ctx.subordinate_runners.invalidate_primary_applied();
-    let generation = ctx
-        .primary_runner_generation
-        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-        + 1;
+    let generation = primary_generation;
     ctx.primary_recovery_exhausted
         .store(false, std::sync::atomic::Ordering::Release);
     drop(spawn_primary_encoder_recovery_watcher(
@@ -628,28 +807,6 @@ async fn rebuild_desktop_media_runner_with_request(
         generation,
     ));
 
-    let record = ctx
-        .orchestrator
-        .active_sessions()
-        .into_iter()
-        .find(|r| r.session_id == ctx.session_id)
-        .unwrap_or(fallback_record);
-    let mut negotiation = nndesk_media::apply_effective_format_to_negotiation(
-        &record.negotiated,
-        requested_codec,
-        requested_chroma,
-        requested_depth,
-        &effective,
-        runtime_recovered,
-    );
-    match ctx.orchestrator.commit_effective_stream(
-        ctx.session_id,
-        record.session_generation,
-        negotiation.clone(),
-    ) {
-        Ok(committed) => negotiation = committed,
-        Err(err) => warn!(session_id = %ctx.session_id, "提交生效流配置失败：{err}"),
-    }
     Ok(negotiation)
 }
 
@@ -737,6 +894,8 @@ pub(crate) fn spawn_primary_encoder_recovery_watcher(
                     request.clone(),
                     display_id,
                     true,
+                    None,
+                    None,
                 )
                 .await
                 {

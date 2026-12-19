@@ -13,6 +13,7 @@ use gpui_kit::{
     point, prelude::*, px, size,
 };
 use nndesk_application::{KeyState, NormalizedCoord};
+use nndesk_domain::CursorOverlayPlacement;
 
 #[path = "video_canvas_geometry.rs"]
 mod geometry;
@@ -21,7 +22,7 @@ mod store;
 
 pub use geometry::{
     ScaleMode, ViewportGeometry, WHEEL_MICRO_STEPS_PER_NOTCH, WHEEL_PIXELS_PER_NOTCH,
-    compute_cursor_overlay_bounds, map_scroll_delta_to_wheel,
+    compute_cursor_overlay_bounds, compute_cursor_overlay_bounds_at, map_scroll_delta_to_wheel,
 };
 pub use store::{CursorOverlayStore, VideoFrameStore};
 
@@ -49,14 +50,19 @@ pub fn render(
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
+    // 渲染前同步桥接最新光标快照，确保裁决读到协调器最新确认状态。
+    view.sync_cursor_snapshot_from_bridge(cx);
     let current_frame = view.frame_store.current_image_with_flag();
-    let cursor_overlay = if view.should_render_custom_cursor() {
+    let decision = view.resolve_cursor_render_decision();
+    view.last_cursor_decision = decision;
+    let cursor_overlay = if decision.overlay.is_some() {
         view.cursor_overlay
             .current_image_with_flag()
             .map(|(img, flag)| (img, flag, view.cursor_overlay.metrics()))
     } else {
         None
     };
+    let overlay_placement = decision.overlay;
     let pointer_local = view.local_pointer_canvas;
     let resolution = view.effective_resolution();
     let scale_mode = view.scale_mode;
@@ -121,27 +127,45 @@ pub fn render(
                 painted_flag.store(true, Ordering::Release);
             }
 
-            if let Some((cursor_image, cursor_painted, (cw, ch, hx, hy))) = cursor_overlay
-                && let Some(pointer) = pointer_local
-                && let Some((cx_px, cy_px, draw_w, draw_h)) =
-                    compute_cursor_overlay_bounds(&geometry, pointer, cw, ch, hx, hy)
-            {
-                let cursor_bounds = Bounds::new(
-                    point(bounds.origin.x + px(cx_px), bounds.origin.y + px(cy_px)),
-                    size(px(draw_w), px(draw_h)),
-                );
-                if window
-                    .paint_image(
-                        bounds,
-                        cursor_bounds,
-                        Corners::default(),
-                        cursor_image,
-                        0,
-                        false,
-                    )
-                    .is_ok()
+            if let Some((cursor_image, cursor_painted, (cw, ch, hx, hy))) = cursor_overlay {
+                // 按决策中的叠加位置来源绘制：RemoteNormalized 使用宿主权威归一化坐标，
+                // LocalPointer 使用本地指针位置；两者都必须先隐藏本地原生光标。
+                let overlay_origin = match overlay_placement {
+                    Some(CursorOverlayPlacement::RemoteNormalized { x_norm, y_norm }) => {
+                        // 将归一化坐标（0..=65535）映射到画布局部逻辑像素坐标。
+                        let (img_x, img_y, img_w, img_h) = geometry.image_bounds();
+                        if img_w <= 0.0 || img_h <= 0.0 {
+                            None
+                        } else {
+                            let rel_x = f32::from(x_norm) / 65535.0;
+                            let rel_y = f32::from(y_norm) / 65535.0;
+                            Some((img_x + rel_x * img_w, img_y + rel_y * img_h))
+                        }
+                    }
+                    Some(CursorOverlayPlacement::LocalPointer) => pointer_local,
+                    None => None,
+                };
+                if let Some((px_x, px_y)) = overlay_origin
+                    && let Some((cx_px, cy_px, draw_w, draw_h)) =
+                        compute_cursor_overlay_bounds_at(&geometry, (px_x, px_y), cw, ch, hx, hy)
                 {
-                    cursor_painted.store(true, Ordering::Release);
+                    let cursor_bounds = Bounds::new(
+                        point(bounds.origin.x + px(cx_px), bounds.origin.y + px(cy_px)),
+                        size(px(draw_w), px(draw_h)),
+                    );
+                    if window
+                        .paint_image(
+                            bounds,
+                            cursor_bounds,
+                            Corners::default(),
+                            cursor_image,
+                            0,
+                            false,
+                        )
+                        .is_ok()
+                    {
+                        cursor_painted.store(true, Ordering::Release);
+                    }
                 }
             }
         },

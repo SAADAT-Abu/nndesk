@@ -25,7 +25,7 @@ use nndesk_domain::VideoCodecKind;
 use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
 use tracing::{info, warn};
 
-use crate::frame_pool::FrameBufferPool;
+use crate::{frame_pool::FrameBufferPool, pipeline::cursor_mailbox::CursorModeControl};
 
 /// 画面从动态转为静止后自动补编的最大细化 P 帧数量。
 pub const STILL_FRAME_REFINEMENT_COUNT: u8 = 6;
@@ -374,6 +374,9 @@ pub(crate) struct PacketDispatchInput<'a> {
     pub(crate) meta: EncodedPacketMeta,
     pub(crate) is_keepalive: bool,
     pub(crate) payload: Vec<u8>,
+    /// 媒体层 sidecar epoch，避免修改 application/domain 的公开采集与编码帧类型。
+    pub(crate) cursor_capture_epoch: u64,
+    pub(crate) cursor_mode: Option<&'a CursorModeControl>,
     pub(crate) encoded_tx: &'a Sender<EncodedFrame>,
     pub(crate) counters: &'a SharedHostCounters,
 }
@@ -381,6 +384,7 @@ pub(crate) struct PacketDispatchInput<'a> {
 /// 编码产物投递结果。
 pub(crate) enum PacketDispatchOutcome {
     Sent,
+    StaleEpochNeedsIdr,
     ChannelFullNeedsIdr,
     Disconnected,
 }
@@ -392,6 +396,14 @@ pub(crate) fn dispatch_encoded_packet(
     non_kf_attempts: &mut u8,
     input: PacketDispatchInput<'_>,
 ) -> PacketDispatchOutcome {
+    // 短锁覆盖最终 epoch 检查、序号分配、边界发布和 try_send；陈旧异步产物在计数前退出。
+    let _epoch_guard = input
+        .cursor_mode
+        .and_then(|control| control.lock_epoch(input.cursor_capture_epoch));
+    if input.cursor_mode.is_some() && _epoch_guard.is_none() {
+        return PacketDispatchOutcome::StaleEpochNeedsIdr;
+    }
+
     let mut flags = FrameFlags::empty().with(FrameFlags::END_OF_ACCESS_UNIT);
     if input.meta.is_keyframe {
         flags = flags.with(FrameFlags::KEY_FRAME);
@@ -409,8 +421,9 @@ pub(crate) fn dispatch_encoded_packet(
     if input.meta.is_chroma_444 {
         flags = flags.with(FrameFlags::CHROMA_444);
     }
+    let encoded_frame_seq = *frame_seq;
     let header = VideoFrameHeader::new(
-        *frame_seq,
+        encoded_frame_seq,
         input.capture_timestamp_us,
         input.display_id,
         WireVideoCodec::from_domain(input.codec),
@@ -432,6 +445,18 @@ pub(crate) fn dispatch_encoded_packet(
         .counters
         .encoded_frames
         .fetch_add(1, Ordering::Relaxed);
+
+    // 每条管线只有一个编码生产者，消费者只会释放槽位；先确认有容量，再紧邻 try_send 发布边界，
+    // 避免队列满时把尚未交付的帧序号错误地发布为迁移边界。
+    let queue_has_capacity = input
+        .encoded_tx
+        .capacity()
+        .is_none_or(|capacity| input.encoded_tx.len() < capacity);
+    if queue_has_capacity && let Some(control) = input.cursor_mode {
+        control
+            .boundary()
+            .publish_encoded(input.cursor_capture_epoch, encoded_frame_seq);
+    }
 
     match input.encoded_tx.try_send(EncodedFrame {
         header,

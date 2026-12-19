@@ -10,7 +10,8 @@ mod aux;
 
 pub(super) use aux::{
     AbrLoopArgs, ClipboardTxArgs, DatagramRxArgs, spawn_abr_loop_task, spawn_audio_tx_task,
-    spawn_clipboard_tx_task, spawn_datagram_rx_task, spawn_primary_video_and_cursor_bridges,
+    spawn_clipboard_tx_task, spawn_cursor_publisher, spawn_datagram_rx_task,
+    spawn_primary_video_bridge,
 };
 
 use std::{
@@ -20,23 +21,34 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError, CodecCapabilities, ReliableInputEvent, ShutdownDeadline,
+    AppError, CodecCapabilities, ControlMessage, CursorCaptureMode, CursorMode, ReliableInputEvent,
+    ShutdownDeadline,
     ports::media::{DisplayInfo, EncoderConfig, InputInjector},
     resolve_h264_profile_hint,
 };
 use nndesk_domain::VideoCodecKind;
 use nndesk_media::{
     DEFAULT_FRAME_POOL_MAX_BYTES, EffectiveVideoFormat, EncoderSelectionRequest, FrameBufferPool,
-    HostEncoderRecoveryReceiver, HostMediaConfig, HostMediaRunner, plan_encoder_candidates,
+    HostCursorCommandHandle, HostEncoderRecoveryReceiver, HostMediaConfig, HostMediaRunner,
+    plan_encoder_candidates,
 };
 use nndesk_transport::IrohPeerTransport;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::host_cursor::{
+    CursorPublisher, CursorRunnerSnapshot, HostCursorRegistry, PrimaryCursorConfig,
+    ProvisionalCursorGuard, peer_supports_cursor_presentation,
+};
 use crate::host_service::{
     HostRuntimeDeps, start_host_media_runner_with_meta, start_host_media_runner_with_request,
 };
+
+/// 读取运行器真实邮箱、边界 watch 和稳定身份，供所有主副屏挂载路径复用。
+fn runner_cursor_snapshot(runner: &HostMediaRunner) -> CursorRunnerSnapshot {
+    CursorRunnerSnapshot::from_runner(runner)
+}
 
 /// 免视频流轻量 Plane 0+3 会话专用零副作用输入注入器。
 pub(crate) struct NoopInputInjector;
@@ -367,6 +379,11 @@ trait SubordinateRuntimeHook: Send + Sync {
 #[derive(Clone)]
 pub(crate) struct SubordinateDisplayMap {
     inner: Arc<Mutex<HashMap<u16, SubordinateEntry>>>,
+    primary: Arc<Mutex<Option<HostMediaRunner>>>,
+    cursor: HostCursorRegistry,
+    primary_cursor_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    primary_cursor_session_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    primary_runner_generation: Arc<AtomicU64>,
     budget: Arc<nndesk_media::pipeline::stream_budget::StreamBudget>,
     total: Arc<Mutex<EncoderConfig>>,
     wire_seqs: Arc<Mutex<HashMap<u16, u64>>>,
@@ -393,9 +410,14 @@ impl SubordinateDisplayMap {
     ) -> Self {
         Self {
             budget: Arc::new(nndesk_media::pipeline::stream_budget::StreamBudget::new(
-                primary,
+                Arc::clone(&primary),
                 Arc::clone(&total),
             )),
+            primary,
+            cursor: HostCursorRegistry::default(),
+            primary_cursor_cancel: Arc::new(Mutex::new(None)),
+            primary_cursor_session_cancel: Arc::new(Mutex::new(None)),
+            primary_runner_generation: Arc::new(AtomicU64::new(0)),
             total,
             inner: Arc::new(Mutex::new(HashMap::new())),
             wire_seqs: Arc::new(Mutex::new(HashMap::new())),
@@ -410,6 +432,327 @@ impl SubordinateDisplayMap {
         }
     }
 
+    /// 配置主屏光标首帧策略，返回应写入 HostMediaConfig 的计划采集形态。
+    pub(crate) fn configure_primary_cursor(
+        &self,
+        config: PrimaryCursorConfig<'_>,
+    ) -> CursorCaptureMode {
+        self.cursor.configure_primary(config)
+    }
+
+    /// 登记副屏请求_profile，返回首帧采集形态以及请求是否相对旧流发生变化。
+    pub(crate) fn prepare_subordinate_cursor(
+        &self,
+        display_id: u16,
+        requested_mode: CursorMode,
+        backend_label: &str,
+    ) -> (CursorCaptureMode, bool) {
+        self.cursor
+            .prepare_display(display_id, requested_mode, backend_label)
+    }
+
+    /// 查询副屏是否已活跃，重复订阅时需要原地应用新的光标Profile。
+    pub(crate) fn contains_subordinate(&self, display_id: u16) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&display_id)
+    }
+
+    /// 返回主屏最近确认的真实采集形态，供编码器重建保持光标配置。
+    pub(crate) fn primary_cursor_capture_mode(&self) -> CursorCaptureMode {
+        self.cursor
+            .primary_display_id()
+            .map_or(CursorCaptureMode::Excluded, |display_id| {
+                self.cursor.actual_capture_mode(display_id)
+            })
+    }
+
+    /// 只读判断光标 Profile 是否变化，热重配失败时不修改注册表。
+    pub(crate) fn cursor_requested_mode_changed(&self, mode: CursorMode) -> bool {
+        self.cursor.requested_mode_changed(mode)
+    }
+
+    /// 检查目标主屏当前是否允许安装替换运行器；供 Profile 提交前失败快返。
+    pub(crate) fn can_attach_primary_runner(&self, target_display_id: u16) -> bool {
+        self.cursor.can_attach_primary_runner(target_display_id)
+    }
+
+    /// 暴露同源注册表句柄给共享隐私/捕获策略重试工作线程。
+    pub(crate) fn cursor_registry(&self) -> HostCursorRegistry {
+        self.cursor.clone()
+    }
+
+    /// 为副屏订阅事务创建临时登记守卫，失败或取消时只回收未挂载项。
+    pub(crate) fn provisional_cursor_guard(&self, display_id: u16) -> ProvisionalCursorGuard {
+        ProvisionalCursorGuard::new(self.cursor.clone(), display_id)
+    }
+
+    /// 为成功的组合重建计算首帧光标形态，不提前提交请求状态。
+    pub(crate) fn plan_primary_cursor_mode_for(&self, mode: CursorMode) -> CursorCaptureMode {
+        self.cursor
+            .primary_display_id()
+            .map_or(CursorCaptureMode::Excluded, |display_id| {
+                self.cursor.plan_capture_mode_for(display_id, mode)
+            })
+    }
+
+    /// 将主会话Profile的光标模式传播到主屏和全部副屏。
+    pub(crate) fn set_cursor_requested_mode(&self, mode: CursorMode) -> bool {
+        self.cursor.set_requested_mode(mode)
+    }
+
+    /// 更新物理隐私状态，返回是否需要重新规划主副屏采集形态。
+    pub(crate) fn set_cursor_privacy_active(&self, active: bool) -> bool {
+        self.cursor.set_privacy_active(active)
+    }
+
+    /// 绑定会话唯一有界发布器，主屏、副屏和迟到能力补发共享同一条 FIFO。
+    pub(crate) fn attach_cursor_publisher(&self, publisher: CursorPublisher) {
+        self.cursor.attach_publisher(publisher);
+    }
+
+    /// 处理首次或迟到的对端能力声明，并立即补发所有流的当前呈现与快照。
+    pub(crate) fn handle_peer_capabilities(&self, feature_bits: u64) {
+        let _ = self
+            .cursor
+            .set_peer_supports_cursor_presentation(peer_supports_cursor_presentation(feature_bits));
+    }
+
+    /// 按替换运行器的显式目标显示器接入真实边界订阅，并返回视频桥必须携带的代次；
+    /// 待确认切屏必须转移给新代次而不能回落读取旧主屏绑定。
+    pub(crate) fn attach_primary_runner(
+        &self,
+        runner: &HostMediaRunner,
+        target_display_id: u16,
+    ) -> Option<u64> {
+        let generation = self
+            .primary_runner_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let attached = self.cursor.attach_primary_runner_with_generation(
+            target_display_id,
+            generation,
+            runner_cursor_snapshot(runner),
+        );
+        if attached {
+            Some(generation)
+        } else {
+            let _ = self.primary_runner_generation.compare_exchange(
+                generation,
+                generation.saturating_sub(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            None
+        }
+    }
+
+    /// 与控制上下文共享当前主屏 generation，恢复、视频和光标回调使用同一 fenced ID。
+    pub(crate) fn primary_runner_generation_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.primary_runner_generation)
+    }
+
+    /// 重启主屏边界泵并取消旧泵，编码器重建和确认切屏不会留下旧消费者。
+    pub(crate) fn spawn_primary_cursor_pump(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Option<JoinHandle<()>> {
+        *self
+            .primary_cursor_session_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(cancel.clone());
+        self.restart_primary_cursor_pump()
+    }
+
+    /// 使用会话取消令牌重建主屏泵；确认切屏的首个真实帧可在此处直接调用。
+    fn restart_primary_cursor_pump(&self) -> Option<JoinHandle<()>> {
+        let display_id = self.cursor.primary_display_id()?;
+        let session_cancel = self
+            .primary_cursor_session_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        let pump_cancel = session_cancel.child_token();
+        let previous = self
+            .primary_cursor_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(pump_cancel.clone());
+        if let Some(previous) = previous {
+            previous.cancel();
+        }
+        self.cursor.spawn_pump(display_id, pump_cancel)
+    }
+
+    /// 在视频注册屏障放行前迁移副屏邮箱，并绑定条目自身的 runner generation。
+    pub(crate) fn attach_subordinate_runner(
+        &self,
+        display_id: u16,
+        generation: u64,
+        snapshot: CursorRunnerSnapshot,
+    ) -> bool {
+        self.cursor
+            .attach_runner_with_generation(display_id, generation, snapshot)
+    }
+
+    /// 为已提交副屏启动按显示器隔离的边界感知邮箱泵。
+    pub(crate) fn spawn_subordinate_cursor_pump(
+        &self,
+        display_id: u16,
+        cancel: CancellationToken,
+    ) -> Option<JoinHandle<()>> {
+        self.cursor.spawn_pump(display_id, cancel)
+    }
+
+    /// 在阻塞线程内串行执行有界运行器指令，成功等待边界 watch，失败诚实重发布旧形态。
+    pub(crate) async fn apply_cursor_capture_modes(&self) {
+        let map = self.clone();
+        let _ = tokio::task::spawn_blocking(move || map.apply_cursor_capture_modes_blocking())
+            .await
+            .unwrap_or_default();
+    }
+
+    /// 周期恢复同时核对真实采集屏与光标路由；待切目标或已安装路由偏离时触发重新确认。
+    pub(crate) fn primary_cursor_route_needs_recovery(&self, target_display_id: u16) -> bool {
+        self.cursor
+            .primary_cursor_route_needs_recovery(target_display_id)
+    }
+
+    /// 微秒级主屏锁内复制独立命令句柄，释放轴槽锁后再执行最长 2000ms 的阻塞确认。
+    pub(crate) fn reconcile_primary_cursor_capture(&self) {
+        if !self.cursor.has_pending_capture_reconcile() {
+            return;
+        }
+        let handle = {
+            let guard = self.primary.lock().unwrap_or_else(|p| p.into_inner());
+            guard.as_ref().map(HostMediaRunner::cursor_command_handle)
+        };
+        let Some(handle) = handle else {
+            return;
+        };
+        let Some(display_id) = self.cursor.primary_display_id() else {
+            return;
+        };
+        let Some(generation) = self.cursor.runner_generation(display_id) else {
+            return;
+        };
+        let _ = self.cursor.reconcile_primary_capture_with(
+            display_id,
+            generation,
+            handle.runner_id(),
+            &handle,
+        );
+    }
+
+    /// 短锁快照主屏与全部副屏命令句柄，立即释放运行器/映射锁后再逐流校验并阻塞应用。
+    pub(crate) fn reconcile_all_cursor_captures(&self) {
+        if !self.cursor.has_pending_capture_reconcile() {
+            return;
+        }
+        self.reconcile_primary_cursor_capture();
+        let handles: Vec<(u16, u64, HostCursorCommandHandle)> = {
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .iter()
+                .map(|(display_id, entry)| {
+                    (
+                        *display_id,
+                        entry.generation,
+                        entry.runner.cursor_command_handle(),
+                    )
+                })
+                .collect()
+        };
+        for (display_id, generation, handle) in handles {
+            if !self.cursor.has_pending_capture_reconcile() {
+                break;
+            }
+            let _ = self.cursor.reconcile_primary_capture_with(
+                display_id,
+                generation,
+                handle.runner_id(),
+                &handle,
+            );
+        }
+    }
+
+    /// 将全量栅栏重放整体移出 Tokio 工作线程，供初始化和媒体重建路径等待。
+    pub(crate) async fn reconcile_cursor_capture_modes(&self) {
+        let map = self.clone();
+        let _ = tokio::task::spawn_blocking(move || map.reconcile_all_cursor_captures()).await;
+    }
+
+    /// 主副屏命令均携带当前 generation，过期 runner 的迟到回复不得推进协商状态。
+    fn apply_cursor_capture_modes_blocking(&self) -> Vec<ControlMessage> {
+        self.reconcile_all_cursor_captures();
+        Vec::new()
+    }
+
+    /// 组合重建失败后只恢复请求 Profile；线缆重发布由已恢复协商之后的统一入口执行。
+    pub(crate) fn rollback_cursor_requested_mode(&self, mode: CursorMode) {
+        self.cursor.set_requested_mode(mode);
+    }
+
+    /// 返回未被会话发布器直接入队的重发布消息，生产路径通常已通过有界 FIFO 完成发送。
+    pub(crate) fn reannounce_cursor_presentations(&self) -> Vec<ControlMessage> {
+        self.cursor.reannounce_all()
+    }
+
+    /// 在阻塞线程确认真实显示身份，随后暂存新绑定并取消旧泵；首个目标帧负责原子安装。
+    fn confirm_primary_display_switch_blocking(
+        &self,
+        display_id: u16,
+        backend_label: &str,
+    ) -> Result<u16, AppError> {
+        let guard = self.primary.lock().unwrap_or_else(|p| p.into_inner());
+        let runner = guard
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidState("主屏运行器尚未就绪，无法确认切屏".to_owned()))?;
+        let previous_display = self
+            .cursor
+            .primary_display_id()
+            .ok_or_else(|| AppError::InvalidState("主屏光标绑定尚未就绪".to_owned()))?;
+        let generation = self
+            .cursor
+            .runner_generation(previous_display)
+            .ok_or_else(|| AppError::InvalidState("主屏 runner generation 尚未就绪".to_owned()))?;
+        let actual = runner.switch_display_confirmed(display_id)?;
+        if !self.cursor.prepare_primary_display_switch(
+            actual,
+            backend_label,
+            generation,
+            runner_cursor_snapshot(runner),
+        ) {
+            return Err(AppError::Conflict("切屏时主屏 runner 已被替换".to_owned()));
+        }
+        if let Some(previous) = self
+            .primary_cursor_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            previous.cancel();
+        }
+        runner.request_idr();
+        Ok(actual)
+    }
+
+    /// 显式与拓扑驱动切屏共用同一确认、取消旧泵和绑定暂存事务。
+    pub(crate) async fn confirm_primary_display_switch(
+        &self,
+        display_id: u16,
+        backend_label: &str,
+    ) -> Result<u16, AppError> {
+        let map = self.clone();
+        let backend_label = backend_label.to_owned();
+        tokio::task::spawn_blocking(move || {
+            map.confirm_primary_display_switch_blocking(display_id, &backend_label)
+        })
+        .await
+        .map_err(|err| AppError::Internal(format!("确认切屏任务失败：{err}")))?
+    }
+
     /// 四类副屏启动/重建的唯一配置构造点，强制绑定当前屏幕的发送背压 token。
     /// 运行钩子可观察实际配置；回调前已释放钩子锁，避免回调反向访问映射时死锁。
     fn subordinate_media_config(
@@ -418,6 +761,7 @@ impl SubordinateDisplayMap {
         target_fps: u16,
         peer: &IrohPeerTransport,
     ) -> HostMediaConfig {
+        self.cursor.ensure_subordinate_display(display_id);
         let config = HostMediaConfig {
             initial_display_id: display_id,
             target_fps,
@@ -426,6 +770,7 @@ impl SubordinateDisplayMap {
             cursor_queue_depth: 4,
             ..HostMediaConfig::default()
         }
+        .with_cursor_capture_mode(self.cursor.actual_capture_mode(display_id))
         .with_backpressure_token(peer.video_send_backpressure_token(display_id));
         let hook = {
             let guard = self.runtime_hook.lock().unwrap_or_else(|p| p.into_inner());
@@ -479,7 +824,12 @@ impl SubordinateDisplayMap {
                         }
                         frame.header.display_id = display_id;
                         if seq_sender
-                            .send_sequenced_video_frame_owned(&peer, frame.header, frame.payload)
+                            .send_sequenced_video_frame_owned(
+                                &peer,
+                                frame.header,
+                                frame.payload,
+                                generation,
+                            )
                             .is_err()
                         {
                             break;
@@ -494,11 +844,27 @@ impl SubordinateDisplayMap {
 
     /// 确认当前映射仍拥有该显示器指定代次，旧候选或已退订实例不得发布。
     fn owns_generation(&self, display_id: u16, generation: u64) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&display_id)
-            .is_some_and(|entry| entry.generation == generation)
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = guard.get(&display_id) else {
+            return false;
+        };
+        if entry.generation != generation {
+            return false;
+        }
+        let identity = entry.runner.runner_id();
+        if self
+            .cursor
+            .runner_binding_matches(display_id, generation, identity)
+        {
+            return true;
+        }
+        // 直接 Map 挂载也必须补齐真实光标绑定；身份或代次冲突时宁可停桥也不转发无边界帧。
+        self.cursor.ensure_subordinate_display(display_id);
+        self.cursor.attach_runner_with_generation(
+            display_id,
+            generation,
+            runner_cursor_snapshot(&entry.runner),
+        )
     }
 
     /// 在锁内为编码恢复事件裁决替换权；退避重试必须匹配配置代次，新事件则读取最新配置。
@@ -932,6 +1298,9 @@ impl SubordinateDisplayMap {
             recovery_rx,
         } = submission;
         let new_generation = replacement.as_ref().map_or(0, |entry| entry.generation);
+        let cursor_snapshot = replacement
+            .as_ref()
+            .map(|entry| runner_cursor_snapshot(&entry.runner));
         let (outcome, old, rebuild_jobs) = {
             let rebalance_guard = self
                 .rebalance_lock
@@ -956,11 +1325,17 @@ impl SubordinateDisplayMap {
                         CandidateCommitOutcome::StaleConfigOnly
                     }
                     Some(_) => {
-                        old = guard.insert(
-                            display_id,
-                            replacement.take().expect("candidate replacement"),
-                        );
-                        CandidateCommitOutcome::Committed
+                        if let Some(snapshot) = cursor_snapshot.clone()
+                            && !self.attach_subordinate_runner(display_id, new_generation, snapshot)
+                        {
+                            CandidateCommitOutcome::SupersededOrRemoved
+                        } else {
+                            old = guard.insert(
+                                display_id,
+                                replacement.take().expect("candidate replacement"),
+                            );
+                            CandidateCommitOutcome::Committed
+                        }
                     }
                 }
             };
@@ -980,6 +1355,18 @@ impl SubordinateDisplayMap {
             self.spawn_rebuild_retry(job);
         }
         if outcome == CandidateCommitOutcome::Committed {
+            if cursor_snapshot.is_some() {
+                let pump = self.spawn_subordinate_cursor_pump(display_id, new_cancel.clone());
+                if let Some(pump) = pump
+                    && let Some(entry) = self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_mut(&display_id)
+                {
+                    entry.tasks.push(pump);
+                }
+            }
             self.spawn_subordinate_recovery_watcher(
                 display_id,
                 new_generation,
@@ -1352,32 +1739,85 @@ impl SubordinateDisplayMap {
         peer: &IrohPeerTransport,
         mut header: nndesk_protocol::VideoFrameHeader,
         payload: Vec<u8>,
+        runner_generation: u64,
     ) -> Result<(), AppError> {
+        let runner_frame_seq = header.frame_seq;
+        let display_id = header.display_id;
+        if !self
+            .cursor
+            .accepts_video_frame(display_id, runner_generation)
+        {
+            return Ok(());
+        }
         let maybe_bridge = self
             .webrtc_bridge
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        if let Some(ref bridge) = maybe_bridge
-            && bridge.should_hold_relay_video()
-        {
-            return Ok(());
-        }
         let mut seqs = self
             .wire_seqs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = seqs.entry(header.display_id).or_insert(1);
-        header.frame_seq = *entry;
-        *entry = entry.saturating_add(1);
-        drop(seqs);
-        if let Some(bridge) = maybe_bridge
-            && bridge.try_send_video_frame(&header, &payload)?
+        if !self
+            .cursor
+            .accepts_video_frame(display_id, runner_generation)
         {
             return Ok(());
         }
-        let is_keepalive = (header.flags & nndesk_protocol::FrameFlags::STILL_KEEPALIVE) != 0;
-        peer.try_enqueue_video_frame_owned(header, payload, is_keepalive)
+        if !self
+            .cursor
+            .prepare_wire_frame(display_id, runner_generation, runner_frame_seq)
+        {
+            return Ok(());
+        }
+        if let Some(ref bridge) = maybe_bridge
+            && bridge.should_hold_relay_video()
+        {
+            self.cursor
+                .cancel_wire_frame(display_id, runner_generation, runner_frame_seq);
+            return Ok(());
+        }
+        let entry = seqs.entry(display_id).or_insert(1);
+        header.frame_seq = *entry;
+        *entry = entry.saturating_add(1);
+        let wire_frame_seq = header.frame_seq;
+        let send_result = match maybe_bridge.as_ref() {
+            Some(bridge) => match bridge.try_send_video_frame(&header, &payload) {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    let is_keepalive =
+                        (header.flags & nndesk_protocol::FrameFlags::STILL_KEEPALIVE) != 0;
+                    peer.try_enqueue_video_frame_owned(header, payload, is_keepalive)
+                }
+                Err(err) => Err(err),
+            },
+            None => {
+                let is_keepalive =
+                    (header.flags & nndesk_protocol::FrameFlags::STILL_KEEPALIVE) != 0;
+                peer.try_enqueue_video_frame_owned(header, payload, is_keepalive)
+            }
+        };
+        if let Err(err) = send_result {
+            *entry = wire_frame_seq;
+            self.cursor
+                .cancel_wire_frame(display_id, runner_generation, runner_frame_seq);
+            return Err(err);
+        }
+        let outcome = self.cursor.on_wire_frame(
+            display_id,
+            runner_generation,
+            runner_frame_seq,
+            wire_frame_seq,
+        );
+        drop(seqs);
+        if outcome.display_switched {
+            drop(self.restart_primary_cursor_pump());
+        }
+        if outcome.needs_capture_reconcile {
+            self.cursor.lock().pending_capture_reconcile = true;
+            self.cursor.reconcile_notify.notify_one();
+        }
+        Ok(())
     }
 
     /// 对指定 `display_id` 的从属运行器请求立即输出 IDR 关键帧，返回是否命中。
@@ -1424,6 +1864,8 @@ impl SubordinateDisplayMap {
         if self.request_idr_for(display_id) {
             return Ok(());
         }
+        // 直接调用订阅入口同样受事务保护，媒体启动失败或取消时回滚未挂载临时绑定。
+        let mut cursor_registration = self.provisional_cursor_guard(display_id);
 
         let (disp_w, disp_h) = displays
             .iter()
@@ -1466,6 +1908,7 @@ impl SubordinateDisplayMap {
         let effective = started.effective;
         let effective_cfg = started.encoder_config;
         let runner = started.runner;
+        let cursor_snapshot = runner_cursor_snapshot(&runner);
         runner.request_idr();
         let recovery_rx = runner.encoder_recovery_receiver();
         let sub_cancel = session_cancel.child_token();
@@ -1507,14 +1950,28 @@ impl SubordinateDisplayMap {
             } else if let Some(existing) = guard.get(&display_id) {
                 existing.runner.request_idr();
                 Some(entry)
-            } else {
+            } else if self.attach_subordinate_runner(display_id, generation, cursor_snapshot) {
                 guard.insert(display_id, entry);
                 None
+            } else {
+                Some(entry)
             }
         };
         let committed = duplicate.is_none();
         self.rebalance();
         let _ = reg_tx.send(committed);
+        if committed {
+            let pump = self.spawn_subordinate_cursor_pump(display_id, sub_cancel.clone());
+            if let Some(pump) = pump
+                && let Some(entry) = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_mut(&display_id)
+            {
+                entry.tasks.push(pump);
+            }
+        }
         if let Some(dup) = duplicate {
             stop_entry(dup, ShutdownDeadline::from_timeout(Duration::from_secs(2))).await;
         } else {
@@ -1530,6 +1987,7 @@ impl SubordinateDisplayMap {
                 recovery_rx,
             );
         }
+        cursor_registration.commit();
         Ok(())
     }
 
@@ -1786,7 +2244,8 @@ impl SubordinateDisplayMap {
     /// 当虚拟屏拔除或物理拓扑恢复后，自动清理不再存在于拓扑中的从属副屏采集运行器。
     /// 拔屏后立即归还连接带宽，无需等待线程退出。
     pub(crate) async fn prune_removed_displays(&self, active_ids: &HashSet<u16>) {
-        let stale: Vec<SubordinateEntry> = {
+        self.cursor.prune_displays_not_in(active_ids);
+        let stale: Vec<(u16, SubordinateEntry)> = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let keys: Vec<u16> = guard
                 .keys()
@@ -1794,11 +2253,12 @@ impl SubordinateDisplayMap {
                 .filter(|id| !active_ids.contains(id))
                 .collect();
             keys.into_iter()
-                .filter_map(|id| guard.remove(&id))
+                .filter_map(|id| guard.remove(&id).map(|entry| (id, entry)))
                 .collect()
         };
         self.rebalance();
-        for entry in stale {
+        for (display_id, entry) in stale {
+            self.cursor.remove_display(display_id);
             stop_entry(
                 entry,
                 ShutdownDeadline::from_timeout(Duration::from_secs(2)),
@@ -1815,6 +2275,8 @@ impl SubordinateDisplayMap {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&display_id);
+        // 即使媒体运行器从未安装，也必须无条件回收预登记副屏，避免幽灵项永久阻塞收敛。
+        self.cursor.remove_display(display_id);
         if let Some(entry) = removed {
             self.rebalance();
             stop_entry(
@@ -1827,14 +2289,14 @@ impl SubordinateDisplayMap {
 
     /// 会话关闭时并行回收全部从属副屏运行器。
     pub(crate) async fn shutdown_all(&self, deadline: ShutdownDeadline) {
-        let entries: Vec<SubordinateEntry> = self
+        let entries: Vec<(u16, SubordinateEntry)> = self
             .inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .drain()
-            .map(|(_, e)| e)
             .collect();
-        for entry in entries {
+        for (display_id, entry) in entries {
+            self.cursor.remove_display(display_id);
             stop_entry(entry, deadline).await;
         }
     }

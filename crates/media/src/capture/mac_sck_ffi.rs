@@ -26,6 +26,8 @@ use crate::{
 
 const MAX_MAC_DISPLAYS: usize = 32;
 const DISPLAY_NAME_CAP: usize = 128;
+/// 原生配置已提交但结果不确定：必须隔离采样并显式恢复，不能按普通超时重试。
+pub(super) const SCK_CURSOR_CONFIG_INDETERMINATE: i32 = -5;
 
 /// macOS 零拷贝采集帧：直接持有 `+1` 引用计数的 `IOSurface` `CVPixelBufferRef` 与对齐后的光标坐标。
 #[derive(Clone)]
@@ -149,7 +151,13 @@ unsafe extern "C" {
         target_height: u32,
         fps: i32,
         pixel_format_fourcc: u32,
+        shows_cursor: i32,
     ) -> *mut c_void;
+    pub(super) fn nndesk_sck_set_shows_cursor(handle: *mut c_void, shows_cursor: i32) -> i32;
+    pub(super) fn nndesk_sck_recover_cursor(handle: *mut c_void);
+    pub(super) fn nndesk_sck_cursor_config_indeterminate(handle: *mut c_void) -> bool;
+    pub(super) fn nndesk_sck_cursor_config_shows_cursor(handle: *mut c_void) -> bool;
+    pub(super) fn nndesk_sck_cursor_config_epoch(handle: *mut c_void) -> u64;
     pub(super) fn nndesk_sck_start(handle: *mut c_void) -> i32;
     pub(super) fn nndesk_sck_update_config(
         handle: *mut c_void,
@@ -255,6 +263,25 @@ pub(super) fn map_sck_start_error(start_rc: i32, cg_display_id: u32) -> AppError
         )),
         other => AppError::Media(format!(
             "启动 ScreenCaptureKit 采集流失败（rc={other}, cg_display_id={cg_display_id}）"
+        )),
+    }
+}
+
+/// 将光标配置请求的原生返回码保留为结构化错误，避免 1500ms 超时被误报为通用媒体失败。
+pub(super) fn map_sck_cursor_error(rc: i32) -> AppError {
+    match rc {
+        -2 | -3801 => {
+            AppError::PermissionDenied(format!("macOS 屏幕录制权限拒绝更新光标合成形态（rc={rc}）"))
+        }
+        SCK_CURSOR_CONFIG_INDETERMINATE => AppError::InvalidState(
+            "ScreenCaptureKit 光标配置结果不确定，采样已隔离并等待显式恢复".to_owned(),
+        ),
+        -3 => AppError::Timeout("更新 ScreenCaptureKit 光标合成形态超时（1500ms）".to_owned()),
+        -4 => AppError::InvalidState(
+            "ScreenCaptureKit 光标配置没有活动流，或请求已被更新的配置取代".to_owned(),
+        ),
+        other => AppError::Media(format!(
+            "更新 ScreenCaptureKit 光标合成形态失败（rc={other}）"
         )),
     }
 }

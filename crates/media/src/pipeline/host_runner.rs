@@ -21,10 +21,17 @@ use nndesk_application::{
         VideoEncoder,
     },
 };
+use nndesk_domain::CursorCaptureMode;
 use tokio::sync::watch;
 use tracing::{debug, error, warn};
 
-use crate::pipeline::host_recovery::{EncoderFailureTracker, HostEncoderFailure};
+use crate::pipeline::{
+    cursor_mailbox::{
+        CursorBoundaryFeed, CursorCaptureBoundary, CursorMailbox, CursorModeControl,
+        apply_cursor_capture_mode, dispatch_cursor_observation,
+    },
+    host_recovery::{EncoderFailureTracker, HostEncoderFailure},
+};
 
 pub(crate) use crate::pipeline::still_keepalive::{
     EncoderPipelineShape, pin_reconfigure_to_captured_dimensions, sleep_for_frame_pacing,
@@ -32,7 +39,12 @@ pub(crate) use crate::pipeline::still_keepalive::{
 };
 
 /// 进程内单调递增的 runner 实例 ID，热替换后可为切屏重试建立独立预算。
-static NEXT_RUNNER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_HOST_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 光标模式控制命令的确认等待上限；采集线程卡死时控制面有界返回而非永久阻塞。
+pub(crate) const CURSOR_MODE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(2000);
+/// 确认切屏与光标命令使用相同的有界控制面预算，Obj-C 内层等待另行收敛到 1500ms。
+pub(crate) const DISPLAY_SWITCH_CONFIRM_TIMEOUT: Duration = Duration::from_millis(2000);
 
 /// 按 gate 标识分片的短锁，避免公开构造字面量增加字段，同时界定暂停与提交的原子临界区。
 static BUDGET_TRANSITION_LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
@@ -169,6 +181,8 @@ pub(crate) struct HostRunnerParts {
     pub(crate) cmd_tx: Sender<HostPipelineCommand>,
     pub(crate) encoded_rx: Receiver<EncodedFrame>,
     pub(crate) cursor_rx: Receiver<CursorInfo>,
+    pub(crate) cursor_mailbox: Arc<CursorMailbox>,
+    pub(crate) cursor_mode: Arc<CursorModeControl>,
     pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) pending_idr: Arc<AtomicBool>,
     /// 与运行器共享的极低预算暂停标志；采集线程无锁读取，控制线程可在队列拥塞时仍可靠切换。
@@ -193,7 +207,9 @@ use crate::{
     frame_pool::FrameBufferPool,
     input::CursorStateTracker,
     pipeline::{
-        HighResTimerGuard, elevate_current_thread_priority, join_with_deadline,
+        HighResTimerGuard, PendingDisplaySwitch, cancel_pending_display_switch,
+        elevate_current_thread_priority, is_pending_display_switch_expired, join_with_deadline,
+        register_pending_display_switch,
         still_keepalive::{
             PacketDispatchInput, PacketDispatchOutcome, SharedHostCounters, StillPacingTracker,
             UnchangedEncodeAction, dispatch_encoded_packet, synthesize_initial_bgra_snapshot,
@@ -201,12 +217,59 @@ use crate::{
     },
 };
 
+/// 可复制的宿主光标命令句柄：只持有共享通道、命令序号与控制态，不借用运行器或宿主互斥锁。
+/// 宿主对账可在短锁内复制句柄，释放锁后再执行最长 2000ms 的阻塞模式确认。
+#[derive(Clone)]
+pub struct HostCursorCommandHandle {
+    runner_id: u64,
+    cmd_tx: Sender<HostPipelineCommand>,
+    next_command_id: Arc<AtomicU64>,
+    cursor_mode: Arc<CursorModeControl>,
+}
+
+impl HostCursorCommandHandle {
+    /// 返回创建句柄时所属运行器的全局唯一单调 ID。
+    pub fn runner_id(&self) -> u64 {
+        self.runner_id
+    }
+
+    /// 读取采集线程已经确认应用的光标配置 `(revision, mode)`，不等待新帧编码。
+    pub fn applied_cursor_capture_state(&self) -> (u64, CursorCaptureMode) {
+        self.cursor_mode.applied_state()
+    }
+
+    /// 在采集线程内热切换光标形态，复用与运行器相同的 2000ms 期限和独立命令 ID 回复。
+    /// 即使枚举相同也进入采集线程，确保 SCK 不确定隔离态仍可执行显式恢复。
+    pub fn set_cursor_capture_mode(
+        &self,
+        mode: CursorCaptureMode,
+    ) -> Result<CursorCaptureMode, AppError> {
+        let command_id = self.next_command_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = bounded(1);
+        let deadline = Instant::now() + CURSOR_MODE_CONFIRM_TIMEOUT;
+        self.cmd_tx
+            .send_timeout(
+                HostPipelineCommand::SetCursorCaptureMode {
+                    command_id,
+                    mode,
+                    reply: reply_tx,
+                },
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .map_err(|err| AppError::Media(format!("下发光标采集形态指令失败：{err}")))?;
+        wait_for_command_reply(reply_rx, command_id, deadline, "光标采集形态")
+    }
+}
+
 /// 被控端独立 OS 线程媒体管线运行器。
 pub struct HostMediaRunner {
-    instance_id: u64,
+    runner_id: u64,
     cmd_tx: Sender<HostPipelineCommand>,
     encoded_rx: Receiver<EncodedFrame>,
     cursor_rx: Receiver<CursorInfo>,
+    cursor_mailbox: Arc<CursorMailbox>,
+    cursor_mode: Arc<CursorModeControl>,
+    next_command_id: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     /// 无锁合并的待发 IDR 标志：命令通道满或被阻塞时仍保证 100% 送达下一轮采集/编码迭代。
     pending_idr: Arc<AtomicBool>,
@@ -289,6 +352,10 @@ impl HostMediaRunner {
         let (cmd_tx, cmd_rx) = bounded::<HostPipelineCommand>(32);
         let (encoded_tx, encoded_rx) = bounded::<EncodedFrame>(config.encoded_queue_depth.max(1));
         let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
+        let cursor_mailbox = Arc::new(CursorMailbox::new());
+        let cursor_mailbox_for_thread = Arc::clone(&cursor_mailbox);
+        let cursor_mode = Arc::new(CursorModeControl::new(config.cursor_capture_mode));
+        let cursor_mode_for_thread = Arc::clone(&cursor_mode);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let pending_idr = Arc::new(AtomicBool::new(false));
         let budget_paused = Arc::new(AtomicBool::new(false));
@@ -333,6 +400,16 @@ impl HostMediaRunner {
                         return;
                     }
                 };
+                let mut capturer = capturer;
+                match capturer.set_cursor_capture_mode(config.cursor_capture_mode) {
+                    Ok(actual) => {
+                        cursor_mode_for_thread.initialize(actual, config.initial_frame_seq.max(1))
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                }
                 let startup_gate = if wait_validated_output {
                     Some(StartupValidationGate {
                         ready_tx,
@@ -352,6 +429,8 @@ impl HostMediaRunner {
                     cmd_rx,
                     encoded_tx,
                     cursor_tx,
+                    cursor_mailbox: cursor_mailbox_for_thread,
+                    cursor_mode: cursor_mode_for_thread,
                     stop_flag: stop_for_thread,
                     pending_idr: pending_idr_for_thread,
                     budget_paused: budget_paused_for_thread,
@@ -364,6 +443,8 @@ impl HostMediaRunner {
                     capture_backend_label: capture_backend_label_for_thread,
                     fatal_exit: fatal_exit_for_thread,
                     encoder_recovery: encoder_recovery_for_thread,
+                    require_fresh_cursor_frame: false,
+                    pending_display_switch: None,
                 };
                 run_host_loop(ctx);
             })
@@ -374,6 +455,8 @@ impl HostMediaRunner {
                 cmd_tx,
                 encoded_rx,
                 cursor_rx,
+                cursor_mailbox,
+                cursor_mode,
                 stop_flag,
                 pending_idr,
                 budget_paused,
@@ -403,10 +486,13 @@ impl HostMediaRunner {
     /// 调用方必须保证各字段来自同一 `spawn_internal` 实例，避免控制标志或实际显示器 ID 跨实例错配。
     pub(crate) fn from_parts(parts: HostRunnerParts) -> Self {
         Self {
-            instance_id: NEXT_RUNNER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            runner_id: NEXT_HOST_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
             cmd_tx: parts.cmd_tx,
             encoded_rx: parts.encoded_rx,
             cursor_rx: parts.cursor_rx,
+            cursor_mailbox: parts.cursor_mailbox,
+            cursor_mode: parts.cursor_mode,
+            next_command_id: Arc::new(AtomicU64::new(1)),
             stop_flag: parts.stop_flag,
             pending_idr: parts.pending_idr,
             budget_paused: parts.budget_paused,
@@ -449,6 +535,67 @@ impl HostMediaRunner {
     /// 返回去重后的光标增量事件接收端。
     pub fn cursor_receiver(&self) -> &Receiver<CursorInfo> {
         &self.cursor_rx
+    }
+
+    /// 克隆无损最新状态邮箱；新宿主泵应优先使用它替代有界兼容通道。
+    pub fn cursor_mailbox(&self) -> Arc<CursorMailbox> {
+        Arc::clone(&self.cursor_mailbox)
+    }
+
+    /// 返回采集线程最近确认的真实光标采集形态，而非仅记录控制面请求值。
+    pub fn cursor_capture_mode(&self) -> CursorCaptureMode {
+        self.cursor_mode.mode()
+    }
+
+    /// 返回同步无损边界 FIFO；视频桥收到帧后可立即按帧序号排空，不依赖异步 watcher。
+    pub fn cursor_boundary_feed(&self) -> CursorBoundaryFeed {
+        self.cursor_mode.boundary_feed()
+    }
+
+    /// 订阅真实编码投递确认的光标表示边界；初始值为 revision 0、帧序号 1。
+    pub fn cursor_capture_boundary_rx(&self) -> watch::Receiver<CursorCaptureBoundary> {
+        self.cursor_mode.boundary_receiver()
+    }
+
+    /// 兼容 Worker 3 过渡期的 watch 接收器别名；新代码应优先使用无损 `cursor_boundary_feed`。
+    pub fn cursor_boundary_receiver(&self) -> watch::Receiver<CursorCaptureBoundary> {
+        self.cursor_capture_boundary_rx()
+    }
+
+    /// 返回采集线程已经应用的平台配置 `(revision, mode)`，不等待首个迁移帧编码。
+    /// 它与 `CursorBoundaryFeed::latest` 表示的“已呈现边界”故意保持分离。
+    pub fn applied_cursor_capture_state(&self) -> (u64, CursorCaptureMode) {
+        self.cursor_mode.applied_state()
+    }
+
+    /// 兼容旧宿主迁移的预编码暂存序号；新呈现逻辑必须使用 `cursor_boundary_feed` 的真实投递边界。
+    pub fn cursor_capture_mode_effective_frame_seq(&self) -> u64 {
+        self.cursor_mode.effective_frame_seq()
+    }
+
+    /// 返回模式确认修订号，重连或运行器替换时可据此丢弃旧确认。
+    pub fn cursor_capture_mode_revision(&self) -> u64 {
+        self.cursor_mode.revision()
+    }
+
+    /// 在采集线程内热切换光标形态，整个下发与确认过程最长等待 2000ms。
+    /// 每个命令拥有独立 ID 和有界回复通道，慢命令的迟到完成不会污染后续调用。
+    /// macOS SCK 原生确认超时会返回独立的不确定态 `InvalidState`；后台恢复确认前不得视为已应用。
+    pub fn set_cursor_capture_mode(
+        &self,
+        mode: CursorCaptureMode,
+    ) -> Result<CursorCaptureMode, AppError> {
+        self.cursor_command_handle().set_cursor_capture_mode(mode)
+    }
+
+    /// 返回可克隆的光标命令句柄；宿主可在短锁内复制后释放所有运行器/映射锁再执行阻塞确认。
+    pub fn cursor_command_handle(&self) -> HostCursorCommandHandle {
+        HostCursorCommandHandle {
+            runner_id: self.runner_id,
+            cmd_tx: self.cmd_tx.clone(),
+            next_command_id: Arc::clone(&self.next_command_id),
+            cursor_mode: Arc::clone(&self.cursor_mode),
+        }
     }
 
     /// 非阻塞请求下一帧立即输出带内联参数集的 IDR 关键帧。
@@ -495,9 +642,14 @@ impl HostMediaRunner {
             .map_err(|err| AppError::Media(format!("下发编码器重配指令失败：{err}")))
     }
 
-    /// 返回进程内单调递增的运行器实例 ID，供主屏热替换后独立计算切屏重试预算。
+    /// 返回从 1 开始分配的全局单调 runner ID；该值不依赖对象地址，移动后保持不变。
+    pub fn runner_id(&self) -> u64 {
+        self.runner_id
+    }
+
+    /// 兼容旧调用方的 ID别名，语义与 `runner_id` 完全一致。
     pub fn instance_id(&self) -> u64 {
-        self.instance_id
+        self.runner_id()
     }
 
     /// 返回采集线程最近真实帧确认的显示器 ID；切屏候选和 `select_display` 成功都不会提前发布。
@@ -512,6 +664,43 @@ impl HostMediaRunner {
         self.cmd_tx
             .try_send(HostPipelineCommand::SwitchDisplay(display_id))
             .map_err(|err| AppError::Media(format!("下发切屏指令失败：{err}")))
+    }
+
+    /// 等待首个真实采集帧确认切屏、复位旧光标状态，并返回该帧的实际显示器 ID（最长 2000ms）。
+    /// 保留旧 `switch_display` 给迁移期调用方，新调用方不应再依赖共享确认原子。
+    pub fn switch_display_confirmed(&self, display_id: u16) -> Result<u16, AppError> {
+        self.switch_display_confirmed_with_timeout(display_id, DISPLAY_SWITCH_CONFIRM_TIMEOUT)
+    }
+
+    /// 在调用方指定期限内确认切屏；超时或提前返回会取消媒体侧等待并回滚到上次确认显示器。
+    /// 该可配置入口也供确定性回归测试使用，成功回复前媒体侧已经提交真实帧 ID。
+    pub fn switch_display_confirmed_with_timeout(
+        &self,
+        display_id: u16,
+        timeout: Duration,
+    ) -> Result<u16, AppError> {
+        let command_id = self.next_command_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = bounded(1);
+        let deadline = Instant::now() + timeout;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut cancellation = DisplaySwitchCancellationGuard::new(Arc::clone(&cancelled));
+        self.cmd_tx
+            .send_timeout(
+                HostPipelineCommand::SwitchDisplayConfirmed {
+                    command_id,
+                    display_id,
+                    reply: reply_tx,
+                    deadline,
+                    cancelled,
+                },
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .map_err(|err| AppError::Media(format!("下发确认切屏指令失败：{err}")))?;
+        let result = wait_for_command_reply(reply_rx, command_id, deadline, "切换采集显示器");
+        if result.is_ok() {
+            cancellation.disarm();
+        }
+        result
     }
 
     /// 返回当前管线最近真实采集帧的 `(display_id, width, height)`，供宿主机检测显示分辨率静默漂移。
@@ -576,6 +765,8 @@ pub(crate) struct HostLoopContext {
     pub(crate) cmd_rx: Receiver<HostPipelineCommand>,
     pub(crate) encoded_tx: Sender<EncodedFrame>,
     pub(crate) cursor_tx: Sender<CursorInfo>,
+    pub(crate) cursor_mailbox: Arc<CursorMailbox>,
+    pub(crate) cursor_mode: Arc<CursorModeControl>,
     pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) pending_idr: Arc<AtomicBool>,
     pub(crate) budget_paused: Arc<AtomicBool>,
@@ -588,6 +779,66 @@ pub(crate) struct HostLoopContext {
     pub(crate) capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     pub(crate) fatal_exit: watch::Sender<Option<String>>,
     pub(crate) encoder_recovery: watch::Sender<Option<HostEncoderFailure>>,
+    /// DXGI→GDI 回落等后端迁移必须等待新 epoch 的真实采集帧，禁止合成或旧静帧补位。
+    pub(crate) require_fresh_cursor_frame: bool,
+    pub(crate) pending_display_switch: Option<PendingDisplaySwitch>,
+}
+
+/// 在调用方放弃确认等待时置位共享取消标志，防止晚到帧把未确认显示器提交给路由层。
+struct DisplaySwitchCancellationGuard {
+    cancelled: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl DisplaySwitchCancellationGuard {
+    /// 创建默认武装的取消守卫；成功确认后必须显式解除。
+    fn new(cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            cancelled,
+            armed: true,
+        }
+    }
+
+    /// 确认成功后解除守卫，避免回复接收器正常析构触发回滚。
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DisplaySwitchCancellationGuard {
+    /// 超时、错误或 panic 离开时保留终态取消信号，供媒体线程回滚。
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// 在单个命令的绝对截止时间内接收并核对回复 ID，超时或通道关闭均转化为明确的应用错误。
+fn wait_for_command_reply<T>(
+    reply_rx: Receiver<(u64, Result<T, AppError>)>,
+    command_id: u64,
+    deadline: Instant,
+    operation: &str,
+) -> Result<T, AppError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(AppError::Timeout(format!(
+            "等待{operation}确认超时（2000ms）"
+        )));
+    }
+    match reply_rx.recv_timeout(remaining) {
+        Ok((reply_id, result)) if reply_id == command_id => result,
+        Ok((reply_id, _)) => Err(AppError::Internal(format!(
+            "{operation}回复命令 ID 不匹配：期待 {command_id}，实际 {reply_id}"
+        ))),
+        Err(crossbeam_channel::RecvTimeoutError::Timeout) => Err(AppError::Timeout(format!(
+            "等待{operation}确认超时（2000ms）"
+        ))),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Err(AppError::Cancelled(
+            format!("媒体线程已停止，无法确认{operation}"),
+        )),
+    }
 }
 
 /// 判定 Windows 采集错误是否属于可透明降级为 GDI 的确定性 DXGI/D3D11 失败；
@@ -625,14 +876,20 @@ struct HostLoopState {
     capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     active_display_id: u16,
     shared_active_display_id: Arc<AtomicU16>,
+    pending_display_switch: Option<PendingDisplaySwitch>,
     budget_gate: HostBudgetGate,
     frame_seq: u64,
     encoded_scratch: Vec<u8>,
     cursor_tracker: CursorStateTracker,
+    cursor_mailbox: Arc<CursorMailbox>,
+    cursor_mode: Arc<CursorModeControl>,
+    cursor_capture_epoch: u64,
+    awaiting_cursor_epoch_frame: bool,
     frame_interval: Duration,
     captured_dimensions: Option<(u32, u32)>,
     last_pipeline_shape: Option<EncoderPipelineShape>,
     still_frame: Option<CapturedFrame>,
+    still_frame_cursor_epoch: u64,
     still_pacing: StillPacingTracker,
     pending_idr_reencode: bool,
     idr_reencode_non_keyframe_attempts: u8,
@@ -651,20 +908,128 @@ impl HostLoopState {
         self.idr_reencode_non_keyframe_attempts = 0;
     }
 
+    /// 回收旧静帧并复位细化/保活节拍；epoch 游标随缓存一并失效，防止跨迁移重用。
     fn clear_still_frame(&mut self) {
         if let Some(prev) = self.still_frame.take()
             && let Some(pool) = &self.recycle_pool
         {
             pool.recycle(prev.data);
         }
+        self.still_frame_cursor_epoch = 0;
         self.still_pacing.on_reset();
         self.counters.in_keepalive.store(false, Ordering::Release);
     }
 
+    /// 切换到新 epoch 后清空旧采样并禁止一切静帧合成，直到捕获线程取得真实新帧。
+    fn begin_cursor_epoch(&mut self, cursor_capture_epoch: u64) {
+        self.cursor_capture_epoch = cursor_capture_epoch;
+        self.awaiting_cursor_epoch_frame = true;
+        self.clear_still_frame();
+        self.arm_idr_reencode();
+    }
+
+    /// 复位切屏涉及的旧尺寸、静帧、光标与 IDR 状态，供确认、完成和回滚共同复用。
+    fn reset_display_switch_state(&mut self) {
+        self.captured_dimensions = None;
+        self.counters.clear_captured_dimensions();
+        self.clear_still_frame();
+        self.cursor_tracker.reset();
+        self.cursor_mailbox.reset();
+        self.arm_idr_reencode();
+    }
+
+    /// 在采集器确认目标拓扑后复位旧显示器状态，并返回此次确认的实际 ID。
+    /// 共享 ID 仍仅由真实捕获帧发布，保留旧 `active_display_id` 的强确认语义。
+    fn confirm_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
+        self.capturer.select_display(display_id)?;
+        if !capturer_display_confirmed(self.capturer.as_ref(), display_id)? {
+            return Err(AppError::InvalidState(format!(
+                "采集器未确认显示器 #{display_id}，保留原实际采集 ID"
+            )));
+        }
+        self.active_display_id = display_id;
+        self.reset_display_switch_state();
+        Ok(self.active_display_id)
+    }
+
+    /// 受确认切屏只负责选择并复位旧状态；拓扑枚举可能滞后，实际 ID 必须由首个真实帧确认。
+    /// 返回的请求 ID 仅表示 `select_display` 已接受，不会更新局部或共享的实际显示器 ID。
+    fn prepare_confirmed_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
+        self.capturer.select_display(display_id)?;
+        self.reset_display_switch_state();
+        Ok(display_id)
+    }
+
+    /// 放弃未确认切换并恢复上次真实确认的显示器；回复失败本身也会触发同一回滚。
+    fn rollback_display_switch(&mut self, pending: PendingDisplaySwitch, notify_caller: bool) {
+        let previous_display_id = pending.previous_display_id;
+        if let Err(err) = self.capturer.select_display(previous_display_id) {
+            warn!(
+                display_id = previous_display_id,
+                error = %err,
+                "确认切屏回滚时恢复旧采集显示器失败"
+            );
+        }
+        self.active_display_id = previous_display_id;
+        self.shared_active_display_id
+            .store(previous_display_id, Ordering::Release);
+        self.reset_display_switch_state();
+        if notify_caller {
+            let _ = pending.reply.try_send((
+                pending.command_id,
+                Err(AppError::Timeout(format!(
+                    "确认切屏超时，已恢复显示器 #{previous_display_id}"
+                ))),
+            ));
+        }
+    }
+
+    /// 每轮迭代检查终态取消或期限，过期时立即恢复旧显示器并跳过本轮采集。
+    fn rollback_expired_display_switch(&mut self) -> bool {
+        let Some(pending) = self.pending_display_switch.take() else {
+            return false;
+        };
+        if !is_pending_display_switch_expired(&pending) {
+            self.pending_display_switch = Some(pending);
+            return false;
+        }
+        self.rollback_display_switch(pending, true);
+        true
+    }
+
+    /// 在提交真实帧前再次检查期限；回复成功才允许编码，失败则回滚并跳过该晚到帧。
+    fn complete_confirmed_display_switch(&mut self, actual_display_id: u16) -> bool {
+        let Some(pending) = self.pending_display_switch.take() else {
+            return true;
+        };
+        if is_pending_display_switch_expired(&pending) {
+            self.rollback_display_switch(pending, true);
+            return false;
+        }
+        self.active_display_id = actual_display_id;
+        self.shared_active_display_id
+            .store(actual_display_id, Ordering::Release);
+        self.reset_display_switch_state();
+        if pending
+            .reply
+            .try_send((pending.command_id, Ok(actual_display_id)))
+            .is_err()
+        {
+            self.rollback_display_switch(pending, false);
+            return false;
+        }
+        true
+    }
+
     /// 编码前记录代次，再由 commit_if_generation 原子完成检查、序号预留和 try_send。
-    /// payload 准备在短锁外完成；跨暂停边界的产物直接丢弃并重新武装 IDR。
-    fn encode_and_dispatch(&mut self, frame: &CapturedFrame, is_keepalive: bool) -> bool {
-        if self.budget_gate.is_paused() {
+    /// 旧 epoch 采样在编码入口直接丢弃；payload 在短锁外准备，跨暂停边界重新武装 IDR。
+    fn encode_and_dispatch(
+        &mut self,
+        frame: &CapturedFrame,
+        is_keepalive: bool,
+        cursor_capture_epoch: u64,
+    ) -> bool {
+        if cursor_capture_epoch != self.cursor_capture_epoch || self.budget_gate.is_paused() {
             return false;
         }
         let encode_budget_gen = self.budget_gate.generation();
@@ -715,6 +1080,8 @@ impl HostLoopState {
                     meta,
                     is_keepalive,
                     payload: self.encoded_scratch.clone(),
+                    cursor_capture_epoch,
+                    cursor_mode: Some(self.cursor_mode.as_ref()),
                     encoded_tx: &encoded_tx,
                     counters: &counters,
                 };
@@ -737,7 +1104,8 @@ impl HostLoopState {
                 };
                 match outcome {
                     PacketDispatchOutcome::Sent => false,
-                    PacketDispatchOutcome::ChannelFullNeedsIdr => {
+                    PacketDispatchOutcome::StaleEpochNeedsIdr
+                    | PacketDispatchOutcome::ChannelFullNeedsIdr => {
                         self.encoder.request_keyframe();
                         false
                     }
@@ -805,7 +1173,17 @@ impl HostLoopState {
         }
     }
 
+    /// 静止轮询在等待新 epoch 真实帧时完全空转，禁止初始快照、缓存补编和保活旁路该门禁。
     fn handle_unchanged_tick(&mut self) -> bool {
+        if self.awaiting_cursor_epoch_frame {
+            return false;
+        }
+        if self.still_frame.is_some() && self.still_frame_cursor_epoch != self.cursor_capture_epoch
+        {
+            let epoch = self.cursor_capture_epoch;
+            self.begin_cursor_epoch(epoch);
+            return false;
+        }
         let action = self.still_pacing.poll_unchanged_action(
             self.pending_idr_reencode,
             self.still_frame.is_some(),
@@ -834,10 +1212,11 @@ impl HostLoopState {
                     snapshot.height,
                 );
                 self.encoder.request_keyframe();
-                let disc = self.encode_and_dispatch(&snapshot, false);
+                let disc = self.encode_and_dispatch(&snapshot, false, self.cursor_capture_epoch);
                 self.still_pacing
                     .complete_idr_dispatch(true, Instant::now());
                 if !disc {
+                    self.still_frame_cursor_epoch = self.cursor_capture_epoch;
                     self.still_frame = Some(snapshot);
                 } else if let Some(pool) = &self.recycle_pool {
                     pool.recycle(snapshot.data);
@@ -854,15 +1233,26 @@ impl HostLoopState {
         disconnected
     }
 
+    /// 只重编与当前 epoch 相同的真实静帧；发现旧缓存时回收并重新等待新采集帧。
     fn reencode_cached_frame(&mut self, force_idr: bool, is_keepalive: bool) -> bool {
         let Some(mut cached) = self.still_frame.take() else {
             return false;
         };
+        let cached_epoch = self.still_frame_cursor_epoch;
+        if cached_epoch != self.cursor_capture_epoch {
+            if let Some(pool) = &self.recycle_pool {
+                pool.recycle(cached.data);
+            }
+            self.still_frame_cursor_epoch = 0;
+            self.awaiting_cursor_epoch_frame = true;
+            self.arm_idr_reencode();
+            return false;
+        }
         cached.capture_timestamp_us = self.still_pacing.fresh_reencode_timestamp_us();
         if force_idr {
             self.encoder.request_keyframe();
         }
-        let disc = self.encode_and_dispatch(&cached, is_keepalive);
+        let disc = self.encode_and_dispatch(&cached, is_keepalive, cached_epoch);
         let bytes = self.encoded_scratch.len();
         let now = Instant::now();
         if force_idr {
@@ -873,9 +1263,11 @@ impl HostLoopState {
             self.still_pacing.complete_refinement(bytes, now);
         }
         if !disc {
+            self.still_frame_cursor_epoch = cached_epoch;
             self.still_frame = Some(cached);
         } else if let Some(pool) = &self.recycle_pool {
             pool.recycle(cached.data);
+            self.still_frame_cursor_epoch = 0;
         }
         disc
     }
@@ -903,9 +1295,13 @@ impl HostLoopState {
                     .unwrap_or_else(|p| p.into_inner()) = Some("GDI");
                 self.captured_dimensions = None;
                 self.counters.clear_captured_dimensions();
-                self.clear_still_frame();
                 self.cursor_tracker.reset();
-                self.arm_idr_reencode();
+                self.cursor_mailbox.reset();
+                let epoch = self.cursor_mode.commit_forced_transition(
+                    CursorCaptureMode::Excluded,
+                    self.counters.next_frame_seq.load(Ordering::Acquire).max(1),
+                );
+                self.begin_cursor_epoch(epoch);
                 warn!(
                     display_id = self.active_display_id,
                     error = %err,
@@ -970,30 +1366,71 @@ impl HostLoopState {
                         self.arm_idr_reencode();
                     }
                 }
-                HostPipelineCommand::SwitchDisplay(display_id) => {
-                    match self.capturer.select_display(display_id) {
-                        Err(err) => warn!("切换采集显示器 #{display_id} 失败：{err}"),
-                        Ok(()) => {
-                            match capturer_display_confirmed(self.capturer.as_ref(), display_id) {
-                                Ok(true) => {
-                                    self.active_display_id = display_id;
-                                    self.captured_dimensions = None;
-                                    self.counters.clear_captured_dimensions();
-                                    self.clear_still_frame();
-                                    self.cursor_tracker.reset();
-                                    self.arm_idr_reencode();
-                                }
-                                Ok(false) => {
-                                    warn!("采集器未确认显示器 #{display_id}，保留原实际采集 ID");
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        "确认采集显示器 #{display_id} 拓扑失败，保留原实际 ID：{err}"
-                                    );
-                                }
+                HostPipelineCommand::SetCursorCaptureMode {
+                    command_id,
+                    mode,
+                    reply,
+                } => {
+                    let next_frame_seq =
+                        self.counters.next_frame_seq.load(Ordering::Acquire).max(1);
+                    let result = {
+                        let Self {
+                            capturer,
+                            cursor_tracker,
+                            cursor_mailbox,
+                            cursor_mode,
+                            ..
+                        } = self;
+                        apply_cursor_capture_mode(
+                            capturer.as_mut(),
+                            cursor_tracker,
+                            cursor_mailbox,
+                            cursor_mode,
+                            mode,
+                            next_frame_seq,
+                        )
+                    };
+                    let response = match result {
+                        Ok((previous, actual, epoch)) => {
+                            if previous != actual || mode != actual {
+                                self.begin_cursor_epoch(epoch);
                             }
+                            Ok(actual)
                         }
+                        Err(err) => {
+                            warn!("热切换光标采集形态失败：{err}");
+                            Err(err)
+                        }
+                    };
+                    let _ = reply.try_send((command_id, response));
+                }
+                HostPipelineCommand::SwitchDisplay(display_id) => {
+                    cancel_pending_display_switch(&mut self.pending_display_switch);
+                    if let Err(err) = self.confirm_display_switch(display_id) {
+                        warn!("切换采集显示器 #{display_id} 失败：{err}");
                     }
+                }
+                HostPipelineCommand::SwitchDisplayConfirmed {
+                    command_id,
+                    display_id,
+                    reply,
+                    deadline,
+                    cancelled,
+                } => {
+                    let previous_display_id = self.active_display_id;
+                    let result = self.prepare_confirmed_display_switch(display_id);
+                    let pending = PendingDisplaySwitch {
+                        command_id,
+                        reply,
+                        previous_display_id,
+                        deadline,
+                        cancelled,
+                    };
+                    register_pending_display_switch(
+                        &mut self.pending_display_switch,
+                        pending,
+                        result,
+                    );
                 }
                 HostPipelineCommand::Stop => return true,
             }
@@ -1017,6 +1454,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         capture_backend_label: ctx.capture_backend_label,
         active_display_id: ctx.config.initial_display_id,
         shared_active_display_id: ctx.active_display_id,
+        pending_display_switch: ctx.pending_display_switch,
         budget_gate: HostBudgetGate {
             paused: Arc::clone(&ctx.budget_paused),
             generation: Arc::clone(&ctx.budget_generation),
@@ -1025,10 +1463,15 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         frame_seq: ctx.config.initial_frame_seq.max(1),
         encoded_scratch: Vec::with_capacity(256 * 1024),
         cursor_tracker: CursorStateTracker::new(),
+        cursor_mailbox: Arc::clone(&ctx.cursor_mailbox),
+        cursor_mode: Arc::clone(&ctx.cursor_mode),
+        cursor_capture_epoch: ctx.cursor_mode.revision(),
+        awaiting_cursor_epoch_frame: ctx.require_fresh_cursor_frame,
         frame_interval: target_frame_interval(ctx.config.target_fps),
         captured_dimensions: None,
         last_pipeline_shape: None,
         still_frame: None,
+        still_frame_cursor_epoch: 0,
         still_pacing: StillPacingTracker::new(ctx.config.keepalive_interval, Instant::now()),
         pending_idr_reencode: false,
         idr_reencode_non_keyframe_attempts: 0,
@@ -1042,6 +1485,9 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
     let mut was_budget_paused = false;
 
     while !ctx.stop_flag.load(Ordering::Acquire) {
+        if state.rollback_expired_display_switch() {
+            continue;
+        }
         if let Some(gate) = &state.startup_gate
             && Instant::now() >= gate.deadline
         {
@@ -1071,17 +1517,37 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         }
         was_budget_paused = false;
         let tick_start = Instant::now();
-        match state.capturer.capture_next(ctx.config.capture_timeout_ms) {
+        let capture_result = state.capturer.capture_next(ctx.config.capture_timeout_ms);
+        if state.rollback_expired_display_switch() {
+            if let Ok(CaptureOutcome::Frame(frame)) = capture_result
+                && let Some(pool) = &state.recycle_pool
+            {
+                pool.recycle(frame.data);
+            }
+            continue;
+        }
+        match capture_result {
             Ok(CaptureOutcome::Unchanged) => {
                 state
                     .counters
                     .unchanged_polls
                     .fetch_add(1, Ordering::Relaxed);
                 state.counters.record_capture_healthy();
-                if let Some(cursor) = state.capturer.take_pending_cursor()
-                    && let Some(delta) = state.cursor_tracker.filter_delta(cursor)
-                {
-                    let _ = ctx.cursor_tx.try_send(delta);
+                if let Some(cursor) = state.capturer.take_pending_cursor() {
+                    let (width, height) = state.captured_dimensions.unwrap_or_else(|| {
+                        state
+                            .last_pipeline_shape
+                            .map_or((1, 1), |shape| (shape.width, shape.height))
+                    });
+                    dispatch_cursor_observation(
+                        &state.cursor_mailbox,
+                        &mut state.cursor_tracker,
+                        &ctx.cursor_tx,
+                        cursor,
+                        width,
+                        height,
+                        state.cursor_mode.mode(),
+                    );
                 }
                 if state.handle_unchanged_tick() {
                     break;
@@ -1092,21 +1558,27 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                 state.captured_dimensions = None;
                 state.counters.clear_captured_dimensions();
                 state.clear_still_frame();
+                state.cursor_mailbox.reset();
                 state.arm_idr_reencode();
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(CaptureOutcome::Frame(mut frame)) => {
+                if !state.complete_confirmed_display_switch(frame.display_id) {
+                    if let Some(pool) = &state.recycle_pool {
+                        pool.recycle(frame.data);
+                    }
+                    continue;
+                }
+                // 同一采集线程先处理完迁移命令再进入本次捕获，因此该帧必然属于当前 epoch。
+                state.awaiting_cursor_epoch_frame = false;
+                let frame_epoch = state.cursor_capture_epoch;
                 let display_changed = state.active_display_id != frame.display_id;
                 state.active_display_id = frame.display_id;
                 state
                     .shared_active_display_id
                     .store(frame.display_id, Ordering::Release);
                 if display_changed {
-                    state.captured_dimensions = None;
-                    state.counters.clear_captured_dimensions();
-                    state.clear_still_frame();
-                    state.cursor_tracker.reset();
-                    state.arm_idr_reencode();
+                    state.reset_display_switch_state();
                 }
                 state.counters.record_capture_healthy();
                 state
@@ -1124,14 +1596,20 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                 frame.capture_timestamp_us = state
                     .still_pacing
                     .next_monotonic_timestamp_us(frame.capture_timestamp_us);
-                if let Some(cursor) = frame.cursor.clone()
-                    && let Some(delta) = state.cursor_tracker.filter_delta(cursor)
-                {
-                    let _ = ctx.cursor_tx.try_send(delta);
+                if let Some(cursor) = frame.cursor.clone() {
+                    dispatch_cursor_observation(
+                        &state.cursor_mailbox,
+                        &mut state.cursor_tracker,
+                        &ctx.cursor_tx,
+                        cursor,
+                        frame.width,
+                        frame.height,
+                        state.cursor_mode.mode(),
+                    );
                 }
                 // 先清除静态保活标志再派发运动帧，确保下游收到运动帧的瞬间即可观测到已退出 keepalive。
                 state.counters.in_keepalive.store(false, Ordering::Release);
-                let disconnected = state.encode_and_dispatch(&frame, false);
+                let disconnected = state.encode_and_dispatch(&frame, false, frame_epoch);
                 state.clear_still_frame();
                 if disconnected {
                     if let Some(pool) = &state.recycle_pool {
@@ -1141,6 +1619,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                 }
                 state.still_pacing.on_motion_frame(Instant::now());
                 state.counters.in_keepalive.store(false, Ordering::Release);
+                state.still_frame_cursor_epoch = frame_epoch;
                 state.still_frame = Some(frame);
                 sleep_for_frame_pacing(
                     tick_start,

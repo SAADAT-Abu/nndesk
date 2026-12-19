@@ -9,6 +9,8 @@ pub(crate) mod app;
 pub(crate) mod clip_bulk;
 #[path = "host_pumps_fatal.rs"]
 mod fatal;
+#[path = "host_cursor.rs"]
+pub(crate) mod host_cursor;
 #[path = "host_pumps_running.rs"]
 mod running;
 #[path = "host_pumps_subordinate.rs"]
@@ -34,16 +36,17 @@ use nndesk_application::{
     },
     tools::VirtualClipboardShelf,
 };
-use nndesk_domain::AccessMode;
+use nndesk_domain::{AccessMode, PrivacyScreenMode};
 use nndesk_media::{DEFAULT_FRAME_POOL_MAX_BYTES, FrameBufferPool, HostMediaConfig};
 use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport, initial_bitrate_for_path};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
+use host_cursor::PrimaryCursorConfig;
 use subordinate::{
     ClipboardTxArgs, DatagramRxArgs, NoopInputInjector, SubordinateDisplayMap, spawn_audio_tx_task,
-    spawn_primary_video_and_cursor_bridges,
+    spawn_cursor_publisher, spawn_primary_video_bridge,
 };
 
 use crate::{
@@ -134,23 +137,16 @@ pub async fn spawn_session_pumps(
     };
     let requested_negotiation = record.negotiated.clone();
     let active_enc_cfg = Arc::new(Mutex::new(enc_cfg.clone()));
+    let media_runner = Arc::new(Mutex::new(None));
+    let mut subordinate_runners =
+        SubordinateDisplayMap::new(Arc::clone(&media_runner), Arc::clone(&active_enc_cfg));
     let mut primary_recovery_rx = None;
     let mut tasks = Vec::new();
 
-    let (
-        media_runner,
-        encoded_rx_slot,
-        cursor_rx_slot,
-        injector,
-        initial_hw_encode,
-        capture_backend,
-    ) = if video_free {
+    let (encoded_rx_slot, injector, initial_hw_encode, capture_backend) = if video_free {
         let (_etx, erx) = bounded(1);
-        let (_ctx, crx) = bounded(1);
         (
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(erx)),
-            Arc::new(Mutex::new(crx)),
+            Arc::new(Mutex::new((erx, 0))),
             Arc::new(Mutex::new(
                 Box::new(NoopInputInjector) as Box<dyn InputInjector>
             )),
@@ -158,6 +154,20 @@ pub async fn spawn_session_pumps(
             default_platform_capture_backend_label(),
         )
     } else {
+        let planned_cursor_mode =
+            subordinate_runners.configure_primary_cursor(PrimaryCursorConfig {
+                display_id: record.negotiated.display_id,
+                binding_generation: record.session_generation,
+                requested_mode: record.current_profile.cursor_mode,
+                backend_label: default_platform_capture_backend_label(),
+                view_only: record.granted_mode == AccessMode::ViewOnly,
+                peer_supported: deps
+                    .orchestrator
+                    .peer_capabilities_ext(record.session_id)
+                    .is_some_and(|caps| caps.supports(nndesk_protocol::FEAT_CURSOR_PRESENTATION)),
+                privacy_active: deps.system_control.effective_privacy_mode()
+                    != PrivacyScreenMode::Off,
+            });
         let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
         let media_config = HostMediaConfig {
             initial_display_id: record.negotiated.display_id,
@@ -167,6 +177,7 @@ pub async fn spawn_session_pumps(
             cursor_queue_depth: 16,
             ..HostMediaConfig::default()
         }
+        .with_cursor_capture_mode(planned_cursor_mode)
         .with_backpressure_token(peer.video_send_backpressure_token(record.negotiated.display_id));
         let started = start_host_media_runner_with_meta(
             deps,
@@ -178,6 +189,9 @@ pub async fn spawn_session_pumps(
             true,
         )
         .await?;
+        let primary_generation = subordinate_runners
+            .attach_primary_runner(&started.runner, record.negotiated.display_id)
+            .ok_or_else(|| AppError::InvalidState("主屏光标 runner 挂载失败".to_owned()))?;
         let effective = started.effective;
         let encoder_config = started.encoder_config.clone();
         let next_negotiation = nndesk_media::apply_effective_format_to_negotiation(
@@ -214,17 +228,22 @@ pub async fn spawn_session_pumps(
             record.session_id,
             session_cancel.clone(),
         ));
-        let erx = Arc::new(Mutex::new(started.runner.encoded_receiver().clone()));
-        let crx = Arc::new(Mutex::new(started.runner.cursor_receiver().clone()));
+        let erx = Arc::new(Mutex::new((
+            started.runner.encoded_receiver().clone(),
+            primary_generation,
+        )));
         let mut inj_box = match started.paired_injector {
             Some(paired) => paired,
             None => (deps.injector_builder)(deps.displays.clone())?,
         };
         inj_box.set_input_owner_session(record.session_id, record.session_generation);
+        *media_runner.lock().unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
+        let current_privacy =
+            deps.system_control.effective_privacy_mode() != PrivacyScreenMode::Off;
+        let _ = subordinate_runners.set_cursor_privacy_active(current_privacy);
+        subordinate_runners.reconcile_cursor_capture_modes().await;
         (
-            Arc::new(Mutex::new(Some(started.runner))),
             erx,
-            crx,
             Arc::new(Mutex::new(inj_box)),
             started.hw_encode,
             started.capture_backend,
@@ -248,9 +267,14 @@ pub async fn spawn_session_pumps(
     }
 
     let (webrtc_slot, webrtc_ctrl_rx, webrtc_dgram_rx) = WebRtcSessionSlot::new();
-    let mut subordinate_runners =
-        SubordinateDisplayMap::new(Arc::clone(&media_runner), Arc::clone(&active_enc_cfg));
     subordinate_runners.attach_webrtc_bridge_slot(webrtc_slot.bridge_arc());
+    let (cursor_publisher, cursor_publisher_task) = spawn_cursor_publisher(
+        Arc::clone(&peer),
+        webrtc_slot.clone(),
+        session_cancel.clone(),
+    );
+    subordinate_runners.attach_cursor_publisher(cursor_publisher);
+    tasks.push(cursor_publisher_task);
     if !video_free {
         let primary_idr = Arc::clone(&media_runner);
         let sub_idr = subordinate_runners.clone();
@@ -314,12 +338,13 @@ pub async fn spawn_session_pumps(
 
     if !video_free {
         debug!("已挂载桌面被控端主屏视频与光标泵");
-        spawn_primary_video_and_cursor_bridges(
+        if let Some(task) = subordinate_runners.spawn_primary_cursor_pump(&session_cancel) {
+            tasks.push(task);
+        }
+        spawn_primary_video_bridge(
             &peer,
-            &webrtc_slot,
             &subordinate_runners,
             &encoded_rx_slot,
-            &cursor_rx_slot,
             &session_cancel,
             &mut tasks,
         );
@@ -371,7 +396,6 @@ pub async fn spawn_session_pumps(
         runner_for_ctrl: Arc::clone(&media_runner),
         subordinate_runners: subordinate_runners.clone(),
         encoded_rx_slot,
-        cursor_rx_slot,
         injector_for_ctrl: Arc::clone(&injector),
         abr_for_ctrl: Arc::clone(&abr),
         cfg_for_ctrl: Arc::clone(&active_enc_cfg),

@@ -27,6 +27,7 @@ use nndesk_application::{
     AppError,
     ports::media::{CursorInfo, DisplayInfo, InputInjector},
 };
+use nndesk_protocol::CursorShapeUpdate;
 
 /// 单个显示器在操作系统虚拟桌面坐标系中的矩形区域（支持负坐标左/上扩展屏）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -527,6 +528,7 @@ pub struct CursorStateTracker {
     last_pos: Option<(i32, i32)>,
     last_visible: Option<bool>,
     last_shape_id: Option<u64>,
+    last_shape: Option<CursorShapeUpdate>,
 }
 
 impl CursorStateTracker {
@@ -535,24 +537,32 @@ impl CursorStateTracker {
         Self::default()
     }
 
-    /// 过滤输入 `CursorInfo`：仅在位置、可见性或形状 ID 确有变化时返回精简增量；完全一致返回 `None`。
+    /// 过滤完全重复状态，但可见性变化独立于形状去重；同形状隐藏/恢复时补回缓存位图与正确可见标志。
     pub fn filter_delta(&mut self, mut info: CursorInfo) -> Option<CursorInfo> {
         let pos_changed = self.last_pos != Some((info.x, info.y));
         let vis_changed = self.last_visible != Some(info.visible);
-        let shape_changed = match &info.shape_update {
-            Some(shape) if self.last_shape_id == Some(shape.shape_id) => {
-                info.shape_update = None;
-                false
-            }
-            Some(shape) => {
-                self.last_shape_id = Some(shape.shape_id);
-                true
-            }
-            None => false,
-        };
+        let shape_changed = info
+            .shape_update
+            .as_ref()
+            .is_some_and(|shape| self.last_shape_id != Some(shape.shape_id));
 
         if !pos_changed && !vis_changed && !shape_changed {
             return None;
+        }
+        if vis_changed {
+            if info.shape_update.is_none() {
+                info.shape_update = self.last_shape.clone();
+            }
+            if let Some(shape) = &mut info.shape_update {
+                shape.visible = info.visible;
+            }
+        } else if !shape_changed {
+            // 纯位置更新不重复传输已经交付的位图。
+            info.shape_update = None;
+        }
+        if let Some(shape) = &info.shape_update {
+            self.last_shape_id = Some(shape.shape_id);
+            self.last_shape = Some(shape.clone());
         }
         self.last_pos = Some((info.x, info.y));
         self.last_visible = Some(info.visible);
@@ -564,6 +574,7 @@ impl CursorStateTracker {
         self.last_pos = None;
         self.last_visible = None;
         self.last_shape_id = None;
+        self.last_shape = None;
     }
 }
 

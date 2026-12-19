@@ -74,6 +74,7 @@ impl BulkStream for MemoryBulkStream {
 pub struct MemoryPeerTransport {
     pub purpose: nndesk_application::ports::transport::ConnectionPurpose,
     pub configured_bits: Arc<std::sync::atomic::AtomicU64>,
+    pub sent_control_messages: Arc<std::sync::Mutex<Vec<ControlMessage>>>,
     remote_id: EndpointIdentity,
     ctrl_tx: mpsc::UnboundedSender<ControlMessage>,
     ctrl_rx: Mutex<mpsc::UnboundedReceiver<ControlMessage>>,
@@ -101,6 +102,7 @@ impl MemoryPeerTransport {
         let viewer = Self {
             purpose: Default::default(),
             configured_bits: Default::default(),
+            sent_control_messages: Default::default(),
             remote_id: host_id,
             ctrl_tx: c_a_tx,
             ctrl_rx: Mutex::new(c_a_rx),
@@ -115,6 +117,7 @@ impl MemoryPeerTransport {
         let host = Self {
             purpose: Default::default(),
             configured_bits: Default::default(),
+            sent_control_messages: Default::default(),
             remote_id: viewer_id,
             ctrl_tx: c_b_tx,
             ctrl_rx: Mutex::new(c_b_rx),
@@ -163,6 +166,10 @@ impl PeerTransport for MemoryPeerTransport {
         if self.closed.load(Ordering::Relaxed) {
             return Err(AppError::Transport("transport closed".to_owned()));
         }
+        self.sent_control_messages
+            .lock()
+            .expect("control log mutex poisoned")
+            .push(message.clone());
         self.ctrl_tx
             .send(message.clone())
             .map_err(|_| AppError::Transport("control peer closed".to_owned()))
@@ -235,6 +242,7 @@ impl PeerTransport for MemoryPeerTransport {
 /// 内存直连测试端点：将 Viewer 的 `connect()` 实时配对到 Host 的 `accept()`。
 pub struct MemoryEndpoint {
     local_id: EndpointIdentity,
+    pub sent_control_messages: Arc<std::sync::Mutex<Vec<ControlMessage>>>,
     incoming_tx: mpsc::UnboundedSender<Box<dyn PeerTransport>>,
     incoming_rx: Mutex<mpsc::UnboundedReceiver<Box<dyn PeerTransport>>>,
     peer_incoming_tx: mpsc::UnboundedSender<Box<dyn PeerTransport>>,
@@ -247,12 +255,14 @@ impl MemoryEndpoint {
         let (h_tx, h_rx) = mpsc::unbounded_channel();
         let viewer = Arc::new(Self {
             local_id: viewer_id,
+            sent_control_messages: Default::default(),
             incoming_tx: v_tx.clone(),
             incoming_rx: Mutex::new(v_rx),
             peer_incoming_tx: h_tx.clone(),
         });
         let host = Arc::new(Self {
             local_id: host_id,
+            sent_control_messages: Default::default(),
             incoming_tx: h_tx,
             incoming_rx: Mutex::new(h_rx),
             peer_incoming_tx: v_tx,
@@ -276,7 +286,9 @@ impl TransportEndpoint for MemoryEndpoint {
         target: PeerAddress,
         _deadline: Instant,
     ) -> Result<Box<dyn PeerTransport>, AppError> {
-        let (local, remote) = MemoryPeerTransport::pair(self.local_id.clone(), target.endpoint_id);
+        let (mut local, remote) =
+            MemoryPeerTransport::pair(self.local_id.clone(), target.endpoint_id);
+        local.sent_control_messages = Arc::clone(&self.sent_control_messages);
         self.peer_incoming_tx
             .send(Box::new(remote))
             .map_err(|_| AppError::Transport("target host endpoint offline".to_owned()))?;

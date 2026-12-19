@@ -21,6 +21,7 @@ use nndesk_application::{
     ports::system::ClipboardPort,
 };
 use nndesk_media::ViewerMediaRunner;
+use nndesk_protocol::{CursorStreamScope, FEAT_CURSOR_PRESENTATION};
 use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -362,6 +363,26 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                         .catalog
                         .capabilities
                         .send_replace(Some(feature_bits));
+                    let supports_cursor_presentation =
+                        feature_bits & FEAT_CURSOR_PRESENTATION == FEAT_CURSOR_PRESENTATION;
+                    // 喂入光标协调器：能力变化时立即清空旧状态，旧端按后端标签推断采集形态
+                    // （<= v0.1.30 macOS "SCK" / Linux "PipeWire" → Embedded）。
+                    args.session.cursor_coordinator().set_peer_capabilities(
+                        supports_cursor_presentation,
+                        Some(capture_backend.as_str()),
+                    );
+                    // 能力变化会清空协调器旧状态：对所有已知显示器递增脏版本号驱动重绘。
+                    let known_displays: Vec<u16> = args
+                        .session
+                        .orchestrator
+                        .snapshot()
+                        .displays
+                        .iter()
+                        .map(|d| d.id)
+                        .collect();
+                    for display_id in known_displays {
+                        args.session.bump_cursor_revision(display_id);
+                    }
                     let _ = args.session.orchestrator.update_remote_capabilities_ext(
                         args.generation,
                         nndesk_application::PeerCapabilitiesExtInfo {
@@ -450,7 +471,39 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     args.session.notify_all_session_windows();
                 }
                 ControlMessage::CursorShape(shape) => {
+                    // 旧版光标形状消息：喂入协调器按旧后端推断采集形态，同时保留遗留路径兼容。
+                    let display_id = args
+                        .session
+                        .orchestrator
+                        .snapshot()
+                        .active_display_id
+                        .unwrap_or(0);
+                    let accepted = args
+                        .session
+                        .cursor_coordinator()
+                        .on_legacy_cursor_shape(display_id, shape.clone());
+                    if accepted {
+                        args.session.bump_cursor_revision(display_id);
+                        args.session.notify_display_window(display_id);
+                    }
                     args.session.record_cursor_shape(shape);
+                }
+                ControlMessage::CursorPresentationChanged(update) => {
+                    // 现代光标呈现迁移：交由会话统一入口按流 Scope 喂入协调器、
+                    // 取回精确 CommittedCursorPresentation 并原子调和会话 profile。
+                    let _ = args.session.apply_cursor_presentation_update(update);
+                }
+                ControlMessage::CursorState(update) => {
+                    // 现代按流光标状态：位置、可见性与形状增量喂入协调器。
+                    let display_id = match &update.stream {
+                        CursorStreamScope::Display { display_id, .. } => *display_id,
+                        CursorStreamScope::AppWindow { stream_slot, .. } => *stream_slot,
+                    };
+                    let accepted = args.session.cursor_coordinator().on_cursor_state(update);
+                    if accepted {
+                        args.session.bump_cursor_revision(display_id);
+                        args.session.notify_display_window(display_id);
+                    }
                 }
                 ControlMessage::DisplayModesList { display_id, modes } => {
                     args.session.update_display_modes(display_id, modes);

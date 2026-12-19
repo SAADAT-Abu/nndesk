@@ -334,7 +334,9 @@ impl HostSessionOrchestrator {
             negotiated,
             peer_capabilities: hello.capabilities,
             initial_profile: requested_profile.clone(),
-            current_profile: requested_profile,
+            current_profile: requested_profile.clone(),
+            last_committed_profile: requested_profile.clone(),
+            last_committed_effective_fallback: None,
             subscribed_displays: display_slots.subscribed_displays().clone(),
             force_relay: false,
             selected_audio_output_device: None,
@@ -349,6 +351,8 @@ impl HostSessionOrchestrator {
             prefer_hardware_codec: true,
             peer_capabilities_ext: initial_peer_capabilities_ext,
             effective_fallback: None,
+            media_revision: 0,
+            rollback_snapshot: None,
         };
         let (record, stale) = match self.commit_admission(replaced, incoming) {
             Ok(committed) => committed,

@@ -23,6 +23,7 @@ use crate::{
         mac_vt_policy::{MacZeroCopySubmitAction, decide_mac_zero_copy_submit},
     },
     pipeline::{
+        cursor_mailbox::CursorModeControl,
         host_recovery::{EncoderFailureKind, HostEncoderFailure},
         host_runner::HostBudgetGate,
         still_keepalive::{
@@ -44,6 +45,7 @@ pub(super) struct PendingZeroCopySlot {
     pub capture_timestamp_us: u64,
     pub is_keepalive: bool,
     pub encode_budget_gen: u64,
+    pub cursor_capture_epoch: u64,
 }
 
 /// 采集线程与独立 JIT 编码线程之间的有界单槽邮箱状态。
@@ -108,6 +110,7 @@ impl ZeroCopyEncodeMailbox {
             capture_timestamp_us,
             is_keepalive,
             encode_budget_gen,
+            cursor_capture_epoch: cached.cursor_capture_epoch,
         });
     }
 
@@ -155,6 +158,7 @@ impl ZeroCopyEncodeMailbox {
 pub(super) struct StillZeroCopyCache {
     pub pixel_buffer: SendCvPixelBuffer,
     pub display_id: u16,
+    pub cursor_capture_epoch: u64,
 }
 
 /// 按当前活跃编解码标准与色度/位深（`420v` / `444v` / `P010`）将首帧兜底快照转换为匹配的 `SendCvPixelBuffer`。
@@ -183,18 +187,21 @@ pub(super) struct MacJitEncodeThreadCtx {
     pub backpressure: Option<MacEncodeBackpressureProbe>,
     pub initial_frame_seq: u64,
     pub budget_gate: HostBudgetGate,
+    pub cursor_mode: Arc<CursorModeControl>,
     pub encoder_recovery: tokio::sync::watch::Sender<Option<HostEncoderFailure>>,
 }
 
-/// 按提交时的时间戳取出并移除代次，确保每个异步回调只消费一次对应关系。
-fn take_submitted_generation(
-    submitted: &mut VecDeque<(u64, u64)>,
+/// 按提交时间戳取出预算代次与 cursor epoch，确保异步回调不会使用回调时刻的新状态错标旧采样。
+fn take_submitted_metadata(
+    submitted: &mut VecDeque<(u64, u64, u64)>,
     capture_timestamp_us: u64,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     let index = submitted
         .iter()
-        .position(|(timestamp, _)| *timestamp == capture_timestamp_us)?;
-    submitted.remove(index).map(|(_, generation)| generation)
+        .position(|(timestamp, _, _)| *timestamp == capture_timestamp_us)?;
+    submitted
+        .remove(index)
+        .map(|(_, generation, epoch)| (generation, epoch))
 }
 
 /// 独立 JIT 2ms 硬件编码线程主循环：绝不阻塞 SCK 回调，延迟窗口可被新帧、完成或停止信号取消。
@@ -220,7 +227,7 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
         for item in ctx.encoder.drain_completed_outputs() {
             match item {
                 Ok(pkt) if !pkt.payload.is_empty() => {
-                    let Some(encode_budget_gen) = take_submitted_generation(
+                    let Some((encode_budget_gen, cursor_capture_epoch)) = take_submitted_metadata(
                         &mut submitted_generations,
                         pkt.capture_timestamp_us,
                     ) else {
@@ -232,6 +239,17 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
                         ctx.downstream_needs_idr.store(true, Ordering::Release);
                         continue;
                     };
+                    if cursor_capture_epoch != ctx.cursor_mode.revision() {
+                        warn!(
+                            timestamp_us = pkt.capture_timestamp_us,
+                            cursor_capture_epoch,
+                            active_epoch = ctx.cursor_mode.revision(),
+                            "macOS 编码回调属于旧 cursor epoch，丢弃并重新请求 IDR"
+                        );
+                        ctx.encoder.request_keyframe();
+                        ctx.downstream_needs_idr.store(true, Ordering::Release);
+                        continue;
+                    }
                     if ctx.budget_gate.is_paused()
                         || ctx.budget_gate.generation() != encode_budget_gen
                     {
@@ -250,6 +268,8 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
                         meta: pkt.meta,
                         is_keepalive: pkt.is_keepalive,
                         payload: pkt.payload,
+                        cursor_capture_epoch,
+                        cursor_mode: Some(ctx.cursor_mode.as_ref()),
                         encoded_tx: &encoded_tx,
                         counters: &counters,
                     };
@@ -269,7 +289,8 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
                     };
                     match outcome {
                         PacketDispatchOutcome::Sent => {}
-                        PacketDispatchOutcome::ChannelFullNeedsIdr => {
+                        PacketDispatchOutcome::StaleEpochNeedsIdr
+                        | PacketDispatchOutcome::ChannelFullNeedsIdr => {
                             ctx.encoder.request_keyframe();
                             ctx.downstream_needs_idr.store(true, Ordering::Release);
                         }
@@ -335,8 +356,12 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
         }
         drop(guard);
 
-        if reset && let Err(err) = ctx.encoder.rebuild_session() {
-            warn!("重置 macOS 零拷贝 VideoToolbox 会话失败：{err}");
+        if reset {
+            // 会话重置使旧提交不再具备有效输出关联，必须一并失效，避免时间戳碰撞误认旧采样。
+            submitted_generations.clear();
+            if let Err(err) = ctx.encoder.rebuild_session() {
+                warn!("重置 macOS 零拷贝 VideoToolbox 会话失败：{err}");
+            }
         }
         if let Some(cfg) = reconfig
             && let Err(err) = ctx.encoder.reconfigure(&cfg)
@@ -353,6 +378,16 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
             ctx.encoder.request_keyframe();
         }
         if let Some(slot) = job {
+            if slot.cursor_capture_epoch != ctx.cursor_mode.revision() {
+                warn!(
+                    cursor_capture_epoch = slot.cursor_capture_epoch,
+                    active_epoch = ctx.cursor_mode.revision(),
+                    "macOS 待编帧属于旧 cursor epoch，提交前丢弃"
+                );
+                ctx.encoder.request_keyframe();
+                ctx.downstream_needs_idr.store(true, Ordering::Release);
+                continue;
+            }
             if ctx.budget_gate.is_paused() || ctx.budget_gate.generation() != slot.encode_budget_gen
             {
                 ctx.encoder.request_keyframe();
@@ -363,7 +398,11 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
             if submitted_generations.len() >= 64 {
                 submitted_generations.pop_front();
             }
-            submitted_generations.push_back((capture_timestamp_us, slot.encode_budget_gen));
+            submitted_generations.push_back((
+                capture_timestamp_us,
+                slot.encode_budget_gen,
+                slot.cursor_capture_epoch,
+            ));
             // SAFETY: `slot.pixel_buffer` 持有有效 `CFRetain` 引用，直至本轮提交完成且 VideoToolbox 自行增持引用计数。
             let submit_result = unsafe {
                 ctx.encoder.submit_pixel_buffer(
@@ -374,7 +413,7 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
                 )
             };
             if let Err(err) = submit_result {
-                let _ = take_submitted_generation(&mut submitted_generations, capture_timestamp_us);
+                let _ = take_submitted_metadata(&mut submitted_generations, capture_timestamp_us);
                 consecutive_errors = consecutive_errors.saturating_add(1);
                 warn!(
                     consecutive_errors,

@@ -264,6 +264,12 @@ pub(super) fn open_remote_session_window(
                 .unwrap_or_else(std::time::Instant::now);
             let mut last_seen_cursor_seq = 0u64;
             let mut last_seen_ack_seq = session_for_pump.latest_system_control_ack_seq();
+            // 本窗口上次同步的光标脏版本号：变化时立即重绘，静态桌面下无需等待视频帧。
+            let cursor_display_id = secondary_display_id
+                .or_else(|| session_for_pump.snapshot().active_display_id)
+                .unwrap_or(0);
+            let mut last_cursor_revision =
+                session_for_pump.cursor_revision_for_display(cursor_display_id);
             loop {
                 let notified = ui_wakeup.notified();
                 tokio::pin!(notified);
@@ -284,6 +290,17 @@ pub(super) fn open_remote_session_window(
                 let latest_ack_seq = session_for_pump.latest_system_control_ack_seq();
                 let has_pending_acks = latest_ack_seq > last_seen_ack_seq;
                 let force_refresh = session_for_pump.take_force_ui_refresh();
+                // 光标脏版本号变化（位置/可见性/形状/呈现迁移/能力更新）必须立即触发重绘，
+                // 即使当前没有新视频帧到达（静态桌面场景）。
+                let active_cursor_display = secondary_display_id
+                    .or_else(|| session_for_pump.snapshot().active_display_id)
+                    .unwrap_or(0);
+                let current_cursor_revision =
+                    session_for_pump.cursor_revision_for_display(active_cursor_display);
+                let cursor_dirty = current_cursor_revision != last_cursor_revision;
+                if cursor_dirty {
+                    last_cursor_revision = current_cursor_revision;
+                }
                 // 任何新解码帧到达都必须先同步最新快照（阶段/代次），绝不因 240ms 窗口跳过同步。
                 let should_sync_snapshot = should_sync_snapshot_before_frame(
                     force_refresh,
@@ -294,6 +311,7 @@ pub(super) fn open_remote_session_window(
                     && pending_cursor.is_none()
                     && !has_pending_acks
                     && !should_sync_snapshot
+                    && !cursor_dirty
                 {
                     let wait_for = Duration::from_millis(SNAPSHOT_POLL_INTERVAL_MS)
                         .saturating_sub(last_snapshot_at.elapsed())
@@ -334,19 +352,44 @@ pub(super) fn open_remote_session_window(
                             view.apply_snapshot(snap, cx);
                             view.set_uac_secure_desktop_warning(uac_warning, cx);
                         }
-                        if let Some(frame) = latest_frame
-                            && let Some(rendered_img) = view.push_decoded_frame_owned(frame, cx)
-                        {
-                            match secondary_display_id {
-                                Some(did) => {
-                                    session_for_img
-                                        .record_rendered_image_for_display(did, rendered_img);
+                        if let Some(frame) = latest_frame {
+                            let presented_seq = frame.frame_seq;
+                            if let Some(rendered_img) = view.push_decoded_frame_owned(frame, cx) {
+                                match secondary_display_id {
+                                    Some(did) => {
+                                        session_for_img
+                                            .record_rendered_image_for_display(did, rendered_img);
+                                        // 帧真正上屏后通知协调器提交到期的光标呈现迁移。
+                                        if session_for_img
+                                            .record_frame_presented_for_display(did, presented_seq)
+                                        {
+                                            cx.notify();
+                                        }
+                                    }
+                                    None => {
+                                        session_for_img.record_rendered_image(rendered_img);
+                                        let active_id = session_for_img
+                                            .snapshot()
+                                            .active_display_id
+                                            .unwrap_or(0);
+                                        if session_for_img.record_frame_presented_for_display(
+                                            active_id,
+                                            presented_seq,
+                                        ) {
+                                            cx.notify();
+                                        }
+                                    }
                                 }
-                                None => session_for_img.record_rendered_image(rendered_img),
                             }
                         }
                         if let Some(cursor_shape) = pending_cursor {
                             view.push_cursor_shape(&cursor_shape, cx);
+                        }
+                        if cursor_dirty {
+                            // 光标状态变化：同步最新快照并立即重绘，静态桌面下零延迟响应。
+                            view.sync_cursor_snapshot_from_bridge(cx);
+                            view.sync_local_cursor_visibility();
+                            cx.notify();
                         }
                         if drain_pending_acks {
                             view.drain_and_apply_system_control_acks(cx);

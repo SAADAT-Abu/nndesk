@@ -13,7 +13,7 @@ use std::sync::{
 
 use gpui_kit::{RenderImage, Window};
 use nndesk_application::{
-    CursorShapeUpdate,
+    CursorBitmap, CursorShapeUpdate,
     ports::media::{DecodedFrame, PixelFormat},
 };
 
@@ -22,12 +22,19 @@ use nndesk_application::{
 #[derive(Default)]
 pub struct CursorOverlayStore {
     shape_id: u64,
+    /// 位图所属的流绑定代次，与 `shape_id` 共同构成纹理缓存键。
+    binding_generation: u64,
     visible: bool,
     width: u16,
     height: u16,
     hotspot_x: u16,
     hotspot_y: u16,
     current: Option<(Arc<RenderImage>, Arc<AtomicBool>)>,
+    /// 当前位图的原始协议引用（直接持有调用方的 `Arc`，不克隆），
+    /// 供快照同步时按 `Arc::ptr_eq` 零拷贝去重，避免每帧重建 `RenderImage`。
+    current_bitmap: Option<Arc<CursorBitmap>>,
+    /// 累计重建 `RenderImage` 的次数，供回归测试验证同一位图不会重复上传。
+    rebuild_count: u64,
     retired: Vec<Arc<RenderImage>>,
 }
 
@@ -42,6 +49,7 @@ impl CursorOverlayStore {
             self.hotspot_x = 0;
             self.hotspot_y = 0;
             self.shape_id = update.shape_id;
+            self.current_bitmap = None;
             if let Some((previous, was_painted)) = self.current.take()
                 && was_painted.load(Ordering::Acquire)
             {
@@ -82,6 +90,8 @@ impl CursorOverlayStore {
         self.height = update.height;
         self.hotspot_x = update.hotspot_x;
         self.hotspot_y = update.hotspot_y;
+        // 旧版 `apply_update` 路径不维护位图副本，避免与 `apply_bitmap` 的内容去重语义冲突。
+        self.current_bitmap = None;
         Ok(())
     }
 
@@ -98,6 +108,102 @@ impl CursorOverlayStore {
     /// 返回当前光标最新 `shape_id`。
     pub const fn shape_id(&self) -> u64 {
         self.shape_id
+    }
+
+    /// 返回当前位图的协议副本引用，供快照同步按内容去重。
+    pub fn current_bitmap(&self) -> Option<Arc<CursorBitmap>> {
+        self.current_bitmap.clone()
+    }
+
+    /// 返回累计重建 `RenderImage` 的次数，供回归测试验证纹理复用。
+    pub const fn rebuild_count(&self) -> u64 {
+        self.rebuild_count
+    }
+
+    /// 应用协调器下发的光标位图，直接持有调用方的 `Arc<CursorBitmap>`（零拷贝）。
+    ///
+    /// 去重规则（任一命中即跳过 `RenderImage` 重建）：
+    /// - `Arc::ptr_eq` 指向同一位图对象（协调器缓存未变化）；
+    /// - `(binding_generation, shape_id)` 相同且宽高/热点/像素内容完全一致。
+    ///
+    /// 只有真正变化的位图才会触发纹理重建并递增 `rebuild_count`，
+    /// 彻底杜绝静态桌面下每帧重复上传相同光标纹理到 GPU 图集。
+    pub fn apply_bitmap(
+        &mut self,
+        binding_generation: u64,
+        shape_id: u64,
+        bitmap: Arc<CursorBitmap>,
+    ) -> Result<(), String> {
+        bitmap.validate()?;
+        // 第一道去重：Arc 指针身份相同，直接复用现有纹理。
+        if let Some(existing) = &self.current_bitmap
+            && Arc::ptr_eq(existing, &bitmap)
+            && self.current.is_some()
+        {
+            return Ok(());
+        }
+        // 第二道去重：缓存键与内容完全一致，同样跳过重建。
+        if self.binding_generation == binding_generation
+            && self.shape_id == shape_id
+            && self.visible
+            && self.width == bitmap.width
+            && self.height == bitmap.height
+            && self.hotspot_x == bitmap.hotspot_x
+            && self.hotspot_y == bitmap.hotspot_y
+            && self.current.is_some()
+            && self
+                .current_bitmap
+                .as_ref()
+                .is_some_and(|existing| existing.as_ref() == bitmap.as_ref())
+        {
+            // 内容一致但 Arc 不同：更新为新的 Arc 引用以保持身份新鲜度。
+            self.current_bitmap = Some(bitmap);
+            return Ok(());
+        }
+
+        // GPUI RenderImage 内存格式为 BGRA8，而协议载荷为 RGBA32，此处显式交换 R/B 通道。
+        let mut bgra = bitmap.rgba_pixels.clone();
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let buffer =
+            image::RgbaImage::from_raw(u32::from(bitmap.width), u32::from(bitmap.height), bgra)
+                .ok_or_else(|| "无法从光标 RGBA 载荷构造图像缓冲".to_owned())?;
+        let next = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+        let painted_flag = Arc::new(AtomicBool::new(false));
+        if let Some((previous, was_painted)) = self.current.replace((next, painted_flag))
+            && was_painted.load(Ordering::Acquire)
+        {
+            self.retired.push(previous);
+        }
+        self.rebuild_count = self.rebuild_count.wrapping_add(1);
+        self.binding_generation = binding_generation;
+        self.shape_id = shape_id;
+        self.visible = true;
+        self.width = bitmap.width;
+        self.height = bitmap.height;
+        self.hotspot_x = bitmap.hotspot_x;
+        self.hotspot_y = bitmap.hotspot_y;
+        self.current_bitmap = Some(bitmap);
+        Ok(())
+    }
+
+    /// 清空当前光标叠加状态：已上传纹理进入退休队列等待回收，未上传纹理直接释放。
+    ///
+    /// 连接代次切换、显示器退订或远端明确隐藏光标时调用，防止旧代次位图残留。
+    pub fn clear(&mut self) {
+        self.visible = false;
+        self.width = 0;
+        self.height = 0;
+        self.hotspot_x = 0;
+        self.hotspot_y = 0;
+        self.binding_generation = 0;
+        self.current_bitmap = None;
+        if let Some((previous, was_painted)) = self.current.take()
+            && was_painted.load(Ordering::Acquire)
+        {
+            self.retired.push(previous);
+        }
     }
 
     /// 返回当前待绘制光标 `RenderImage` 及其上传标记。
@@ -138,6 +244,7 @@ impl CursorOverlayStore {
             all.push(active);
         }
         self.visible = false;
+        self.current_bitmap = None;
         all
     }
 }

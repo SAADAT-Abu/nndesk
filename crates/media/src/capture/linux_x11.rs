@@ -21,6 +21,7 @@ use nndesk_application::{
         CaptureOutcome, CapturedFrame, CursorInfo, DisplayInfo, PixelFormat, ScreenCapturer,
     },
 };
+use nndesk_domain::CursorCaptureMode;
 use nndesk_protocol::CursorShapeUpdate;
 use tracing::{debug, info, warn};
 use x11rb::{
@@ -35,7 +36,8 @@ use x11rb::{
 };
 
 use crate::{
-    capture::cursor::compute_cursor_shape_id, frame_pool::FrameBufferPool,
+    capture::cursor::{compute_cursor_shape_id, merge_cursor_info_updates},
+    frame_pool::FrameBufferPool,
     input::CursorStateTracker,
 };
 
@@ -283,6 +285,8 @@ pub struct X11ScreenCapturer {
     last_frame_bytes: Vec<u8>,
     cursor_tracker: CursorStateTracker,
     last_cursor_serial: Option<u32>,
+    pending_cursor: Option<CursorInfo>,
+    cursor_capture_mode: CursorCaptureMode,
 }
 
 impl X11ScreenCapturer {
@@ -324,6 +328,8 @@ impl X11ScreenCapturer {
             last_frame_bytes: Vec::new(),
             cursor_tracker: CursorStateTracker::new(),
             last_cursor_serial: None,
+            pending_cursor: None,
+            cursor_capture_mode: CursorCaptureMode::Separate,
         };
         capturer.rebuild_shm_segment();
         info!(
@@ -368,17 +374,43 @@ impl X11ScreenCapturer {
         }
     }
 
+    /// 返回当前真实光标形态；X11 视频不内嵌光标，只支持独立元数据或完全排除。
+    pub const fn cursor_capture_mode(&self) -> CursorCaptureMode {
+        self.cursor_capture_mode
+    }
+
+    /// 热切换 XFixes 光标元数据；`Embedded` 请求降级为 `Separate`，排除时清空所有旧状态。
+    pub fn set_cursor_capture_mode(
+        &mut self,
+        mode: CursorCaptureMode,
+    ) -> Result<CursorCaptureMode, AppError> {
+        let actual = if mode == CursorCaptureMode::Excluded {
+            CursorCaptureMode::Excluded
+        } else {
+            CursorCaptureMode::Separate
+        };
+        if self.cursor_capture_mode != actual {
+            self.cursor_tracker.reset();
+            self.last_cursor_serial = None;
+            self.pending_cursor = None;
+        }
+        self.cursor_capture_mode = actual;
+        Ok(actual)
+    }
+
     /// 采集 XFixes 原生 32 位 ARGB 光标并经由 `CursorStateTracker` 执行位置/形状指纹增量去重。
     fn capture_cursor_delta(&mut self, disp: &DisplayInfo) -> Option<CursorInfo> {
-        if !self.xfixes_supported {
+        if !self.xfixes_supported || self.cursor_capture_mode == CursorCaptureMode::Excluded {
             return None;
         }
         let reply = self.conn.xfixes_get_cursor_image().ok()?.reply().ok()?;
 
         let rel_x = i32::from(reply.x) - disp.x;
         let rel_y = i32::from(reply.y) - disp.y;
-        let visible = reply.width > 0
-            && reply.height > 0
+        let has_pixels = usize::from(reply.width)
+            .checked_mul(usize::from(reply.height))
+            .is_some_and(|count| count > 0 && reply.cursor_image.len() >= count);
+        let visible = has_pixels
             && rel_x >= 0
             && rel_y >= 0
             && rel_x < disp.width as i32
@@ -386,7 +418,7 @@ impl X11ScreenCapturer {
 
         let shape_update = if self.last_cursor_serial != Some(reply.cursor_serial) {
             self.last_cursor_serial = Some(reply.cursor_serial);
-            convert_xfixes_argb_to_shape(&reply)
+            convert_xfixes_argb_to_shape(&reply, visible)
         } else {
             None
         };
@@ -476,6 +508,7 @@ impl ScreenCapturer for X11ScreenCapturer {
         self.last_frame_bytes.clear();
         self.cursor_tracker.reset();
         self.last_cursor_serial = None;
+        self.pending_cursor = None;
         self.rebuild_shm_segment();
         Ok(())
     }
@@ -493,7 +526,14 @@ impl ScreenCapturer for X11ScreenCapturer {
         let cursor = self.capture_cursor_delta(&disp);
 
         let pixels_unchanged = self.last_frame_bytes == data;
-        if pixels_unchanged && cursor.is_none() {
+        if pixels_unchanged {
+            // 纯光标运动只进入待取槽，绝不把未变化桌面包装成新视频帧触发全帧编码。
+            if let Some(latest) = cursor {
+                self.pending_cursor = Some(merge_cursor_info_updates(
+                    self.pending_cursor.take(),
+                    latest,
+                ));
+            }
             self.pool.recycle(data);
             let sleep_ms = u64::from(timeout_ms).min(16);
             if sleep_ms > 0 {
@@ -502,10 +542,13 @@ impl ScreenCapturer for X11ScreenCapturer {
             return Ok(CaptureOutcome::Unchanged);
         }
 
-        if !pixels_unchanged {
-            self.last_frame_bytes.clear();
-            self.last_frame_bytes.extend_from_slice(&data);
-        }
+        self.last_frame_bytes.clear();
+        self.last_frame_bytes.extend_from_slice(&data);
+        let cursor = match (self.pending_cursor.take(), cursor) {
+            (previous, Some(latest)) => Some(merge_cursor_info_updates(previous, latest)),
+            (Some(previous), None) => Some(previous),
+            (None, None) => None,
+        };
 
         Ok(CaptureOutcome::Frame(CapturedFrame {
             display_id: disp.id,
@@ -518,6 +561,42 @@ impl ScreenCapturer for X11ScreenCapturer {
             data,
             cursor,
         }))
+    }
+
+    /// 取出静帧期间累积的光标更新，不触发任何视频帧编码。
+    fn take_pending_cursor(&mut self) -> Option<CursorInfo> {
+        self.take_pending_cursor_update()
+    }
+
+    /// 返回 X11 采集后端诊断短标签。
+    fn backend_label(&self) -> Option<&'static str> {
+        Some("X11")
+    }
+
+    /// 返回 XFixes 元数据的真实采集形态。
+    fn cursor_capture_mode(&self) -> CursorCaptureMode {
+        X11ScreenCapturer::cursor_capture_mode(self)
+    }
+
+    /// 热切换 XFixes 元数据并返回真实降级结果。
+    fn set_cursor_capture_mode(
+        &mut self,
+        mode: CursorCaptureMode,
+    ) -> Result<CursorCaptureMode, AppError> {
+        X11ScreenCapturer::set_cursor_capture_mode(self, mode)
+    }
+}
+
+/// 固有待取槽实现，供 trait 转发时避免方法递归。
+impl X11ScreenCapturer {
+    /// 取出静帧期间累积的最新光标状态；Excluded 模式不保留或返回任何元数据。
+    fn take_pending_cursor_update(&mut self) -> Option<CursorInfo> {
+        if self.cursor_capture_mode == CursorCaptureMode::Excluded {
+            self.pending_cursor = None;
+            None
+        } else {
+            self.pending_cursor.take()
+        }
     }
 }
 
@@ -550,8 +629,12 @@ fn copy_x11_zpixmap_to_bgra(src: &[u8], dst: &mut [u8], depth: u8) {
     }
 }
 
-/// 将 `x11rb` XFixes 原生 `u32` ARGB 光标像素转换为协议层紧凑 RGBA32 `CursorShapeUpdate`。
-fn convert_xfixes_argb_to_shape(reply: &xfixes::GetCursorImageReply) -> Option<CursorShapeUpdate> {
+/// 将 `x11rb` XFixes 原生 `u32` ARGB 光标像素转换为协议层 RGBA32，并传播调用方计算的真实可见性。
+/// 隐藏或越界时保留形状身份与像素供恢复时复用，但 `visible` 绝不硬编码为 `true`。
+pub fn convert_xfixes_argb_to_shape(
+    reply: &xfixes::GetCursorImageReply,
+    visible: bool,
+) -> Option<CursorShapeUpdate> {
     let w = reply.width;
     let h = reply.height;
     let pixel_count = usize::from(w).checked_mul(usize::from(h))?;
@@ -569,7 +652,7 @@ fn convert_xfixes_argb_to_shape(reply: &xfixes::GetCursorImageReply) -> Option<C
     let shape_id = compute_cursor_shape_id(w, h, reply.xhot, reply.yhot, &rgba);
     Some(CursorShapeUpdate {
         shape_id,
-        visible: true,
+        visible,
         width: w,
         height: h,
         hotspot_x: reply.xhot,

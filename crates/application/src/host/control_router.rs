@@ -5,6 +5,7 @@
 use nndesk_domain::{AccessMode, SessionId, StreamProfile, VirtualDisplayMode};
 use nndesk_protocol::{
     CodecCapabilities, ControlMessage, DisplayDescriptor, KeyState, PeerCapabilitiesExtInfo,
+    StreamNegotiation,
 };
 
 use nndesk_protocol::ReliableInputEvent;
@@ -14,7 +15,10 @@ use crate::{
     host::{
         auth::{apply_software_codec_clamp, negotiate_stream_for_display},
         display_slots::AUTO_VIRTUAL_DISPLAY_SLOT,
-        host_orchestrator::{ActiveHostSession, HostSessionOrchestrator},
+        host_orchestrator::{
+            ActiveHostSession, CommittedHostMediaProfile, EffectiveStreamConstraint,
+            HostMediaProfileTransaction, HostSessionOrchestrator,
+        },
         slot_ownership::{
             purge_detached_virtual_displays, resolve_detached_display_ids_in_topology,
         },
@@ -22,7 +26,244 @@ use crate::{
     ports::media::{InputInjector, VirtualDisplaySpec},
 };
 
+/// 读取最后成功提交的媒体配置及当前候选 revision fence，二者故意独立，避免候选B污染已提交A。
+fn committed_media_snapshot(entry: &ActiveHostSession) -> CommittedHostMediaProfile {
+    CommittedHostMediaProfile {
+        profile: entry.record.last_committed_profile.clone(),
+        effective_fallback: entry.record.last_committed_effective_fallback.clone(),
+        revision: entry.media_revision,
+    }
+}
+
+/// 在调用方持有的同一把 state lock 内原子安装候选，并返回该次安装的精确事务。
+///
+/// 订阅只会因 profile 非法而失败，因此先完成校验和订阅；成功返回的事务绝不会出现
+/// “候选已安装但调用方拿不到 revision”的半状态。单应用会话保持原有不重算主流的行为。
+fn apply_media_profile_update(
+    entry: &mut ActiveHostSession,
+    profile: &StreamProfile,
+    host_caps: &CodecCapabilities,
+    displays: &[DisplayDescriptor],
+    standalone_app: bool,
+) -> Result<HostMediaProfileTransaction, AppError> {
+    profile.validate()?;
+    if !standalone_app {
+        let active_display_id = entry.record.active_display_id;
+        entry
+            .display_slots
+            .subscribe_display(active_display_id, profile.clone())?;
+    }
+
+    let previous = entry.record.current_profile.clone();
+    let snapshot = committed_media_snapshot(entry);
+    let candidate_revision = entry.media_revision.wrapping_add(1);
+    entry.rollback_snapshot = Some(snapshot.clone());
+    entry.media_revision = candidate_revision;
+    entry.record.current_profile = profile.clone();
+    if !standalone_app
+        && (previous.preferred_codec != profile.preferred_codec
+            || previous.chroma != profile.chroma
+            || previous.color_depth != profile.color_depth)
+    {
+        entry.effective_fallback = None;
+    }
+
+    // 候选协商在同一把锁内从候选 profile 计算并快照，单应用仅返回事务而不写回原有主流状态。
+    let candidate_negotiation =
+        negotiate_session_stream(entry, profile, Some(&previous), host_caps, displays, None);
+    if !standalone_app {
+        entry.record.negotiated = candidate_negotiation.clone();
+        entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
+    }
+    Ok(HostMediaProfileTransaction {
+        snapshot,
+        candidate_revision,
+        candidate_profile: profile.clone(),
+        candidate_negotiation,
+    })
+}
+
+/// 恢复最后成功提交的配置；调用方必须已经完成自己事务的 revision 围栏。
+fn restore_committed_media_profile(
+    entry: &mut ActiveHostSession,
+    candidate_profile: &StreamProfile,
+    host_caps: &CodecCapabilities,
+    displays: &[DisplayDescriptor],
+) -> bool {
+    let restore_profile = entry.record.last_committed_profile.clone();
+    let restore_fallback = entry.record.last_committed_effective_fallback.clone();
+    let active_display_id = entry.record.active_display_id;
+    if entry
+        .display_slots
+        .subscribe_display(active_display_id, restore_profile.clone())
+        .is_err()
+    {
+        return false;
+    }
+    entry.record.current_profile = restore_profile;
+    entry.effective_fallback = restore_fallback;
+    entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
+    // 回滚本身推进 revision fence，确保失败候选的迟到 commit 无法再次生效。
+    entry.media_revision = entry.media_revision.wrapping_add(1);
+    entry.rollback_snapshot = None;
+    recompute_session_negotiation(entry, Some(candidate_profile), host_caps, displays, None);
+    true
+}
+
+/// 旧快照 API 的兼容围栏；新调用方应使用事务 API 的精确 candidate_revision，而不使用此处启发式。
+fn rollback_media_profile_entry(
+    entry: &mut ActiveHostSession,
+    snapshot: &CommittedHostMediaProfile,
+    candidate_profile: &StreamProfile,
+    host_caps: &CodecCapabilities,
+    displays: &[DisplayDescriptor],
+) -> bool {
+    let revision_matches = entry.media_revision == snapshot.revision
+        || entry.media_revision == snapshot.revision.wrapping_add(1);
+    if !revision_matches || &entry.record.current_profile != candidate_profile {
+        return false;
+    }
+    restore_committed_media_profile(entry, candidate_profile, host_caps, displays)
+}
+
+/// 事务回滚只接受当前 revision 与 candidate_revision 完全相等，不根据 snapshot revision 推测候选代次。
+fn rollback_media_profile_transaction_entry(
+    entry: &mut ActiveHostSession,
+    transaction: &HostMediaProfileTransaction,
+    host_caps: &CodecCapabilities,
+    displays: &[DisplayDescriptor],
+) -> bool {
+    if entry.media_revision != transaction.candidate_revision {
+        return false;
+    }
+    restore_committed_media_profile(entry, &transaction.candidate_profile, host_caps, displays)
+}
+
 impl HostSessionOrchestrator {
+    /// 返回最后成功提交的媒体配置及当前候选 revision fence，不会把未提交候选当成已提交配置。
+    pub fn committed_host_media_profile(
+        &self,
+        session_id: SessionId,
+    ) -> Option<CommittedHostMediaProfile> {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .sessions
+            .get(&session_id)
+            .map(committed_media_snapshot)
+    }
+
+    /// 按 expected_revision 原子标记当前候选为已提交；过期 revision 返回 `false`，成功不推进 revision。
+    pub fn commit_host_media_profile(
+        &self,
+        session_id: SessionId,
+        expected_revision: u64,
+        effective_fallback: Option<EffectiveStreamConstraint>,
+    ) -> bool {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let Some(entry) = guard.sessions.get_mut(&session_id) else {
+            return false;
+        };
+        if entry.media_revision != expected_revision {
+            return false;
+        }
+        entry.record.last_committed_profile = entry.record.current_profile.clone();
+        entry.record.last_committed_effective_fallback = effective_fallback;
+        entry.rollback_snapshot = None;
+        true
+    }
+
+    /// 仅当 revision 等于快照值或其下一个候选值、且候选仍是最新 profile 时才回滚。
+    pub fn rollback_host_media_profile(
+        &self,
+        session_id: SessionId,
+        snapshot: &CommittedHostMediaProfile,
+        candidate_profile: &StreamProfile,
+    ) -> bool {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let host_caps = guard.config.capabilities.clone();
+        let displays = guard.config.displays.clone();
+        let Some(entry) = guard.sessions.get_mut(&session_id) else {
+            return false;
+        };
+        rollback_media_profile_entry(entry, snapshot, candidate_profile, &host_caps, &displays)
+    }
+
+    /// 按原子事务回滚候选；仅当当前 revision 精确等于 `tx.candidate_revision` 时才恢复最后提交配置。
+    pub fn rollback_host_media_profile_transaction(
+        &self,
+        session_id: SessionId,
+        tx: &HostMediaProfileTransaction,
+    ) -> bool {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let host_caps = guard.config.capabilities.clone();
+        let displays = guard.config.displays.clone();
+        let Some(entry) = guard.sessions.get_mut(&session_id) else {
+            return false;
+        };
+        rollback_media_profile_transaction_entry(entry, tx, &host_caps, &displays)
+    }
+
+    /// 兼容旧调用方：使用路由器在候选前自动保存的快照，同样恢复 profile 和 runtime fallback。
+    ///
+    /// 返回 `false` 表示会话不存在、快照不匹配、恢复配置非法或当前 revision 已经变化。
+    pub fn rollback_profile_if_unchanged(
+        &self,
+        session_id: SessionId,
+        failed_profile: &StreamProfile,
+        restore_profile: StreamProfile,
+    ) -> bool {
+        if restore_profile.validate().is_err() {
+            return false;
+        }
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let host_caps = guard.config.capabilities.clone();
+        let displays = guard.config.displays.clone();
+        let Some(entry) = guard.sessions.get_mut(&session_id) else {
+            return false;
+        };
+        if &entry.record.current_profile != failed_profile {
+            return false;
+        }
+        let Some(snapshot) = entry.rollback_snapshot.clone() else {
+            return false;
+        };
+        if snapshot.profile != restore_profile {
+            return false;
+        }
+        rollback_media_profile_entry(entry, &snapshot, failed_profile, &host_caps, &displays)
+    }
+
+    /// 在单次 state-lock 获取中原子处理 UpdateProfile，并返回快照、候选 revision 与候选 profile。
+    ///
+    /// 组合根应直接使用返回值进行提交/回滚，不得再调用 `committed_host_media_profile` 或自行加一推算 revision。
+    pub fn handle_profile_update_control(
+        &self,
+        session_id: SessionId,
+        profile: &StreamProfile,
+    ) -> Result<HostMediaProfileTransaction, AppError> {
+        let message = ControlMessage::UpdateProfile(profile.clone());
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let state = &mut *guard;
+        let host_caps = state.config.capabilities.clone();
+        let displays = state.config.displays.clone();
+        let entry = state
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
+        let purpose = entry.record.connection_purpose;
+        if !purpose.allows_host_control(&message) {
+            return Err(AppError::PermissionDenied(
+                "该连接用途不允许此控制消息".into(),
+            ));
+        }
+        let standalone_app = purpose == crate::ports::transport::ConnectionPurpose::StandaloneApp;
+        if !standalone_app && !entry.record.is_desktop_video_session() {
+            return Err(AppError::PermissionDenied("此操作需要桌面视频会话".into()));
+        }
+        apply_media_profile_update(entry, profile, &host_caps, &displays, standalone_app)
+    }
+
     /// 处理已建链会话的可靠控制消息：严格拦截 `ViewOnly` 修改指令，支持受归属表保护的多槽位虚拟屏挂载/单独拔除与多屏订阅。
     /// 批量还原按句柄来源分别回滚，仅本会话已卸载的屏幕可清理尚未出现在拓扑里的临时订阅。
     /// 单应用按用途白名单分流，免视频工具不占交互槽位，不能借完全控制权限注入输入或改变桌面拓扑。
@@ -89,8 +330,9 @@ impl HostSessionOrchestrator {
         }
         if purpose == crate::ports::transport::ConnectionPurpose::StandaloneApp {
             if let ControlMessage::UpdateProfile(profile) = message {
-                profile.validate()?;
-                entry.record.current_profile = profile.clone();
+                let host_caps = state.config.capabilities.clone();
+                let displays = state.config.displays.clone();
+                apply_media_profile_update(entry, profile, &host_caps, &displays, true)?;
             }
             return Ok(());
         }
@@ -143,28 +385,7 @@ impl HostSessionOrchestrator {
                 Ok(())
             }
             ControlMessage::UpdateProfile(profile) => {
-                profile.validate()?;
-                let prev = entry.record.current_profile.clone();
-                if prev.preferred_codec != profile.preferred_codec
-                    || prev.chroma != profile.chroma
-                    || prev.color_depth != profile.color_depth
-                {
-                    entry.effective_fallback = None;
-                }
-                entry.record.current_profile = profile.clone();
-                recompute_session_negotiation(
-                    entry,
-                    Some(&prev),
-                    &host_caps,
-                    &displays_snapshot,
-                    None,
-                );
-                let active_id = entry.record.active_display_id;
-                entry
-                    .display_slots
-                    .subscribe_display(active_id, profile.clone())?;
-                entry.record.subscribed_displays =
-                    entry.display_slots.subscribed_displays().clone();
+                apply_media_profile_update(entry, profile, &host_caps, &displays_snapshot, false)?;
                 Ok(())
             }
             ControlMessage::SetHardwareCodec { enabled } => {
@@ -580,18 +801,18 @@ fn select_fallback_display(
     Ok(())
 }
 
-/// 统一重算并写回会话权威 `StreamNegotiation`：保证切屏/挂载虚拟屏后 `negotiated.display_id`
-/// 始终与 `active_display_id` 严格一致（绝不在拓扑尚未刷新时闪回 `0`），并在软编模式下强制钳制为 H.264 8-bit。
-pub(crate) fn recompute_session_negotiation(
-    entry: &mut ActiveHostSession,
+/// 按指定 profile 纯计算会话协商，供候选事务快照与正式写回共用同一套钳制和回退规则。
+fn negotiate_session_stream(
+    entry: &ActiveHostSession,
+    profile: &StreamProfile,
     previous_profile: Option<&StreamProfile>,
     host_caps: &CodecCapabilities,
     displays_snapshot: &[DisplayDescriptor],
     explicit_geometry: Option<(u32, u32)>,
-) {
+) -> StreamNegotiation {
     let active_id = entry.record.active_display_id;
     let mut negotiated = negotiate_stream_for_display(
-        &entry.record.current_profile,
+        profile,
         previous_profile,
         &entry.record.peer_capabilities,
         host_caps,
@@ -611,7 +832,7 @@ pub(crate) fn recompute_session_negotiation(
         }
     }
     if !entry.prefer_hardware_codec {
-        apply_software_codec_clamp(&mut negotiated, &entry.record.current_profile);
+        apply_software_codec_clamp(&mut negotiated, profile);
     }
     if let Some(constraint) = &entry.effective_fallback {
         negotiated.selected_codec = constraint.codec;
@@ -623,6 +844,26 @@ pub(crate) fn recompute_session_negotiation(
             }
         }
     }
+    negotiated
+}
+
+/// 统一重算并写回会话权威 `StreamNegotiation`：保证切屏/挂载虚拟屏后 `negotiated.display_id`
+/// 始终与 `active_display_id` 严格一致（绝不在拓扑尚未刷新时闪回 `0`），并在软编模式下强制钳制为 H.264 8-bit。
+pub(crate) fn recompute_session_negotiation(
+    entry: &mut ActiveHostSession,
+    previous_profile: Option<&StreamProfile>,
+    host_caps: &CodecCapabilities,
+    displays_snapshot: &[DisplayDescriptor],
+    explicit_geometry: Option<(u32, u32)>,
+) {
+    let negotiated = negotiate_session_stream(
+        entry,
+        &entry.record.current_profile,
+        previous_profile,
+        host_caps,
+        displays_snapshot,
+        explicit_geometry,
+    );
     entry.record.negotiated = negotiated;
 }
 

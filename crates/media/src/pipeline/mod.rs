@@ -3,6 +3,8 @@
 //!
 //! @author kongweiguang
 
+pub mod cursor_boundary_feed;
+pub mod cursor_mailbox;
 pub mod host_recovery;
 pub mod host_runner;
 #[cfg(target_os = "macos")]
@@ -20,8 +22,6 @@ pub mod win_vram_host;
 #[cfg(windows)]
 pub mod win_window_host;
 
-#[cfg(not(windows))]
-use std::time::Instant;
 use std::{
     fmt,
     sync::{
@@ -29,20 +29,26 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nndesk_application::{
     AppError, ShutdownDeadline, ports::media::EncoderConfig,
     ports::transport::VideoSendBackpressureToken,
 };
+use nndesk_domain::CursorCaptureMode;
 
+pub use cursor_mailbox::{
+    CursorBoundaryFeed, CursorBoundaryFeedSender, CursorCaptureBoundary, CursorMailbox,
+    cursor_observation_from_info,
+};
 pub use host_recovery::{
     ENCODER_RECOVERY_MIN_INTERVAL, ENCODER_RUNTIME_FAILURE_THRESHOLD, EncoderFailureKind,
     EncoderFailureTracker, HostEncoderFailure,
 };
 pub use host_runner::{
-    HostEncoderRecoveryReceiver, HostFatalExitReceiver, HostMediaRunner, HostMediaStats,
+    HostCursorCommandHandle, HostEncoderRecoveryReceiver, HostFatalExitReceiver, HostMediaRunner,
+    HostMediaStats,
 };
 pub use still_keepalive::{
     DEFAULT_STILL_KEEPALIVE_INTERVAL, STILL_FRAME_REFINEMENT_COUNT,
@@ -90,6 +96,8 @@ pub struct HostMediaConfig {
     pub capture_timeout_ms: u32,
     pub encoded_queue_depth: usize,
     pub cursor_queue_depth: usize,
+    /// 采集线程启动及热切换时请求的光标合成形态；实际降级结果以运行器确认值为准。
+    pub cursor_capture_mode: CursorCaptureMode,
     /// 首帧序号（默认 `1`）；热重建 `HostMediaRunner` 时延续旧实例的 `next_frame_seq()` 防止序号倒退。
     pub initial_frame_seq: u64,
     /// 画面细化收敛后的静态保活重复 P 帧间隔（默认 `750ms` ≈ `1.33fps`）。
@@ -107,6 +115,7 @@ impl Default for HostMediaConfig {
             capture_timeout_ms: 16,
             encoded_queue_depth: 4,
             cursor_queue_depth: 16,
+            cursor_capture_mode: CursorCaptureMode::Excluded,
             initial_frame_seq: 1,
             keepalive_interval: DEFAULT_STILL_KEEPALIVE_INTERVAL,
             backpressure_hook: None,
@@ -115,6 +124,12 @@ impl Default for HostMediaConfig {
 }
 
 impl HostMediaConfig {
+    /// 设置启动时请求的光标采集形态；后端不支持时由 `set_cursor_capture_mode` 返回真实降级值。
+    pub fn with_cursor_capture_mode(mut self, mode: CursorCaptureMode) -> Self {
+        self.cursor_capture_mode = mode;
+        self
+    }
+
     /// 指定起始帧序号（下限钳制为 `1`），用于跨媒体运行器热重建保持单调递增序列号。
     pub fn with_initial_frame_seq(mut self, seq: u64) -> Self {
         self.initial_frame_seq = seq.max(1);
@@ -159,7 +174,67 @@ pub enum HostPipelineCommand {
     RequestIdr,
     Reconfigure(EncoderConfig),
     SwitchDisplay(u16),
+    /// 带独立命令 ID 和有界回复通道的确认切屏，避免快速命令互相冒领完成状态。
+    SwitchDisplayConfirmed {
+        command_id: u64,
+        display_id: u16,
+        reply: crossbeam_channel::Sender<(u64, Result<u16, AppError>)>,
+        /// 与调用方共享的绝对期限；媒体线程不得在期限后提交晚到帧。
+        deadline: Instant,
+        /// 调用方超时或放弃等待时置位，唤醒媒体线程回滚到上次确认显示器。
+        cancelled: Arc<AtomicBool>,
+    },
+    /// 在采集线程内应用光标形态，仅当前命令的回复通道接收真实结果或结构化错误。
+    SetCursorCaptureMode {
+        command_id: u64,
+        mode: CursorCaptureMode,
+        reply: crossbeam_channel::Sender<(u64, Result<CursorCaptureMode, AppError>)>,
+    },
     Stop,
+}
+
+/// 等待真实帧确认的切屏命令；回复通道始终属于单个 command_id，超时或取代不会串台。
+pub(crate) struct PendingDisplaySwitch {
+    pub(crate) command_id: u64,
+    pub(crate) reply: crossbeam_channel::Sender<(u64, Result<u16, AppError>)>,
+    /// 发起切换前最后一个真实帧确认的显示器，超时后必须恢复到该 ID。
+    pub(crate) previous_display_id: u16,
+    pub(crate) deadline: Instant,
+    pub(crate) cancelled: Arc<AtomicBool>,
+}
+
+/// 查询确认等待是否已被调用方取消或已超过绝对期限。
+pub(crate) fn is_pending_display_switch_expired(pending: &PendingDisplaySwitch) -> bool {
+    pending.cancelled.load(Ordering::Acquire) || Instant::now() >= pending.deadline
+}
+
+/// 根据采集器选择结果注册等待真实帧的命令；立即返回值只代表选择成功，不作为最终实际 ID。
+pub(crate) fn register_pending_display_switch(
+    slot: &mut Option<PendingDisplaySwitch>,
+    pending: PendingDisplaySwitch,
+    confirmation: Result<u16, AppError>,
+) {
+    match confirmation {
+        Ok(_) => {
+            cancel_pending_display_switch(slot);
+            *slot = Some(pending);
+        }
+        Err(err) => {
+            let _ = pending.reply.try_send((pending.command_id, Err(err)));
+        }
+    }
+}
+
+/// 主动取代旧切屏等待时只向旧命令自己的通道返回错误，绝不复用或转发其回复句柄。
+pub(crate) fn cancel_pending_display_switch(slot: &mut Option<PendingDisplaySwitch>) {
+    if let Some(pending) = slot.take() {
+        let _ = pending.reply.try_send((
+            pending.command_id,
+            Err(AppError::InvalidState(
+                "显示器切换已被后续命令取代".to_owned(),
+            )),
+        ));
+    }
 }
 
 /// Windows 高精度多媒体定时器 RAII 守卫（`timeBeginPeriod(1)` / `timeEndPeriod(1)`）：

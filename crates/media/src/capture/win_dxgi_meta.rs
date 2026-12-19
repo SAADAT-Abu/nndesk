@@ -19,6 +19,7 @@ use crate::capture::{
     cursor::{
         CursorVisibilityCheckInput, convert_color_pointer_to_rgba,
         convert_masked_color_pointer_to_rgba, convert_monochrome_pointer_to_rgba,
+        merge_cursor_info_updates, pointer_origin_to_hotspot,
         resolve_cursor_visibility_with_os_check,
     },
     win_dxgi_enum::query_os_cursor_snapshot,
@@ -34,6 +35,10 @@ pub(crate) struct DxgiMetadataExtractor {
     last_cursor_visible: bool,
     last_cursor_pos: (i32, i32),
     last_shape_id: Option<u64>,
+    last_shape: Option<CursorShapeUpdate>,
+    last_pointer_hotspot: (i32, i32),
+    cursor_capture_enabled: bool,
+    force_shape_resync: bool,
     pending_cursor: Option<CursorInfo>,
 }
 
@@ -43,21 +48,48 @@ impl DxgiMetadataExtractor {
         Self {
             dirty_rect_buf: Vec::with_capacity(64),
             pointer_shape_buf: Vec::with_capacity(32 * 32 * 4),
-            last_cursor_visible: true,
+            last_cursor_visible: false,
             last_cursor_pos: (0, 0),
             last_shape_id: None,
+            last_shape: None,
+            last_pointer_hotspot: (0, 0),
+            cursor_capture_enabled: true,
+            force_shape_resync: false,
             pending_cursor: None,
         }
     }
 
-    /// 切屏或重建桌面复制会话时重置已缓存形状指纹。
+    /// 切屏或重建桌面复制会话时重置旧显示器形状、热点与位置历史。
     pub(crate) fn reset_for_display_change(&mut self) {
+        self.last_cursor_visible = false;
+        self.last_cursor_pos = (0, 0);
         self.last_shape_id = None;
+        self.last_shape = None;
+        self.last_pointer_hotspot = (0, 0);
+        self.force_shape_resync = false;
         self.pending_cursor = None;
     }
 
-    /// 取出当前累积待发送的光标增量状态。
+    /// 启用或抑制光标元数据；重新启用时强制同步一次缓存形状，Excluded 期间不产生任何观察。
+    pub(crate) fn set_cursor_capture_enabled(&mut self, enabled: bool) {
+        if self.cursor_capture_enabled == enabled {
+            return;
+        }
+        self.force_shape_resync = enabled;
+        self.last_shape_id = None;
+        self.cursor_capture_enabled = enabled;
+        self.pending_cursor = None;
+        if !enabled {
+            self.last_cursor_visible = false;
+        }
+    }
+
+    /// 取出当前累积待发送的光标增量；排除模式下同时清理可能残留的旧状态。
     pub(crate) fn take_pending_cursor(&mut self) -> Option<CursorInfo> {
+        if !self.cursor_capture_enabled {
+            self.pending_cursor = None;
+            return None;
+        }
         self.pending_cursor.take()
     }
 
@@ -82,13 +114,25 @@ impl DxgiMetadataExtractor {
         })
     }
 
-    /// 合并最新光标状态到待发增量槽，防止同一采集周期内覆盖尚未发送的形状位图更新。
+    /// 合并最新光标状态到待发增量槽；显隐变化或模式恢复必须携带形状身份，不能被形状去重吞掉。
     fn push_cursor_delta(
         &mut self,
         visible: bool,
         pos: (i32, i32),
         shape_update: Option<CursorShapeUpdate>,
     ) {
+        let visibility_changed = self.last_cursor_visible != visible;
+        let needs_shape = visibility_changed || self.force_shape_resync;
+        let mut shape_update = shape_update;
+        if shape_update.is_none() && needs_shape {
+            shape_update = self.last_shape.clone();
+        }
+        if let Some(shape) = &mut shape_update {
+            shape.visible = visible;
+            self.last_shape_id = Some(shape.shape_id);
+            self.last_shape = Some(shape.clone());
+            self.force_shape_resync = false;
+        }
         (self.last_cursor_visible, self.last_cursor_pos) = (visible, pos);
         let latest = CursorInfo {
             x: pos.0,
@@ -96,11 +140,18 @@ impl DxgiMetadataExtractor {
             visible,
             shape_update,
         };
-        self.pending_cursor = Some(merge_cursor_updates(self.pending_cursor.take(), latest));
+        self.pending_cursor = Some(merge_cursor_info_updates(
+            self.pending_cursor.take(),
+            latest,
+        ));
     }
 
     /// `WAIT_TIMEOUT` 时轻量轮询 Win32 `GetCursorInfo` 光标增量。
     pub(crate) fn poll_os_cursor_on_timeout(&mut self, display_info: &DisplayInfo) {
+        if !self.cursor_capture_enabled {
+            self.pending_cursor = None;
+            return;
+        }
         if let Some((visible, rel_pos)) = self.check_cursor_visibility(
             false,
             self.last_cursor_visible,
@@ -118,24 +169,29 @@ impl DxgiMetadataExtractor {
         info: &DXGI_OUTDUPL_FRAME_INFO,
         display_info: &DisplayInfo,
     ) {
-        let shape_updated = info.PointerShapeBufferSize != 0;
+        if !self.cursor_capture_enabled {
+            self.pending_cursor = None;
+            return;
+        }
+        // 先读取同帧形状以获得原始热点，再把 DXGI 位图左上角原点归一化为 Win32 热点坐标。
+        let shape = (info.PointerShapeBufferSize != 0)
+            .then(|| self.extract_pointer_shape(duplication, info))
+            .flatten();
+        let pointer_origin = (
+            info.PointerPosition.Position.x,
+            info.PointerPosition.Position.y,
+        );
+        let hotspot_pos = pointer_origin_to_hotspot(pointer_origin, self.last_pointer_hotspot);
         let pos_delta = self.check_cursor_visibility(
             info.LastMouseUpdateTime != 0,
             info.PointerPosition.Visible.as_bool(),
-            (
-                info.PointerPosition.Position.x,
-                info.PointerPosition.Position.y,
-            ),
+            hotspot_pos,
             display_info,
         );
-        if pos_delta.is_none() && !shape_updated {
+        if pos_delta.is_none() && shape.is_none() {
             return;
         }
         let (vis, pos) = pos_delta.unwrap_or((self.last_cursor_visible, self.last_cursor_pos));
-        (self.last_cursor_visible, self.last_cursor_pos) = (vis, pos);
-        let shape = shape_updated
-            .then(|| self.extract_pointer_shape(duplication, info))
-            .flatten();
         self.push_cursor_delta(vis, pos, shape);
     }
 
@@ -161,9 +217,11 @@ impl DxgiMetadataExtractor {
                 )
                 .ok()?;
         }
-        let raw = &self.pointer_shape_buf[..size.min(req_size as usize)];
         let hx = u16::try_from(si.HotSpot.x.max(0)).unwrap_or(0);
         let hy = u16::try_from(si.HotSpot.y.max(0)).unwrap_or(0);
+        // 光标坐标矫正必须使用驱动原始热点，不能使用 XOR Halo 外扩后 +1 的协议位图热点。
+        self.last_pointer_hotspot = (i32::from(hx), i32::from(hy));
+        let raw = &self.pointer_shape_buf[..size.min(req_size as usize)];
         let converter: PointerConverterFn = match si.Type {
             t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 => {
                 convert_color_pointer_to_rgba
@@ -185,10 +243,10 @@ impl DxgiMetadataExtractor {
             hy,
             self.last_cursor_visible,
         )?;
-        (self.last_shape_id != Some(converted.shape_id)).then(|| {
-            self.last_shape_id = Some(converted.shape_id);
-            converted
-        })
+        let changed = self.last_shape_id != Some(converted.shape_id);
+        self.last_shape_id = Some(converted.shape_id);
+        self.last_shape = Some(converted.clone());
+        changed.then_some(converted)
     }
 
     /// 提取当前帧的精确脏区矩形列表。
@@ -239,14 +297,4 @@ impl DxgiMetadataExtractor {
             })
             .collect()
     }
-}
-
-/// 合并新旧光标增量：若最新事件未携带形状变更则保留先前尚未派发的形状更新。
-fn merge_cursor_updates(previous: Option<CursorInfo>, mut latest: CursorInfo) -> CursorInfo {
-    if latest.shape_update.is_none()
-        && let Some(prev) = previous
-    {
-        latest.shape_update = prev.shape_update;
-    }
-    latest
 }

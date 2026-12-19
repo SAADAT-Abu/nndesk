@@ -84,12 +84,41 @@ impl RemoteSessionView {
         }
     }
 
-    /// 同步本地系统光标显隐状态：启用自定义光标叠加时隐藏冗余系统光标，移出画布或弹窗时立即恢复。
-    pub(crate) fn sync_local_cursor_visibility(&mut self) {
-        let should_hide = self.should_render_custom_cursor();
-        if should_hide != self.local_cursor_hidden {
-            self.local_cursor_hidden = should_hide;
-            self.bridge.set_local_cursor_hidden(should_hide);
+    /// 同步本地系统光标显隐状态：按权威 `CursorRenderDecision` 隐藏/恢复原生光标，
+    /// 并将操作系统确认结果回写 `native_hide_failed`，已知失败时绝不绘制自定义叠加。
+    ///
+    /// 设计约束：隐藏请求必须得到 OS 确认才视为成功；确认失败时立即置位 `native_hide_failed`，
+    /// 下一帧裁决将强制回退到 `NativeLocal`，彻底杜绝双光标共存。
+    ///
+    /// P2-01：将 UI 的桥接隐藏声明 (`local_cursor_hidden_claimed`) 与 OS 恢复重试
+    /// 挂起 (`local_cursor_restore_pending`) 分离：
+    /// - 隐藏路径：只要本视图尚未持有声明，就无条件调用 `set_local_cursor_hidden(true)`，
+    ///   由桥接先作废任何挂起的恢复重试并建立真实声明；不会因上次恢复挂起而跳过隐藏，
+    ///   避免在飞恢复任务完成后在嵌入式视频画面上揭开系统光标；
+    /// - 释放路径：持有声明或恢复仍挂起时调用 `set_local_cursor_hidden(false)`，
+    ///   本地声明位一律清零，恢复挂起位由真实 OS 确认结果决定。
+    pub fn sync_local_cursor_visibility(&mut self) {
+        let decision = self.resolve_cursor_render_decision();
+        self.last_cursor_decision = decision;
+        let should_hide = decision.hide_native;
+        if should_hide {
+            if !self.local_cursor_hidden_claimed {
+                // 重新隐藏会先作废任何挂起的恢复重试，再建立新的真实声明；
+                // 成功则清除恢复挂起标记。
+                let confirmed = self.bridge.set_local_cursor_hidden(true);
+                self.native_hide_failed = !confirmed;
+                self.local_cursor_hidden_claimed = confirmed;
+                self.local_cursor_restore_pending = false;
+            }
+        } else if self.local_cursor_hidden_claimed || self.local_cursor_restore_pending {
+            // 释放路径：无论成功与否，本视图不再持有隐藏声明；
+            // 仅当 OS 确认恢复成功才清除恢复挂起与 native_hide_failed。
+            let restored = self.bridge.set_local_cursor_hidden(false);
+            self.local_cursor_hidden_claimed = false;
+            self.local_cursor_restore_pending = !restored;
+            if restored {
+                self.native_hide_failed = false;
+            }
         }
     }
 

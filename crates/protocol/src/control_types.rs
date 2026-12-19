@@ -222,23 +222,45 @@ pub struct CursorShapeUpdate {
 }
 
 impl CursorShapeUpdate {
-    /// 校验光标图像字节数与 RGBA32 尺寸一致，防止解码端渲染越界。
+    /// 校验旧版光标尺寸、热点与 RGBA32 字节数，同时保留合法的空隐藏更新。
+    ///
+    /// 非零尺寸即使处于隐藏态也必须完整校验，便于缓存形状；零尺寸隐藏更新则禁止附带垃圾像素。
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        if !self.visible || (self.width == 0 && self.height == 0) {
-            return Ok(());
-        }
-        let expected = usize::from(self.width)
-            .checked_mul(usize::from(self.height))
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| ProtocolError::InvalidPayload {
-                reason: "光标尺寸计算溢出".to_owned(),
-            })?;
-        if self.rgba_pixels.len() != expected {
+        if self.width > crate::cursor::MAX_CURSOR_DIMENSION
+            || self.height > crate::cursor::MAX_CURSOR_DIMENSION
+        {
             return Err(ProtocolError::InvalidPayload {
                 reason: format!(
-                    "光标 RGBA 像素长度不匹配：期望 {expected}，实际 {}",
-                    self.rgba_pixels.len()
+                    "光标边长超过上限 {}：{}x{}",
+                    crate::cursor::MAX_CURSOR_DIMENSION,
+                    self.width,
+                    self.height
                 ),
+            });
+        }
+        if self.width > 0 || self.height > 0 {
+            if self.hotspot_x >= self.width || self.hotspot_y >= self.height {
+                return Err(ProtocolError::InvalidPayload {
+                    reason: "光标热点越出位图边界".to_owned(),
+                });
+            }
+            let expected = usize::from(self.width)
+                .checked_mul(usize::from(self.height))
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or_else(|| ProtocolError::InvalidPayload {
+                    reason: "光标尺寸计算溢出".to_owned(),
+                })?;
+            if self.rgba_pixels.len() != expected {
+                return Err(ProtocolError::InvalidPayload {
+                    reason: format!(
+                        "光标 RGBA 像素长度不匹配：期望 {expected}，实际 {}",
+                        self.rgba_pixels.len()
+                    ),
+                });
+            }
+        } else if !self.visible && !self.rgba_pixels.is_empty() {
+            return Err(ProtocolError::InvalidPayload {
+                reason: "零尺寸隐藏光标不得附带像素".to_owned(),
             });
         }
         Ok(())

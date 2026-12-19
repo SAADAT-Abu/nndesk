@@ -28,9 +28,10 @@ use nndesk_application::{
     AppError,
     ports::media::{CaptureOutcome, DisplayInfo, ScreenCapturer},
 };
+use nndesk_domain::CursorCaptureMode;
 use tracing::{debug, info, warn};
 use zbus::{
-    Connection, MatchRule, MessageStream,
+    Connection, MatchRule, MessageStream, Proxy,
     export::{futures_core::Stream, serde::Serialize},
     zvariant::{
         Array, Dict, ObjectPath, OwnedFd as ZbusOwnedFd, OwnedObjectPath, OwnedValue, Structure,
@@ -58,7 +59,10 @@ const PORTAL_REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 const PORTAL_SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 
 const SOURCE_TYPE_MONITOR: u32 = 1;
-const CURSOR_MODE_EMBEDDED: u32 = 2;
+/// XDG ScreenCast `cursor_mode`：不在视频中合成光标。
+pub const CURSOR_MODE_HIDDEN: u32 = 1;
+/// XDG ScreenCast `cursor_mode`：将光标烘焙进视频。
+pub const CURSOR_MODE_EMBEDDED: u32 = 2;
 const DEVICE_TYPE_KEYBOARD: u32 = 1;
 const DEVICE_TYPE_POINTER: u32 = 2;
 
@@ -107,6 +111,11 @@ pub struct WaylandPortalSharedSession {
     pub conn: Connection,
     pub session_path: OwnedObjectPath,
     pub remote_desktop_enabled: bool,
+    /// `SelectSources` 已接受且当前 PipeWire 流实际使用的光标形态。
+    pub cursor_capture_mode: CursorCaptureMode,
+    /// 本次会话协商时使用的 Portal 选项与能力快照，避免无效重建和重复授权。
+    pub cursor_mode_option: u32,
+    pub available_cursor_modes: u32,
     pub streams: Vec<WaylandPortalStreamInfo>,
     pub xdg_current_desktop: Option<String>,
     pub kwin_version: Option<String>,
@@ -126,6 +135,48 @@ fn set_active_wayland_portal_session(session: Option<Arc<WaylandPortalSharedSess
     }
 }
 
+/// 只清理属于当前实例的活跃会话，避免热替换时旧实例 Drop 误删新会话注册。
+fn clear_active_wayland_portal_session(session: &Arc<WaylandPortalSharedSession>) {
+    let lock = ACTIVE_PORTAL_SESSION.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock()
+        && guard
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, session))
+    {
+        *guard = None;
+    }
+}
+
+/// Portal 光标选项与领域层真实形态的确认结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PortalCursorModeSelection {
+    pub option: u32,
+    pub capture_mode: CursorCaptureMode,
+}
+
+/// 根据 Portal 能力位掩码选择可诚实报告的光标形态；当前不解析 metadata，因此绝不伪装 Separate。
+pub fn resolve_portal_cursor_mode(
+    requested: CursorCaptureMode,
+    available_modes: u32,
+) -> PortalCursorModeSelection {
+    let hidden = || PortalCursorModeSelection {
+        option: CURSOR_MODE_HIDDEN,
+        capture_mode: CursorCaptureMode::Excluded,
+    };
+    let embedded = || PortalCursorModeSelection {
+        option: CURSOR_MODE_EMBEDDED,
+        capture_mode: CursorCaptureMode::Embedded,
+    };
+    match requested {
+        CursorCaptureMode::Excluded if available_modes & CURSOR_MODE_HIDDEN != 0 => hidden(),
+        CursorCaptureMode::Embedded if available_modes & CURSOR_MODE_EMBEDDED != 0 => embedded(),
+        _ if available_modes & CURSOR_MODE_EMBEDDED != 0 => embedded(),
+        _ if available_modes & CURSOR_MODE_HIDDEN != 0 => hidden(),
+        // 属性缺失或旧 Portal 未通告位掩码时沿用既有 Embedded 行为；SelectSources 失败会直接报错。
+        _ => embedded(),
+    }
+}
+
 /// Wayland XDG Desktop Portal + 动态加载 PipeWire 原生屏幕采集器。
 pub struct WaylandPortalCapturer {
     rt: tokio::runtime::Runtime,
@@ -136,8 +187,17 @@ pub struct WaylandPortalCapturer {
 }
 
 impl WaylandPortalCapturer {
-    /// 建立 `RemoteDesktop` + `ScreenCast` 联合 Portal 会话（失败时降级仅 `ScreenCast`）并启动 PipeWire 采屏流。
+    /// 按宿主媒体配置的保守默认值 `Excluded` 创建 Portal 会话。
     pub fn new(display_id: Option<u16>, pool: FrameBufferPool) -> Result<Self, AppError> {
+        Self::new_with_cursor_mode(display_id, pool, CursorCaptureMode::Excluded)
+    }
+
+    /// 按请求形态建立 Portal 会话，并在 `SelectSources` 前查询真实能力位掩码。
+    pub fn new_with_cursor_mode(
+        display_id: Option<u16>,
+        pool: FrameBufferPool,
+        cursor_capture_mode: CursorCaptureMode,
+    ) -> Result<Self, AppError> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -145,7 +205,8 @@ impl WaylandPortalCapturer {
                 AppError::Media(format!("创建 Wayland Portal Tokio 运行时失败：{err}"))
             })?;
 
-        let (shared_session, pipewire_fd) = rt.block_on(establish_portal_session())?;
+        let (shared_session, pipewire_fd) =
+            rt.block_on(establish_portal_session(cursor_capture_mode))?;
         let selected_idx = select_stream_index(&shared_session.streams, display_id);
         let stream_info = &shared_session.streams[selected_idx];
 
@@ -176,6 +237,30 @@ impl WaylandPortalCapturer {
             pool,
             selected_idx,
         })
+    }
+
+    /// 返回当前 Portal 流已确认的真实光标形态。
+    pub fn cursor_capture_mode(&self) -> CursorCaptureMode {
+        self.shared_session.cursor_capture_mode
+    }
+
+    /// Portal 的 `SelectSources` 每会话仅允许一次，因此跨模式热改必须重建采集与输入会话。
+    /// 此处保留原会话并明确报错，避免静默断开既有 `WaylandPortalInjector` 或谎报模式已生效。
+    pub fn set_cursor_capture_mode(
+        &mut self,
+        mode: CursorCaptureMode,
+    ) -> Result<CursorCaptureMode, AppError> {
+        let selection =
+            resolve_portal_cursor_mode(mode, self.shared_session.available_cursor_modes);
+        if selection.option == self.shared_session.cursor_mode_option
+            && selection.capture_mode == self.cursor_capture_mode()
+        {
+            return Ok(selection.capture_mode);
+        }
+        Err(AppError::InvalidState(
+            "Wayland Portal 光标形态仅可在创建会话时协商；请使用带模式的工厂入口同步重建采集器与输入注入器"
+                .to_owned(),
+        ))
     }
 
     /// 返回与 `WaylandPortalInjector` 共享的底层 Portal 会话句柄。
@@ -225,12 +310,30 @@ impl ScreenCapturer for WaylandPortalCapturer {
     fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         self.pw_stream.capture_next(timeout_ms)
     }
+
+    /// 返回 Portal/PipeWire 后端诊断短标签。
+    fn backend_label(&self) -> Option<&'static str> {
+        Some("PipeWire")
+    }
+
+    /// 返回 `SelectSources` 已确认的真实光标形态。
+    fn cursor_capture_mode(&self) -> CursorCaptureMode {
+        WaylandPortalCapturer::cursor_capture_mode(self)
+    }
+
+    /// 同模式直接确认；跨模式请求明确要求整组重建，不断开既有输入会话。
+    fn set_cursor_capture_mode(
+        &mut self,
+        mode: CursorCaptureMode,
+    ) -> Result<CursorCaptureMode, AppError> {
+        WaylandPortalCapturer::set_cursor_capture_mode(self, mode)
+    }
 }
 
 impl Drop for WaylandPortalCapturer {
     fn drop(&mut self) {
         if self.shared_session.remote_desktop_enabled {
-            set_active_wayland_portal_session(None);
+            clear_active_wayland_portal_session(&self.shared_session);
         }
         let conn = self.shared_session.conn.clone();
         let path = self.shared_session.session_path.clone();
@@ -242,9 +345,26 @@ impl Drop for WaylandPortalCapturer {
 
 // === XDG Desktop Portal D-Bus 联合握手实现 ===
 
+/// 查询 ScreenCast 的 `AvailableCursorModes` 位掩码；旧 Portal 不暴露该属性时由调用方采用兼容默认值。
+async fn query_available_cursor_modes(conn: &Connection) -> Result<u32, AppError> {
+    let query = async {
+        let proxy = Proxy::new(conn, PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, SCREENCAST_IFACE)
+            .await
+            .map_err(|err| AppError::Media(format!("创建 ScreenCast 属性代理失败：{err}")))?;
+        proxy
+            .get_property::<u32>("AvailableCursorModes")
+            .await
+            .map_err(|err| AppError::Media(format!("查询 AvailableCursorModes 失败：{err}")))
+    };
+    tokio::time::timeout(PORTAL_CALL_TIMEOUT, query)
+        .await
+        .map_err(|_| AppError::Timeout("查询 Portal 光标能力超时".to_owned()))?
+}
+
 /// 建立完整 Portal 会话并返回共享句柄与 PipeWire `OwnedFd`，内置失效 `restore_token` 自动清盘重试。
-async fn establish_portal_session() -> Result<(Arc<WaylandPortalSharedSession>, OwnedFd), AppError>
-{
+async fn establish_portal_session(
+    requested_cursor_mode: CursorCaptureMode,
+) -> Result<(Arc<WaylandPortalSharedSession>, OwnedFd), AppError> {
     let conn = Connection::session()
         .await
         .map_err(|err| AppError::Media(format!("连接 D-Bus Session 总线失败：{err}")))?;
@@ -259,19 +379,37 @@ async fn establish_portal_session() -> Result<(Arc<WaylandPortalSharedSession>, 
     } else {
         None
     };
+    let available_cursor_modes = match query_available_cursor_modes(&conn).await {
+        Ok(modes) => modes,
+        Err(err) => {
+            warn!("读取 Portal 光标能力失败，按既有 Embedded 兼容路径协商：{err}");
+            CURSOR_MODE_EMBEDDED
+        }
+    };
+    let cursor_selection =
+        resolve_portal_cursor_mode(requested_cursor_mode, available_cursor_modes);
 
     for attempt in 0..2 {
         let token_for_attempt = token_sm.current_token().map(str::to_owned);
-        let (session_path, remote_desktop_enabled) =
-            match open_combined_remote_desktop_session(&conn, token_for_attempt.as_deref()).await {
-                Ok(path) => (path, true),
-                Err(err) => {
-                    warn!("RemoteDesktop 联合会话创建失败，回退至纯 ScreenCast 会话：{err}");
-                    let path =
-                        open_screencast_only_session(&conn, token_for_attempt.as_deref()).await?;
-                    (path, false)
-                }
-            };
+        let (session_path, remote_desktop_enabled) = match open_combined_remote_desktop_session(
+            &conn,
+            token_for_attempt.as_deref(),
+            cursor_selection.option,
+        )
+        .await
+        {
+            Ok(path) => (path, true),
+            Err(err) => {
+                warn!("RemoteDesktop 联合会话创建失败，回退至纯 ScreenCast 会话：{err}");
+                let path = open_screencast_only_session(
+                    &conn,
+                    token_for_attempt.as_deref(),
+                    cursor_selection.option,
+                )
+                .await?;
+                (path, false)
+            }
+        };
 
         let start_iface = if remote_desktop_enabled {
             REMOTE_DESKTOP_IFACE
@@ -299,6 +437,9 @@ async fn establish_portal_session() -> Result<(Arc<WaylandPortalSharedSession>, 
                     conn,
                     session_path,
                     remote_desktop_enabled,
+                    cursor_capture_mode: cursor_selection.capture_mode,
+                    cursor_mode_option: cursor_selection.option,
+                    available_cursor_modes,
                     streams,
                     xdg_current_desktop: env.xdg_current_desktop,
                     kwin_version,
@@ -333,6 +474,7 @@ async fn establish_portal_session() -> Result<(Arc<WaylandPortalSharedSession>, 
 async fn open_combined_remote_desktop_session(
     conn: &Connection,
     restore_token: Option<&str>,
+    cursor_mode: u32,
 ) -> Result<OwnedObjectPath, AppError> {
     let session_token = next_unique_token("nndesk_rd_sess");
     let session_path = call_create_session(conn, REMOTE_DESKTOP_IFACE, &session_token).await?;
@@ -368,7 +510,7 @@ async fn open_combined_remote_desktop_session(
     let mut src_opts: HashMap<&str, Value<'_>> = HashMap::new();
     src_opts.insert("handle_token", Value::from(src_token.as_str()));
     src_opts.insert("types", Value::from(SOURCE_TYPE_MONITOR));
-    src_opts.insert("cursor_mode", Value::from(CURSOR_MODE_EMBEDDED));
+    src_opts.insert("cursor_mode", Value::from(cursor_mode));
     src_opts.insert("multiple", Value::from(true));
     if let Err(err) = call_portal_request(
         conn,
@@ -391,6 +533,7 @@ async fn open_combined_remote_desktop_session(
 async fn open_screencast_only_session(
     conn: &Connection,
     restore_token: Option<&str>,
+    cursor_mode: u32,
 ) -> Result<OwnedObjectPath, AppError> {
     let session_token = next_unique_token("nndesk_sc_sess");
     let session_path = call_create_session(conn, SCREENCAST_IFACE, &session_token).await?;
@@ -399,7 +542,7 @@ async fn open_screencast_only_session(
     let mut src_opts: HashMap<&str, Value<'_>> = HashMap::new();
     src_opts.insert("handle_token", Value::from(src_token.as_str()));
     src_opts.insert("types", Value::from(SOURCE_TYPE_MONITOR));
-    src_opts.insert("cursor_mode", Value::from(CURSOR_MODE_EMBEDDED));
+    src_opts.insert("cursor_mode", Value::from(cursor_mode));
     src_opts.insert("multiple", Value::from(true));
     src_opts.insert("persist_mode", Value::from(PORTAL_PERSIST_UNTIL_REVOKED));
     if let Some(tok) = restore_token {

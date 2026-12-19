@@ -251,6 +251,32 @@ pub fn convert_masked_color_pointer_to_rgba(
     })
 }
 
+/// 合并同一采集周期的旧版光标增量；新事件没有形状时保留尚未派发的位图，并同步最新可见标志。
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn merge_cursor_info_updates(
+    previous: Option<nndesk_application::ports::media::CursorInfo>,
+    mut latest: nndesk_application::ports::media::CursorInfo,
+) -> nndesk_application::ports::media::CursorInfo {
+    if latest.shape_update.is_none()
+        && let Some(previous) = previous
+    {
+        latest.shape_update = previous.shape_update.map(|mut shape| {
+            shape.visible = latest.visible;
+            shape
+        });
+    }
+    latest
+}
+
+/// 将 DXGI 的光标位图左上角原点转换为与 Win32 `GetCursorInfo` 一致的热点坐标。
+/// 两个坐标都已处于显示器局部像素系；加法使用饱和运算避免畸形驱动数据溢出。
+pub fn pointer_origin_to_hotspot(pointer_origin: (i32, i32), hotspot: (i32, i32)) -> (i32, i32) {
+    (
+        pointer_origin.0.saturating_add(hotspot.0),
+        pointer_origin.1.saturating_add(hotspot.1),
+    )
+}
+
 /// 综合 DXGI `PointerPosition` 与 Win32 `GetCursorInfo(CURSOR_SHOWING)` 进行光标可见性与坐标二次交叉校验。
 ///
 /// 根因修复（NVIDIA 驱动拖拽窗口鼠标消失 / 瞬移左上角 Bug）：
@@ -285,6 +311,10 @@ pub fn resolve_cursor_visibility_with_os_check(
 
     if input.mouse_updated {
         if input.dxgi_visible {
+            // Win32 位点本身就是热点；优先采用它可消除 DXGI 左上角原点与热点之间的偏移。
+            if let Some((true, true, rel_pos)) = os_local {
+                return Some((true, rel_pos));
+            }
             return Some((true, input.dxgi_pos));
         }
         // DXGI 报告隐藏时二次核验 GetCursorInfo(CURSOR_SHOWING)：若系统光标正显示在本屏内，
@@ -295,13 +325,14 @@ pub fn resolve_cursor_visibility_with_os_check(
         return Some((false, input.prev_pos));
     }
 
-    // 当 DXGI 未上报鼠标更新（如模态拖拽窗口期间仅刷新桌面纹理或 WAIT_TIMEOUT）时，利用系统光标兜底同步跟手位置。
-    if let Some((showing, inside, rel_pos)) = os_local {
+    // 当 DXGI 未上报鼠标更新时利用系统光标兜底；移出当前显示器同样属于隐藏迁移。
+    // 此处不能直接信任 PointerPosition.Visible，因为它仅在 LastMouseUpdateTime 非零时有效。
+    if let Some((_showing, inside, rel_pos)) = os_local {
         if inside {
             if !input.prev_visible || rel_pos != input.prev_pos {
                 return Some((true, rel_pos));
             }
-        } else if !showing && input.prev_visible {
+        } else if input.prev_visible {
             return Some((false, input.prev_pos));
         }
     }

@@ -76,6 +76,10 @@ pub struct HostSessionRecord {
     pub peer_capabilities: CodecCapabilities,
     pub initial_profile: StreamProfile,
     pub current_profile: StreamProfile,
+    /// 最近一次真正成功提交的媒体配置，绝不被尚未完成重建的候选 profile 覆盖。
+    pub last_committed_profile: StreamProfile,
+    /// 与 last_committed_profile 配套的运行期降级约束，仅在真正提交成功时更新。
+    pub last_committed_effective_fallback: Option<EffectiveStreamConstraint>,
     pub active_display_id: u16,
     pub subscribed_displays: BTreeMap<u16, StreamProfile>,
     pub force_relay: bool,
@@ -114,6 +118,32 @@ pub struct EffectiveStreamConstraint {
     pub reasons: Vec<String>,
 }
 
+/// 最后成功提交的媒体配置及当前候选 revision fence，供提交与回滚围栏共同使用。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommittedHostMediaProfile {
+    pub profile: StreamProfile,
+    pub effective_fallback: Option<EffectiveStreamConstraint>,
+    pub revision: u64,
+}
+
+/// 单次 UpdateProfile 的原子安装结果，组合根不得再另取快照或自行推算候选 revision。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostMediaProfileTransaction {
+    pub snapshot: CommittedHostMediaProfile,
+    pub candidate_revision: u64,
+    pub candidate_profile: StreamProfile,
+    /// 候选安装瞬间的独立协商快照，后续已提交 profile 的恢复不得覆盖它。
+    pub candidate_negotiation: StreamNegotiation,
+}
+
+/// 生效流更新的提交语义；格式恢复与候选 profile 提升必须由不同分支处理。
+#[derive(Clone, Copy)]
+enum EffectiveStreamUpdate<'a> {
+    Legacy,
+    ProfileRevision(u64),
+    CommittedProfile(&'a StreamProfile),
+}
+
 pub(crate) struct ActiveHostSession {
     pub record: HostSessionRecord,
     pub transport: Arc<dyn PeerTransport>,
@@ -121,6 +151,33 @@ pub(crate) struct ActiveHostSession {
     pub prefer_hardware_codec: bool,
     pub peer_capabilities_ext: Option<PeerCapabilitiesExtInfo>,
     pub effective_fallback: Option<EffectiveStreamConstraint>,
+    pub media_revision: u64,
+    pub rollback_snapshot: Option<CommittedHostMediaProfile>,
+}
+
+/// A的已提交格式恢复与B候选交叠时，只写A的last-committed fallback，完整保留B的运行协商状态。
+///
+/// 返回值仅供 A 的恢复调用方使用；它不是当前候选 B 的 negotiation，也不得写回候选共享字段。
+fn commit_committed_format_during_candidate(
+    entry: &mut ActiveHostSession,
+    effective: StreamNegotiation,
+) -> StreamNegotiation {
+    let mut merged = effective;
+    if let Some(previous) = entry.record.last_committed_effective_fallback.clone() {
+        for reason in previous.reasons {
+            if !merged.adjustment_reasons.contains(&reason) {
+                merged.adjustment_reasons.push(reason);
+            }
+        }
+    }
+    let constraint = EffectiveStreamConstraint {
+        codec: merged.selected_codec,
+        chroma: merged.chroma,
+        color_depth: merged.color_depth,
+        reasons: merged.adjustment_reasons.clone(),
+    };
+    entry.record.last_committed_effective_fallback = Some(constraint);
+    merged
 }
 
 pub(crate) struct HostInternalState {
@@ -973,14 +1030,62 @@ impl HostSessionOrchestrator {
         Some(entry.record.negotiated.clone())
     }
 
-    /// 提交媒体管线实际建立成功的生效流配置，作为协商、遥测与后续重算的唯一真值。
-    ///
-    /// 约束：仅当会话仍存在且代次匹配时生效；保留当前活跃显示器编号与已有调整原因，
-    /// 并将本次新增的降级原因记录为会话级回退约束，供纯码率/帧率更新继续沿用。
+    /// 兼容旧 unfenced 调用；候选 pending 时只更新运行协商，不提升 profile、不更新已提交 fallback、不清rollback快照。
     pub fn commit_effective_stream(
         &self,
         session_id: SessionId,
         expected_generation: u64,
+        effective: StreamNegotiation,
+    ) -> Result<StreamNegotiation, AppError> {
+        self.commit_effective_stream_inner(
+            session_id,
+            expected_generation,
+            EffectiveStreamUpdate::Legacy,
+            effective,
+        )
+    }
+
+    /// 按会话代次与媒体 revision 双重围栏提交候选 profile，这是唯一允许提升候选 profile 的生效流路径。
+    pub fn commit_effective_stream_for_revision(
+        &self,
+        session_id: SessionId,
+        expected_generation: u64,
+        expected_revision: u64,
+        effective: StreamNegotiation,
+    ) -> Result<StreamNegotiation, AppError> {
+        self.commit_effective_stream_inner(
+            session_id,
+            expected_generation,
+            EffectiveStreamUpdate::ProfileRevision(expected_revision),
+            effective,
+        )
+    }
+
+    /// 只提交已确认 profile 的硬件切换/编码器恢复格式，绝不提升 pending candidate 或清除其 rollback 快照。
+    ///
+    /// `expected_committed_profile` 必须仍等于 last-committed profile；因此 A 的恢复可以与 B pending 交叠，
+    /// 但若 B 已先提交，迟到的 A 恢复会被拒绝。该路径刻意不比较 candidate revision。
+    pub fn update_effective_stream_without_promoting_profile(
+        &self,
+        session_id: SessionId,
+        expected_generation: u64,
+        expected_committed_profile: &StreamProfile,
+        effective: StreamNegotiation,
+    ) -> Result<StreamNegotiation, AppError> {
+        self.commit_effective_stream_inner(
+            session_id,
+            expected_generation,
+            EffectiveStreamUpdate::CommittedProfile(expected_committed_profile),
+            effective,
+        )
+    }
+
+    /// 在同一把会话锁内合并生效流，再按更新语义决定哪些 last-committed 字段可以变化。
+    fn commit_effective_stream_inner(
+        &self,
+        session_id: SessionId,
+        expected_generation: u64,
+        update: EffectiveStreamUpdate<'_>,
         effective: StreamNegotiation,
     ) -> Result<StreamNegotiation, AppError> {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
@@ -992,6 +1097,27 @@ impl HostSessionOrchestrator {
             return Err(AppError::InvalidState(
                 "会话代次已变化，忽略过期的生效流配置".to_owned(),
             ));
+        }
+        if let EffectiveStreamUpdate::ProfileRevision(expected_revision) = &update
+            && entry.media_revision != *expected_revision
+        {
+            return Err(AppError::Conflict(format!(
+                "媒体 revision 已变化（期望 {expected_revision}，当前 {}），忽略过期提交流",
+                entry.media_revision
+            )));
+        }
+        if let EffectiveStreamUpdate::CommittedProfile(expected_profile) = &update
+            && &entry.record.last_committed_profile != *expected_profile
+        {
+            return Err(AppError::Conflict(
+                "生效流对应的已提交 profile 已变化，忽略过期硬件或恢复结果".to_owned(),
+            ));
+        }
+        let candidate_pending = entry.record.current_profile != entry.record.last_committed_profile
+            || entry.rollback_snapshot.is_some();
+        if candidate_pending && matches!(update, EffectiveStreamUpdate::CommittedProfile(_)) {
+            // 必须在通用合并逻辑前返回，避免提前读取/take候选B的negotiation和effective_fallback。
+            return Ok(commit_committed_format_during_candidate(entry, effective));
         }
         let previous = entry.record.negotiated.clone();
         let mut merged = effective;
@@ -1024,7 +1150,24 @@ impl HostSessionOrchestrator {
             reasons: new_reasons,
         };
         entry.record.negotiated = merged.clone();
-        entry.effective_fallback = Some(constraint);
+        entry.effective_fallback = Some(constraint.clone());
+        match update {
+            EffectiveStreamUpdate::ProfileRevision(_) => {
+                entry.record.last_committed_profile = entry.record.current_profile.clone();
+                entry.record.last_committed_effective_fallback = Some(constraint);
+                entry.rollback_snapshot = None;
+            }
+            EffectiveStreamUpdate::CommittedProfile(_) => {
+                entry.record.last_committed_effective_fallback = Some(constraint);
+            }
+            EffectiveStreamUpdate::Legacy => {
+                if entry.rollback_snapshot.is_none()
+                    && entry.record.current_profile == entry.record.last_committed_profile
+                {
+                    entry.record.last_committed_effective_fallback = Some(constraint);
+                }
+            }
+        }
         Ok(merged)
     }
 

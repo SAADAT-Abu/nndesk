@@ -144,6 +144,7 @@ void nndesk_fill_frame_cursor_metrics(CGDirectDisplayID display_id,
   out_result->source_width = srcW;
   out_result->source_height = srcH;
   out_result->display_hz = hz;
+  out_result->cursor_visible = 0;
 
   CGEventRef ev = CGEventCreate(NULL);
   if (ev) {
@@ -153,7 +154,10 @@ void nndesk_fill_frame_cursor_metrics(CGDirectDisplayID display_id,
     double sy = bounds.size.height > 0.0 ? ((double)srcH / bounds.size.height) : 1.0;
     out_result->cursor_x = (int32_t)llround((loc.x - bounds.origin.x) * sx);
     out_result->cursor_y = (int32_t)llround((loc.y - bounds.origin.y) * sy);
-    out_result->cursor_visible = CGCursorIsVisible() ? 1 : 0;
+    BOOL inside = loc.x >= bounds.origin.x && loc.y >= bounds.origin.y &&
+                  loc.x < bounds.origin.x + bounds.size.width &&
+                  loc.y < bounds.origin.y + bounds.size.height;
+    out_result->cursor_visible = (CGCursorIsVisible() && inside) ? 1 : 0;
   }
 }
 

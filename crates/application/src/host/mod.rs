@@ -18,6 +18,7 @@ pub use auth::{
 };
 pub use display_slots::{AUTO_VIRTUAL_DISPLAY_SLOT, SessionVirtualDisplaySlots};
 pub use host_orchestrator::{
-    AssistAuthMode, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
+    AssistAuthMode, CommittedHostMediaProfile, EffectiveStreamConstraint,
+    HostMediaProfileTransaction, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
 };
 pub use topology_sync::SessionTopologySyncState;

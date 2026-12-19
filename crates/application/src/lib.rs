@@ -4,6 +4,7 @@
 //!
 //! @author kongweiguang
 
+pub mod cursor;
 pub mod directory;
 pub mod error;
 pub mod executor;
@@ -14,6 +15,10 @@ pub mod tools;
 pub mod viewer;
 pub mod window_foreground;
 
+pub use cursor::{
+    CommittedCursorPresentation, ConfirmedCursorPresentationIdentity, HostCursorCoordinator,
+    ViewerCursorCoordinator, ViewerDecisionContext,
+};
 pub use directory::{DeviceDirectoryService, ShareTicket};
 pub use error::{
     AppError, format_host_media_start_failure, is_graphics_capture_unsupported_reason,
@@ -21,30 +26,35 @@ pub use error::{
 };
 pub use executor::{ApplicationTaskExecutor, ShutdownDeadline, TaskHandle, TokioTaskExecutor};
 pub use host::{
-    AUTO_VIRTUAL_DISPLAY_SLOT, AssistAuthMode, ColorFormatArbitration, DefaultHostAuthVerifier,
-    HostAuthVerifier, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
+    AUTO_VIRTUAL_DISPLAY_SLOT, AssistAuthMode, ColorFormatArbitration, CommittedHostMediaProfile,
+    DefaultHostAuthVerifier, EffectiveStreamConstraint, HostAuthVerifier,
+    HostMediaProfileTransaction, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
     SessionTopologySyncState, SessionVirtualDisplaySlots, apply_software_codec_clamp,
     negotiate_stream_for_display, negotiate_stream_parameters, resolve_color_and_hdr_exclusivity,
     resolve_h264_profile_hint,
 };
 pub use nndesk_domain::{
-    AiPromptRole, AudioDeviceBrief, DOMESTIC_STUN_HOSTS, DiagHealthLevel, LinkDiagReport,
-    LinkDiagnosis, LinkPathMode, LinkQualityVerdict, LinkRootCause, LocalEnvDiagnosis,
-    LocalEnvStatus, MAX_EXTEND_VIRTUAL_DISPLAYS, MAX_PERSISTENT_TERMINAL_SESSIONS,
-    MAX_STREAM_BITRATE_KBPS, MAX_TOTAL_DISPLAYS, NNDESK_DIRECT_PROCESS_NAMES, NatTopologyKind,
-    P2pUpgradePhase, PeerNetEnvSnapshot, ProxyDirectTargets, ProxyRuleFlavor, RttStats,
-    TerminalSessionInfo, VirtualDisplayMode, build_ai_troubleshoot_prompt, build_fake_ip_filter,
+    AiPromptRole, AudioDeviceBrief, CursorBackendCapabilities, CursorCaptureMode,
+    CursorFallbackReason, CursorMode, CursorOverlayPlacement, CursorPresentation,
+    CursorRenderDecision, DOMESTIC_STUN_HOSTS, DiagHealthLevel, HostCursorResolution,
+    LinkDiagReport, LinkDiagnosis, LinkPathMode, LinkQualityVerdict, LinkRootCause,
+    LocalEnvDiagnosis, LocalEnvStatus, MAX_EXTEND_VIRTUAL_DISPLAYS,
+    MAX_PERSISTENT_TERMINAL_SESSIONS, MAX_STREAM_BITRATE_KBPS, MAX_TOTAL_DISPLAYS,
+    NNDESK_DIRECT_PROCESS_NAMES, NatTopologyKind, P2pUpgradePhase, PeerNetEnvSnapshot,
+    ProxyDirectTargets, ProxyRuleFlavor, RttStats, TerminalSessionInfo, ViewerCursorDecisionInput,
+    VirtualDisplayMode, build_ai_troubleshoot_prompt, build_fake_ip_filter,
     build_local_ai_troubleshoot_prompt, build_proxy_direct_rules, char_pinyin,
     collect_direct_targets, compute_rtt_stats, diagnose_link, diagnose_local_env,
-    evaluate_link_quality, ipv6_status_note, matches_app_query, throughput_mbps, to_pinyin_full,
-    to_pinyin_initials,
+    evaluate_link_quality, ipv6_status_note, matches_app_query, resolve_host_cursor_capture,
+    resolve_viewer_cursor_decision, throughput_mbps, to_pinyin_full, to_pinyin_initials,
 };
 pub use nndesk_protocol::{
     AppCatalogEntryV2, AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload,
-    CodecCapabilities, ControlMessage, CursorShapeUpdate, DisplayDescriptor, DisplayModeDescriptor,
-    FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER,
-    FEAT_WEBRTC_SIGNAL, FileBrowserFrame, HostPlatformCapabilities, IdrReason,
-    InstalledAppDescriptor, KNOWN_FEATURE_BITS, KeyState, MAX_DIAG_PROBE_PAYLOAD_BYTES,
+    CodecCapabilities, ControlMessage, CursorBitmap, CursorPresentationUpdate, CursorShapeUpdate,
+    CursorStateUpdate, CursorStreamScope, DisplayDescriptor, DisplayModeDescriptor,
+    FEAT_APPS_CATALOG_V2, FEAT_CURSOR_PRESENTATION, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT,
+    FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL, FileBrowserFrame, HostPlatformCapabilities,
+    IdrReason, InstalledAppDescriptor, KNOWN_FEATURE_BITS, KeyState, MAX_DIAG_PROBE_PAYLOAD_BYTES,
     MacKeyMapping, MacKeyboardLayout, MacModifierTarget, MobileViewportFitParams, ModifierFlags,
     ModifierMappingPolicy, MouseButton, NormalizedCoord, OfferedRemoteFile, PROTOCOL_VERSION,
     PeerCapabilitiesExtInfo, ReliableInputEvent, RemoteFsEntry, RemoteFsEntryKind,
@@ -57,6 +67,7 @@ pub use nndesk_protocol::{
 };
 pub use ports::{
     audio::AudioEndpointPort,
+    media::{CursorObservation, normalize_cursor_coord},
     storage::{
         clean_peer_display_name, clean_peer_display_name_for_os, default_device_display_name,
         is_placeholder_device_name,

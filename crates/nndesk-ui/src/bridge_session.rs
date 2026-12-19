@@ -6,16 +6,40 @@
 //! @author kongweiguang
 
 use nndesk_application::{
-    DisplayModeDescriptor, IdrReason, LinkDiagReport, MacKeyMapping, ModifierMappingPolicy,
-    PeerNetEnvSnapshot, ReliableInputEvent, RemotePowerAction, ports::media::VirtualDisplaySpec,
+    CursorBitmap, DisplayModeDescriptor, IdrReason, LinkDiagReport, MacKeyMapping,
+    ModifierMappingPolicy, PeerNetEnvSnapshot, ReliableInputEvent, RemotePowerAction,
+    ports::media::VirtualDisplaySpec,
 };
 use std::sync::{Arc, Mutex};
 
-use nndesk_domain::{PrivacyScreenMode, StreamProfile};
+use nndesk_domain::{
+    CursorCaptureMode, CursorFallbackReason, CursorPresentation, PrivacyScreenMode, StreamProfile,
+};
 use uuid::Uuid;
 
 use super::{OfferedRemoteFilesSummary, PortForwardRuleView, SystemControlAck};
 use crate::{AckOutcome, SystemControlAckTracker, TrackedSystemControlAck};
+
+/// 查看方单显示器光标状态快照：由桌面端 `LiveViewerSession` 的 `ViewerCursorCoordinator`
+/// 聚合后通过桥接推送给 UI 层，替换旧有的会话级 `latest_cursor_shape`，
+/// 实现按显示器、按连接代次隔离的单光标渲染裁决。
+#[derive(Clone, Debug, Default)]
+pub struct ViewerCursorSnapshot {
+    /// 已确认的采集形态（现代协议确认值或旧后端推断值）。
+    pub capture_mode: CursorCaptureMode,
+    /// 已确认的呈现方式。
+    pub confirmed_presentation: CursorPresentation,
+    /// 同 epoch 的远端光标可见性；未知时为 `None`。
+    pub remote_visible: Option<bool>,
+    /// 同 epoch 的远端归一化坐标（`0..=65535`）。
+    pub remote_position_norm: Option<(u16, u16)>,
+    /// 同 epoch 的当前光标位图；无有效形状时为 `None`。
+    pub active_shape: Option<Arc<CursorBitmap>>,
+    /// 当前呈现降级原因。
+    pub fallback_reason: Option<CursorFallbackReason>,
+    /// 协调器当前连接代次，供 UI 核对异步回调归属。
+    pub generation: u64,
+}
 
 /// 控制中心「声音 / 外设」子菜单展示的音频输出（扬声器）或输入（麦克风）设备摘要。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -282,12 +306,43 @@ pub trait SessionCommandBridge: Send + Sync {
     }
 
     /// 返回当前平台是否支持可靠隐藏本地系统光标（避免不支持隐藏的平台出现双光标）。
+    ///
+    /// Linux 下仅 X11 会话支持（通过 XFixes 隐藏指针），Wayland 因无全局光标隐藏 API 诚实返回 `false`。
     fn supports_local_cursor_hiding(&self) -> bool {
-        cfg!(any(windows, target_os = "macos"))
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            true
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_some()
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            false
+        }
     }
 
     /// 通知桌面宿主在启用自定义 0ms 远端硬件光标叠加时隐藏/恢复本地系统光标。
-    fn set_local_cursor_hidden(&self, _hidden: bool) {}
+    ///
+    /// 返回操作系统是否确认接受本次可见性请求：`false` 表示隐藏失败（或平台不支持），
+    /// 调用方必须据此置位 `native_hide_failed`，绝不在隐藏未确认时绘制自定义叠加光标。
+    fn set_local_cursor_hidden(&self, _hidden: bool) -> bool {
+        true
+    }
+
+    /// 返回最近一次原生光标隐藏是否已确认失败；已知失败时 UI 绝不绘制自定义叠加，
+    /// 彻底杜绝「本地原生光标 + 自定义叠加光标」双光标共存。
+    fn native_hide_failed(&self) -> bool {
+        false
+    }
+
+    /// 轮询指定显示器的最新光标状态快照（采集形态、确认呈现、远端可见性、
+    /// 归一化坐标、当前位图、降级原因与连接代次），供 UI 层计算唯一渲染决策。
+    /// 旧桥或测试桩返回 `None`，UI 按全默认快照回退到原生本地指针。
+    fn poll_viewer_cursor_snapshot(&self, _display_id: u16) -> Option<ViewerCursorSnapshot> {
+        None
+    }
 
     /// 拉取自上次刷新以来收到的 `ControlMessage::SystemControlAck` 队列。
     fn poll_system_control_acks(&self) -> Vec<SystemControlAck> {

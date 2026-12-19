@@ -2,10 +2,15 @@
 //!
 //! @author kongweiguang
 
+use std::sync::Arc;
+
 use nndesk_domain::{
-    AudioDeviceBrief, ChromaSubsampling, ColorDepth, VideoCodecKind, VirtualDisplayMode,
+    AudioDeviceBrief, ChromaSubsampling, ColorDepth, CursorCaptureMode, VideoCodecKind,
+    VirtualDisplayMode,
 };
-use nndesk_protocol::{CursorShapeUpdate, DisplayDescriptor, ReliableInputEvent, VideoFrameHeader};
+use nndesk_protocol::{
+    CursorBitmap, CursorShapeUpdate, DisplayDescriptor, ReliableInputEvent, VideoFrameHeader,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
@@ -133,6 +138,33 @@ pub struct CursorInfo {
     pub y: i32,
     pub visible: bool,
     pub shape_update: Option<CursorShapeUpdate>,
+}
+
+/// 将显示器内像素坐标映射到 `0..=65535`，负值、越界及零尺寸均安全夹紧。
+///
+/// 使用 `extent - 1` 作为分母与现有输入反向映射一致，整数四舍五入避免浮点 DPI 漂移。
+pub fn normalize_cursor_coord(coord: i32, extent: u32) -> u16 {
+    if extent <= 1 || coord <= 0 {
+        return 0;
+    }
+    let max_coord = extent - 1;
+    if coord as u32 >= max_coord {
+        return u16::MAX;
+    }
+    let numerator = coord as u64 * u64::from(u16::MAX) + u64::from(max_coord / 2);
+    (numerator / u64::from(max_coord)) as u16
+}
+
+/// 新光标管线的零拷贝观测快照；旧 `CursorInfo` 保持原样供既有适配器继续编译。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CursorObservation {
+    pub x_norm: u16,
+    pub y_norm: u16,
+    pub visible: bool,
+    pub shape_id: u64,
+    pub shape: Option<Arc<CursorBitmap>>,
+    /// 仅记录采集侧观察；协商状态变更必须经 `HostCursorCoordinator::commit_capture_mode` 推进 epoch。
+    pub capture_mode: Option<CursorCaptureMode>,
 }
 
 /// 单帧屏幕采集结果（CPU 缓冲区或 GPU 句柄索引由具体适配层承载）。
@@ -344,6 +376,19 @@ pub trait ScreenCapturer: Send {
     /// 返回当前采集器实际生效的后端短标签（如 `"DXGI"` / `"GDI"` / `"SCK"`），供诊断与遥测诚实上报。
     fn backend_label(&self) -> Option<&'static str> {
         None
+    }
+
+    /// 返回采集器实际光标形态；旧适配器默认保守为无可靠元数据的 `Excluded`。
+    fn cursor_capture_mode(&self) -> CursorCaptureMode {
+        CursorCaptureMode::Excluded
+    }
+
+    /// 尝试热切换光标采集形态并返回真实值；旧适配器默认拒绝改变且不报错。
+    fn set_cursor_capture_mode(
+        &mut self,
+        _mode: CursorCaptureMode,
+    ) -> Result<CursorCaptureMode, AppError> {
+        Ok(self.cursor_capture_mode())
     }
 }
 

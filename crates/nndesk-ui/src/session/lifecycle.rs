@@ -24,8 +24,7 @@ use crate::{
     session::{
         RemoteSessionView, ResolutionPreset,
         capabilities::{
-            BannerTone, ControlCapabilityDecision, CustomCursorGateInput,
-            SYSTEM_CONTROL_ACK_TIMEOUT, SessionFeature, evaluate_custom_cursor_render,
+            BannerTone, ControlCapabilityDecision, SYSTEM_CONTROL_ACK_TIMEOUT, SessionFeature,
             evaluate_feature_capability, sync_input_bridge_from_snapshot_with_overlay,
         },
         capture_policy::{CanvasCaptureInput, clear_all_session_overlays, resolve_canvas_capture},
@@ -36,6 +35,7 @@ use crate::{
         },
         topbar_tabs::{reconcile_session_slots, reconcile_snapshot_slots},
         uipi_elevation_model::is_passive_uipi_block_probe,
+        video_canvas::ScaleMode,
     },
 };
 
@@ -313,6 +313,18 @@ impl RemoteSessionView {
             self.started_at = Instant::now();
             self.frozen_elapsed_secs = None;
             self.last_notified_elapsed_secs = None;
+            // 换代前必须先释放桥接侧的原生光标隐藏声明（并结清任何挂起的恢复重试），
+            // 避免旧代次的隐藏声明或恢复挂起泄漏到新连接导致系统光标异常。
+            if self.local_cursor_hidden_claimed || self.local_cursor_restore_pending {
+                let _ = self.bridge.set_local_cursor_hidden(false);
+            }
+            // 新代次必须清空上一代光标叠加纹理与快照，防止重连后旧代次位图残留导致双光标。
+            self.cursor_overlay.clear();
+            self.cursor_snapshot = Default::default();
+            self.cursor_overlay_shape_key = 0;
+            self.native_hide_failed = false;
+            self.local_cursor_hidden_claimed = false;
+            self.local_cursor_restore_pending = false;
             // 新代次重置等待计时；画面缓存由 `should_clear_frame_store_for_snapshot` 决定是否保留（重连态保留最后一帧）。
             self.clear_waiting_frame_overlay_state();
             // 安全状态机由会话在启动接收泵前唯一重置，窗口层不再各自 reset 造成竞态。
@@ -491,6 +503,7 @@ impl RemoteSessionView {
             }
         }
         self.sync_local_cursor_visibility();
+        self.sync_cursor_snapshot_from_bridge(cx);
         let current_elapsed = self
             .frozen_elapsed_secs
             .unwrap_or_else(|| self.started_at.elapsed().as_secs());
@@ -541,25 +554,97 @@ impl RemoteSessionView {
     }
 
     /// 本地浮栏遮住画布时交还系统光标，即使底层画布尚未收到离开事件。
+    ///
+    /// 已废弃：请改用 `resolve_cursor_render_decision()` 获取完整的单光标渲染决策，
+    /// 该方法仅保留为旧调用方兼容，内部转发到新裁决路径。
     pub fn should_render_custom_cursor(&self) -> bool {
-        if self.fullscreen_hud.is_pointer_over_bar() || !self.bridge.supports_local_cursor_hiding()
-        {
-            return false;
-        }
-        evaluate_custom_cursor_render(CustomCursorGateInput {
-            supports_local_cursor_hiding: true,
+        self.resolve_cursor_render_decision().overlay.is_some()
+    }
+
+    /// 计算当前帧唯一的权威光标渲染决策：合并本地窗口状态与桥接轮询到的远端光标快照，
+    /// 通过领域层 `resolve_viewer_cursor_decision` 输出 `CursorRenderDecision`。
+    ///
+    /// 设计约束：绘制叠加层与同步原生光标显隐必须共用同一份决策结果，
+    /// 绝不允许两处各自推导导致「隐藏了原生光标却没画叠加」或「画了叠加却没隐藏原生」的双光标。
+    pub fn resolve_cursor_render_decision(&self) -> nndesk_application::CursorRenderDecision {
+        let active_display_id = self.snapshot.active_display_id.unwrap_or(0);
+        let remote = self
+            .bridge
+            .poll_viewer_cursor_snapshot(active_display_id)
+            .unwrap_or_default();
+        let pointer_in_video = self
+            .local_pointer_canvas
+            .and_then(|(x, y)| {
+                let bounds = self.canvas_bounds?;
+                let resolution = self.effective_resolution();
+                let geometry =
+                    crate::session::video_canvas::ViewportGeometry::new_with_scale_factor(
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                        resolution.0,
+                        resolution.1,
+                        self.scale_mode,
+                        self.window_scale_factor,
+                    );
+                let geometry = if self.scale_mode == ScaleMode::NativeOneToOne {
+                    geometry.with_native_scroll(self.native_scroll)
+                } else {
+                    geometry
+                };
+                geometry.map_to_normalized(x, y)
+            })
+            .is_some();
+        let pointer_over_local_ui =
+            self.has_blocking_overlay() || self.fullscreen_hud.is_pointer_over_bar();
+        let local = crate::session::cursor_presentation::LocalCursorContext {
             is_streaming: self.is_streaming(),
-            cursor_mode: self.snapshot.profile.cursor_mode,
-            cursor_overlay_active: self.cursor_overlay.is_active(),
-            has_blocking_overlay: self.has_blocking_overlay(),
-            canvas_size: self
-                .canvas_bounds
-                .map(|b| (f32::from(b.size.width), f32::from(b.size.height))),
-            pointer_canvas: self.local_pointer_canvas,
-            remote_resolution: self.effective_resolution(),
-            scale_mode: self.scale_mode,
-            window_scale_factor: self.window_scale_factor,
-            native_scroll: self.native_scroll,
-        })
+            window_active: self.window_active,
+            pointer_in_video,
+            pointer_over_local_ui,
+            view_only: self.snapshot.access_mode == AccessMode::ViewOnly,
+            requested_mode: self.snapshot.profile.cursor_mode,
+            native_hide_supported: self.bridge.supports_local_cursor_hiding(),
+            native_hide_failed: self.native_hide_failed,
+            pointer_lock_active: self.last_pointer_lock_state.unwrap_or(false),
+        };
+        crate::session::cursor_presentation::resolve_cursor_decision(&local, &remote)
+    }
+
+    /// 将桥接轮询到的最新光标快照同步进视图状态，并按内容变化更新叠加纹理。
+    ///
+    /// 在每帧渲染前与快照应用时调用，确保 `resolve_cursor_render_decision` 读到的是最新远端状态。
+    /// 连接代次变化必须清空旧代次位图，防止重连后上一代光标纹理残留。
+    pub fn sync_cursor_snapshot_from_bridge(&mut self, cx: &mut Context<Self>) {
+        let active_display_id = self.snapshot.active_display_id.unwrap_or(0);
+        let Some(snapshot) = self.bridge.poll_viewer_cursor_snapshot(active_display_id) else {
+            return;
+        };
+        if snapshot.generation != self.cursor_snapshot.generation {
+            self.cursor_overlay.clear();
+            self.cursor_overlay_shape_key = 0;
+        }
+        // 直接比较 Arc 身份与内容，相同位图零拷贝复用既有 RenderImage。
+        let shape_changed = match (&snapshot.active_shape, self.cursor_overlay.current_bitmap()) {
+            (Some(new), Some(old)) => !Arc::ptr_eq(new, &old) && new.as_ref() != old.as_ref(),
+            (Some(_), None) => true,
+            (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        if shape_changed {
+            self.cursor_overlay_shape_key = self.cursor_overlay_shape_key.wrapping_add(1);
+            if let Some(shape) = &snapshot.active_shape {
+                if let Err(err) = self.cursor_overlay.apply_bitmap(
+                    snapshot.generation,
+                    self.cursor_overlay_shape_key,
+                    Arc::clone(shape),
+                ) {
+                    self.show_error_banner(err, cx);
+                }
+            } else {
+                self.cursor_overlay.clear();
+            }
+        }
+        self.cursor_snapshot = snapshot;
+        self.native_hide_failed = self.bridge.native_hide_failed();
     }
 }

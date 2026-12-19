@@ -33,7 +33,7 @@ fn proposals(candidates: Vec<String>) -> [P2pUpgradeMessage; 2] {
 /// 验证外层与内层的实际线缆字节，并确认恰好达到限制的帧仍能双向传递。
 #[test]
 fn round_trips_with_frozen_tags_and_feature_bit() {
-    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 73);
+    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 75);
     assert_eq!(FEAT_OOB_P2P_UPGRADE, 1 << 6);
     assert_ne!(KNOWN_FEATURE_BITS & FEAT_OOB_P2P_UPGRADE, 0);
     let messages = proposals(vec!["a".repeat(96); MAX_P2P_UPGRADE_CANDIDATES])

@@ -3473,3 +3473,6 @@ async fn stale_rebuild_failure_preserves_latest_inplace_configuration() {
     map.shutdown_all(ShutdownDeadline::from_timeout(Duration::from_secs(2)))
         .await;
 }
+
+#[path = "../../../nndesk-host/tests/shared/cursor_wave13_unit_shared.rs"]
+mod wave13_contract;

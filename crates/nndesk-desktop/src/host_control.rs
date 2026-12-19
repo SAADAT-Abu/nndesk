@@ -41,13 +41,15 @@ use nndesk_application::{
     CodecCapabilities, ControlMessage, HostSessionOrchestrator, ShutdownDeadline,
     SystemControlKind,
     ports::{
-        media::{AudioPlayer, CursorInfo, EncodedFrame, EncoderConfig, InputInjector},
+        media::{AudioPlayer, EncodedFrame, EncoderConfig, InputInjector},
         system::{ClipboardPort, HostPowerControlPort},
         transport::PeerTransport,
     },
     tools::VirtualClipboardShelf,
 };
-use nndesk_domain::{AccessMode, ChromaSubsampling, ColorDepth, SessionId, VideoCodecKind};
+use nndesk_domain::{
+    AccessMode, ChromaSubsampling, ColorDepth, PrivacyScreenMode, SessionId, VideoCodecKind,
+};
 use nndesk_media::HostMediaRunner;
 use nndesk_transport::{AbrController, IrohPeerTransport};
 use tokio::{
@@ -86,8 +88,7 @@ pub(crate) struct ControlRxArgs {
     pub power_guard: HostPowerSessionGuard,
     pub runner_for_ctrl: Arc<Mutex<Option<HostMediaRunner>>>,
     pub subordinate_runners: SubordinateDisplayMap,
-    pub encoded_rx_slot: Arc<Mutex<Receiver<EncodedFrame>>>,
-    pub cursor_rx_slot: Arc<Mutex<Receiver<CursorInfo>>>,
+    pub encoded_rx_slot: Arc<Mutex<(Receiver<EncodedFrame>, u64)>>,
     pub injector_for_ctrl: Arc<Mutex<Box<dyn InputInjector>>>,
     pub abr_for_ctrl: Arc<Mutex<AbrController>>,
     pub cfg_for_ctrl: Arc<Mutex<EncoderConfig>>,
@@ -139,8 +140,7 @@ pub(crate) struct ControlRxContext {
     pub power_guard: HostPowerSessionGuard,
     pub runner_for_ctrl: Arc<Mutex<Option<HostMediaRunner>>>,
     pub subordinate_runners: SubordinateDisplayMap,
-    pub encoded_rx_slot: Arc<Mutex<Receiver<EncodedFrame>>>,
-    pub cursor_rx_slot: Arc<Mutex<Receiver<CursorInfo>>>,
+    pub encoded_rx_slot: Arc<Mutex<(Receiver<EncodedFrame>, u64)>>,
     pub injector_for_ctrl: Arc<Mutex<Box<dyn InputInjector>>>,
     pub abr_for_ctrl: Arc<Mutex<AbrController>>,
     pub cfg_for_ctrl: Arc<Mutex<EncoderConfig>>,
@@ -187,6 +187,7 @@ pub(crate) struct ControlRxContext {
 impl From<ControlRxArgs> for ControlRxContext {
     fn from(args: ControlRxArgs) -> Self {
         let prefer_hw = args.deps.prefer_hardware_encoder;
+        let primary_runner_generation = args.subordinate_runners.primary_runner_generation_handle();
         if !prefer_hw {
             let _ = args
                 .orchestrator
@@ -209,7 +210,6 @@ impl From<ControlRxArgs> for ControlRxContext {
             runner_for_ctrl: args.runner_for_ctrl,
             subordinate_runners: args.subordinate_runners,
             encoded_rx_slot: args.encoded_rx_slot,
-            cursor_rx_slot: args.cursor_rx_slot,
             injector_for_ctrl: args.injector_for_ctrl,
             abr_for_ctrl: args.abr_for_ctrl,
             cfg_for_ctrl: args.cfg_for_ctrl,
@@ -240,7 +240,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             runner_op_lock: AsyncMutex::new(()),
             security_ack_tx_lock: Arc::new(AsyncMutex::new(())),
             proactive_push_mailbox: proactive_push::ProactiveSecurityMailbox::default(),
-            primary_runner_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            primary_runner_generation,
             primary_recovery_exhausted: Arc::new(AtomicBool::new(false)),
             voice_op_lock: args.voice_op_lock,
             input_uipi_blocked: args.input_uipi_blocked,
@@ -249,6 +249,23 @@ impl From<ControlRxArgs> for ControlRxContext {
             service_adopt_patch_builder: args.service_adopt_patch_builder,
         }
     }
+}
+
+/// 统一隐私同步与捕获策略重试工作线程；启动首拍读取权威系统态，瞬时失败按有界退避自愈。
+fn spawn_cursor_privacy_watch(ctx: Arc<ControlRxContext>) -> JoinHandle<()> {
+    let cursor = ctx.subordinate_runners.cursor_registry();
+    let map = ctx.subordinate_runners.clone();
+    let system_control = Arc::clone(&ctx.system_control);
+    let cancel = ctx.cancel_ctrl.clone();
+    tokio::spawn(
+        crate::host_pumps::host_cursor::run_capture_reconciliation_worker(
+            cursor,
+            move || system_control.effective_privacy_mode() != PrivacyScreenMode::Off,
+            move || map.reconcile_all_cursor_captures(),
+            cancel,
+            Duration::from_millis(100),
+        ),
+    )
 }
 
 /// 被控端在注入键盘输入前等待刚提交的剪贴板写入落盘的有界预算，避免 `Ctrl+V` 抢在异步写盘前执行。
@@ -285,6 +302,8 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
     let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
     let primary_recovery_rx = args.primary_recovery_rx.take();
     let ctx = Arc::new(ControlRxContext::from(args));
+    let cursor_privacy_task =
+        (!ctx.video_free).then(|| spawn_cursor_privacy_watch(Arc::clone(&ctx)));
     let push_mailbox = ctx.proactive_push_mailbox.clone();
     let push_worker = proactive_push::spawn_proactive_security_push_worker(
         Arc::clone(&ctx),
@@ -408,13 +427,20 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 ControlMessage::InputReliable(ref ev)
                     if !matches!(ev, nndesk_protocol::ReliableInputEvent::ReleaseAllModifiers)
             );
-            let handle_res = {
-                let mut inj = ctx
-                    .injector_for_ctrl
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                ctx.orchestrator
-                    .handle_control_message(ctx.session_id, &msg, &mut **inj)
+            let mut media_profile_transaction = None;
+            let handle_res = match &msg {
+                ControlMessage::UpdateProfile(profile) => ctx
+                    .orchestrator
+                    .handle_profile_update_control(ctx.session_id, profile)
+                    .map(|tx| media_profile_transaction = Some(tx)),
+                _ => {
+                    let mut inj = ctx
+                        .injector_for_ctrl
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    ctx.orchestrator
+                        .handle_control_message(ctx.session_id, &msg, &mut **inj)
+                }
             };
             match handle_res {
                 Ok(()) => {
@@ -450,6 +476,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                         &ctx,
                         clip_writer.as_ref().map(|(w, _, _)| w),
                         msg,
+                        media_profile_transaction,
                     );
                 }
                 Err(err) => {
@@ -517,6 +544,9 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             }
         }
         quic_reader_task.abort();
+        if let Some(task) = cursor_privacy_task {
+            task.abort();
+        }
         if let Some((_, handle, token)) = clip_writer {
             token.cancel();
             handle.abort();

@@ -25,6 +25,7 @@ use nndesk_application::{
         CaptureOutcome, CapturedFrame, CursorInfo, DisplayInfo, PixelFormat, ScreenCapturer,
     },
 };
+use nndesk_domain::CursorCaptureMode;
 use tracing::debug;
 use windows::{
     Win32::{
@@ -49,10 +50,7 @@ use crate::{
     capture::{
         normalize_display_scale_percent,
         win_desktop_wake::sync_current_thread_to_input_desktop,
-        win_dxgi_enum::{
-            enumerate_dxgi_displays, now_unix_micros, query_os_cursor_snapshot,
-            utf16_null_terminated,
-        },
+        win_dxgi_enum::{enumerate_dxgi_displays, now_unix_micros, utf16_null_terminated},
     },
     frame_pool::FrameBufferPool,
 };
@@ -361,8 +359,6 @@ pub struct WinGdiScreenCapturer {
     surface: Option<PersistentDibSurface>,
     last_raw_frame: Vec<u8>,
     last_geometry_check_at: Instant,
-    last_cursor: Option<(bool, i32, i32)>,
-    pending_cursor: Option<CursorInfo>,
 }
 
 // SAFETY: `WinGdiScreenCapturer` 仅由单一专用采集 OS 线程独占持有，不在多线程间共享 GDI 句柄。
@@ -397,8 +393,6 @@ impl WinGdiScreenCapturer {
             surface: None,
             last_raw_frame: Vec::new(),
             last_geometry_check_at: Instant::now(),
-            last_cursor: None,
-            pending_cursor: None,
         })
     }
 
@@ -434,42 +428,6 @@ impl WinGdiScreenCapturer {
             self.selected_display.height = height;
             self.surface = None;
             self.last_raw_frame.clear();
-        }
-    }
-
-    /// 轮询全局操作系统光标状态并在位置或显隐变化时更新 `pending_cursor`。
-    fn poll_cursor(&mut self) {
-        let Some(snap) = query_os_cursor_snapshot() else {
-            return;
-        };
-        let rect = RECT {
-            left: self.selected_display.x,
-            top: self.selected_display.y,
-            right: self
-                .selected_display
-                .x
-                .saturating_add(self.selected_display.width as i32),
-            bottom: self
-                .selected_display
-                .y
-                .saturating_add(self.selected_display.height as i32),
-        };
-        let inside = snap.screen_x >= rect.left
-            && snap.screen_x < rect.right
-            && snap.screen_y >= rect.top
-            && snap.screen_y < rect.bottom;
-        let visible = snap.showing && inside;
-        let rel_x = snap.screen_x.saturating_sub(rect.left);
-        let rel_y = snap.screen_y.saturating_sub(rect.top);
-        let key = (visible, rel_x, rel_y);
-        if self.last_cursor != Some(key) {
-            self.last_cursor = Some(key);
-            self.pending_cursor = Some(CursorInfo {
-                x: rel_x,
-                y: rel_y,
-                visible,
-                shape_update: None,
-            });
         }
     }
 
@@ -518,7 +476,6 @@ impl ScreenCapturer for WinGdiScreenCapturer {
     fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         let _ = sync_current_thread_to_input_desktop();
         self.refresh_selected_geometry_if_due(false);
-        self.poll_cursor();
 
         // SAFETY: 只读获取整个虚拟桌面设备上下文，并由 `ScreenDcGuard` 确保释放。
         let screen_dc = unsafe { GetDC(None) };
@@ -594,15 +551,28 @@ impl ScreenCapturer for WinGdiScreenCapturer {
             capture_timestamp_us: now_unix_micros(),
             dirty_rects: Vec::new(),
             data: pooled.into_vec(),
-            cursor: self.pending_cursor.take(),
+            cursor: None,
         }))
     }
 
     fn take_pending_cursor(&mut self) -> Option<CursorInfo> {
-        self.pending_cursor.take()
+        None
     }
 
     fn backend_label(&self) -> Option<&'static str> {
         Some("GDI")
+    }
+
+    /// GDI 不提供可靠的独立光标形状与热点，始终诚实报告 `Excluded`。
+    fn cursor_capture_mode(&self) -> CursorCaptureMode {
+        CursorCaptureMode::Excluded
+    }
+
+    /// 所有请求都收敛到 GDI 实际具备的 `Excluded`，不产生虚假的 Separate 能力。
+    fn set_cursor_capture_mode(
+        &mut self,
+        _mode: CursorCaptureMode,
+    ) -> Result<CursorCaptureMode, AppError> {
+        Ok(CursorCaptureMode::Excluded)
     }
 }

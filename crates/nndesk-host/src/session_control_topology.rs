@@ -176,6 +176,23 @@ pub(super) async fn apply_runner_and_broadcast_topology(
         }
         injector.update_displays(refreshed);
     }
+    if let Some(display_id) = switch_to_display {
+        if !active_ids.contains(&display_id) {
+            return TopologyApply::committed();
+        }
+        let _runner_guard = ctx.runner_op_lock.lock().await;
+        if !current() {
+            return TopologyApply::committed();
+        }
+        if let Err(error) = ctx
+            .subordinate_runners
+            .confirm_primary_display_switch(display_id, ctx.capture_backend)
+            .await
+        {
+            tracing::debug!(%error, "确认拓扑切屏失败，保留旧绑定");
+            return TopologyApply::committed();
+        }
+    }
     let message = ControlMessage::DisplayTopology(descriptors);
     let result = SessionTopologySyncState::publish_control(
         current,
@@ -185,12 +202,6 @@ pub(super) async fn apply_runner_and_broadcast_topology(
                 return Err(AppError::Cancelled("等待切屏时拓扑已变化".into()));
             }
             if let Some(runner) = guard.as_ref() {
-                if let Some(display_id) = switch_to_display {
-                    if !active_ids.contains(&display_id) {
-                        return Err(AppError::NotFound("目标屏已移除".into()));
-                    }
-                    runner.switch_display(display_id)?;
-                }
                 runner.request_idr();
             }
             Ok(())

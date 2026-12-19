@@ -23,7 +23,7 @@ use nndesk_application::{
 use nndesk_domain::{AccessMode, CursorMode, StreamProfile};
 
 use crate::{
-    bridge::{AudioDeviceItem, PortForwardRuleView, SessionCommandBridge},
+    bridge::{AudioDeviceItem, PortForwardRuleView, SessionCommandBridge, ViewerCursorSnapshot},
     session::{
         capabilities::{BannerTone, SystemControlAckTracker},
         control_center::ControlCenterState,
@@ -51,6 +51,7 @@ mod control_center_kit;
 pub mod control_center_quality;
 mod control_center_security;
 mod control_center_tools;
+pub mod cursor_presentation;
 pub mod display_resolution_model;
 pub mod fullscreen_hud;
 pub mod input_bridge;
@@ -163,7 +164,24 @@ pub struct RemoteSessionView {
     pub(crate) frame_store: VideoFrameStore,
     pub(crate) cursor_overlay: CursorOverlayStore,
     pub(crate) local_pointer_canvas: Option<(f32, f32)>,
-    pub(crate) local_cursor_hidden: bool,
+    /// 本视图当前是否持有桥接层的原生光标隐藏声明（P2-01）。
+    /// 与 `local_cursor_restore_pending` 分离，确保挂起的恢复重试不会阻止
+    /// 重新切回隐藏需求时建立新的真实声明。
+    pub(crate) local_cursor_hidden_claimed: bool,
+    /// OS 恢复显示失败、桥接仍有挂起重试等待确认（P2-01）。
+    pub(crate) local_cursor_restore_pending: bool,
+    /// 桥接轮询到的最新每显示器光标状态快照，替换旧有的会话级 `latest_cursor_shape`。
+    pub(crate) cursor_snapshot: ViewerCursorSnapshot,
+    /// 上次应用到 `cursor_overlay` 的位图标识，用于内容去重避免每帧重复上传 GPU 纹理。
+    pub(crate) cursor_overlay_shape_key: u64,
+    /// 本地原生光标隐藏是否已确认失败（由桥接上报），已知失败时绝不绘制自定义叠加。
+    pub(crate) native_hide_failed: bool,
+    /// 最近一次计算出的权威渲染决策，供绘制与原生光标同步共用同一真值。
+    pub(crate) last_cursor_decision: nndesk_application::CursorRenderDecision,
+    /// OS 窗口真实激活态（由 `observe_window_activation` 回调同步），
+    /// 与需要 FullControl 的 `last_hook_state.canvas_active` 解耦，
+    /// 确保 view-only 会话也能正确渲染宿主权威 RemoteOverlay。
+    pub(crate) window_active: bool,
     pub(crate) window_scale_factor: f32,
     pub(crate) local_display_spec: VirtualDisplaySpec,
     pub(crate) input_bridge: InputBridge,
@@ -391,6 +409,8 @@ impl RemoteSessionView {
         let mut was_window_active = window.is_window_active();
         let activation_sub = cx.observe_window_activation(window, move |view, window, cx| {
             let is_active = window.is_window_active();
+            // 同步真实 OS 窗口激活态，供光标裁决使用（与 FullControl 门控的钩子状态解耦）。
+            view.window_active = is_active;
             if !is_active {
                 if view.fullscreen_hud.is_active() {
                     view.close_control_center(cx);
@@ -415,8 +435,9 @@ impl RemoteSessionView {
         let appearance_sub = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
         let release_sub = cx.on_release(move |view: &mut Self, app| {
             view.reset_os_input_hooks();
-            if view.local_cursor_hidden {
-                view.local_cursor_hidden = false;
+            if view.local_cursor_hidden_claimed || view.local_cursor_restore_pending {
+                view.local_cursor_hidden_claimed = false;
+                view.local_cursor_restore_pending = false;
                 view.bridge.set_local_cursor_hidden(false);
             }
             let owner = view.owner_window;
@@ -453,7 +474,17 @@ impl RemoteSessionView {
             frame_store: VideoFrameStore::default(),
             cursor_overlay: CursorOverlayStore::default(),
             local_pointer_canvas: None,
-            local_cursor_hidden: false,
+            local_cursor_hidden_claimed: false,
+            local_cursor_restore_pending: false,
+            cursor_snapshot: ViewerCursorSnapshot::default(),
+            cursor_overlay_shape_key: 0,
+            native_hide_failed: false,
+            last_cursor_decision: nndesk_application::CursorRenderDecision {
+                presentation: nndesk_domain::CursorPresentation::NativeLocal,
+                hide_native: false,
+                overlay: None,
+            },
+            window_active: window.is_window_active(),
             window_scale_factor,
             local_display_spec,
             input_bridge,

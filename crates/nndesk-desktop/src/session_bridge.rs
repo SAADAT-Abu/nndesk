@@ -13,6 +13,8 @@ mod ext;
 mod hook_policy;
 #[path = "mouse_coalescer.rs"]
 pub mod mouse_coalescer;
+#[path = "session_bridge_native_cursor.rs"]
+mod native_cursor;
 #[path = "session_bridge_os.rs"]
 mod os_state;
 
@@ -32,14 +34,23 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 pub use mouse_coalescer::{CoalescedMouseEvent, MouseMoveCoalescer};
-use os_state::{control_message_to_system_kind, decrement_hidden_cursor_owners};
+use os_state::control_message_to_system_kind;
 pub use os_state::{
-    hidden_cursor_owner_count, is_gui_thread, is_real_gui_thread, record_gui_thread,
-    sync_system_cursor_visibility,
+    hidden_cursor_owner_count, is_gui_thread, is_real_gui_thread,
+    last_native_cursor_visibility_result, native_hide_failed, native_hide_supported,
+    next_native_cursor_visibility_sequence, record_gui_thread,
+    record_native_cursor_visibility_result, run_macos_cursor_depth_op,
+    run_show_cursor_visibility_op, sync_system_cursor_visibility,
 };
 
 pub use hook_policy::HookModifierPolicySnapshot;
 use hook_policy::session_modifier_policy;
+pub use native_cursor::{
+    DEFAULT_MAX_NATIVE_RESTORE_RETRY_TICKS, NativeCursorRestoreRuntime,
+    NativeCursorVisibilityState, NativeRestoreRetrySlotGuard, RestoreRetryStep,
+    SharedNativeCursorRestoreCoordinator,
+};
+use native_cursor::{DEFAULT_NATIVE_RESTORE_RETRY_INTERVAL, run_native_restore_retry_task};
 
 use crate::{
     port_forward_runtime::PortForwardRuntime,
@@ -58,6 +69,145 @@ use crate::{
 };
 
 const RELIABLE_INPUT_QUEUE_CAPACITY: usize = 512;
+
+/// 最近一次由桌面桥接登记的生产窗口命令通道与 tokio 运行时句柄。
+///
+/// P2-02：进程级恢复协调器不持有具体桥接实例，通过本进程级绑定向 GPUI 主线程
+/// 派发 `SyncSystemCursorVisibility` 并在仍存活的应用运行时上调度重试任务。
+struct ProductionCursorBinding {
+    window_cmd_tx: Option<Sender<WindowCommand>>,
+    runtime: tokio::runtime::Handle,
+}
+
+/// 进程级生产光标运行环境绑定槽（由每个桥接构建时登记）。
+static PRODUCTION_CURSOR_BINDING: Mutex<Option<ProductionCursorBinding>> = Mutex::new(None);
+
+/// 登记当前桥接的生产光标运行环境：带窗口命令通道的桥接总是更新命令发送端
+/// 与运行时句柄；仅无通道（无头）桥接在尚未登记时初始化。
+fn register_production_cursor_binding(
+    window_cmd_tx: &Option<Sender<WindowCommand>>,
+    runtime: &tokio::runtime::Handle,
+) {
+    let mut slot = PRODUCTION_CURSOR_BINDING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match slot.as_mut() {
+        Some(binding) if window_cmd_tx.is_some() => {
+            binding.window_cmd_tx = window_cmd_tx.clone();
+            binding.runtime = runtime.clone();
+        }
+        Some(_) => {}
+        None => {
+            *slot = Some(ProductionCursorBinding {
+                window_cmd_tx: window_cmd_tx.clone(),
+                runtime: runtime.clone(),
+            });
+        }
+    }
+}
+
+/// 进程级共享原生光标恢复协调器单例（首次构建桥接时初始化）。
+///
+/// P2-02：生命周期独立于任何单个 `DesktopSessionBridge`，最后关闭的窗口遗留的
+/// 挂起恢复与重试任务继续由本协调器推进直至 OS 确认光标恢复可见。
+static SHARED_NATIVE_CURSOR_RESTORE_COORDINATOR: OnceLock<
+    Arc<SharedNativeCursorRestoreCoordinator>,
+> = OnceLock::new();
+
+/// 获取/初始化进程级共享原生光标恢复协调器。
+fn shared_native_cursor_restore_coordinator() -> Arc<SharedNativeCursorRestoreCoordinator> {
+    Arc::clone(SHARED_NATIVE_CURSOR_RESTORE_COORDINATOR.get_or_init(|| {
+        SharedNativeCursorRestoreCoordinator::new(Arc::new(ProductionNativeCursorRuntime))
+    }))
+}
+
+/// 生产原生光标可见性运行环境适配器（P2-01/P2-02）：将真实 OS 同步、进程级持有者计数、
+/// 结果槽与 `WindowCommand::SyncSystemCursorVisibility` 派发接入共享状态机与协调器。
+struct ProductionNativeCursorRuntime;
+
+impl NativeCursorRestoreRuntime for ProductionNativeCursorRuntime {
+    /// 以已登记的 GPUI 主线程 ID 判断是否可直接同步执行。
+    fn is_direct_thread(&self) -> bool {
+        os_state::is_gui_thread()
+    }
+
+    /// 进程级隐藏持有者计数加一，返回递增前值（直接复用 OS 模块原子计数）。
+    fn increment_owners(&self) -> usize {
+        os_state::HIDDEN_CURSOR_OWNERS.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// 进程级隐藏持有者计数减一，返回递减前值（`1` 表示归零）。
+    fn decrement_owners(&self) -> usize {
+        os_state::decrement_hidden_cursor_owners()
+    }
+
+    /// 当前进程级隐藏持有者数量。
+    fn owner_count(&self) -> usize {
+        os_state::hidden_cursor_owner_count()
+    }
+
+    /// 最近一次原生隐藏是否已确认失败。
+    fn hide_failed(&self) -> bool {
+        os_state::native_hide_failed()
+    }
+
+    /// 在当前线程同步执行一次原生可见性同步（内部会分配序号并写入结果槽）。
+    fn execute_sync_direct(&self) -> bool {
+        os_state::sync_system_cursor_visibility()
+    }
+
+    /// 向 GUI 线程派发一次异步同步命令；读取进程级登记的窗口命令通道。
+    fn dispatch_gui_sync(&self) -> bool {
+        let tx = PRODUCTION_CURSOR_BINDING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|binding| binding.window_cmd_tx.clone());
+        let Some(tx) = tx else {
+            return false;
+        };
+        tx.send(WindowCommand::SyncSystemCursorVisibility).is_ok()
+    }
+
+    /// 读取最近一次原生可见性执行结果。
+    fn last_result(&self) -> Option<(bool, bool, u64)> {
+        os_state::last_native_cursor_visibility_result()
+    }
+
+    /// 分配下一个单调递增序号。
+    fn next_sequence(&self) -> u64 {
+        os_state::next_native_cursor_visibility_sequence()
+    }
+
+    /// 在进程级登记的 tokio 运行时上启动生产重试任务（定时循环 + RAII 槽位守卫），
+    /// 任务持有共享协调器 `Arc`，不会因单个桥接销毁而中断。
+    fn spawn_restore_retry(
+        &self,
+        coordinator: Arc<SharedNativeCursorRestoreCoordinator>,
+        generation: u64,
+        cancel: tokio_util::sync::CancellationToken,
+        min_result_seq: u64,
+    ) {
+        let runtime = PRODUCTION_CURSOR_BINDING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|binding| binding.runtime.clone());
+        let Some(runtime) = runtime else {
+            return;
+        };
+        runtime.spawn(async move {
+            run_native_restore_retry_task(
+                coordinator,
+                generation,
+                cancel,
+                min_result_seq,
+                DEFAULT_NATIVE_RESTORE_RETRY_INTERVAL,
+            )
+            .await;
+        });
+    }
+}
 
 /// 可靠输入序列屏障门控：钩子队列满溢时推进 epoch 并挂起屏障，泵端丢弃旧 epoch 事件后强制全释放。
 #[derive(Debug, Default)]
@@ -145,7 +295,8 @@ pub struct DesktopSessionBridge {
     pub(super) hook_modifier_policy: Arc<HookModifierPolicySnapshot>,
     pub(super) keyboard_hook: KeyboardHookHandle,
     pub(super) pointer_lock: PointerLockHandle,
-    pub(super) local_cursor_hidden: AtomicBool,
+    /// P2-01：原生系统光标可见性状态机（挂起恢复、引用计数与有界重试共用）。
+    pub(super) native_cursor_visibility: Arc<NativeCursorVisibilityState>,
     pub(super) local_display_probed: AtomicBool,
     pub(super) last_seen_ack_seq: AtomicU64,
     /// 带序号系统控制回执独立游标，避免与旧版回执共用游标时跳号或重复提交。
@@ -404,6 +555,12 @@ impl DesktopSessionBridge {
 
         let initial_ack_seq = session.latest_system_control_ack_seq();
         let initial_security_feedback_seq = session.latest_security_feedback_seq();
+        // P2-02：登记进程级生产光标运行环境，并接入进程级共享恢复协调器单例。
+        register_production_cursor_binding(&window_cmd_tx, &session.runtime);
+        let native_cursor_visibility = NativeCursorVisibilityState::with_coordinator(
+            Arc::new(ProductionNativeCursorRuntime),
+            shared_native_cursor_restore_coordinator(),
+        );
         let bridge = Arc::new(Self {
             session,
             secondary_display_id,
@@ -421,7 +578,7 @@ impl DesktopSessionBridge {
             hook_modifier_policy,
             keyboard_hook,
             pointer_lock,
-            local_cursor_hidden: AtomicBool::new(false),
+            native_cursor_visibility,
             local_display_probed: AtomicBool::new(false),
             last_seen_ack_seq: AtomicU64::new(initial_ack_seq),
             last_seen_tracked_ack_seq: AtomicU64::new(initial_ack_seq),
@@ -434,7 +591,7 @@ impl DesktopSessionBridge {
 
     /// 返回当前是否已由本窗口桥接隐藏本地系统光标。
     pub fn is_local_cursor_hidden(&self) -> bool {
-        self.local_cursor_hidden.load(Ordering::Acquire)
+        self.native_cursor_visibility.is_local_cursor_hidden()
     }
 
     /// 可靠输入唯一入队入口（钩子与 GPUI 共用）：队列满时推进屏障 epoch 后重试一次，
@@ -474,22 +631,6 @@ impl DesktopSessionBridge {
             }
         }
         Err("可靠输入发送队列已满或会话已关闭".to_owned())
-    }
-
-    pub(super) fn apply_or_dispatch_cursor_visibility(&self) {
-        if !is_gui_thread()
-            && let Some(tx) = &self.window_cmd_tx
-            && tx.send(WindowCommand::SyncSystemCursorVisibility).is_ok()
-        {
-            return;
-        }
-        sync_system_cursor_visibility();
-    }
-
-    pub(super) fn release_hidden_cursor_owner(&self) {
-        if decrement_hidden_cursor_owners() == 1 {
-            self.apply_or_dispatch_cursor_visibility();
-        }
     }
 
     pub(super) fn spawn_control(
@@ -538,12 +679,15 @@ impl Drop for DesktopSessionBridge {
         self.pointer_lock.set_active(false);
         self.mouse_coalescer.close();
         self.keyboard_hook.update_state(false, false);
+        // P2-02：销毁桥接时仅退役本桥自己的隐藏声明；进程级挂起恢复与重试任务
+        // 归共享协调器所有，绝不在桥接销毁时取消，确保最后关闭窗口遗留的
+        // 原生光标恢复仍继续重试直至 OS 确认可见。
         if let Some(ref target) = *self.window_target.lock().unwrap_or_else(|p| p.into_inner()) {
             clear_session_window_taskbar_identity(target);
             clear_saved_mini_window_rect(target);
         }
-        if self.local_cursor_hidden.swap(false, Ordering::AcqRel) {
-            self.release_hidden_cursor_owner();
-        }
+        // 销毁路径强制归还本桥所有权计数，不被挂起恢复门禁挡住。
+        self.native_cursor_visibility
+            .release_hidden_cursor_owner_on_drop();
     }
 }

@@ -16,6 +16,7 @@ use nndesk_application::{
         ScreenCapturer,
     },
 };
+use nndesk_domain::CursorCaptureMode;
 use tracing::{debug, info, warn};
 use windows::{
     Win32::Graphics::{
@@ -209,6 +210,7 @@ pub struct DxgiScreenCapturer {
     gpu_copy_cache: GpuCopyTextureCache,
     cross_adapter_bridge: CrossAdapterTextureBridge,
     metadata: DxgiMetadataExtractor,
+    cursor_capture_mode: CursorCaptureMode,
     has_presented_initial_frame: bool,
     last_wake_at: Option<Instant>,
 }
@@ -320,6 +322,7 @@ impl DxgiScreenCapturer {
             gpu_copy_cache: GpuCopyTextureCache::new(),
             cross_adapter_bridge: CrossAdapterTextureBridge::new(),
             metadata: DxgiMetadataExtractor::new(),
+            cursor_capture_mode: CursorCaptureMode::Separate,
             has_presented_initial_frame: false,
             last_wake_at,
         }
@@ -374,11 +377,33 @@ impl DxgiScreenCapturer {
             gpu_copy_cache: GpuCopyTextureCache::new(),
             cross_adapter_bridge: CrossAdapterTextureBridge::new(),
             metadata: DxgiMetadataExtractor::new(),
+            cursor_capture_mode: CursorCaptureMode::Separate,
             has_presented_initial_frame: false,
             last_wake_at,
         };
         capturer.init_duplication_for_detailed(target_id)?;
         Ok(capturer)
+    }
+
+    /// 返回当前真实光标形态；DXGI 视频不烘焙光标，因此只可能为 `Separate` 或 `Excluded`。
+    pub const fn cursor_capture_mode(&self) -> CursorCaptureMode {
+        self.cursor_capture_mode
+    }
+
+    /// 热切换光标元数据；`Embedded` 请求诚实降级为 `Separate`，`Excluded` 立即清空待发观察。
+    pub fn set_cursor_capture_mode(
+        &mut self,
+        mode: CursorCaptureMode,
+    ) -> Result<CursorCaptureMode, AppError> {
+        let actual = if mode == CursorCaptureMode::Excluded {
+            CursorCaptureMode::Excluded
+        } else {
+            CursorCaptureMode::Separate
+        };
+        self.cursor_capture_mode = actual;
+        self.metadata
+            .set_cursor_capture_enabled(actual == CursorCaptureMode::Separate);
+        Ok(actual)
     }
 
     /// 返回当前采集器绑定的 `ID3D11Device`，供外部核验是否与编码器同设备。
@@ -959,5 +984,18 @@ impl ScreenCapturer for DxgiScreenCapturer {
 
     fn backend_label(&self) -> Option<&'static str> {
         Some("DXGI")
+    }
+
+    /// 返回 DXGI 实际光标元数据形态。
+    fn cursor_capture_mode(&self) -> CursorCaptureMode {
+        DxgiScreenCapturer::cursor_capture_mode(self)
+    }
+
+    /// 应用光标形态并返回真实值，不假装支持视频内嵌光标。
+    fn set_cursor_capture_mode(
+        &mut self,
+        mode: CursorCaptureMode,
+    ) -> Result<CursorCaptureMode, AppError> {
+        DxgiScreenCapturer::set_cursor_capture_mode(self, mode)
     }
 }

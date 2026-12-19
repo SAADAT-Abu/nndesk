@@ -523,7 +523,9 @@ fn handle_window_command(
             standalone::refresh_themes(registry, preference, reduce_motion, cx);
         }
         WindowCommand::SyncSystemCursorVisibility => {
-            sync_system_cursor_visibility();
+            // P2-01：执行同步并回报真实结果；`sync_system_cursor_visibility` 内部
+            // 分配新的单调序号并将结果写入结果槽，供桥接层重试任务精确关联。
+            let _ = sync_system_cursor_visibility();
         }
         WindowCommand::SyncIncomingHostState => {
             sync_incoming_host_banner(desktop_runtime, registry, cx);

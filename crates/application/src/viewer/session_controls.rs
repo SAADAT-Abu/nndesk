@@ -5,7 +5,7 @@
 use std::sync::atomic::Ordering;
 
 use chrono::Utc;
-use nndesk_domain::{DeviceOs, SessionGeneration, StreamProfile, VirtualDisplayMode};
+use nndesk_domain::{CursorMode, DeviceOs, SessionGeneration, StreamProfile, VirtualDisplayMode};
 use nndesk_protocol::{
     ControlMessage, DatagramPacket, HostPlatformCapabilities, IdrReason, MobileViewportFitParams,
     PeerCapabilitiesExtInfo, ReliableInputEvent, WebRtcSignalKind,
@@ -17,6 +17,19 @@ use crate::{
 };
 
 impl ViewerSessionOrchestrator {
+    /// 将宿主已确认的光标模式写回活会话profile，但不发送任何线缆 `UpdateProfile`。
+    ///
+    /// 仅在模式实际变化且领域状态机接受更新时返回 `true`，防止 rollback 后快照重新出现被拒模式。
+    pub fn reconcile_confirmed_cursor_mode(&self, cursor_mode: CursorMode) -> bool {
+        let mut guard = self.state.lock().expect("viewer state mutex poisoned");
+        if guard.session.profile().cursor_mode == cursor_mode {
+            return false;
+        }
+        let mut profile = guard.session.profile().clone();
+        profile.cursor_mode = cursor_mode;
+        guard.session.update_profile(profile, Utc::now()).is_ok()
+    }
+
     /// 推流期间热切换画质/帧率/编码器/色度档位，不断开连接直接下发 `UpdateProfile`。
     pub async fn update_profile_hot(&self, profile: StreamProfile) -> Result<(), AppError> {
         let transport = {

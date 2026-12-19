@@ -35,6 +35,8 @@ pub const FEAT_STANDALONE_LIVE_PREVIEW: u64 = 1 << 11;
 pub const FEAT_SYSTEM_CONTROL_TRACKED_ACK: u64 = 1 << 12;
 /// 独立应用输入携带连续重绑 epoch，过期释放不会跨终止边界误伤新持键。
 pub const FEAT_STANDALONE_INPUT_EPOCH: u64 = 1 << 13;
+/// 光标呈现协商与按流状态同步能力；暂不并入 `KNOWN_FEATURE_BITS`，由组合根接线后显式宣告。
+pub const FEAT_CURSOR_PRESENTATION: u64 = 1 << 14;
 /// 当前版本已定义的全部特性位（未来新增位只许追加更高位）。
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER

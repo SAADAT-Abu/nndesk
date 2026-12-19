@@ -20,9 +20,11 @@ use crate::{
 };
 
 /// 构造桌面主控端建链/重连握手完成后向被控端声明的扩展能力集合。
+/// 显式宣告 `FEAT_CURSOR_PRESENTATION`，使被控端向本端发送现代光标呈现迁移与按流状态消息。
 fn viewer_capabilities_ext() -> PeerCapabilitiesExtInfo {
     PeerCapabilitiesExtInfo {
-        feature_bits: nndesk_protocol::KNOWN_FEATURE_BITS,
+        feature_bits: nndesk_protocol::KNOWN_FEATURE_BITS
+            | nndesk_protocol::FEAT_CURSOR_PRESENTATION,
         hw_encode: false,
         capture_backend: String::new(),
     }
@@ -100,8 +102,10 @@ impl LiveViewerSession {
             }
             res = self.connect_or_reconnect_with_fallback(false, "", deadline) => res?,
         };
-        // 新连接代次在启动接收泵前由会话唯一重置安全状态机，防止各窗口重置竞态与旧回执串代。
+        // 新连接代次在启动接收泵前由会话唯一重置安全状态机与光标协调器，
+        // 防止各窗口重置竞态、旧回执串代及旧代次光标形状缓存污染新连接。
         self.reset_security_control_session();
+        self.reset_cursor_coordinator_for_connection(snapshot.generation);
         if let Some(neg) = &snapshot.negotiated {
             self.sync_profile_from_negotiated(neg);
         }
@@ -145,6 +149,7 @@ impl LiveViewerSession {
             res = self.connect_or_reconnect_with_fallback(true, reason, deadline) => res?,
         };
         self.reset_security_control_session();
+        self.reset_cursor_coordinator_for_connection(snapshot.generation);
         if let Some(neg) = &snapshot.negotiated {
             self.sync_profile_from_negotiated(neg);
         }
@@ -238,6 +243,8 @@ impl LiveViewerSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&display_id);
+        // 退订显示器时同步清空协调器中该显示器的全部光标状态，防止旧形状缓存跨显示器泄漏。
+        self.clear_cursor_display(display_id);
         if let Some(pipelines) = self.active_pipelines.lock().await.as_ref() {
             pipelines.stop_secondary_decoder(display_id).await;
         }

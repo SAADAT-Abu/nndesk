@@ -24,7 +24,7 @@ use nndesk_application::{
     AppError,
     ports::media::{CursorInfo, EncodedFrame, EncoderConfig, H264ProfileHint, ScreenCapturer},
 };
-use nndesk_domain::{ChromaSubsampling, VideoCodecKind};
+use nndesk_domain::{ChromaSubsampling, CursorCaptureMode, VideoCodecKind};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
@@ -39,6 +39,8 @@ use crate::{
     frame_pool::FrameBufferPool,
     input::CursorStateTracker,
     pipeline::{
+        PendingDisplaySwitch, cancel_pending_display_switch,
+        cursor_mailbox::{CursorMailbox, CursorModeControl, dispatch_cursor_observation},
         elevate_current_thread_priority,
         host_runner::{
             EncoderPipelineShape, HostBudgetGate, HostMediaConfig, HostMediaRunner,
@@ -46,6 +48,7 @@ use crate::{
             pin_reconfigure_to_captured_dimensions, sleep_for_frame_pacing, target_frame_interval,
             track_captured_dimensions,
         },
+        is_pending_display_switch_expired, register_pending_display_switch,
         still_keepalive::{
             SharedHostCounters, StillPacingTracker, UnchangedEncodeAction,
             synthesize_initial_bgra_snapshot,
@@ -85,6 +88,10 @@ impl HostMediaRunner {
         let (cmd_tx, cmd_rx) = bounded::<HostPipelineCommand>(32);
         let (encoded_tx, encoded_rx) = bounded::<EncodedFrame>(config.encoded_queue_depth.max(1));
         let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
+        let cursor_mailbox = Arc::new(CursorMailbox::new());
+        let cursor_mailbox_for_cap = Arc::clone(&cursor_mailbox);
+        let cursor_mode = Arc::new(CursorModeControl::new(config.cursor_capture_mode));
+        let cursor_mode_for_cap = Arc::clone(&cursor_mode);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let pending_idr = Arc::new(AtomicBool::new(false));
         let budget_paused = Arc::new(AtomicBool::new(false));
@@ -141,7 +148,7 @@ impl HostMediaRunner {
                 let raw_requested_dims = (encoder_config.width, encoder_config.height);
                 let desired_size = (encoder_config.width >= 2 && encoder_config.height >= 2)
                     .then_some((encoder_config.width, encoder_config.height));
-                let capturer = match MacSckScreenCapturer::new_zero_copy(
+                let mut capturer = match MacSckScreenCapturer::new_zero_copy(
                     Some(config.initial_display_id),
                     config.target_fps,
                     encoder_config.chroma,
@@ -155,6 +162,14 @@ impl HostMediaRunner {
                         return;
                     }
                 };
+                if let Err(err) = capturer.set_cursor_capture_mode(config.cursor_capture_mode) {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+                cursor_mode_for_cap.initialize(
+                    capturer.cursor_capture_mode(),
+                    config.initial_frame_seq.max(1),
+                );
                 let mut encoder = encoder;
                 if let Some((eff_w, eff_h)) = capturer.desired_output_size()
                     && (eff_w, eff_h) != (encoder_config.width, encoder_config.height)
@@ -183,6 +198,7 @@ impl HostMediaRunner {
                     backpressure: effective_backpressure,
                     initial_frame_seq: config.initial_frame_seq.max(1),
                     budget_gate: budget_gate_for_enc,
+                    cursor_mode: Arc::clone(&cursor_mode_for_cap),
                 };
 
                 let enc_thread = match thread::Builder::new()
@@ -220,6 +236,8 @@ impl HostMediaRunner {
                     mailbox: Arc::clone(&mailbox),
                     cmd_rx,
                     cursor_tx,
+                    cursor_mailbox: cursor_mailbox_for_cap,
+                    cursor_mode: cursor_mode_for_cap,
                     stop_flag: stop_for_cap,
                     pending_idr: pending_idr_for_cap,
                     budget_paused: budget_paused_for_cap,
@@ -241,6 +259,8 @@ impl HostMediaRunner {
                     cmd_tx,
                     encoded_rx,
                     cursor_rx,
+                    cursor_mailbox,
+                    cursor_mode,
                     stop_flag,
                     pending_idr,
                     budget_paused,
@@ -278,6 +298,8 @@ struct MacCaptureLoopCtx {
     mailbox: Arc<ZeroCopyEncodeMailbox>,
     cmd_rx: Receiver<HostPipelineCommand>,
     cursor_tx: Sender<CursorInfo>,
+    cursor_mailbox: Arc<CursorMailbox>,
+    cursor_mode: Arc<CursorModeControl>,
     stop_flag: Arc<AtomicBool>,
     pending_idr: Arc<AtomicBool>,
     budget_paused: Arc<AtomicBool>,
@@ -293,8 +315,11 @@ struct MacCaptureLoopState {
     active_cfg: EncoderConfig,
     /// 局部采集意图；共享实际 ID 只由真实零拷贝帧确认，避免 SCK 静默回退时误报目标屏。
     active_display_id: u16,
+    pending_display_switch: Option<PendingDisplaySwitch>,
     raw_requested_dims: (u32, u32),
     cursor_tracker: CursorStateTracker,
+    cursor_capture_epoch: u64,
+    awaiting_cursor_epoch_frame: bool,
     frame_interval: Duration,
     captured_dimensions: Option<(u32, u32)>,
     last_shape: Option<EncoderPipelineShape>,
@@ -304,10 +329,172 @@ struct MacCaptureLoopState {
     init_scratch: Vec<u8>,
 }
 
+/// 在具体 SCK 适配器上应用模式，并把原生恢复确认转换为强制 runner epoch。
+/// 泛型 `ScreenCapturer` 无法表达“同形态但已恢复”，因此这里不能复用通用提交辅助函数。
+fn apply_mac_cursor_capture_mode(
+    capturer: &mut MacSckScreenCapturer,
+    tracker: &mut CursorStateTracker,
+    mailbox: &CursorMailbox,
+    control: &CursorModeControl,
+    requested: CursorCaptureMode,
+    effective_frame_seq: u64,
+) -> Result<(CursorCaptureMode, CursorCaptureMode, u64, bool), AppError> {
+    let previous = control.mode();
+    let actual = capturer.set_cursor_capture_mode(requested)?;
+    let recovering = capturer.take_cursor_recovery_confirmation();
+    let (previous, revision) = if recovering {
+        (
+            previous,
+            control.commit_forced_transition(actual, effective_frame_seq),
+        )
+    } else {
+        control.commit_command(requested, actual, effective_frame_seq)
+    };
+    if actual != previous || requested != actual || recovering {
+        tracker.reset();
+        mailbox.reset();
+    }
+    Ok((previous, actual, revision, recovering))
+}
+
 impl MacCaptureLoopState {
+    /// 进入新 epoch 时释放旧 IOSurface 缓存和待编槽，并重置编码会话与静帧节拍。
+    fn begin_cursor_epoch(&mut self, ctx: &MacCaptureLoopCtx, cursor_capture_epoch: u64) {
+        self.cursor_capture_epoch = cursor_capture_epoch;
+        self.awaiting_cursor_epoch_frame = true;
+        self.still_cache = None;
+        self.still_pacing.on_reset();
+        self.pending_idr_reencode = true;
+        ctx.counters.in_keepalive.store(false, Ordering::Release);
+        ctx.mailbox.clear_pending_and_reset();
+    }
+
+    /// 复位切屏涉及的旧尺寸、IOSurface 缓存、光标与 IDR 状态。
+    fn reset_display_switch_state(&mut self, ctx: &MacCaptureLoopCtx) {
+        self.captured_dimensions = None;
+        ctx.counters.clear_captured_dimensions();
+        self.still_cache = None;
+        self.still_pacing.on_reset();
+        ctx.counters.in_keepalive.store(false, Ordering::Release);
+        self.pending_idr_reencode = true;
+        self.cursor_tracker.reset();
+        ctx.cursor_mailbox.reset();
+        ctx.mailbox.clear_pending_and_reset();
+    }
+
+    /// 确认 SCK 切屏并复位旧显示器状态，共享实际 ID 仍只由后续真实零拷贝帧发布。
+    fn confirm_display_switch(
+        &mut self,
+        ctx: &mut MacCaptureLoopCtx,
+        display_id: u16,
+    ) -> Result<u16, AppError> {
+        ctx.capturer.select_display(display_id)?;
+        if !capturer_display_confirmed(&ctx.capturer, display_id)? {
+            return Err(AppError::InvalidState(format!(
+                "macOS 采集器未确认显示器 #{display_id}，保留原实际 ID"
+            )));
+        }
+        self.active_display_id = display_id;
+        self.reset_display_switch_state(ctx);
+        Ok(self.active_display_id)
+    }
+
+    /// 受确认切屏不依赖可能滞后的拓扑枚举；只选择并复位，实际 ID 留待首个真实零拷贝帧确认。
+    fn prepare_confirmed_display_switch(
+        &mut self,
+        ctx: &mut MacCaptureLoopCtx,
+        display_id: u16,
+    ) -> Result<u16, AppError> {
+        ctx.capturer.select_display(display_id)?;
+        self.reset_display_switch_state(ctx);
+        Ok(display_id)
+    }
+
+    /// 超时或回复失败时恢复上次确认显示器，并清除所有可能属于晚到显示器的待编状态。
+    fn rollback_display_switch(
+        &mut self,
+        ctx: &mut MacCaptureLoopCtx,
+        pending: PendingDisplaySwitch,
+        notify_caller: bool,
+    ) {
+        let previous_display_id = pending.previous_display_id;
+        if let Err(err) = ctx.capturer.select_display(previous_display_id) {
+            warn!(
+                display_id = previous_display_id,
+                error = %err,
+                "macOS 确认切屏回滚时恢复旧采集显示器失败"
+            );
+        }
+        self.active_display_id = previous_display_id;
+        ctx.active_display_id
+            .store(previous_display_id, Ordering::Release);
+        self.reset_display_switch_state(ctx);
+        if notify_caller {
+            let _ = pending.reply.try_send((
+                pending.command_id,
+                Err(AppError::Timeout(format!(
+                    "确认切屏超时，已恢复显示器 #{previous_display_id}"
+                ))),
+            ));
+        }
+    }
+
+    /// 每轮迭代检查取消与期限，过期时恢复旧显示器并跳过本轮采集。
+    fn rollback_expired_display_switch(&mut self, ctx: &mut MacCaptureLoopCtx) -> bool {
+        let Some(pending) = self.pending_display_switch.take() else {
+            return false;
+        };
+        if !is_pending_display_switch_expired(&pending) {
+            self.pending_display_switch = Some(pending);
+            return false;
+        }
+        self.rollback_display_switch(ctx, pending, true);
+        true
+    }
+
+    /// 真实帧提交前再次检查终态；只有回复成功才允许该帧进入编码邮箱。
+    fn complete_confirmed_display_switch(
+        &mut self,
+        ctx: &mut MacCaptureLoopCtx,
+        actual_display_id: u16,
+    ) -> bool {
+        let Some(pending) = self.pending_display_switch.take() else {
+            return true;
+        };
+        if is_pending_display_switch_expired(&pending) {
+            self.rollback_display_switch(ctx, pending, true);
+            return false;
+        }
+        self.active_display_id = actual_display_id;
+        ctx.active_display_id
+            .store(actual_display_id, Ordering::Release);
+        self.reset_display_switch_state(ctx);
+        if pending
+            .reply
+            .try_send((pending.command_id, Ok(actual_display_id)))
+            .is_err()
+        {
+            self.rollback_display_switch(ctx, pending, false);
+            return false;
+        }
+        true
+    }
+
     /// 处理静态画面周期：按 `StillPacingTracker` 决策触发首帧初始快照 IDR、立即缓存 IDR、30fps 细化或 1~2fps 保活。
     /// 初始快照必须读取已确认的当前显示器，不能在成功切屏后回退到 `config.initial_display_id`。
     fn handle_unchanged_tick(&mut self, ctx: &MacCaptureLoopCtx) {
+        if self.awaiting_cursor_epoch_frame {
+            return;
+        }
+        if self
+            .still_cache
+            .as_ref()
+            .is_some_and(|cached| cached.cursor_capture_epoch != self.cursor_capture_epoch)
+        {
+            let epoch = self.cursor_capture_epoch;
+            self.begin_cursor_epoch(ctx, epoch);
+            return;
+        }
         let action = self.still_pacing.poll_unchanged_action(
             self.pending_idr_reencode,
             self.still_cache.is_some(),
@@ -349,10 +536,12 @@ impl MacCaptureLoopState {
                         capture_timestamp_us: ts,
                         is_keepalive: false,
                         encode_budget_gen,
+                        cursor_capture_epoch: self.cursor_capture_epoch,
                     });
                     self.still_cache = Some(StillZeroCopyCache {
                         pixel_buffer: send_pb,
                         display_id: snap.display_id,
+                        cursor_capture_epoch: self.cursor_capture_epoch,
                     });
                     self.pending_idr_reencode = false;
                     self.still_pacing
@@ -400,8 +589,11 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
     let mut st = MacCaptureLoopState {
         active_cfg: ctx.initial_encoder_cfg.clone(),
         active_display_id: ctx.config.initial_display_id,
+        pending_display_switch: None,
         raw_requested_dims: ctx.raw_requested_dims,
         cursor_tracker: CursorStateTracker::new(),
+        cursor_capture_epoch: ctx.cursor_mode.revision(),
+        awaiting_cursor_epoch_frame: false,
         frame_interval: target_frame_interval(ctx.config.target_fps),
         captured_dimensions: None,
         last_shape: Some(EncoderPipelineShape::from_config(&ctx.initial_encoder_cfg)),
@@ -414,6 +606,9 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
 
     while !ctx.stop_flag.load(Ordering::Acquire) && !ctx.encode_disconnected.load(Ordering::Acquire)
     {
+        if st.rollback_expired_display_switch(&mut ctx) {
+            continue;
+        }
         if ctx.downstream_needs_idr.swap(false, Ordering::AcqRel) {
             st.pending_idr_reencode = true;
         }
@@ -472,31 +667,61 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                         ctx.mailbox.request_idr();
                     }
                 }
+                HostPipelineCommand::SetCursorCaptureMode {
+                    command_id,
+                    mode,
+                    reply,
+                } => {
+                    let next_frame_seq = ctx.counters.next_frame_seq.load(Ordering::Acquire).max(1);
+                    let result = apply_mac_cursor_capture_mode(
+                        &mut ctx.capturer,
+                        &mut st.cursor_tracker,
+                        &ctx.cursor_mailbox,
+                        &ctx.cursor_mode,
+                        mode,
+                        next_frame_seq,
+                    );
+                    let response = match result {
+                        Ok((previous, actual, epoch, recovering)) => {
+                            if previous != actual || mode != actual || recovering {
+                                st.begin_cursor_epoch(&ctx, epoch);
+                            }
+                            Ok(actual)
+                        }
+                        Err(err) => {
+                            warn!("macOS 热切换光标采集形态失败：{err}");
+                            Err(err)
+                        }
+                    };
+                    let _ = reply.try_send((command_id, response));
+                }
                 HostPipelineCommand::SwitchDisplay(display_id) => {
-                    match ctx.capturer.select_display(display_id) {
-                        Err(err) => warn!("macOS 零拷贝切屏 #{display_id} 失败：{err}"),
-                        Ok(()) => match capturer_display_confirmed(&ctx.capturer, display_id) {
-                            Ok(true) => {
-                                st.active_display_id = display_id;
-                                st.captured_dimensions = None;
-                                ctx.counters.clear_captured_dimensions();
-                                st.still_cache = None;
-                                st.still_pacing.on_reset();
-                                ctx.counters.in_keepalive.store(false, Ordering::Release);
-                                st.pending_idr_reencode = true;
-                                st.cursor_tracker.reset();
-                                ctx.mailbox.clear_pending_and_reset();
-                            }
-                            Ok(false) => {
-                                warn!("macOS 采集器未确认显示器 #{display_id}，保留原实际 ID");
-                            }
-                            Err(err) => {
-                                warn!(
-                                    "macOS 确认显示器 #{display_id} 拓扑失败，保留原实际 ID：{err}"
-                                );
-                            }
-                        },
+                    cancel_pending_display_switch(&mut st.pending_display_switch);
+                    if let Err(err) = st.confirm_display_switch(&mut ctx, display_id) {
+                        warn!("macOS 零拷贝切屏 #{display_id} 失败：{err}");
                     }
+                }
+                HostPipelineCommand::SwitchDisplayConfirmed {
+                    command_id,
+                    display_id,
+                    reply,
+                    deadline,
+                    cancelled,
+                } => {
+                    let previous_display_id = st.active_display_id;
+                    let result = st.prepare_confirmed_display_switch(&mut ctx, display_id);
+                    let pending = PendingDisplaySwitch {
+                        command_id,
+                        reply,
+                        previous_display_id,
+                        deadline,
+                        cancelled,
+                    };
+                    register_pending_display_switch(
+                        &mut st.pending_display_switch,
+                        pending,
+                        result,
+                    );
                 }
                 HostPipelineCommand::Stop => return,
             }
@@ -519,17 +744,38 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
         }
         was_budget_paused = false;
         let tick_start = Instant::now();
-        match ctx
+        let capture_result = ctx
             .capturer
-            .capture_zero_copy(ctx.config.capture_timeout_ms)
-        {
+            .capture_zero_copy(ctx.config.capture_timeout_ms);
+        if st.rollback_expired_display_switch(&mut ctx) {
+            continue;
+        }
+        if ctx.capturer.take_cursor_recovery_confirmation() {
+            // 恢复/替换确认先于本帧标记处理：同形态也必须清缓存并等待全新 epoch 的编码帧。
+            let next_frame_seq = ctx.counters.next_frame_seq.load(Ordering::Acquire).max(1);
+            let epoch = ctx
+                .cursor_mode
+                .commit_forced_transition(ctx.capturer.cursor_capture_mode(), next_frame_seq);
+            st.begin_cursor_epoch(&ctx, epoch);
+        }
+        match capture_result {
             Ok(MacZeroCopyOutcome::Unchanged) => {
                 ctx.counters.record_capture_healthy();
                 ctx.counters.unchanged_polls.fetch_add(1, Ordering::Relaxed);
-                if let Some(cursor) = ctx.capturer.take_pending_cursor()
-                    && let Some(delta) = st.cursor_tracker.filter_delta(cursor)
-                {
-                    let _ = ctx.cursor_tx.try_send(delta);
+                if let Some(cursor) = ctx.capturer.take_pending_cursor() {
+                    let (width, height) = st.captured_dimensions.unwrap_or_else(|| {
+                        st.last_shape
+                            .map_or((1, 1), |shape| (shape.width, shape.height))
+                    });
+                    dispatch_cursor_observation(
+                        &ctx.cursor_mailbox,
+                        &mut st.cursor_tracker,
+                        &ctx.cursor_tx,
+                        cursor,
+                        width,
+                        height,
+                        ctx.cursor_mode.mode(),
+                    );
                 }
                 st.handle_unchanged_tick(&ctx);
             }
@@ -541,22 +787,23 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                 st.still_pacing.on_reset();
                 ctx.counters.in_keepalive.store(false, Ordering::Release);
                 st.pending_idr_reencode = true;
+                ctx.cursor_mailbox.reset();
                 ctx.mailbox.clear_pending_and_reset();
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(MacZeroCopyOutcome::Frame(frame)) => {
+                if !st.complete_confirmed_display_switch(&mut ctx, frame.display_id) {
+                    continue;
+                }
+                // 采集线程先完成 epoch 命令再捕获，当前 IOSurface 因而属于最新代次。
+                st.awaiting_cursor_epoch_frame = false;
+                let frame_epoch = st.cursor_capture_epoch;
                 let display_changed = st.active_display_id != frame.display_id;
                 st.active_display_id = frame.display_id;
                 ctx.active_display_id
                     .store(frame.display_id, Ordering::Release);
                 if display_changed {
-                    st.captured_dimensions = None;
-                    ctx.counters.clear_captured_dimensions();
-                    st.still_cache = None;
-                    st.still_pacing.on_reset();
-                    st.pending_idr_reencode = true;
-                    st.cursor_tracker.reset();
-                    ctx.mailbox.clear_pending_and_reset();
+                    st.reset_display_switch_state(&ctx);
                 }
                 ctx.counters.record_capture_healthy();
                 ctx.counters
@@ -572,10 +819,16 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                     st.pending_idr_reencode = true;
                     ctx.mailbox.request_idr();
                 }
-                if let Some(cursor) = frame.cursor
-                    && let Some(delta) = st.cursor_tracker.filter_delta(cursor)
-                {
-                    let _ = ctx.cursor_tx.try_send(delta);
+                if let Some(cursor) = frame.cursor.clone() {
+                    dispatch_cursor_observation(
+                        &ctx.cursor_mailbox,
+                        &mut st.cursor_tracker,
+                        &ctx.cursor_tx,
+                        cursor,
+                        frame.width,
+                        frame.height,
+                        ctx.cursor_mode.mode(),
+                    );
                 }
                 let ts = st
                     .still_pacing
@@ -589,6 +842,7 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                 st.still_cache = Some(StillZeroCopyCache {
                     pixel_buffer: frame.pixel_buffer.clone(),
                     display_id: frame.display_id,
+                    cursor_capture_epoch: frame_epoch,
                 });
                 let encode_budget_gen = ctx.budget_gate.generation();
                 if !ctx.budget_gate.is_paused() {
@@ -598,6 +852,7 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                         capture_timestamp_us: ts,
                         is_keepalive: false,
                         encode_budget_gen,
+                        cursor_capture_epoch: frame_epoch,
                     });
                 }
                 st.still_pacing.on_motion_frame(Instant::now());

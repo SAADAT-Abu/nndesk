@@ -171,6 +171,13 @@ fn render_peripherals_card(
         profile.cursor_mode
     };
 
+    // 当用户请求本地光标但被控端仅支持画面内嵌光标时，表面简洁的非侵入式中文状态提示。
+    let cursor_fallback_note = crate::session::cursor_presentation::format_cursor_fallback_note(
+        active_mouse_mode,
+        view.cursor_snapshot.fallback_reason,
+        view.cursor_snapshot.capture_mode,
+    );
+
     let mouse_trough = apple_segmented_trough(theme)
         .child(apple_segment_item(
             "cc-mouse-auto",
@@ -208,6 +215,16 @@ fn render_peripherals_card(
 
     apple_group_card(theme)
         .child(apple_section_header(theme, "操控与外设", None))
+        .when_some(cursor_fallback_note, |card, note| {
+            card.child(
+                div()
+                    .px(px(12.0))
+                    .pb(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .child(SharedString::from(note)),
+            )
+        })
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-tool-viewonly",

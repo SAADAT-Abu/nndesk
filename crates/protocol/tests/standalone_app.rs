@@ -88,7 +88,7 @@ fn standalone_messages_round_trip() {
             executable_path: "app.exe".into(),
         },
     ];
-    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 73);
+    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 75);
     assert_eq!((FEAT_STANDALONE_APP, FEAT_APP_ICONS), (128, 256));
     assert_eq!(FEAT_STANDALONE_LIVE_PREVIEW, 1 << 11);
     assert_eq!(FEAT_STANDALONE_INPUT_EPOCH, 1 << 13);
@@ -113,7 +113,7 @@ fn standalone_messages_round_trip() {
     }
     assert!(try_decode_control_frame_tolerant(&[0, 0, 0, 1, 56]).is_err());
     assert_eq!(
-        try_decode_control_frame_tolerant(&[0, 0, 0, 1, 74]).unwrap(),
+        try_decode_control_frame_tolerant(&[0, 0, 0, 1, 76]).unwrap(),
         Some((None, 5))
     );
 }

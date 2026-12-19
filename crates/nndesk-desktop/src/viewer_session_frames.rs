@@ -7,16 +7,204 @@
 use std::sync::{Arc, atomic::Ordering};
 
 use nndesk_application::{
-    CursorShapeUpdate, DisplayModeDescriptor, InstalledAppDescriptor,
+    CursorPresentationUpdate, CursorShapeUpdate, CursorStreamScope, DisplayModeDescriptor,
+    InstalledAppDescriptor, ViewerCursorCoordinator,
     ports::media::{DecodedFrame, PixelFormat},
 };
 use nndesk_media::AtomicLatestFrameSlot;
+pub use nndesk_ui::bridge::ViewerCursorSnapshot;
 use nndesk_ui::{AckOutcome, SystemControlAck, TrackedSystemControlAck};
 use tokio::sync::{Notify, oneshot};
 
 use super::{LiveViewerSession, MAX_PENDING_CONTROL_ACKS};
 
 impl LiveViewerSession {
+    /// 在新连接代次时重置光标协调器：清空所有流状态、待迁移队列与形状缓存，
+    /// 防止旧代次的呈现迁移在重连后污染新连接的单光标渲染裁决。
+    ///
+    /// 已呈现帧序号随 `ViewerCursorCoordinator::reset_for_connection` 一并清空（Wave 3A），
+    /// 旧代次的帧号（如 50,000）绝不能提前满足新代次迁移的 `effective_from_frame_seq = 1` 门限。
+    pub(crate) fn reset_cursor_coordinator_for_connection(
+        &self,
+        generation: nndesk_domain::SessionGeneration,
+    ) {
+        self.cursor_coordinator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reset_for_connection(generation.0);
+        // 同步清空旧有的会话级光标形状缓存，避免旧代次位图经遗留路径泄漏到新连接。
+        *self
+            .latest_cursor_shape
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .pending_cursor_shape
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        // 清空各显示器光标脏版本号，新代次从零重新计数。
+        self.per_display_cursor_revisions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        // P1-05/P1-04：连接代次重置同时清空已调和迁移记账、请求基线与已观察绑定，
+        // 新连接从零开始接受新迁移。
+        *self
+            .cursor_mode_reconciliation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = super::CursorModeReconciliationState::default();
+    }
+
+    /// 返回指定显示器的最新光标状态快照，供窗口泵轮询后推送给 UI 层。
+    pub fn cursor_snapshot_for_display(&self, display_id: u16) -> ViewerCursorSnapshot {
+        let coordinator = self
+            .cursor_coordinator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        ViewerCursorSnapshot {
+            capture_mode: coordinator.effective_capture_mode(display_id),
+            confirmed_presentation: coordinator.confirmed_presentation(display_id),
+            remote_visible: coordinator.remote_visibility(display_id),
+            remote_position_norm: coordinator.remote_position_norm(display_id),
+            active_shape: coordinator.current_shape(display_id),
+            fallback_reason: coordinator.fallback_reason(display_id),
+            generation: coordinator.connection_generation(),
+        }
+    }
+
+    /// 返回光标协调器的只读引用守卫，供控制接收泵喂入现代/旧版光标消息。
+    pub(crate) fn cursor_coordinator(&self) -> std::sync::MutexGuard<'_, ViewerCursorCoordinator> {
+        self.cursor_coordinator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// 移除指定显示器的全部光标迁移、位置、可见性与形状缓存（退订/切屏时调用）。
+    pub fn clear_cursor_display(&self, display_id: u16) {
+        self.cursor_coordinator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_display(display_id);
+    }
+
+    /// 仅执行协调器提交并取回精确 `CommittedCursorPresentation`（不调用调和回调）。
+    ///
+    /// 生产提交与调和在协调器锁外解耦，异步回调可能延迟；本方法还原
+    /// “提交已发生、调和回调尚未到达”的交错窗口，并由 `apply_cursor_presentation_update`
+    /// 与回归测试共用。
+    pub fn commit_cursor_presentation_update(
+        &self,
+        update: CursorPresentationUpdate,
+    ) -> Option<nndesk_application::CommittedCursorPresentation> {
+        let display_id = match &update.stream {
+            CursorStreamScope::Display { display_id, .. } => *display_id,
+            CursorStreamScope::AppWindow { stream_slot, .. } => *stream_slot,
+        };
+        // P1-01：使用 .._committed API，仅当本次调用真实提交迁移时返回 Some(committed)。
+        let (accepted, committed) = self
+            .cursor_coordinator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .on_presentation_changed_committed(update, None);
+        if !accepted {
+            return None;
+        }
+        self.bump_cursor_revision(display_id);
+        self.notify_display_window(display_id);
+        committed
+    }
+
+    /// 应用一条来自控制面的光标呈现迁移更新：协调器锁内提交并取回精确
+    /// `CommittedCursorPresentation`，锁外递增脏版本、通知窗口并调用
+    /// `reconcile_committed_cursor_presentation`。
+    ///
+    /// 控制泵与回归测试共用同一入口，确保提交/调和语义完全一致。
+    /// 返回本次是否触发了会话级 `cursor_mode` 调和。
+    pub fn apply_cursor_presentation_update(&self, update: CursorPresentationUpdate) -> bool {
+        let Some(committed) = self.commit_cursor_presentation_update(update) else {
+            return false;
+        };
+        if self.reconcile_committed_cursor_presentation(&committed) {
+            // 模式被宿主回滚：唤醒所有窗口重新评估指针锁与原生光标显隐。
+            self.notify_all_session_windows();
+            return true;
+        }
+        false
+    }
+
+    /// 记录指定显示器最近一次已呈现的视频帧序号，并返回协调器是否因帧门限提交而产生状态变化。
+    ///
+    /// 设计约束：必须在 UI 真正绘制该帧后调用，确保排队的光标呈现迁移恰好在线缆帧边界提交。
+    /// 帧序号直接推进 `ViewerCursorCoordinator` 内部水位（Wave 3A），与控制泵共享同一把锁，
+    /// 彻底消除独立 mutex 导致的 lost-wakeup 竞态。
+    ///
+    /// P1-01：使用 Wave 5A 的 `on_frame_presented_committed`，当挂起的迁移在本次帧呈现
+    /// 真正提升提交时返回精确的 `CommittedCursorPresentation`，与控制消息到达路径共用
+    /// 同一个 `reconcile_committed_cursor_presentation` 调和入口——确保「等待未来帧」的
+    /// 宿主回滚在帧真正到达时耐久调和 `profile.cursor_mode`，释放指针锁。
+    pub fn record_frame_presented_for_display(
+        &self,
+        display_id: u16,
+        presented_frame_seq: u64,
+    ) -> bool {
+        let committed = self
+            .cursor_coordinator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .on_frame_presented_committed(display_id, presented_frame_seq);
+        let Some(committed) = committed else {
+            return false;
+        };
+        // 帧门限提交了呈现迁移：递增脏版本号驱动窗口立即重绘。
+        self.bump_cursor_revision(display_id);
+        self.notify_display_window(display_id);
+        // P1-01：与控制消息到达路径共用同一个调和入口，确保帧到达路径也能耐久调和。
+        if self.reconcile_committed_cursor_presentation(&committed) {
+            self.notify_all_session_windows();
+        }
+        true
+    }
+
+    /// 递增指定显示器的光标脏版本号并返回新值。
+    ///
+    /// 每次接受 `CursorPresentationChanged` / `CursorState` / 旧版 `CursorShape` /
+    /// 帧门限提交 / `PeerCapabilitiesExt` 更新时调用，驱动窗口泵零延迟重绘。
+    pub fn bump_cursor_revision(&self, display_id: u16) -> u64 {
+        let mut guard = self
+            .per_display_cursor_revisions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let next = guard.get(&display_id).copied().unwrap_or(0).wrapping_add(1);
+        guard.insert(display_id, next);
+        next
+    }
+
+    /// 读取指定显示器当前的光标脏版本号（从未变化时返回 0）。
+    pub fn cursor_revision_for_display(&self, display_id: u16) -> u64 {
+        self.per_display_cursor_revisions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&display_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 唤醒指定显示器关联的会话窗口（主窗或独立副屏窗），供光标状态变化时零延迟重绘。
+    pub fn notify_display_window(&self, display_id: u16) {
+        let active_display_id = self.orchestrator.snapshot().active_display_id;
+        if active_display_id == Some(display_id) {
+            self.ui_wakeup.notify_one();
+        }
+        if let Some(wakeup) = self
+            .per_display_wakeups
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&display_id)
+            .cloned()
+        {
+            wakeup.notify_one();
+        }
+    }
+
     /// 绑定主观察显示器的最新解码帧槽，并将新帧落槽回调接入 `ui_wakeup`。
     pub(crate) fn bind_latest_slot(&self, slot: Arc<AtomicLatestFrameSlot<DecodedFrame>>) {
         let wakeup = Arc::clone(&self.ui_wakeup);

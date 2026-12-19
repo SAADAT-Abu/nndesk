@@ -344,6 +344,31 @@ pub fn compute_cursor_overlay_bounds(
     }
     // 复用同一份几何真值验证指针落在有效远端桌面画面内
     geometry.map_to_normalized(pointer_local.0, pointer_local.1)?;
+    compute_cursor_overlay_bounds_at(
+        geometry,
+        pointer_local,
+        cursor_width,
+        cursor_height,
+        hotspot_x,
+        hotspot_y,
+    )
+}
+
+/// 在指定画布局部坐标处计算光标绘制矩形，不强制要求该坐标通过归一化映射校验。
+///
+/// 供 `RemoteOverlay` 路径使用：宿主权威归一化坐标经视口变换映射到画布后，
+/// 可能因舍入落在图像边缘外 1px，仍应允许绘制以避免远端光标在边界闪烁消失。
+pub fn compute_cursor_overlay_bounds_at(
+    geometry: &ViewportGeometry,
+    pointer_local: (f32, f32),
+    cursor_width: u16,
+    cursor_height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+) -> Option<(f32, f32, f32, f32)> {
+    if cursor_width == 0 || cursor_height == 0 {
+        return None;
+    }
     let (scale_x, scale_y) = geometry.display_scale();
     if scale_x <= 0.0 || scale_y <= 0.0 {
         return None;

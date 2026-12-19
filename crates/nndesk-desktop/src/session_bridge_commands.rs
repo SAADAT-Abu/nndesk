@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 use uuid::Uuid;
 
-use super::{DesktopSessionBridge, ReliableInputQueueItem, os_state::HIDDEN_CURSOR_OWNERS};
+use super::{DesktopSessionBridge, ReliableInputQueueItem};
 use crate::{runtime::WindowCommand, win_key_hook::KeyboardCaptureMode};
 
 /// 将手动重连失败转换为面向用户的可读中文原因，避免把内部状态前缀或中继预检提示包成嵌套技术错误。
@@ -384,18 +384,35 @@ impl SessionCommandBridge for DesktopSessionBridge {
         self.session.mac_key_mapping()
     }
 
-    fn set_local_cursor_hidden(&self, hidden: bool) {
-        let prev = self.local_cursor_hidden.swap(hidden, Ordering::AcqRel);
-        if prev == hidden {
-            return;
-        }
-        if hidden {
-            if HIDDEN_CURSOR_OWNERS.fetch_add(1, Ordering::AcqRel) == 0 {
-                self.apply_or_dispatch_cursor_visibility();
-            }
-        } else {
-            self.release_hidden_cursor_owner();
-        }
+    /// 返回当前平台是否支持可靠隐藏本地系统光标（Linux 仅 X11 支持，Wayland 诚实返回 false）。
+    fn supports_local_cursor_hiding(&self) -> bool {
+        super::os_state::native_hide_supported()
+    }
+
+    /// 隐藏/恢复本地系统光标并返回操作系统确认结果；委托共享状态机（P2-01）。
+    ///
+    /// 事务语义：首次 acquiring 隐藏所有权时若 OS 确认失败，立即回滚
+    /// `HIDDEN_CURSOR_OWNERS` 与本桥的本地隐藏标记，绝不泄漏所有权；
+    /// 只有返回 `true` 时调用方才允许把自身状态置为已隐藏。
+    /// 释放路径由状态机优先检查 `pending_native_cursor_restore`（Bug A），
+    /// 确保挂起恢复未被确认前重复调用不会经相等 fast-path 谎报成功。
+    fn set_local_cursor_hidden(&self, hidden: bool) -> bool {
+        self.native_cursor_visibility
+            .set_local_cursor_hidden(hidden)
+    }
+
+    /// 返回最近一次原生光标隐藏是否已确认失败。
+    fn native_hide_failed(&self) -> bool {
+        super::os_state::native_hide_failed()
+    }
+
+    /// 轮询指定显示器的最新光标状态快照，供 UI 层计算唯一渲染决策。
+    fn poll_viewer_cursor_snapshot(
+        &self,
+        display_id: u16,
+    ) -> Option<nndesk_ui::bridge::ViewerCursorSnapshot> {
+        let target_display = self.secondary_display_id.unwrap_or(display_id);
+        Some(self.session.cursor_snapshot_for_display(target_display))
     }
 
     fn poll_system_control_acks(&self) -> Vec<SystemControlAck> {

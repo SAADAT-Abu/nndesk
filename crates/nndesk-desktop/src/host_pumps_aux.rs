@@ -19,10 +19,7 @@ use crossbeam_channel::Receiver;
 use nndesk_application::{
     AppError, ControlMessage, HostSessionOrchestrator, SessionTopologySyncState, SystemControlKind,
     ports::{
-        media::{
-            AudioFrame, AudioPlayer, CursorInfo, DisplayInfo, EncodedFrame, EncoderConfig,
-            InputInjector,
-        },
+        media::{AudioFrame, AudioPlayer, DisplayInfo, EncodedFrame, EncoderConfig, InputInjector},
         system::ClipboardPort,
         transport::PeerTransport,
     },
@@ -39,7 +36,22 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
+use super::super::host_cursor::{CursorPublisher, CursorTransport};
 use crate::{host_ext_handlers::WebRtcSessionSlot, shared_peer::now_unix_us};
+
+/// 启动会话唯一的光标 FIFO 消费者，生产者只有预留槽位成功才提交状态回执。
+pub(crate) fn spawn_cursor_publisher(
+    peer: Arc<IrohPeerTransport>,
+    slot: WebRtcSessionSlot,
+    cancel: CancellationToken,
+) -> (CursorPublisher, JoinHandle<()>) {
+    let transport: CursorTransport = Arc::new(move |message| {
+        let peer = Arc::clone(&peer);
+        let slot = slot.clone();
+        Box::pin(async move { slot.send_control_prefer_p2p(&peer, &message).await.is_ok() })
+    });
+    CursorPublisher::spawn(transport, 64, cancel)
+}
 
 /// Plane 1（及 WebRTC `nndesk-media`）Datagram 接收泵装配参数包。
 pub(crate) struct DatagramRxArgs {
@@ -56,13 +68,11 @@ pub(crate) struct DatagramRxArgs {
     pub cancel_dgram: CancellationToken,
 }
 
-/// 生成桌面被控端主屏 Plane 2 零拷贝视频入队泵与 Plane 0 光标形状增量同步泵。
-pub(crate) fn spawn_primary_video_and_cursor_bridges(
+/// 生成桌面被控端主屏 Plane 2 零拷贝视频入队泵；光标由共享邮箱泵独立驱动。
+pub(crate) fn spawn_primary_video_bridge(
     peer: &Arc<IrohPeerTransport>,
-    webrtc_slot: &WebRtcSessionSlot,
     subordinate_runners: &super::SubordinateDisplayMap,
-    encoded_rx_slot: &Arc<Mutex<Receiver<EncodedFrame>>>,
-    cursor_rx_slot: &Arc<Mutex<Receiver<CursorInfo>>>,
+    encoded_rx_slot: &Arc<Mutex<(Receiver<EncodedFrame>, u64)>>,
     session_cancel: &CancellationToken,
     tasks: &mut Vec<JoinHandle<()>>,
 ) {
@@ -72,7 +82,7 @@ pub(crate) fn spawn_primary_video_and_cursor_bridges(
     let seq_video = subordinate_runners.clone();
     tasks.push(tokio::task::spawn_blocking(move || {
         while !video_bridge_cancel.is_cancelled() {
-            let rx = encoded_slot_bridge
+            let (rx, runner_generation) = encoded_slot_bridge
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
@@ -82,6 +92,7 @@ pub(crate) fn spawn_primary_video_and_cursor_bridges(
                         &peer_video,
                         frame.header,
                         frame.payload,
+                        runner_generation,
                     ) {
                         debug!("被控端发送视频帧结束：{err}");
                         break;
@@ -90,35 +101,6 @@ pub(crate) fn spawn_primary_video_and_cursor_bridges(
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                     std::thread::sleep(Duration::from_millis(25));
-                }
-            }
-        }
-    }));
-
-    let peer_cursor = Arc::clone(peer);
-    let slot_cursor = webrtc_slot.clone();
-    let cancel_cursor = session_cancel.clone();
-    let cursor_slot_tx = Arc::clone(cursor_rx_slot);
-    tasks.push(tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        loop {
-            tokio::select! {
-                _ = cancel_cursor.cancelled() => break,
-                _ = interval.tick() => {
-                    let rx = cursor_slot_tx
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    while let Ok(cursor) = rx.try_recv() {
-                        if let Some(shape) = cursor.shape_update
-                            && slot_cursor
-                                .send_control_prefer_p2p(&peer_cursor, &ControlMessage::CursorShape(shape))
-                                .await
-                                .is_err()
-                        {
-                            return;
-                        }
-                    }
                 }
             }
         }
@@ -608,6 +590,7 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                             pending_display_switch = current_active;
                         }
                     }
+                    let mut switch_to_confirm = None;
                     let (is_deferred_recovery, captured_dims, effective_primary_id) = {
                         let runner_guard = runner_abr.lock().unwrap_or_else(|p| p.into_inner());
                         let current_runner = runner_guard
@@ -620,14 +603,32 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                             current_runner,
                             current_active,
                         );
+                        let cursor_route_diverged = current_active.is_some_and(|target| {
+                            streams.primary_cursor_route_needs_recovery(target)
+                        });
+                        if cursor_route_diverged
+                            && display_switch_retries < MAX_DISPLAY_SWITCH_RETRIES
+                            && pending_display_switch.is_none()
+                            && let Some(target) = current_active
+                        {
+                            pending_display_switch = Some(target);
+                        }
                         if let Some(target_display) = pending_display_switch
                             && let Some(runner) = runner_guard.as_ref()
                         {
-                            let action = display_switch_action(
-                                runner.active_display_id(),
-                                target_display,
-                                display_switch_retries,
-                            );
+                            let action = if cursor_route_diverged
+                                && display_switch_retries < MAX_DISPLAY_SWITCH_RETRIES
+                            {
+                                // 真实采集已到目标但光标仍绑定旧屏时必须重新确认并建立新待办，
+                                // 不能按 display_switch_action 的 Confirmed 分支只请求 IDR 后清待办。
+                                DisplaySwitchAction::Send
+                            } else {
+                                display_switch_action(
+                                    runner.active_display_id(),
+                                    target_display,
+                                    display_switch_retries,
+                                )
+                            };
                             match action {
                                 DisplaySwitchAction::Confirmed => runner.request_idr(),
                                 DisplaySwitchAction::Exhausted => {
@@ -640,17 +641,7 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                                     );
                                 }
                                 DisplaySwitchAction::Send => {
-                                    display_switch_retries =
-                                        display_switch_retries.saturating_add(1);
-                                    if let Err(err) = runner.switch_display(target_display) {
-                                        tracing::warn!(
-                                            session_id = %session_id,
-                                            display_id = target_display,
-                                            attempt = display_switch_retries,
-                                            max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                            "被控端活跃屏重排后下发切屏失败，保留待确认状态：{err}"
-                                        );
-                                    }
+                                    switch_to_confirm = Some(target_display);
                                 }
                             }
                             settle_display_switch(
@@ -679,6 +670,23 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                             });
                         (is_deferred_recovery, captured_dims, effective_primary_id)
                     };
+                    if let Some(target_display) = switch_to_confirm {
+                        display_switch_retries = display_switch_retries.saturating_add(1);
+                        match streams.confirm_primary_display_switch(target_display, "").await {
+                            Ok(_) => settle_display_switch(
+                                DisplaySwitchAction::Confirmed,
+                                &mut pending_display_switch,
+                                &mut display_switch_retries,
+                            ),
+                            Err(err) => tracing::warn!(
+                                session_id = %session_id,
+                                display_id = target_display,
+                                attempt = display_switch_retries,
+                                max_retries = MAX_DISPLAY_SWITCH_RETRIES,
+                                "被控端确认切屏失败，保留待确认状态：{err}"
+                            ),
+                        }
+                    }
                     let resync_requested = injector
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())

@@ -14,6 +14,7 @@ pub mod linux_wayland;
 pub mod linux_x11;
 #[cfg(target_os = "macos")]
 pub mod mac_sck;
+pub mod sck_cursor_state;
 pub mod stub;
 pub mod win_desktop_wake;
 #[cfg(windows)]
@@ -38,6 +39,7 @@ use nndesk_application::{
     AppError,
     ports::media::{DisplayInfo, InputInjector, ScreenCapturer},
 };
+use nndesk_domain::CursorCaptureMode;
 
 use crate::frame_pool::FrameBufferPool;
 
@@ -385,8 +387,37 @@ impl CaptureFactory {
         }
     }
 
-    /// 创建指定显示器（`None` 表示主屏）的屏幕采集器，共享外部帧缓冲池以实现稳态零堆分配。
+    /// 创建指定显示器（`None` 表示主屏）的屏幕采集器，默认排除光标以避免双光标。
     pub fn create(
+        display_id: Option<u16>,
+        pool: FrameBufferPool,
+    ) -> Result<(CaptureBackendKind, Box<dyn ScreenCapturer>), AppError> {
+        Self::create_with_cursor_mode(display_id, pool, CursorCaptureMode::Excluded)
+    }
+
+    /// 创建采集器并在首帧前应用请求的光标形态；Wayland 在首次 Portal 协商时直接使用该模式。
+    /// 返回的采集器应通过 `cursor_capture_mode()` 读取真实降级值，不应假定请求必然原样生效。
+    pub fn create_with_cursor_mode(
+        display_id: Option<u16>,
+        pool: FrameBufferPool,
+        mode: CursorCaptureMode,
+    ) -> Result<(CaptureBackendKind, Box<dyn ScreenCapturer>), AppError> {
+        #[cfg(target_os = "linux")]
+        if matches!(
+            linux_session::detect_current_linux_display_backend(),
+            Ok(linux_session::LinuxDisplayBackend::Wayland)
+        ) {
+            let capturer =
+                linux_wayland::WaylandPortalCapturer::new_with_cursor_mode(display_id, pool, mode)?;
+            return Ok((CaptureBackendKind::LinuxWaylandPipeWire, Box::new(capturer)));
+        }
+        let (backend, mut capturer) = Self::create_unconfigured(display_id, pool)?;
+        capturer.set_cursor_capture_mode(mode)?;
+        Ok((backend, capturer))
+    }
+
+    /// 按平台默认能力创建未配置光标形态的采集器，仅供上述统一入口在首帧前完成配置。
+    fn create_unconfigured(
         display_id: Option<u16>,
         pool: FrameBufferPool,
     ) -> Result<(CaptureBackendKind, Box<dyn ScreenCapturer>), AppError> {
@@ -459,6 +490,49 @@ impl CaptureFactory {
         display_id: Option<u16>,
         pool: FrameBufferPool,
     ) -> Result<HostCaptureAndInput, AppError> {
+        Self::create_host_capture_and_input_with_cursor_mode(
+            display_id,
+            pool,
+            CursorCaptureMode::Excluded,
+        )
+    }
+
+    /// 创建采集器与输入注入器，并确保 Wayland 二者共享同一份已协商光标形态的 Portal 会话。
+    /// 运行期如需跨模式迁移，应整组销毁后调用此入口重建，不应只替换其中一侧。
+    pub fn create_host_capture_and_input_with_cursor_mode(
+        display_id: Option<u16>,
+        pool: FrameBufferPool,
+        mode: CursorCaptureMode,
+    ) -> Result<HostCaptureAndInput, AppError> {
+        #[cfg(target_os = "linux")]
+        if matches!(
+            linux_session::detect_current_linux_display_backend(),
+            Ok(linux_session::LinuxDisplayBackend::Wayland)
+        ) {
+            let capturer =
+                linux_wayland::WaylandPortalCapturer::new_with_cursor_mode(display_id, pool, mode)?;
+            let shared_session = capturer.shared_session();
+            let displays = capturer.displays().unwrap_or_default();
+            let injector = crate::input::InputInjectorFactory::create_for_wayland_session(
+                shared_session,
+                displays,
+            )?;
+            return Ok(HostCaptureAndInput {
+                backend: CaptureBackendKind::LinuxWaylandPipeWire,
+                capturer: Box::new(capturer),
+                injector,
+            });
+        }
+        let mut paired = Self::create_host_capture_and_input_unconfigured(display_id, pool)?;
+        paired.capturer.set_cursor_capture_mode(mode)?;
+        Ok(paired)
+    }
+
+    /// 创建尚未统一光标形态的采集输入对，仅由上述入口在返回前完成配置。
+    fn create_host_capture_and_input_unconfigured(
+        display_id: Option<u16>,
+        pool: FrameBufferPool,
+    ) -> Result<HostCaptureAndInput, AppError> {
         #[cfg(target_os = "linux")]
         {
             match linux_session::detect_current_linux_display_backend().map_err(AppError::Media)? {
@@ -491,7 +565,7 @@ impl CaptureFactory {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let (backend, capturer) = Self::create(display_id, pool)?;
+            let (backend, capturer) = Self::create_unconfigured(display_id, pool)?;
             let displays = capturer
                 .displays()
                 .unwrap_or_else(|_| Self::enumerate_displays().unwrap_or_default());

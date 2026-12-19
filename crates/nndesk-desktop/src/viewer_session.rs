@@ -26,7 +26,8 @@ use std::{
 
 use nndesk_application::{
     AppError, AuthMethod, CursorShapeUpdate, DisplayModeDescriptor, FileTransferService,
-    InstalledAppDescriptor, StreamNegotiation, ViewerConnectRequest, ViewerSessionOrchestrator,
+    InstalledAppDescriptor, StreamNegotiation, ViewerConnectRequest, ViewerCursorCoordinator,
+    ViewerSessionOrchestrator,
     ports::{
         media::{DecodedFrame, VirtualDisplaySpec},
         system::ClipboardPort,
@@ -55,6 +56,53 @@ use crate::{viewer_force_relay::HomeRelayProvider, viewer_pumps::ViewerAudioComm
 
 /// 单会话待消费 `SystemControlAck` 队列上限。
 pub(crate) const MAX_PENDING_CONTROL_ACKS: usize = 64;
+
+/// P1-05：最近一次被会话调和接受的已提交呈现迁移归属与 epoch。
+///
+/// 由 `reconcile_committed_cursor_presentation` 在串行化临界区内记账，
+/// 用于拒绝控制到达与帧到达两条异步回调乱序时迟到的旧迁移，
+/// 防止旧 epoch 覆盖较新的已调和 profile 结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LastReconciledCursorPresentation {
+    pub(crate) connection_generation: u64,
+    pub(crate) stream_binding_generation: u64,
+    pub(crate) epoch: u64,
+}
+
+/// P1-04：用户光标模式请求的完整转换身份基线。
+///
+/// 仅当已提交迁移的 `(connection_generation, display_id, stream_binding_generation)`
+/// 与基线完全一致时，才以 `epoch <= floor.epoch` 拒绝迟到的请求前公告；
+/// 新流绑定代次或主显示器切换时旧基线被超越失效，
+/// 绝不拿旧绑定的大 epoch 误拒绝新绑定从 1/2 重新计数的回滚调和。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CursorModeRequestFloor {
+    pub(crate) connection_generation: u64,
+    pub(crate) display_id: u16,
+    pub(crate) stream_binding_generation: u64,
+    pub(crate) epoch: u64,
+}
+
+/// 记录某显示器最近一次已提交迁移的连接与流绑定身份，
+/// 供 `remember_profile` 解析活跃主显示器的完整请求基线。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ObservedDisplayBinding {
+    pub(crate) connection_generation: u64,
+    pub(crate) stream_binding_generation: u64,
+}
+
+/// P1-05/P1-04：单锁统一的会话级光标模式调和状态。
+///
+/// 同一把互斥锁同时保护：
+/// - `last_reconciled`：已处理迁移的单调记账（拒绝乱序旧迁移覆盖新调和结果）；
+/// - `request_floor`：用户请求 `cursor_mode` 时的完整转换身份基线；
+/// - `observed_bindings`：各显示器最近已提交的单调流绑定身份，供记录请求基线时解析。
+#[derive(Debug, Default)]
+pub(crate) struct CursorModeReconciliationState {
+    pub(crate) last_reconciled: Option<LastReconciledCursorPresentation>,
+    pub(crate) request_floor: Option<CursorModeRequestFloor>,
+    pub(crate) observed_bindings: HashMap<u16, ObservedDisplayBinding>,
+}
 /// 用户乐观更新 `StreamProfile` 后等待远端权威 `NegotiateStream` 回包的保护窗口（防止 240ms 快照轮询闪回旧值）。
 const OPTIMISTIC_PROFILE_GUARD_WINDOW: Duration = Duration::from_millis(1500);
 
@@ -147,6 +195,9 @@ pub struct LiveViewerSession {
     pub(crate) latest_cursor_shape: Mutex<Option<CursorShapeUpdate>>,
     pub(crate) cursor_shape_seq: AtomicU64,
     pub(crate) pending_cursor_shape: Mutex<Option<CursorShapeUpdate>>,
+    /// 查看方跨连接、跨显示器的光标状态协调器：按连接代次隔离，重连时整体重置，
+    /// 防止旧代次的呈现迁移队列与形状缓存污染新连接。
+    pub(crate) cursor_coordinator: Mutex<ViewerCursorCoordinator>,
     pub(crate) ack_next_seq: AtomicU64,
     pub(crate) system_control_acks: Mutex<VecDeque<(u64, SystemControlAck)>>,
     /// 会话级安全确认状态机：由主窗与全部拆出副屏窗共享，避免多窗口各自提交相反乐观态。
@@ -176,6 +227,17 @@ pub struct LiveViewerSession {
     pub(crate) per_display_slots: Mutex<HashMap<u16, Arc<AtomicLatestFrameSlot<DecodedFrame>>>>,
     pub(crate) per_display_wakeups: Mutex<HashMap<u16, Arc<Notify>>>,
     pub(crate) per_display_rendered_images: Mutex<HashMap<u16, Arc<gpui_pre::RenderImage>>>,
+    /// 各显示器光标状态单调脏版本号：每次接受光标消息/帧门限提交/能力更新时递增，
+    /// 供窗口泵在静态桌面下零延迟感知光标变化并立即重绘，无需等待 240ms 快照轮询。
+    ///
+    /// 注意：已呈现帧序号已下沉到 `ViewerCursorCoordinator` 内部（Wave 3A），
+    /// 不再维护独立的 `per_display_presented_frame_seqs` mutex，彻底消除跨锁 lost-wakeup 竞态。
+    pub(crate) per_display_cursor_revisions: Mutex<HashMap<u16, u64>>,
+    /// P1-05/P1-04：单把调和串行化锁：控制到达与帧到达两条路径在此锁内原子完成
+    /// 连接代次/超越 epoch 门禁、完整转换身份的请求基线校验、主显示器检查、
+    /// profile 应用与记账，防止迟到的旧 `CommittedCursorPresentation` 覆盖较新的调和结果，
+    /// 同时避免旧显示器/旧绑定的数字 epoch 误拒绝新绑定回滚（连接重置时清空）。
+    pub(crate) cursor_mode_reconciliation: Mutex<CursorModeReconciliationState>,
     pub(crate) detached_displays: Mutex<BTreeSet<u16>>,
     pub(crate) last_rendered_image: Mutex<Option<Arc<gpui_pre::RenderImage>>>,
     pub(crate) last_rendered_frame: Mutex<Option<DecodedFrame>>,
@@ -289,6 +351,7 @@ impl LiveViewerSession {
             latest_cursor_shape: Mutex::new(None),
             cursor_shape_seq: AtomicU64::new(0),
             pending_cursor_shape: Mutex::new(None),
+            cursor_coordinator: Mutex::new(ViewerCursorCoordinator::new()),
             ack_next_seq: AtomicU64::new(0),
             system_control_acks: Mutex::new(VecDeque::new()),
             control_ack_tracker: Arc::new(Mutex::new(SystemControlAckTracker::default())),
@@ -315,6 +378,8 @@ impl LiveViewerSession {
             per_display_slots: Mutex::new(HashMap::new()),
             per_display_wakeups: Mutex::new(HashMap::new()),
             per_display_rendered_images: Mutex::new(HashMap::new()),
+            per_display_cursor_revisions: Mutex::new(HashMap::new()),
+            cursor_mode_reconciliation: Mutex::new(CursorModeReconciliationState::default()),
             detached_displays: Mutex::new(BTreeSet::new()),
             last_rendered_image: Mutex::new(None),
             last_rendered_frame: Mutex::new(None),

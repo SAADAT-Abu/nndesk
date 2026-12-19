@@ -15,16 +15,16 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::control_ext::{
     AppCatalogEntryV2, AppIconPayload, AppLaunchStatus, AppWindowInputEvent, AppWindowPauseReason,
-    FEAT_APP_ICONS, FEAT_APPS_CATALOG_V2, FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_DIAG_PROBE,
-    FEAT_MOBILE_VIEWPORT_FIT, FEAT_OOB_P2P_UPGRADE, FEAT_REMOTE_FILE_OFFER, FEAT_STANDALONE_APP,
-    FEAT_STANDALONE_APP_CATALOG, FEAT_STANDALONE_INPUT_EPOCH, FEAT_STANDALONE_LIVE_PREVIEW,
-    FEAT_SYSTEM_CONTROL_TRACKED_ACK, FEAT_TRAVERSAL_V2, FEAT_WEBRTC_SIGNAL, KNOWN_FEATURE_BITS,
-    MAX_APP_ICON_BYTES, MAX_APP_ICONS, MAX_APP_PATH_BYTES, MAX_DIAG_PROBE_PAYLOAD_BYTES,
-    MAX_P2P_UPGRADE_CANDIDATES, MAX_P2P_UPGRADE_REASON_BYTES, MAX_VIRTUAL_FILE_TREE_ENTRIES,
-    MobileViewportFitParams, OfferedRemoteFile, P2pUpgradeMessage, PeerCapabilitiesExtInfo,
-    PunchMode, RemoteAppWindowCommand, RemoteAppWindowDescriptor, RemoteAppWindowKind,
-    RemoteAppWindowState, VirtualClipboardTopItem, VirtualClipboardTreeEntry, WebRtcSignalKind,
-    fill_xorshift64_payload, negotiate_virtual_files_offer_for_peer,
+    FEAT_APP_ICONS, FEAT_APPS_CATALOG_V2, FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_CURSOR_PRESENTATION,
+    FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_OOB_P2P_UPGRADE, FEAT_REMOTE_FILE_OFFER,
+    FEAT_STANDALONE_APP, FEAT_STANDALONE_APP_CATALOG, FEAT_STANDALONE_INPUT_EPOCH,
+    FEAT_STANDALONE_LIVE_PREVIEW, FEAT_SYSTEM_CONTROL_TRACKED_ACK, FEAT_TRAVERSAL_V2,
+    FEAT_WEBRTC_SIGNAL, KNOWN_FEATURE_BITS, MAX_APP_ICON_BYTES, MAX_APP_ICONS, MAX_APP_PATH_BYTES,
+    MAX_DIAG_PROBE_PAYLOAD_BYTES, MAX_P2P_UPGRADE_CANDIDATES, MAX_P2P_UPGRADE_REASON_BYTES,
+    MAX_VIRTUAL_FILE_TREE_ENTRIES, MobileViewportFitParams, OfferedRemoteFile, P2pUpgradeMessage,
+    PeerCapabilitiesExtInfo, PunchMode, RemoteAppWindowCommand, RemoteAppWindowDescriptor,
+    RemoteAppWindowKind, RemoteAppWindowState, VirtualClipboardTopItem, VirtualClipboardTreeEntry,
+    WebRtcSignalKind, fill_xorshift64_payload, negotiate_virtual_files_offer_for_peer,
     validate_wire_virtual_relative_path, xorshift64_payload,
 };
 pub use crate::control_types::{
@@ -32,13 +32,17 @@ pub use crate::control_types::{
     DisplayDescriptor, DisplayModeDescriptor, HandshakeHello, HostPlatformCapabilities, IdrReason,
     InstalledAppDescriptor, RemotePowerAction, StreamNegotiation, SystemControlKind,
 };
+pub use crate::cursor::{
+    CursorBitmap, CursorPresentationUpdate, CursorStateUpdate, CursorStreamScope,
+    MAX_CURSOR_DIMENSION, MAX_CURSOR_RGBA_BYTES,
+};
 use crate::{error::ProtocolError, input::ReliableInputEvent};
 
 /// Plane 0 单条控制帧长度上限（4 MiB），足以覆盖大图剪贴板与光标图像同时防止 OOM。
 pub const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// 当前 `ControlMessage` 最后一个已知变体的 0-based `postcard` 判别子序号。
 /// 以后每次在末尾追加新变体时同步递增，供 `try_decode_control_frame_tolerant` 精确区分「新版未知变体」与「已知变体内部载荷损坏」。
-pub const MAX_CONTROL_MESSAGE_DISCRIMINANT: u32 = 73;
+pub const MAX_CONTROL_MESSAGE_DISCRIMINANT: u32 = 75;
 const LENGTH_PREFIX_BYTES: usize = 4;
 
 /// Plane 0 可靠控制消息枚举，使用 4 字节大端长度前缀 + `postcard` 编码。
@@ -356,6 +360,10 @@ pub enum ControlMessage {
         input_epoch: u64,
         event: AppWindowInputEvent,
     },
+    /// 光标采集/呈现迁移通知（判别子 74），仅向声明新能力的对端发送。
+    CursorPresentationChanged(CursorPresentationUpdate),
+    /// 按流隔离的光标位置、可见性与形状状态（判别子 75）。
+    CursorState(CursorStateUpdate),
 }
 
 impl ControlMessage {
@@ -396,6 +404,7 @@ impl ControlMessage {
             | Self::TrackedLockRemoteInput { .. }
             | Self::SystemControlAckTracked { .. } => FEAT_SYSTEM_CONTROL_TRACKED_ACK,
             Self::AppWindowInputEpoch { .. } => FEAT_STANDALONE_INPUT_EPOCH,
+            Self::CursorPresentationChanged(_) | Self::CursorState(_) => FEAT_CURSOR_PRESENTATION,
             _ => 0,
         }
     }
@@ -485,6 +494,9 @@ impl ControlMessage {
                 Ok(())
             }
             Self::CursorShape(cursor) => cursor.validate(),
+            Self::CursorState(cursor) => cursor
+                .validate()
+                .map_err(|reason| ProtocolError::InvalidPayload { reason }),
             Self::P2pUpgradeSignal(
                 P2pUpgradeMessage::Offer {
                     direct_candidates, ..

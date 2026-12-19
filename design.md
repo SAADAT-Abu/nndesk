@@ -47,6 +47,14 @@
 - 传大文件时阻塞远控画面或拖慢鼠标移动。
 - 在关闭界面时假装结束而留下僵尸编解码线程、未释放的 GPU 纹理或未还原的虚拟显示器。
 
+### 光标单一 Ownership 与模式语义
+
+- **全局不变量**：任意时刻 `embedded_visible + native_visible + overlay_visible <= 1`。本地 HUD、模态框、弹层、非活动窗口及画布外始终恢复原生指针；原生隐藏失败时绝不绘制自定义叠加，远端主动隐藏也不得反向显示本地叠加。
+- **采集形态**：`Embedded` 表示光标已烘焙进视频；`Separate` 表示视频无光标并独立同步形状、归一化位置与可见性；`Excluded` 表示视频无光标且没有可靠元数据。三种形态按流 Scope、绑定代次和 epoch 隔离，呈现迁移必须等到指定视频帧已呈现才生效。
+- **`DesktopLocal` / `Smart`**：有可靠形状时使用 `LocalOverlay`（本地指针位置、零延迟），形状尚未到达或原生隐藏不可用时使用 `NativeLocal`；macOS SCK 等可排除光标的后端优先 `Excluded + NativeLocal`，从源头避免 Issue #31 双光标。
+- **`RemoteRendered`**：优先 `EmbeddedVideo`；只能分离采集时使用宿主权威坐标的 `RemoteOverlay`，缺形状、位置或原生隐藏能力时诚实回退，不猜测坐标。
+- **`GameRelativeLocked`**：优先 `Excluded / Separate + Hidden`，只透传相对位移；被迫内嵌时明确记录降级。观看模式禁止输入注入，分离形状优先远端坐标呈现，内嵌视频下保留查看方原生指针。
+
 ---
 
 ## 2. 窗口架构与布局预算

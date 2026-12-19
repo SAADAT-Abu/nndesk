@@ -2,6 +2,7 @@
 //!
 //! @author kongweiguang
 
+pub mod cursor;
 pub mod device;
 pub mod diagnostics;
 pub mod diagnostics_eval;
@@ -18,6 +19,11 @@ pub mod transfer;
 pub mod traversal_policy;
 pub mod virtual_display_classify;
 
+pub use cursor::{
+    CursorBackendCapabilities, CursorCaptureMode, CursorFallbackReason, CursorOverlayPlacement,
+    CursorPresentation, CursorRenderDecision, HostCursorResolution, ViewerCursorDecisionInput,
+    resolve_host_cursor_capture, resolve_viewer_cursor_decision,
+};
 pub use device::{
     Device, DeviceDiscoverySource, DeviceId, DeviceOs, DeviceStatus, EndpointIdentity,
     MAX_QUICK_LAUNCH_APPS, MAX_QUICK_LAUNCH_PRESETS, MacAddress, QuickAppLaunchMode,

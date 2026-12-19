@@ -23,7 +23,7 @@ use nndesk_application::{
     AppError,
     ports::media::{CaptureOutcome, CursorInfo, DisplayInfo, ScreenCapturer},
 };
-use nndesk_domain::{ChromaSubsampling, ColorDepth};
+use nndesk_domain::{ChromaSubsampling, ColorDepth, CursorCaptureMode};
 use tracing::{info, warn};
 
 pub use self::ffi::{
@@ -32,15 +32,19 @@ pub use self::ffi::{
 };
 use self::{
     ffi::{
-        NativeSckFrameResult, apply_handle_excluded_windows, collect_mac_display_bindings,
-        map_sck_start_error, nndesk_sck_copy_latest_frame, nndesk_sck_create, nndesk_sck_destroy,
-        nndesk_sck_get_active_filter_epoch, nndesk_sck_start, nndesk_sck_update_config,
+        NativeSckFrameResult, SCK_CURSOR_CONFIG_INDETERMINATE, apply_handle_excluded_windows,
+        collect_mac_display_bindings, map_sck_cursor_error, map_sck_start_error,
+        nndesk_sck_copy_latest_frame, nndesk_sck_create, nndesk_sck_cursor_config_epoch,
+        nndesk_sck_cursor_config_indeterminate, nndesk_sck_cursor_config_shows_cursor,
+        nndesk_sck_destroy, nndesk_sck_get_active_filter_epoch, nndesk_sck_recover_cursor,
+        nndesk_sck_set_shows_cursor, nndesk_sck_start, nndesk_sck_update_config,
         resolve_desired_for_display, select_initial_display, select_recovery_display,
         select_sck_pixel_format,
     },
     readback::{MetalAreaDownscaler, readback_pixel_buffer_to_captured_frame},
 };
 use crate::{
+    capture::sck_cursor_state::SckCursorConfigState,
     codec::{
         mac_vt_ffi::{K_CV_PIXEL_FORMAT_TYPE_420F, K_CV_PIXEL_FORMAT_TYPE_420V, SendCvPixelBuffer},
         mac_vt_policy::{
@@ -68,7 +72,10 @@ pub struct MacSckScreenCapturer {
     pacer: FractionalFramePacer,
     clock_origin: Instant,
     pending_cursor: Option<CursorInfo>,
+    last_output_size: Option<(u32, u32)>,
+    cursor_config_state: SckCursorConfigState,
     handle: *mut c_void,
+    last_cursor_recovery_attempt: Option<Instant>,
     last_rebuild_attempt: Option<Instant>,
     rebuild_backoff_ms: u64,
 }
@@ -180,6 +187,109 @@ impl MacSckScreenCapturer {
         }
     }
 
+    /// 返回已确认的真实光标合成形态；SCK 暂不提取独立位图，因此 `Separate` 诚实降级为 `Excluded`。
+    pub const fn cursor_capture_mode(&self) -> CursorCaptureMode {
+        self.cursor_config_state.committed_mode()
+    }
+
+    /// 返回 Rust 侧 `cursor_config_indeterminate` 投影，供管线和结构回归确认隔离状态。
+    pub(crate) const fn cursor_config_indeterminate(&self) -> bool {
+        self.cursor_config_state.is_indeterminate()
+    }
+
+    /// 取出原生恢复或句柄替换确认；调用方必须据此强制推进 runner epoch 并发布 fresh boundary。
+    pub(crate) fn take_cursor_recovery_confirmation(&mut self) -> bool {
+        self.cursor_config_state.take_recovery_confirmation()
+    }
+
+    /// 将原生隔离标志和 epoch 同步进纯 Rust 状态机；空句柄不产生虚假确认。
+    fn sync_cursor_config_state(&mut self) {
+        let mode = self.cursor_capture_mode();
+        self.sync_cursor_config_state_for_mode(mode);
+    }
+
+    /// 按本次请求的目标形态同步原生状态，避免成功回调与 Rust 已提交形态不一致。
+    fn sync_cursor_config_state_for_mode(&mut self, mode: CursorCaptureMode) {
+        if self.handle.is_null() {
+            return;
+        }
+        // SAFETY: `handle` 由当前采集线程独占，原生方法内部使用 `@synchronized` 读取状态。
+        let (indeterminate, epoch) = unsafe {
+            (
+                nndesk_sck_cursor_config_indeterminate(self.handle),
+                nndesk_sck_cursor_config_epoch(self.handle),
+            )
+        };
+        let handle_generation = self.cursor_config_state.handle_generation();
+        self.cursor_config_state.sync_native_for_handle(
+            handle_generation,
+            mode,
+            indeterminate,
+            epoch,
+        );
+    }
+
+    /// 异步请求原生恢复，避免在已经耗尽 1500ms 的命令内叠加第二次同步等待。
+    fn request_cursor_recovery(&mut self) {
+        let now = Instant::now();
+        if self.last_cursor_recovery_attempt.is_some_and(|previous| {
+            now.saturating_duration_since(previous) < Duration::from_millis(250)
+        }) {
+            return;
+        }
+        self.last_cursor_recovery_attempt = Some(now);
+        if !self.handle.is_null() {
+            // SAFETY: 原生方法只登记保留 self 的异步恢复任务，立即返回，不等待第二个期限。
+            unsafe { nndesk_sck_recover_cursor(self.handle) };
+        }
+    }
+
+    /// 热切换 SCK 光标合成；不确定态绝不无操作短路，超时后立即进入隔离并登记异步恢复。
+    pub fn set_cursor_capture_mode(
+        &mut self,
+        mode: CursorCaptureMode,
+    ) -> Result<CursorCaptureMode, AppError> {
+        let requested = if mode == CursorCaptureMode::Embedded {
+            CursorCaptureMode::Embedded
+        } else {
+            CursorCaptureMode::Excluded
+        };
+        self.sync_cursor_config_state();
+        if self.cursor_config_state.should_short_circuit(requested) {
+            return Ok(self.cursor_capture_mode());
+        }
+        if self.handle.is_null() {
+            if self.cursor_config_indeterminate() {
+                self.request_cursor_recovery();
+                return Err(map_sck_cursor_error(SCK_CURSOR_CONFIG_INDETERMINATE));
+            }
+            self.cursor_config_state.confirm_detached(requested);
+            self.pending_cursor = None;
+            return Ok(requested);
+        }
+
+        let shows_cursor = i32::from(requested == CursorCaptureMode::Embedded);
+        // SAFETY: `self.handle` 由当前采集线程独占，桥接层在有界期限内确认独立请求。
+        let rc = unsafe { nndesk_sck_set_shows_cursor(self.handle, shows_cursor) };
+        match rc {
+            0 => {
+                self.sync_cursor_config_state_for_mode(requested);
+                if self.cursor_config_indeterminate() {
+                    self.request_cursor_recovery();
+                    return Err(map_sck_cursor_error(SCK_CURSOR_CONFIG_INDETERMINATE));
+                }
+                self.pending_cursor = None;
+                Ok(requested)
+            }
+            SCK_CURSOR_CONFIG_INDETERMINATE => {
+                self.cursor_config_state.mark_indeterminate();
+                self.request_cursor_recovery();
+                Err(map_sck_cursor_error(rc))
+            }
+            _ => Err(map_sck_cursor_error(rc)),
+        }
+    }
+
     /// 返回当前生效的等比缩小目标分辨率（`None` 表示原生 1:1 跟随源显示器物理分辨率）。
     pub const fn desired_output_size(&self) -> Option<(u32, u32)> {
         self.desired_output_size
@@ -238,6 +348,13 @@ impl MacSckScreenCapturer {
             self.try_recover_stream()?;
             return Ok(MacZeroCopyOutcome::AccessLost);
         }
+        self.sync_cursor_config_state();
+        if !self.cursor_config_state.should_accept_sample() {
+            // 用 AccessLost 清空管线静帧与待编槽，避免 Unchanged 分支重编隔离前的缓存。
+            self.pending_cursor = None;
+            self.request_cursor_recovery();
+            return Ok(MacZeroCopyOutcome::AccessLost);
+        }
 
         let start = Instant::now();
         let budget = Duration::from_millis(u64::from(timeout_ms));
@@ -280,8 +397,9 @@ impl MacSckScreenCapturer {
                     let mono_us = self.clock_origin.elapsed().as_micros() as u64;
                     if !self.pacer.should_accept(mono_us) {
                         drop(pb);
+                        let (out_w, out_h) = self.last_output_size.unwrap_or((eff_w, eff_h));
                         self.pending_cursor = Some(scale_cursor_info_for_frame(
-                            raw_cursor, src_w, src_h, eff_w, eff_h,
+                            raw_cursor, src_w, src_h, out_w, out_h,
                         ));
                         if start.elapsed() >= budget {
                             return Ok(MacZeroCopyOutcome::Unchanged);
@@ -304,6 +422,7 @@ impl MacSckScreenCapturer {
                     let aligned_cursor =
                         scale_cursor_info_for_frame(raw_cursor, src_w, src_h, out_w, out_h);
                     self.pending_cursor = None;
+                    self.last_output_size = Some((out_w, out_h));
 
                     return Ok(MacZeroCopyOutcome::Frame(MacZeroCopyFrame {
                         pixel_buffer: pb,
@@ -316,7 +435,28 @@ impl MacSckScreenCapturer {
                         cursor: Some(aligned_cursor),
                     }));
                 }
-                0 => return Ok(MacZeroCopyOutcome::Unchanged),
+                0 => {
+                    // 无新视频样本时仅刷新光标，不制造运动帧或额外 IDR。
+                    let raw_cursor = CursorInfo {
+                        x: res.cursor_x,
+                        y: res.cursor_y,
+                        visible: res.cursor_visible != 0,
+                        shape_update: None,
+                    };
+                    let src_w = res.source_width.max(1);
+                    let src_h = res.source_height.max(1);
+                    let (out_w, out_h) = self.last_output_size.unwrap_or((src_w, src_h));
+                    self.pending_cursor = Some(scale_cursor_info_for_frame(
+                        raw_cursor, src_w, src_h, out_w, out_h,
+                    ));
+                    return Ok(MacZeroCopyOutcome::Unchanged);
+                }
+                SCK_CURSOR_CONFIG_INDETERMINATE => {
+                    self.cursor_config_state.mark_indeterminate();
+                    self.pending_cursor = None;
+                    self.request_cursor_recovery();
+                    return Ok(MacZeroCopyOutcome::AccessLost);
+                }
                 _ => {
                     warn!("ScreenCaptureKit 采集流中断（code={code}），触发退避自动重建");
                     self.try_recover_stream()?;
@@ -350,7 +490,10 @@ impl MacSckScreenCapturer {
             pacer: FractionalFramePacer::new(target_fps, refresh_hz),
             clock_origin: Instant::now(),
             pending_cursor: None,
+            last_output_size: None,
+            cursor_config_state: SckCursorConfigState::new(CursorCaptureMode::Excluded),
             handle: ptr::null_mut(),
+            last_cursor_recovery_attempt: None,
             last_rebuild_attempt: None,
             rebuild_backoff_ms: SCK_REBUILD_INITIAL_BACKOFF_MS,
         }
@@ -367,6 +510,7 @@ impl MacSckScreenCapturer {
 
     /// 销毁既有流并为指定 `CGDirectDisplayID` 启动新 `SCStream`（自动恢复实例级排除窗口列表）。
     fn start_stream_for_cg_display(&mut self, cg_display_id: u32) -> Result<(), AppError> {
+        let committed_mode = self.cursor_capture_mode();
         self.stop_stream();
         let (sck_w, sck_h) = self.sck_stream_target_dimensions();
         // SAFETY: 创建 Objective-C 采集桥接实例，启动失败立即销毁。
@@ -377,6 +521,7 @@ impl MacSckScreenCapturer {
                 sck_h,
                 i32::from(self.target_fps),
                 self.preferred_fourcc,
+                i32::from(committed_mode == CursorCaptureMode::Embedded),
             )
         };
         if handle.is_null() {
@@ -384,12 +529,15 @@ impl MacSckScreenCapturer {
                 "创建 ScreenCaptureKit 采集器失败（cg_display_id={cg_display_id}）"
             )));
         }
+        // 每个非空原生句柄都消耗新代次；失败句柄也不得让后续启动回退 epoch 空间。
+        let handle_generation = self.cursor_config_state.allocate_handle_generation();
         if let Some(excluded) = &self.excluded_windows {
             let _ = apply_handle_excluded_windows(handle, excluded);
         }
         // SAFETY: `handle` 非空且有效。
         let start_rc = unsafe { nndesk_sck_start(handle) };
         if start_rc != 0 {
+            self.cursor_config_state.cancel_handle_allocation();
             // SAFETY: 启动失败立即释放。
             unsafe { nndesk_sck_destroy(handle) };
             return Err(map_sck_start_error(start_rc, cg_display_id));
@@ -397,8 +545,51 @@ impl MacSckScreenCapturer {
         self.handle = handle;
         self.selected_cg_display_id = cg_display_id;
         self.pacer.reset_phase();
+        self.pending_cursor = None;
+        self.last_output_size = None;
         self.last_rebuild_attempt = None;
         self.rebuild_backoff_ms = SCK_REBUILD_INITIAL_BACKOFF_MS;
+        if let Err(err) = self.confirm_started_cursor_handle(handle_generation, committed_mode) {
+            // 启动成功但光标形态未确认时 fail-closed，销毁半确认句柄并等待更新代次的重建。
+            self.stop_stream();
+            self.cursor_config_state.cancel_handle_allocation();
+            self.cursor_config_state.mark_indeterminate();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 核对新句柄的原生光标形态与 epoch，再原子切换 Rust 的句柄代次确认空间。
+    fn confirm_started_cursor_handle(
+        &mut self,
+        handle_generation: u64,
+        committed_mode: CursorCaptureMode,
+    ) -> Result<(), AppError> {
+        // SAFETY: 调用前已完成原生启动，`self.handle` 在当前采集线程独占且有效。
+        let (indeterminate, native_epoch, shows_cursor) = unsafe {
+            (
+                nndesk_sck_cursor_config_indeterminate(self.handle),
+                nndesk_sck_cursor_config_epoch(self.handle),
+                nndesk_sck_cursor_config_shows_cursor(self.handle),
+            )
+        };
+        let native_mode = if shows_cursor {
+            CursorCaptureMode::Embedded
+        } else {
+            CursorCaptureMode::Excluded
+        };
+        if indeterminate || native_mode != committed_mode {
+            return Err(map_sck_cursor_error(SCK_CURSOR_CONFIG_INDETERMINATE));
+        }
+        if !self.cursor_config_state.on_handle_replaced(
+            handle_generation,
+            native_epoch,
+            committed_mode,
+        ) {
+            return Err(AppError::InvalidState(format!(
+                "ScreenCaptureKit 句柄代次 {handle_generation} 的启动确认已陈旧"
+            )));
+        }
         Ok(())
     }
 
@@ -495,5 +686,18 @@ impl ScreenCapturer for MacSckScreenCapturer {
     /// 返回 ScreenCaptureKit 采集后端诊断短标签 `"SCK"`。
     fn backend_label(&self) -> Option<&'static str> {
         Some("SCK")
+    }
+
+    /// 返回原生桥接已确认的光标合成形态。
+    fn cursor_capture_mode(&self) -> CursorCaptureMode {
+        MacSckScreenCapturer::cursor_capture_mode(self)
+    }
+
+    /// 热切换光标合成；`Separate` 因缺少 SCK 位图提取而明确降级为 `Excluded`。
+    fn set_cursor_capture_mode(
+        &mut self,
+        mode: CursorCaptureMode,
+    ) -> Result<CursorCaptureMode, AppError> {
+        MacSckScreenCapturer::set_cursor_capture_mode(self, mode)
     }
 }

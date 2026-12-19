@@ -30,13 +30,13 @@ use std::{
 use nndesk_application::{
     CodecCapabilities, ControlMessage, HostSessionOrchestrator, ShutdownDeadline,
     ports::{
-        media::{AudioPlayer, CursorInfo, EncoderConfig, InputInjector},
+        media::{AudioPlayer, EncoderConfig, InputInjector},
         system::HostPowerControlPort,
         transport::PeerTransport,
     },
     tools::VirtualClipboardShelf,
 };
-use nndesk_domain::{AccessMode, SessionId, VideoCodecKind};
+use nndesk_domain::{AccessMode, PrivacyScreenMode, SessionId, VideoCodecKind};
 use nndesk_infrastructure::SystemClipboardPort;
 use nndesk_media::HostMediaRunner;
 use nndesk_protocol::SystemControlKind;
@@ -89,7 +89,6 @@ pub(crate) struct ControlRxArgs {
     pub(crate) media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     pub(crate) subordinate_runners: SubordinateDisplayMap,
     pub(crate) runner_bridge_cancel: Arc<Mutex<CancellationToken>>,
-    pub(crate) cursor_tx: mpsc::Sender<CursorInfo>,
     pub(crate) injector: Arc<Mutex<Box<dyn InputInjector>>>,
     pub(crate) abr: Arc<Mutex<AbrController>>,
     pub(crate) active_enc_cfg: Arc<Mutex<EncoderConfig>>,
@@ -136,7 +135,6 @@ pub(crate) struct ControlContext {
     pub(crate) media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     pub(crate) subordinate_runners: SubordinateDisplayMap,
     pub(crate) runner_bridge_cancel: Arc<Mutex<CancellationToken>>,
-    pub(crate) cursor_tx: mpsc::Sender<CursorInfo>,
     pub(crate) injector: Arc<Mutex<Box<dyn InputInjector>>>,
     pub(crate) abr: Arc<Mutex<AbrController>>,
     pub(crate) active_enc_cfg: Arc<Mutex<EncoderConfig>>,
@@ -165,6 +163,7 @@ pub(crate) struct ControlContext {
 
 impl From<ControlRxArgs> for ControlContext {
     fn from(args: ControlRxArgs) -> Self {
+        let primary_runner_generation = args.subordinate_runners.primary_runner_generation_handle();
         if !args
             .control_state
             .prefer_hardware_codec
@@ -199,7 +198,6 @@ impl From<ControlRxArgs> for ControlContext {
             media_runner: args.media_runner,
             subordinate_runners: args.subordinate_runners,
             runner_bridge_cancel: args.runner_bridge_cancel,
-            cursor_tx: args.cursor_tx,
             injector: args.injector,
             abr: args.abr,
             active_enc_cfg: args.active_enc_cfg,
@@ -217,12 +215,29 @@ impl From<ControlRxArgs> for ControlContext {
             runner_op_lock: new_async_op_lock(),
             security_ack_tx_lock: Arc::new(AsyncMutex::new(())),
             proactive_push_mailbox: proactive_push::ProactiveSecurityMailbox::default(),
-            primary_runner_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            primary_runner_generation,
             primary_recovery_exhausted: Arc::new(AtomicBool::new(false)),
             voice_op_lock: args.voice_op_lock,
             input_uipi_blocked: args.input_uipi_blocked,
         }
     }
+}
+
+/// 统一隐私同步与捕获策略重试工作线程；与桌面端共用同一循环和诚实回滚语义。
+fn spawn_cursor_privacy_watch(ctx: Arc<ControlContext>) -> JoinHandle<()> {
+    let cursor = ctx.subordinate_runners.cursor_registry();
+    let map = ctx.subordinate_runners.clone();
+    let system_control = Arc::clone(&ctx.system_control);
+    let cancel = ctx.cancel.clone();
+    tokio::spawn(
+        crate::session_pumps::session_cursor::run_capture_reconciliation_worker(
+            cursor,
+            move || system_control.effective_privacy_mode() != PrivacyScreenMode::Off,
+            move || map.reconcile_all_cursor_captures(),
+            cancel,
+            Duration::from_millis(100),
+        ),
+    )
 }
 
 /// 被控端在注入键盘输入前等待刚提交的剪贴板写入落盘的有界预算，避免 `Ctrl+V` 抢在异步写盘前执行。
@@ -259,6 +274,8 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
     let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
     let primary_recovery_rx = args.primary_recovery_rx.take();
     let ctx = Arc::new(ControlContext::from(args));
+    let cursor_privacy_task =
+        (!ctx.video_free).then(|| spawn_cursor_privacy_watch(Arc::clone(&ctx)));
     let push_mailbox = ctx.proactive_push_mailbox.clone();
     let push_worker = proactive_push::spawn_proactive_security_push_worker(
         Arc::clone(&ctx),
@@ -380,10 +397,17 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 ControlMessage::InputReliable(ref ev)
                     if !matches!(ev, nndesk_protocol::ReliableInputEvent::ReleaseAllModifiers)
             );
-            let handle_res = {
-                let mut inj = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
-                ctx.orchestrator
-                    .handle_control_message(ctx.session_id, &msg, &mut **inj)
+            let mut media_profile_transaction = None;
+            let handle_res = match &msg {
+                ControlMessage::UpdateProfile(profile) => ctx
+                    .orchestrator
+                    .handle_profile_update_control(ctx.session_id, profile)
+                    .map(|tx| media_profile_transaction = Some(tx)),
+                _ => {
+                    let mut inj = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
+                    ctx.orchestrator
+                        .handle_control_message(ctx.session_id, &msg, &mut **inj)
+                }
             };
             if let Err(err) = handle_res {
                 debug!(session_id = %ctx.session_id, "控制消息处理被拒绝或失败：{err}");
@@ -479,6 +503,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 &ctx,
                 clip_writer.as_ref().map(|(w, _, _)| w),
                 msg,
+                media_profile_transaction,
             );
 
             if closing {
@@ -487,6 +512,9 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             }
         }
         quic_reader_task.abort();
+        if let Some(task) = cursor_privacy_task {
+            task.abort();
+        }
         if let Some((_, handle, token)) = clip_writer {
             token.cancel();
             handle.abort();

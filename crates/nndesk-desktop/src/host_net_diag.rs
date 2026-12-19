@@ -33,7 +33,8 @@ use nndesk_ui::LocalNetProbeSnapshot;
 use crate::host_ext_handlers::WebRtcSessionSlot;
 
 /// 桌面内嵌被控端对外声明支持的扩展特性位全集。
-pub const HOST_EXT_FEATURE_BITS: u64 = nndesk_protocol::KNOWN_FEATURE_BITS;
+pub const HOST_EXT_FEATURE_BITS: u64 =
+    nndesk_protocol::KNOWN_FEATURE_BITS | nndesk_protocol::FEAT_CURSOR_PRESENTATION;
 
 /// 能力与 ALPN 监听保持一致，锁屏只影响实时授权而不改变协议支持。
 pub fn interactive_app_desktop() -> bool {
