@@ -374,7 +374,7 @@ async fn restore_displays_restores_physical_settings_and_failed_ops_skip_dirty_f
         "RestoreDisplays 清除 display_mode_modified 后，断线不应重复调用 restore_display_settings()"
     );
 
-    // 2. 验证所有失败的 OS 控制调用均不置位脏标记，断线时零误恢复。
+    // 2. 非音频失败不置脏；静音失败可能已保留适配器基线，必须保守进入恢复路径。
     let tmp_fail = TempDirGuard::new("fail-dirty")?;
     let layout_fail = DataDirLayout::from_root(tmp_fail.path().join("host-data"))?;
     let power_fail = Arc::new(SlowMockPowerControl::failing());
@@ -459,13 +459,99 @@ async fn restore_displays_restores_physical_settings_and_failed_ops_skip_dirty_f
         "PrivacyScreen/SetPrivacyMode 失败后断线不应误调用 set_privacy_mode(Off)"
     );
     assert!(
-        !power_fail.audio_restore_called.load(Ordering::SeqCst),
-        "MuteHostAudio 失败后断线不应误调用 restore_host_audio_state()"
+        power_fail.audio_restore_called.load(Ordering::SeqCst),
+        "MuteHostAudio 失败但适配器可能保留基线，断线必须调用 restore_host_audio_state()"
+    );
+    assert!(
+        !power_fail.audio_discard_called.load(Ordering::SeqCst),
+        "默认 restore_on_disconnect=true 时不得改走丢弃路径"
     );
     assert!(
         !power_fail.display_restore_called.load(Ordering::SeqCst),
         "SetDisplayMode/SetDisplayScale 失败后断线不应误调用 restore_display_settings()"
     );
+    Ok(())
+}
+
+/// 失败静音即使已保留适配器基线，断连也必须按策略恢复或显式丢弃，桌面与无头路径保持对称。
+#[tokio::test]
+async fn failed_mute_with_retained_baseline_restores_or_discards_on_disconnect() -> TestResult {
+    for restore_enabled in [true, false] {
+        let tmp = TempDirGuard::new(if restore_enabled {
+            "failed-mute-restore"
+        } else {
+            "failed-mute-discard"
+        })?;
+        let layout = DataDirLayout::from_root(tmp.path().join("host-data"))?;
+        let power = Arc::new(SlowMockPowerControl::failing());
+        let (host, viewer_ep, transport) = start_host_and_connect_viewer(
+            layout,
+            Arc::clone(&power) as Arc<dyn HostPowerControlPort>,
+            Arc::new(AtomicUsize::new(0)),
+            true,
+        )
+        .await?;
+
+        if !restore_enabled {
+            transport
+                .send_control(&ControlMessage::SetRestoreHostAudio {
+                    restore_on_disconnect: false,
+                })
+                .await?;
+        }
+        transport
+            .send_control(&ControlMessage::MuteHostAudio { muted: true })
+            .await?;
+        let accepted = wait_for_control(&transport, Duration::from_secs(2), |msg| match msg {
+            ControlMessage::SystemControlAck {
+                action: SystemControlKind::MuteHostAudio,
+                accepted,
+                ..
+            } => Some(accepted),
+            _ => None,
+        })
+        .await?;
+        assert!(!accepted, "模拟部分写入失败必须回发 accepted=false");
+        assert!(power.audio_baseline_retained.load(Ordering::SeqCst));
+
+        transport
+            .send_control(&ControlMessage::SessionClosing {
+                reason: "done".to_owned(),
+            })
+            .await?;
+        let _ = transport
+            .close("done", Instant::now() + Duration::from_secs(2))
+            .await;
+
+        let cleanup_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < cleanup_deadline {
+            let cleaned = if restore_enabled {
+                power.audio_restore_called.load(Ordering::SeqCst)
+            } else {
+                power.audio_discard_called.load(Ordering::SeqCst)
+            };
+            if cleaned {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = viewer_ep
+            .shutdown(Instant::now() + Duration::from_secs(2))
+            .await;
+        host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5)))
+            .await?;
+        assert_eq!(
+            power.audio_restore_called.load(Ordering::SeqCst),
+            restore_enabled,
+            "restore_enabled={restore_enabled}: 恢复调用策略错误"
+        );
+        assert_eq!(
+            power.audio_discard_called.load(Ordering::SeqCst),
+            !restore_enabled,
+            "restore_enabled={restore_enabled}: 丢弃调用策略错误"
+        );
+    }
     Ok(())
 }
 

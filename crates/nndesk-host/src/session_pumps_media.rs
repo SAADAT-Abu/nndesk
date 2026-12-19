@@ -16,7 +16,7 @@ use std::{
 use nndesk_application::{
     AppError, CodecCapabilities, ControlMessage, HostSessionOrchestrator, SessionTopologySyncState,
     StreamNegotiation,
-    ports::media::{DisplayInfo, EncoderConfig, InputInjector},
+    ports::media::{AudioFrame, DisplayInfo, EncoderConfig, InputInjector},
     resolve_h264_profile_hint,
 };
 use nndesk_domain::{SessionId, StreamProfile, VideoCodecKind};
@@ -26,10 +26,7 @@ use nndesk_media::{
 };
 use nndesk_protocol::{DatagramPacket, DisplayDescriptor};
 use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport};
-use tokio::{
-    sync::{Notify, mpsc},
-    task::JoinHandle,
-};
+use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -595,6 +592,88 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
     })
 }
 
+/// 可丢弃音频帧队列上限（8 × 10ms = 80ms，满时丢弃最旧帧保留最新音频）。
+const MAX_QUEUED_HEADLESS_AUDIO_FRAMES: usize = 8;
+/// 连续发送失败退避阈值与退避时长（仅短暂退避，绝不永久退出音频发送泵）。
+const HEADLESS_SEND_ERROR_BACKOFF_THRESHOLD: u32 = 10;
+const HEADLESS_SEND_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+struct HeadlessAudioFrameQueueState {
+    frames: std::collections::VecDeque<AudioFrame>,
+    closed: bool,
+}
+
+/// 无头被控端音频采集线程与异步发送任务共享的有界帧队列（无额外 crate 依赖，队列满时丢弃最旧帧并显式计数）。
+struct HeadlessAudioFrameQueue {
+    state: Mutex<HeadlessAudioFrameQueueState>,
+    notify: Notify,
+    capacity: usize,
+    dropped_frames: std::sync::atomic::AtomicU64,
+    send_errors: std::sync::atomic::AtomicU64,
+}
+
+impl HeadlessAudioFrameQueue {
+    /// 创建指定容量的可丢弃音频帧队列。
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(HeadlessAudioFrameQueueState {
+                frames: std::collections::VecDeque::with_capacity(capacity + 1),
+                closed: false,
+            }),
+            notify: Notify::new(),
+            capacity: capacity.max(1),
+            dropped_frames: std::sync::atomic::AtomicU64::new(0),
+            send_errors: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// 非阻塞推入一帧：队列已满时丢弃最旧陈旧帧并累计丢弃计数，然后唤醒异步发送任务。
+    fn push_drop_oldest(&self, frame: AudioFrame) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed {
+            return;
+        }
+        if state.frames.len() >= self.capacity {
+            state.frames.pop_front();
+            self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        state.frames.push_back(frame);
+        drop(state);
+        self.notify.notify_one();
+    }
+
+    /// 标记采集线程退出并唤醒异步发送任务，避免采集失败后发送任务永久空等。
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        drop(state);
+        self.notify.notify_one();
+    }
+
+    /// 在同一把锁下读取队首帧和 closed；返回 `(frame, closed)`，最终帧不可能在闭队列检查中丢失。
+    fn pop_frame_or_closed(&self) -> (Option<AudioFrame>, bool) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let frame = state.frames.pop_front();
+        let closed = state.closed;
+        (frame, closed)
+    }
+
+    /// 记录一次瞬时/畸形音频数据报发送错误。
+    fn record_send_error(&self) {
+        self.send_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 返回累计因队列满丢弃的帧数。
+    fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
+    }
+
+    /// 返回累计发送错误次数。
+    fn send_errors(&self) -> u64 {
+        self.send_errors.load(Ordering::Relaxed)
+    }
+}
+
 /// 先订阅广播再取设备快照，使快照之后的改动在本轮采集器的整个生命周期内都可观察。
 fn observe_output_device<'a>(
     selected: &Mutex<Option<String>>,
@@ -648,58 +727,98 @@ pub(super) fn spawn_audio_tx_task(
                 let _ = capturer.select_device(target_dev.as_deref());
             }
             let audio_stop = session_cancel.child_token();
-            let (tx, mut rx) = mpsc::channel(8);
+            let queue = Arc::new(HeadlessAudioFrameQueue::new(
+                MAX_QUEUED_HEADLESS_AUDIO_FRAMES,
+            ));
+            let queue_cap = Arc::clone(&queue);
             let c_audio = audio_stop.clone();
             let enabled_cap = Arc::clone(&audio_enabled);
             let cap_handle = tokio::task::spawn_blocking(move || {
                 while !c_audio.is_cancelled() && enabled_cap.load(Ordering::SeqCst) {
                     match capturer.capture_next(20) {
-                        Ok(Some(frame)) => {
-                            if tx.blocking_send(frame).is_err() {
-                                break;
-                            }
-                        }
+                        Ok(Some(frame)) => queue_cap.push_drop_oldest(frame),
                         Ok(None) => {}
                         Err(_) => break,
                     }
                 }
+                queue_cap.close();
             });
 
-            let mut transport_closed = false;
+            let mut consecutive_send_errors: u32 = 0;
             loop {
-                if !audio_enabled.load(Ordering::SeqCst) {
+                if session_cancel.is_cancelled()
+                    || audio_stop.is_cancelled()
+                    || !audio_enabled.load(Ordering::SeqCst)
+                {
                     break;
                 }
-                tokio::select! {
-                    _ = audio_stop.cancelled() => break,
-                    _ = &mut changed => break,
-                    maybe = rx.recv() => match maybe {
-                        Some(frame) => {
-                            let pkt = DatagramPacket::OpusAudio {
-                                seq: frame.seq,
-                                timestamp_us: frame.timestamp_us,
-                                channels: frame.channels,
-                                frame_ms: frame.frame_ms,
-                                payload: frame.payload,
-                            };
-                            if webrtc_slot
-                                .send_datagram_prefer_p2p(&peer_audio, &pkt)
-                                .await
-                                .is_err()
-                            {
-                                transport_closed = true;
-                                break;
-                            }
-                        }
-                        None => break,
+                let frame = loop {
+                    // 先注册唤醒，再做取消/换代优先检查和原子 pop，避免背压下饿死控制面。
+                    let notified = queue.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    tokio::select! {
+                        biased;
+                        _ = session_cancel.cancelled() => break None,
+                        _ = audio_stop.cancelled() => break None,
+                        _ = &mut changed => break None,
+                        _ = tokio::task::yield_now() => {}
                     }
+                    if !audio_enabled.load(Ordering::SeqCst) {
+                        break None;
+                    }
+                    let (frame, closed) = queue.pop_frame_or_closed();
+                    if let Some(frame) = frame {
+                        break Some(frame);
+                    }
+                    if closed {
+                        break None;
+                    }
+                    tokio::select! {
+                        _ = audio_stop.cancelled() => break None,
+                        _ = &mut changed => break None,
+                        _ = &mut notified => {}
+                    }
+                };
+                let Some(frame) = frame else {
+                    break;
+                };
+                let pkt = DatagramPacket::OpusAudio {
+                    seq: frame.seq,
+                    timestamp_us: frame.timestamp_us,
+                    channels: frame.channels,
+                    frame_ms: frame.frame_ms,
+                    payload: frame.payload,
+                };
+                if webrtc_slot
+                    .send_datagram_prefer_p2p(&peer_audio, &pkt)
+                    .await
+                    .is_err()
+                {
+                    // 单条瞬时/畸形音频数据报错误不得永久杀死发送泵：计数跳过并在连续失败时限次退避。
+                    queue.record_send_error();
+                    consecutive_send_errors = consecutive_send_errors.saturating_add(1);
+                    if consecutive_send_errors >= HEADLESS_SEND_ERROR_BACKOFF_THRESHOLD {
+                        consecutive_send_errors = 0;
+                        tokio::select! {
+                            _ = session_cancel.cancelled() => break,
+                            _ = tokio::time::sleep(HEADLESS_SEND_ERROR_BACKOFF) => {}
+                        }
+                    }
+                } else {
+                    consecutive_send_errors = 0;
                 }
             }
             audio_stop.cancel();
-            drop(rx);
             let _ = tokio::time::timeout(Duration::from_millis(500), cap_handle).await;
-            if transport_closed {
-                break;
+            let dropped = queue.dropped_frames();
+            let errors = queue.send_errors();
+            if dropped > 0 || errors > 0 {
+                debug!(
+                    dropped_audio_frames = dropped,
+                    audio_send_errors = errors,
+                    "无头被控端音频发送泵统计（队列满丢弃旧帧 / 瞬时发送错误计数）"
+                );
             }
         }
     })
@@ -708,3 +827,6 @@ pub(super) fn spawn_audio_tx_task(
 #[cfg(test)]
 #[path = "../tests/suites/audio_device_change.rs"]
 mod audio_device_change;
+#[cfg(test)]
+#[path = "../tests/suites/audio_frame_queue.rs"]
+mod audio_frame_queue;

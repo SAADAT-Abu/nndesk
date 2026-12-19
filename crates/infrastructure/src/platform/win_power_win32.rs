@@ -12,20 +12,13 @@ use windows::{
             CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError,
             HANDLE, LUID, RPC_E_CHANGED_MODE,
         },
-        Media::Audio::{
-            ERole, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator,
-            eConsole, eMultimedia, eRender,
-        },
         Security::{
             AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW,
             SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES,
             TOKEN_QUERY, TokenElevation,
         },
         System::{
-            Com::{
-                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-                CoUninitialize,
-            },
+            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
     },
@@ -470,11 +463,11 @@ fn enable_shutdown_privilege(action: &'static str) -> Result<(), InfraError> {
     Ok(())
 }
 
-struct ComInitGuard {
+pub(super) struct ComInitGuard {
     should_uninit: bool,
 }
 impl ComInitGuard {
-    fn init_mta() -> Result<Self, InfraError> {
+    pub(super) fn init_mta() -> Result<Self, InfraError> {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_ok() {
             Ok(Self {
@@ -500,78 +493,12 @@ impl Drop for ComInitGuard {
     }
 }
 
-struct OwnedCoTaskMem(PWSTR);
+pub(super) struct OwnedCoTaskMem(pub(super) PWSTR);
 impl Drop for OwnedCoTaskMem {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe { CoTaskMemFree(Some(self.0.0.cast::<c_void>())) };
         }
-    }
-}
-
-fn mute_render_role(
-    enumerator: &IMMDeviceEnumerator,
-    role: ERole,
-    muted: bool,
-    skip_device_id: Option<&str>,
-) -> Result<Option<(String, bool)>, InfraError> {
-    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, role) }.map_err(|err| {
-        InfraError::SystemControl {
-            action: "host_audio_mute",
-            reason: format!("获取默认音频输出设备失败：{err}"),
-        }
-    })?;
-    let id_ptr = unsafe { device.GetId() }.map_err(|err| InfraError::SystemControl {
-        action: "host_audio_mute",
-        reason: format!("读取默认音频输出设备 ID 失败：{err}"),
-    })?;
-    let id_guard = OwnedCoTaskMem(id_ptr);
-    let device_id = unsafe { id_guard.0.to_string() }.unwrap_or_default();
-    if skip_device_id.is_some_and(|existing| !device_id.is_empty() && existing == device_id) {
-        return Ok(None);
-    }
-    let volume: IAudioEndpointVolume =
-        unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|err| InfraError::SystemControl {
-            action: "host_audio_mute",
-            reason: format!("激活 IAudioEndpointVolume 失败：{err}"),
-        })?;
-    let previous = unsafe { volume.GetMute() }
-        .map_err(|err| InfraError::SystemControl {
-            action: "host_audio_mute",
-            reason: format!("读取扬声器静音状态失败：{err}"),
-        })?
-        .as_bool();
-    unsafe { volume.SetMute(muted, ptr::null()) }.map_err(|err| InfraError::SystemControl {
-        action: "host_audio_mute",
-        reason: format!("设置扬声器静音失败：{err}"),
-    })?;
-    Ok(Some((device_id, previous)))
-}
-
-/// 同时检查并设置 `eConsole` 与 `eMultimedia` 默认渲染端点的静音开关。
-pub(crate) fn set_default_render_audio_muted(muted: bool) -> Result<bool, InfraError> {
-    let _com_guard = ComInitGuard::init_mta()?;
-    {
-        let enumerator: IMMDeviceEnumerator = unsafe {
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        }
-        .map_err(|err| InfraError::SystemControl {
-            action: "host_audio_mute",
-            reason: format!("创建 IMMDeviceEnumerator 失败：{err}"),
-        })?;
-        let (console_id, console_prev) = match mute_render_role(&enumerator, eConsole, muted, None)
-        {
-            Ok(Some((id, prev))) => (Some(id), Some(prev)),
-            Ok(None) => (None, None),
-            Err(console_err) => {
-                return match mute_render_role(&enumerator, eMultimedia, muted, None) {
-                    Ok(Some((_, prev))) => Ok(prev),
-                    _ => Err(console_err),
-                };
-            }
-        };
-        let _ = mute_render_role(&enumerator, eMultimedia, muted, console_id.as_deref());
-        Ok(console_prev.unwrap_or(false))
     }
 }
 

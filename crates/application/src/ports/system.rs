@@ -229,6 +229,12 @@ pub trait HostPowerControlPort: Send + Sync {
         self.set_host_audio_muted(false)
     }
 
+    /// 用户选择「断开后不恢复远端声音设置」时，显式放弃已保存的音频基线快照，
+    /// 防止平台适配器 `Drop` 安全兜底反向取消用户刻意保留的静音态（默认无快照实现为空操作）。
+    fn discard_saved_audio_state(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+
     /// 查询被控端指定显示器支持的可选分辨率与刷新率档位。
     fn list_display_modes(&self, _display_id: u16) -> Result<Vec<DisplayModeDescriptor>, AppError> {
         Ok(Vec::new())

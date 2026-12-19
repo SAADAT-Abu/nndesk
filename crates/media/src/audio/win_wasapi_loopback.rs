@@ -9,7 +9,7 @@ use std::{
     ptr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -22,8 +22,8 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK, WAIT_OBJECT_0},
         Media::Audio::{
-            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, IMMDeviceEnumerator,
-            MMDeviceEnumerator,
+            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, IAudioClock,
+            IMMDeviceEnumerator, MMDeviceEnumerator,
         },
         System::{
             Com::{
@@ -54,6 +54,13 @@ const MAX_QUEUED_PCM_CHUNKS: usize = 6;
 pub(crate) struct CapturedPcmChunk {
     pub samples: Vec<f32>,
     pub timestamp_us: u64,
+}
+
+/// 采集工作线程独占的 PCM 块队列及其丢弃计数，避免工作线程函数参数膨胀。
+struct WasapiChunkQueue {
+    tx: Sender<CapturedPcmChunk>,
+    rx_for_drop: Receiver<CapturedPcmChunk>,
+    dropped_chunks: Arc<AtomicU64>,
 }
 
 /// 当前生效的 WASAPI Loopback 工作模式。
@@ -96,6 +103,7 @@ pub(crate) struct WasapiLoopbackStream {
     stop_event_raw: isize,
     worker: Option<JoinHandle<()>>,
     mode: WasapiLoopbackMode,
+    dropped_chunks: Arc<AtomicU64>,
 }
 
 impl WasapiLoopbackStream {
@@ -108,9 +116,16 @@ impl WasapiLoopbackStream {
             .map_err(|err| AppError::Media(format!("创建 WASAPI 停止事件失败：{err}")))?;
         let stop_event_raw = stop_event.0 as isize;
         let (tx, rx) = bounded::<CapturedPcmChunk>(MAX_QUEUED_PCM_CHUNKS);
+        let rx_for_drop = rx.clone();
         let (init_tx, init_rx) = bounded::<Result<WasapiLoopbackMode, AppError>>(1);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
+        let dropped_chunks = Arc::new(AtomicU64::new(0));
+        let worker_queue = WasapiChunkQueue {
+            tx,
+            rx_for_drop,
+            dropped_chunks: Arc::clone(&dropped_chunks),
+        };
         let target_id = endpoint_id.map(str::to_owned);
 
         let worker = thread::Builder::new()
@@ -123,7 +138,7 @@ impl WasapiLoopbackStream {
                     owned_stop,
                     stop_clone,
                     invalidated,
-                    tx,
+                    worker_queue,
                     init_tx,
                 );
             })
@@ -136,6 +151,7 @@ impl WasapiLoopbackStream {
                 stop_event_raw,
                 worker: Some(worker),
                 mode,
+                dropped_chunks,
             }),
             Ok(Err(err)) => {
                 let _ = worker.join();
@@ -162,6 +178,11 @@ impl WasapiLoopbackStream {
     /// 返回 10ms PCM 块接收通道。
     pub fn receiver(&self) -> &Receiver<CapturedPcmChunk> {
         &self.rx
+    }
+
+    /// 返回采集队列满载时为保留最新音频而丢弃的旧 PCM 块累计数。
+    pub fn dropped_chunks(&self) -> u64 {
+        self.dropped_chunks.load(Ordering::Relaxed)
     }
 }
 
@@ -193,7 +214,7 @@ fn run_wasapi_loopback_worker(
     stop_event: OwnedHandle,
     stop: Arc<AtomicBool>,
     invalidated: Arc<AtomicBool>,
-    tx: Sender<CapturedPcmChunk>,
+    queue: WasapiChunkQueue,
     init_tx: Sender<Result<WasapiLoopbackMode, AppError>>,
 ) {
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -296,10 +317,19 @@ fn run_wasapi_loopback_worker(
     let mut resampled = Vec::with_capacity(frame_samples * 2);
     let mut pending = Vec::with_capacity(frame_samples * 4);
     let frame_interval = Duration::from_millis(u64::from(OPUS_AUDIO_FRAME_MS));
+    let frames_per_chunk = frame_samples / usize::from(STREAM_AUDIO_CHANNELS);
+    let frame_interval_src_frames =
+        ((cap.src_rate as usize) * usize::from(OPUS_AUDIO_FRAME_MS) / 1000).max(1);
     let mut last_audio_activity = Instant::now();
+    // IAudioClock::GetPosition 返回的是设备时钟 tick，并非固定等于采样帧；
+    // 必须用同一流的 GetFrequency 换算，否则会把每次 10ms 时钟推进误判成数百帧缺口。
+    let clock_frequency = query_audio_clock_frequency(cap.audio_clock.as_ref()).unwrap_or(0);
+    let mut last_clock_position = query_audio_clock_position(cap.audio_clock.as_ref());
+    let stream_epoch_us = now_unix_micros();
+    let mut emitted_frames_48k: u64 = 0;
 
     while !stop.load(Ordering::Acquire) {
-        let wait_rc =
+        let _wait_rc =
             unsafe { WaitForSingleObject(capture_event.0, u32::from(OPUS_AUDIO_FRAME_MS)) };
         if stop.load(Ordering::Acquire)
             || unsafe { WaitForSingleObject(stop_event.0, 0) } == WAIT_OBJECT_0
@@ -367,7 +397,15 @@ fn run_wasapi_loopback_worker(
 
                 resampler.process(&raw_f32, &mut resampled);
                 pending.extend_from_slice(&resampled);
-                if !drain_pending_chunks(&mut pending, frame_samples, &tx) {
+                if !drain_pending_chunks(
+                    &mut pending,
+                    frame_samples,
+                    &queue.tx,
+                    &queue.rx_for_drop,
+                    &queue.dropped_chunks,
+                    stream_epoch_us,
+                    &mut emitted_frames_48k,
+                ) {
                     stop.store(true, Ordering::Release);
                     break;
                 }
@@ -378,21 +416,65 @@ fn run_wasapi_loopback_worker(
 
         if captured_any {
             last_audio_activity = Instant::now();
-        } else if wait_rc != WAIT_OBJECT_0 || last_audio_activity.elapsed() >= frame_interval {
-            // 远端无程序发声时按 10ms 单调时钟主动补齐静音帧，根治静音断流。
+            if let Some(pos) = query_audio_clock_position(cap.audio_clock.as_ref()) {
+                last_clock_position = Some(pos);
+            }
+        } else {
+            // 仅在确认设备时间轴真实推进（或持续多拍无时钟超时）时才补静音，
+            // 避免把瞬时调度超时误判为静音而插入假零洞造成爆音。
             let now = Instant::now();
-            let mut catchup = 0usize;
-            while now.saturating_duration_since(last_audio_activity) >= frame_interval
-                && catchup < 4
-            {
-                last_audio_activity += frame_interval;
-                catchup += 1;
-                pending.resize(pending.len() + frame_samples, 0.0);
-            }
-            if now.saturating_duration_since(last_audio_activity) >= frame_interval {
+            let clock_pos = query_audio_clock_position(cap.audio_clock.as_ref());
+            let confirmed_gap_src_frames = match (clock_pos, last_clock_position) {
+                (Some(pos), Some(prev)) if clock_frequency > 0 => {
+                    let advanced_ticks = pos.wrapping_sub(prev) as u128;
+                    let advanced = (advanced_ticks.saturating_mul(cap.src_rate as u128)
+                        / u128::from(clock_frequency))
+                    .min(usize::MAX as u128) as usize;
+                    if advanced >= frame_interval_src_frames {
+                        last_clock_position = Some(pos);
+                        Some(advanced.min(frame_interval_src_frames * 4))
+                    } else {
+                        None
+                    }
+                }
+                (Some(pos), None) => {
+                    last_clock_position = Some(pos);
+                    None
+                }
+                _ => None,
+            };
+            let sustained_no_clock_gap = clock_frequency == 0
+                && now.saturating_duration_since(last_audio_activity) >= frame_interval * 3;
+            if let Some(advanced_src_frames) = confirmed_gap_src_frames {
+                let missing_48k_frames = (advanced_src_frames * STREAM_AUDIO_SAMPLE_RATE as usize
+                    / (cap.src_rate as usize).max(1))
+                .max(1)
+                .min(frames_per_chunk * 4);
+                pending.resize(
+                    pending.len() + missing_48k_frames * usize::from(STREAM_AUDIO_CHANNELS),
+                    0.0,
+                );
                 last_audio_activity = now;
+            } else if sustained_no_clock_gap {
+                let elapsed_us = now
+                    .saturating_duration_since(last_audio_activity)
+                    .as_micros();
+                let missed_frames =
+                    (elapsed_us / frame_interval.as_micros().max(1)).clamp(1, 4) as usize;
+                pending.resize(pending.len() + frame_samples * missed_frames, 0.0);
+                last_audio_activity = now;
+            } else {
+                continue;
             }
-            if !drain_pending_chunks(&mut pending, frame_samples, &tx) {
+            if !drain_pending_chunks(
+                &mut pending,
+                frame_samples,
+                &queue.tx,
+                &queue.rx_for_drop,
+                &queue.dropped_chunks,
+                stream_epoch_us,
+                &mut emitted_frames_48k,
+            ) {
                 break;
             }
         }
@@ -451,24 +533,67 @@ fn decode_wasapi_buffer_to_f32(
     }
 }
 
-/// 从暂存缓冲按 `10ms` 定长切片发送到有界通道；消费端断开时返回 `false`。
+/// 从暂存缓冲按 `10ms` 定长切片发送到有界通道；时间戳由单调采样帧计数线性推进，
+/// 消除调度唤醒抖动导致的突发墙钟时间戳；消费端断开时返回 `false`。
 fn drain_pending_chunks(
     pending: &mut Vec<f32>,
     frame_samples: usize,
     tx: &Sender<CapturedPcmChunk>,
+    rx_for_drop: &Receiver<CapturedPcmChunk>,
+    dropped_chunks: &AtomicU64,
+    stream_epoch_us: u64,
+    emitted_frames_48k: &mut u64,
 ) -> bool {
+    let frames_per_chunk = frame_samples / usize::from(STREAM_AUDIO_CHANNELS);
     while pending.len() >= frame_samples {
         let samples: Vec<f32> = pending.drain(..frame_samples).collect();
-        let chunk = CapturedPcmChunk {
+        let delta_us =
+            emitted_frames_48k.saturating_mul(1_000_000) / u64::from(STREAM_AUDIO_SAMPLE_RATE);
+        let timestamp_us = stream_epoch_us.saturating_add(delta_us);
+        *emitted_frames_48k = emitted_frames_48k.saturating_add(frames_per_chunk as u64);
+        let mut chunk = CapturedPcmChunk {
             samples,
-            timestamp_us: now_unix_micros(),
+            timestamp_us,
         };
-        match tx.try_send(chunk) {
-            Ok(()) | Err(TrySendError::Full(_)) => {}
-            Err(TrySendError::Disconnected(_)) => return false,
+        let mut delivered = false;
+        // 队列满时丢弃最旧块并重试当前新鲜块；极端并发仍无法投递时显式计数，
+        // 绝不静默丢新块或把队列积压转嫁给编码器。
+        for _ in 0..(MAX_QUEUED_PCM_CHUNKS + 2) {
+            match tx.try_send(chunk) {
+                Ok(()) => {
+                    delivered = true;
+                    break;
+                }
+                Err(TrySendError::Full(returned)) => {
+                    chunk = returned;
+                    if rx_for_drop.try_recv().is_ok() {
+                        dropped_chunks.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        if !delivered {
+            dropped_chunks.fetch_add(1, Ordering::Relaxed);
         }
     }
     true
+}
+
+/// 查询 WASAPI 设备时钟当前原始 tick 位置（失败时返回 `None`，由调用方回退到持续超时确认）。
+fn query_audio_clock_position(clock: Option<&IAudioClock>) -> Option<u64> {
+    let clock = clock?;
+    let mut position = 0u64;
+    // SAFETY: `position` 为有效栈上 u64 输出参数，`clock` 在捕获会话存活期间有效。
+    unsafe { clock.GetPosition(&mut position, None) }.ok()?;
+    Some(position)
+}
+
+/// 查询 WASAPI 设备时钟 tick 频率（Hz）；返回 0/失败时调用方使用有界墙钟超时兜底。
+fn query_audio_clock_frequency(clock: Option<&IAudioClock>) -> Option<u64> {
+    let clock = clock?;
+    // SAFETY: `clock` 在捕获会话存活期间有效，GetFrequency 无额外输出缓冲。
+    unsafe { clock.GetFrequency() }.ok().filter(|&hz| hz > 0)
 }
 
 /// 返回当前 UNIX 微秒时间戳。

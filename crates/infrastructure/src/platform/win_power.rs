@@ -31,12 +31,16 @@ pub use crate::platform::{
         evaluate_windows_permissions,
     },
     win_power_backend::{
-        SOFTWARE_SAS_ALLOW_ALL, SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS, SOFTWARE_SAS_ALLOW_SERVICES,
-        SOFTWARE_SAS_GENERATION_VALUE, SystemControlBackend, WINDOWS_POLICIES_SYSTEM_SUBKEY,
-        WindowsSystemControlBackend, plan_software_sas_generation_update,
-        windows_host_capabilities,
+        HostAudioMuteBaseline, SOFTWARE_SAS_ALLOW_ALL, SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS,
+        SOFTWARE_SAS_ALLOW_SERVICES, SOFTWARE_SAS_GENERATION_VALUE, SystemControlBackend,
+        WINDOWS_POLICIES_SYSTEM_SUBKEY, WindowsSystemControlBackend, apply_host_mute_endpoints,
+        dedup_host_audio_endpoints, plan_software_sas_generation_update, windows_host_capabilities,
     },
 };
+mod audio;
+
+use audio::WinHostAudioMute;
+
 use crate::{
     error::InfraError,
     platform::{
@@ -55,8 +59,6 @@ use crate::{
 struct SystemControlState {
     input_locked: bool,
     privacy_mode: PrivacyScreenMode,
-    original_host_muted: Option<bool>,
-    host_audio_muted_active: bool,
 }
 
 /// 生产级系统电源与安全控制适配器：封装可注入后端、防窥紧急锁屏退出与 RAII 回滚守卫。
@@ -64,6 +66,7 @@ struct SystemControlState {
 pub struct SystemControlAdapter {
     backend: Arc<dyn SystemControlBackend>,
     state: Arc<Mutex<SystemControlState>>,
+    host_audio: WinHostAudioMute,
     viewport_fit: Arc<HostViewportFitController>,
     /// 生产 Windows 适配器始终以全局物理输入锁账本为权威，绝不回退陈旧 `state.input_locked`。
     #[cfg(windows)]
@@ -96,6 +99,7 @@ impl SystemControlAdapter {
         let adapter = Self {
             backend: Arc::new(WindowsSystemControlBackend),
             state: Arc::new(Mutex::new(SystemControlState::default())),
+            host_audio: WinHostAudioMute::default(),
             viewport_fit: Arc::new(HostViewportFitController::new()),
             #[cfg(windows)]
             use_physical_input_ledger: true,
@@ -118,6 +122,7 @@ impl SystemControlAdapter {
         Self {
             backend,
             state: Arc::new(Mutex::new(SystemControlState::default())),
+            host_audio: WinHostAudioMute::default(),
             viewport_fit: Arc::new(HostViewportFitController::new()),
             #[cfg(windows)]
             use_physical_input_ledger: false,
@@ -370,43 +375,19 @@ impl SystemControlAdapter {
         curtain_res
     }
 
-    /// 断开会话时按首次接管前记录的 `original_host_muted` 精确恢复宿主机扬声器静音态。
+    /// 断开会话时按首次接管前记录的完整基线精确恢复宿主机扬声器静音态。
     pub fn restore_host_audio_state(&self) -> Result<(), InfraError> {
-        let Some(original_muted) = self.lock_state()?.original_host_muted else {
-            return Ok(());
-        };
-        self.backend.set_host_audio_muted(original_muted)?;
-        let mut guard = self.lock_state()?;
-        guard.original_host_muted = None;
-        guard.host_audio_muted_active = false;
-        Ok(())
+        self.host_audio.restore(self.backend.as_ref())
+    }
+
+    /// 显式放弃已保存的宿主机音频基线。
+    pub fn discard_saved_audio_state(&self) -> Result<(), InfraError> {
+        self.host_audio.discard()
     }
 
     /// 可逆地开启或关闭宿主机默认扬声器静音，并返回变更前的静音状态。
     pub fn set_host_audio_muted(&self, muted: bool) -> Result<bool, InfraError> {
-        {
-            let guard = self.lock_state()?;
-            if muted && guard.host_audio_muted_active {
-                return Ok(true);
-            }
-            if !muted && !guard.host_audio_muted_active {
-                return Ok(false);
-            }
-        }
-        let previous = self.backend.set_host_audio_muted(muted)?;
-        let mut guard = self.lock_state()?;
-        if muted {
-            if guard.original_host_muted.is_none() {
-                guard.original_host_muted = Some(previous);
-            }
-            guard.host_audio_muted_active = true;
-        } else {
-            guard.host_audio_muted_active = false;
-            if guard.original_host_muted == Some(false) {
-                guard.original_host_muted = None;
-            }
-        }
-        Ok(previous)
+        self.host_audio.set_muted(self.backend.as_ref(), muted)
     }
 
     /// 查询当前是否处于输入锁定状态（Windows 以物理输入锁专用线程账本为准）。
@@ -461,15 +442,12 @@ impl SystemControlAdapter {
 
     /// 查询当前是否开启了宿主机物理扬声器静音。
     pub fn is_host_audio_muted(&self) -> bool {
-        self.state
-            .lock()
-            .map(|g| g.host_audio_muted_active)
-            .unwrap_or(false)
+        self.host_audio.is_muted()
     }
 
-    /// 返回首次静音前记录的宿主机原始静音状态。
+    /// 返回首次静音前记录的宿主机原始静音状态（多端点基线取首个端点）。
     pub fn original_host_audio_muted(&self) -> Option<bool> {
-        self.state.lock().ok().and_then(|g| g.original_host_muted)
+        self.host_audio.original_muted()
     }
 
     /// 锁定远端键鼠并返回 RAII `InputLockGuard`。
@@ -492,14 +470,14 @@ impl SystemControlAdapter {
     pub fn restore_safe_defaults(&self) -> Result<(), InfraError> {
         // 退出兜底以真实资源账本为准：会话层布尔可能因超时/崩溃未更新，仍需清理残留锁定与隐私屏。
         // 先释放状态锁再查账本，避免账本查询回读状态锁导致自锁。
-        let (state_unlock, state_wake, has_saved_audio) = {
+        let (state_unlock, state_wake) = {
             let guard = self.lock_state()?;
             (
                 guard.input_locked,
                 guard.privacy_mode != PrivacyScreenMode::Off,
-                guard.original_host_muted.is_some(),
             )
         };
+        let has_saved_audio = self.host_audio.has_baseline()?;
         let need_unlock =
             state_unlock || self.is_remote_input_locked() || self.input_lock_recovery_pending();
         let need_wake = state_wake || self.privacy_recovery_pending();
@@ -742,6 +720,10 @@ impl HostPowerControlPort for SystemControlAdapter {
 
     fn restore_host_audio_state(&self) -> Result<(), AppError> {
         SystemControlAdapter::restore_host_audio_state(self).map_err(AppError::from)
+    }
+
+    fn discard_saved_audio_state(&self) -> Result<(), AppError> {
+        SystemControlAdapter::discard_saved_audio_state(self).map_err(AppError::from)
     }
 
     fn list_display_modes(&self, display_id: u16) -> Result<Vec<DisplayModeDescriptor>, AppError> {

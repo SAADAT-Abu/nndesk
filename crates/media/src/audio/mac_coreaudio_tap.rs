@@ -5,7 +5,7 @@
 //!
 //! @author kongweiguang
 
-pub use crate::audio::ring_buffer::LockFreeAudioRingBuffer;
+pub use crate::audio::ring_buffer::{LockFreeAudioRingBuffer, SpscConsumer, SpscProducer};
 
 /// CoreAudio Process Tap 最低系统版本要求（macOS 14.2）。
 pub const COREAUDIO_TAP_MIN_VERSION: (u32, u32) = (14, 2);
@@ -31,15 +31,326 @@ pub const fn supports_coreaudio_process_tap(major: u32, minor: u32) -> bool {
         || (major == COREAUDIO_TAP_MIN_VERSION.0 && minor >= COREAUDIO_TAP_MIN_VERSION.1)
 }
 
+/// CoreAudio LinearPCM 格式标识 `'lpcm'`。
+pub const MAC_LINEAR_PCM_FORMAT_ID: u32 = u32::from_be_bytes(*b"lpcm");
+/// `kAudioFormatFlagIsFloat`。
+pub const MAC_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
+/// `kAudioFormatFlagIsBigEndian`。
+pub const MAC_FORMAT_FLAG_IS_BIG_ENDIAN: u32 = 1 << 1;
+/// `kAudioFormatFlagIsNonInterleaved`。
+pub const MAC_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
+/// 单个 Process Tap 允许的最大声道数（覆盖 7.1）。
+pub const MAC_MAX_TAP_CHANNELS: usize = 8;
+
+/// CoreAudio `AudioStreamBasicDescription` 的跨平台纯数据镜像（用于全平台确定性校验测试）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MacCoreAudioStreamFormat {
+    pub sample_rate: f64,
+    pub format_id: u32,
+    pub format_flags: u32,
+    pub bytes_per_packet: u32,
+    pub frames_per_packet: u32,
+    pub bytes_per_frame: u32,
+    pub channels_per_frame: u32,
+    pub bits_per_channel: u32,
+}
+
+/// 严格校验 CoreAudio ASBD：必须为小端 Float32 LinearPCM、采样率与声道数合法、
+/// 且每帧字节数与声道布局一致；返回 `(采样率, 声道数)`。
+pub fn validate_coreaudio_stream_format(
+    fmt: &MacCoreAudioStreamFormat,
+) -> Result<(u32, usize), String> {
+    if fmt.format_id != MAC_LINEAR_PCM_FORMAT_ID {
+        return Err(format!(
+            "CoreAudio 流格式非 LinearPCM（format_id=0x{:08x}）",
+            fmt.format_id
+        ));
+    }
+    if fmt.format_flags & MAC_FORMAT_FLAG_IS_FLOAT == 0 {
+        return Err("CoreAudio 流格式非 Float32（缺少 IsFloat 标志）".to_owned());
+    }
+    if fmt.format_flags & MAC_FORMAT_FLAG_IS_BIG_ENDIAN != 0 {
+        return Err("CoreAudio 流格式为大端浮点，当前采集端仅支持小端 Float32".to_owned());
+    }
+    if !fmt.sample_rate.is_finite() || !(8_000.0..=384_000.0).contains(&fmt.sample_rate) {
+        return Err(format!("CoreAudio 采样率非法：{}", fmt.sample_rate));
+    }
+    let channels = fmt.channels_per_frame as usize;
+    if channels == 0 || channels > MAC_MAX_TAP_CHANNELS {
+        return Err(format!("CoreAudio 声道数非法：{channels}"));
+    }
+    if fmt.bits_per_channel != 32 {
+        return Err(format!(
+            "CoreAudio 位深必须为 32-bit Float，实际 {} bit",
+            fmt.bits_per_channel
+        ));
+    }
+    let non_interleaved = fmt.format_flags & MAC_FORMAT_FLAG_IS_NON_INTERLEAVED != 0;
+    let expected_bytes_per_frame = if non_interleaved {
+        4u32
+    } else {
+        (channels * 4) as u32
+    };
+    if fmt.bytes_per_frame != expected_bytes_per_frame {
+        return Err(format!(
+            "CoreAudio bytes_per_frame={} 与 {} 声道布局不匹配（期望 {}）",
+            fmt.bytes_per_frame, channels, expected_bytes_per_frame
+        ));
+    }
+    if fmt.frames_per_packet > 0
+        && fmt.bytes_per_packet > 0
+        && fmt.bytes_per_packet != fmt.frames_per_packet * fmt.bytes_per_frame
+    {
+        return Err(format!(
+            "CoreAudio bytes_per_packet={} 与 frames_per_packet={} × bytes_per_frame={} 不一致",
+            fmt.bytes_per_packet, fmt.frames_per_packet, fmt.bytes_per_frame
+        ));
+    }
+    Ok((fmt.sample_rate.round() as u32, channels))
+}
+
+/// CoreAudio `AudioBuffer` 描述符的纯数据镜像（用于跨平台校验测试与回调期栈上校验）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MacAudioBufferDescriptor {
+    pub number_channels: u32,
+    pub data_byte_size: u32,
+    pub is_null: bool,
+}
+
+/// 经校验的 `AudioBufferList` 布局：单缓冲交错或多缓冲平面，均携带完整帧数。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MacAudioBufferLayout {
+    Interleaved { frames: usize },
+    Planar { frames: usize },
+}
+
+/// CoreAudio 缓冲校验错误。所有变体均为紧凑 `Copy`，实时 IOProc 拒绝畸形缓冲时不分配 String。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MacAudioBufferError {
+    EmptyList,
+    InvalidExpectedChannels(usize),
+    NullInterleaved,
+    InterleavedChannelMismatch {
+        actual: u32,
+        expected: usize,
+    },
+    InterleavedPartialFrame {
+        bytes: u32,
+        frame_bytes: usize,
+    },
+    EmptyInterleaved,
+    PlaneCountMismatch {
+        actual: usize,
+        expected: usize,
+    },
+    NullPlane {
+        index: usize,
+    },
+    PlaneChannelMismatch {
+        index: usize,
+        actual: u32,
+    },
+    PlanePartialFrame {
+        index: usize,
+        bytes: u32,
+    },
+    EmptyPlane {
+        index: usize,
+    },
+    PlaneFrameMismatch {
+        index: usize,
+        actual: usize,
+        expected: usize,
+    },
+}
+
+impl std::fmt::Display for MacAudioBufferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyList => write!(f, "AudioBufferList 不含任何缓冲"),
+            Self::InvalidExpectedChannels(ch) => write!(f, "期望声道数非法：{ch}"),
+            Self::NullInterleaved => write!(f, "交错 AudioBuffer 数据指针为空"),
+            Self::InterleavedChannelMismatch { actual, expected } => write!(
+                f,
+                "交错 AudioBuffer 声道数 {actual} 与期望 {expected} 不一致"
+            ),
+            Self::InterleavedPartialFrame { bytes, frame_bytes } => write!(
+                f,
+                "交错 AudioBuffer 字节数 {bytes} 不是完整帧（{frame_bytes} B）整数倍"
+            ),
+            Self::EmptyInterleaved => write!(f, "交错 AudioBuffer 为空缓冲"),
+            Self::PlaneCountMismatch { actual, expected } => write!(
+                f,
+                "平面 AudioBuffer 数量 {actual} 与期望声道数 {expected} 不一致，禁止压缩拼接缺失声道"
+            ),
+            Self::NullPlane { index } => write!(f, "平面 AudioBuffer[{index}] 数据指针为空"),
+            Self::PlaneChannelMismatch { index, actual } => {
+                write!(f, "平面 AudioBuffer[{index}] 声道数必须为 1，实际 {actual}")
+            }
+            Self::PlanePartialFrame { index, bytes } => write!(
+                f,
+                "平面 AudioBuffer[{index}] 字节数 {bytes} 不是 f32 整数倍"
+            ),
+            Self::EmptyPlane { index } => write!(f, "平面 AudioBuffer[{index}] 为空缓冲"),
+            Self::PlaneFrameMismatch {
+                index,
+                actual,
+                expected,
+            } => write!(
+                f,
+                "平面 AudioBuffer[{index}] 帧数 {actual} 与其它声道帧数 {expected} 不一致"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MacAudioBufferError {}
+
+/// 严格校验 `AudioBufferList` 中每个缓冲的声道数与字节大小：
+/// 任何缺声道、空指针、非完整帧字节或平面帧数不一致都直接拒绝，绝不静默压缩掉缺失声道。
+/// 错误值不持有堆内存，因此同一校验可安全用于实时 IOProc。
+pub fn validate_audio_buffer_list(
+    buffers: &[MacAudioBufferDescriptor],
+    expected_channels: usize,
+) -> Result<MacAudioBufferLayout, MacAudioBufferError> {
+    if buffers.is_empty() {
+        return Err(MacAudioBufferError::EmptyList);
+    }
+    if expected_channels == 0 || expected_channels > MAC_MAX_TAP_CHANNELS {
+        return Err(MacAudioBufferError::InvalidExpectedChannels(
+            expected_channels,
+        ));
+    }
+    if buffers.len() == 1 {
+        let buf = buffers[0];
+        if buf.is_null {
+            return Err(MacAudioBufferError::NullInterleaved);
+        }
+        if buf.number_channels as usize != expected_channels {
+            return Err(MacAudioBufferError::InterleavedChannelMismatch {
+                actual: buf.number_channels,
+                expected: expected_channels,
+            });
+        }
+        let frame_bytes = expected_channels * std::mem::size_of::<f32>();
+        if !(buf.data_byte_size as usize).is_multiple_of(frame_bytes) {
+            return Err(MacAudioBufferError::InterleavedPartialFrame {
+                bytes: buf.data_byte_size,
+                frame_bytes,
+            });
+        }
+        let frames = buf.data_byte_size as usize / frame_bytes;
+        if frames == 0 {
+            return Err(MacAudioBufferError::EmptyInterleaved);
+        }
+        return Ok(MacAudioBufferLayout::Interleaved { frames });
+    }
+
+    if buffers.len() != expected_channels {
+        return Err(MacAudioBufferError::PlaneCountMismatch {
+            actual: buffers.len(),
+            expected: expected_channels,
+        });
+    }
+    let mut expected_frames: Option<usize> = None;
+    for (idx, buf) in buffers.iter().enumerate() {
+        if buf.is_null {
+            return Err(MacAudioBufferError::NullPlane { index: idx });
+        }
+        if buf.number_channels != 1 {
+            return Err(MacAudioBufferError::PlaneChannelMismatch {
+                index: idx,
+                actual: buf.number_channels,
+            });
+        }
+        if !(buf.data_byte_size as usize).is_multiple_of(std::mem::size_of::<f32>()) {
+            return Err(MacAudioBufferError::PlanePartialFrame {
+                index: idx,
+                bytes: buf.data_byte_size,
+            });
+        }
+        let frames = buf.data_byte_size as usize / std::mem::size_of::<f32>();
+        if frames == 0 {
+            return Err(MacAudioBufferError::EmptyPlane { index: idx });
+        }
+        match expected_frames {
+            None => expected_frames = Some(frames),
+            Some(prev) if prev != frames => {
+                return Err(MacAudioBufferError::PlaneFrameMismatch {
+                    index: idx,
+                    actual: frames,
+                    expected: prev,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(MacAudioBufferLayout::Planar {
+        frames: expected_frames.unwrap_or(0),
+    })
+}
+
+/// 单调采样时钟时间戳发生器：按已发射采样帧数线性推进，彻底消除网络/调度唤醒抖动导致的突发墙钟时间戳。
+#[derive(Clone, Copy, Debug)]
+pub struct SampleClockTimestamp {
+    epoch_us: u64,
+    emitted_frames: u64,
+    sample_rate: u32,
+    last_timestamp_us: u64,
+}
+
+impl SampleClockTimestamp {
+    /// 创建指定起始 epoch 与采样率的单调采样时钟。
+    pub fn new(epoch_us: u64, sample_rate: u32) -> Self {
+        Self {
+            epoch_us,
+            emitted_frames: 0,
+            sample_rate: sample_rate.max(1),
+            last_timestamp_us: epoch_us,
+        }
+    }
+
+    /// 计算并推进下一段 `frames` 每声道帧对应的时间戳（微秒），保证严格单调不回退。
+    pub fn next_timestamp(&mut self, frames: u64) -> u64 {
+        let delta_us = self.emitted_frames.saturating_mul(1_000_000) / u64::from(self.sample_rate);
+        let timestamp = self
+            .epoch_us
+            .saturating_add(delta_us)
+            .max(self.last_timestamp_us);
+        self.last_timestamp_us = timestamp;
+        self.emitted_frames = self.emitted_frames.saturating_add(frames);
+        timestamp
+    }
+
+    /// 不连续/重启后以当前墙钟重新锚定 epoch，同时保证新时间戳严格大于此前最后时间戳。
+    pub fn resync(&mut self, now_us: u64) {
+        let epoch = now_us.max(self.last_timestamp_us.saturating_add(1));
+        self.epoch_us = epoch;
+        self.emitted_frames = 0;
+        self.last_timestamp_us = epoch;
+    }
+
+    /// 返回当前单调时钟 epoch（微秒）。
+    pub const fn epoch_us(&self) -> u64 {
+        self.epoch_us
+    }
+
+    /// 返回已发射的每声道采样帧数。
+    pub const fn emitted_frames(&self) -> u64 {
+        self.emitted_frames
+    }
+}
+
 /// 将多路非交错（Planar）浮点声道切片零堆分配地交织写入无锁 SPSC 环形缓冲：
-/// 用于 CoreAudio Process Tap 聚合设备返回 `number_buffers >= 2` 平面缓冲时避免丢右声道或变调。
-pub fn push_planar_audio_to_ring(ring: &LockFreeAudioRingBuffer, planes: &[&[f32]]) -> usize {
+/// 用于 CoreAudio Process Tap 聚合设备返回 `number_buffers >= 2` 平面缓冲时避免丢右声道或变调；
+/// 仅按完整帧原子提交，环形缓冲空间不足时立即停止并返回实际写入样本数（调用方据此标记不连续）。
+pub fn push_planar_audio_to_ring(ring: &mut SpscProducer, planes: &[&[f32]]) -> usize {
     let channel_count = planes.len();
     if channel_count == 0 {
         return 0;
     }
     if channel_count == 1 {
-        return ring.push_slice(planes[0]);
+        return ring.push_slice_frames(planes[0], 1);
     }
     let frames = planes.iter().map(|p| p.len()).min().unwrap_or(0);
     if frames == 0 {
@@ -61,7 +372,12 @@ pub fn push_planar_audio_to_ring(ring: &LockFreeAudioRingBuffer, planes: &[&[f32
                 cursor += 1;
             }
         }
-        written_total += ring.push_slice(&stack_buf[..cursor]);
+        let written = ring.push_slice_frames(&stack_buf[..cursor], channel_count);
+        written_total += written;
+        if written < cursor {
+            // 环形缓冲已满：保留已提交的完整帧，立即停止避免写入半帧/错位声道。
+            break;
+        }
         frame_offset += batch_frames;
     }
     written_total
@@ -83,12 +399,15 @@ mod platform {
     use tracing::{info, warn};
 
     use super::{
-        LockFreeAudioRingBuffer, parse_macos_product_version, push_planar_audio_to_ring,
-        supports_coreaudio_process_tap,
+        LockFreeAudioRingBuffer, MAC_MAX_TAP_CHANNELS, MacAudioBufferDescriptor,
+        MacAudioBufferLayout, MacCoreAudioStreamFormat, SampleClockTimestamp, SpscConsumer,
+        SpscProducer, parse_macos_product_version, push_planar_audio_to_ring,
+        supports_coreaudio_process_tap, validate_audio_buffer_list,
+        validate_coreaudio_stream_format,
     };
     use crate::audio::{
-        OPUS_AUDIO_FRAME_MS, OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
-        StatefulResampler, samples_per_frame,
+        OPUS_AUDIO_FRAME_MS, OPUS_FRAME_SAMPLES_PER_CHANNEL, OpusAudioEncoder,
+        STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, StatefulResampler, samples_per_frame,
     };
 
     type OsStatus = i32;
@@ -110,7 +429,7 @@ mod platform {
         u32::from_be_bytes(*b"id2p");
     const K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE: u32 = u32::from_be_bytes(*b"nsrt");
     const K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE: u32 = u32::from_be_bytes(*b"fsiz");
-    const K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION: u32 = u32::from_be_bytes(*b"slay");
+    const K_AUDIO_DEVICE_PROPERTY_STREAM_FORMAT: u32 = u32::from_be_bytes(*b"sfmt");
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
     const NSEC_PER_MSEC: i64 = 1_000_000;
@@ -127,6 +446,7 @@ mod platform {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct AudioBuffer {
         number_channels: u32,
         data_byte_size: u32,
@@ -137,6 +457,19 @@ mod platform {
     struct AudioBufferList {
         number_buffers: u32,
         buffers: [AudioBuffer; 1],
+    }
+
+    #[repr(C)]
+    struct AudioStreamBasicDescription {
+        sample_rate: f64,
+        format_id: u32,
+        format_flags: u32,
+        bytes_per_packet: u32,
+        frames_per_packet: u32,
+        bytes_per_frame: u32,
+        channels_per_frame: u32,
+        bits_per_channel: u32,
+        reserved: u32,
     }
 
     type AudioDeviceIoProc = unsafe extern "C" fn(
@@ -213,14 +546,6 @@ mod platform {
             io_data_size: *mut u32,
             out_data: *mut c_void,
         ) -> OsStatus;
-        #[link_name = "AudioObjectGetPropertyDataSize"]
-        fn audio_object_get_property_data_size(
-            object_id: AudioObjectId,
-            address: *const AudioObjectPropertyAddress,
-            qualifier_data_size: u32,
-            qualifier_data: *const c_void,
-            out_data_size: *mut u32,
-        ) -> OsStatus;
         #[link_name = "AudioObjectSetPropertyData"]
         fn audio_object_set_property_data(
             object_id: AudioObjectId,
@@ -284,10 +609,13 @@ mod platform {
         destroy: FnDestroyProcessTap,
     }
 
-    /// 实时 IOProc 回调共享上下文：仅包含无锁环形缓冲、合并唤醒标志与 C 信号量，严禁互斥锁与堆分配。
+    /// 实时 IOProc 回调共享上下文：仅包含无锁环形缓冲、期望声道数、不连续标记、合并唤醒标志与 C 信号量，
+    /// 严禁互斥锁与堆分配。
     struct TapCallbackContext {
-        ring: LockFreeAudioRingBuffer,
+        producer: SpscProducer,
         semaphore: DispatchSemaphore,
+        expected_channels: usize,
+        discontinuity: AtomicBool,
         /// 信号量合并门控：确保每次挂起仅最多累积 1 次 `dispatch_semaphore_signal`，杜绝信号量漂移导致忙等自旋。
         wakeup_signaled: AtomicBool,
     }
@@ -312,9 +640,12 @@ mod platform {
         io_proc_id: AudioDeviceIoProcId,
         /// 字段声明顺序保证 `Drop` 中显式停止销毁 IOProc 后才释放本堆上下文。
         callback_ctx: Box<TapCallbackContext>,
+        ring_consumer: SpscConsumer,
         resampler: StatefulResampler,
         encoder: OpusAudioEncoder,
         seq: AtomicU32,
+        sample_clock: SampleClockTimestamp,
+        discontinuity_events: u64,
         drain_scratch: Vec<f32>,
         resampled_scratch: Vec<f32>,
         pending: Vec<f32>,
@@ -365,8 +696,44 @@ mod platform {
             unsafe { cf_release(tap_uid_cf) };
 
             configure_aggregate_device(aggregate_device_id);
+            // 在创建/启动 IOProc 之前完成全部可失败资源初始化（ASBD 校验、Opus 编码器、重采样器与 scratch），
+            // 避免编码器初始化失败时留下已激活的 IOProc 回调上下文或泄漏聚合设备资源。
             let (device_sample_rate, device_channels) =
-                query_aggregate_device_format(aggregate_device_id);
+                match query_aggregate_device_format(aggregate_device_id) {
+                    Ok(fmt) => fmt,
+                    Err(err) => {
+                        unsafe {
+                            let _ = audio_hardware_destroy_aggregate_device(aggregate_device_id);
+                            let _ = (tap_api.destroy)(tap_object_id);
+                        }
+                        return Err(err);
+                    }
+                };
+            let frame_samples = samples_per_frame(
+                STREAM_AUDIO_SAMPLE_RATE,
+                STREAM_AUDIO_CHANNELS,
+                OPUS_AUDIO_FRAME_MS,
+            );
+            let encoder = match OpusAudioEncoder::new_system_stereo() {
+                Ok(encoder) => encoder,
+                Err(err) => {
+                    unsafe {
+                        let _ = audio_hardware_destroy_aggregate_device(aggregate_device_id);
+                        let _ = (tap_api.destroy)(tap_object_id);
+                    }
+                    return Err(err);
+                }
+            };
+            let resampler = StatefulResampler::new(
+                device_sample_rate,
+                device_channels,
+                STREAM_AUDIO_SAMPLE_RATE,
+                usize::from(STREAM_AUDIO_CHANNELS),
+            );
+            let drain_scratch = Vec::with_capacity(frame_samples * 4);
+            let resampled_scratch = Vec::with_capacity(frame_samples * 4);
+            let pending = Vec::with_capacity(frame_samples * 8);
+            let payload_scratch = Vec::with_capacity(256);
 
             // 预分配 16384 个 f32 样本（约 170ms @ 48kHz 双声道）无锁环形缓冲。
             let semaphore = unsafe { dispatch_semaphore_create(0) };
@@ -380,9 +747,13 @@ mod platform {
                 ));
             }
 
+            let (ring_producer, ring_consumer) =
+                LockFreeAudioRingBuffer::with_min_capacity(16_384).split();
             let mut callback_ctx = Box::new(TapCallbackContext {
-                ring: LockFreeAudioRingBuffer::with_min_capacity(16_384),
+                producer: ring_producer,
                 semaphore,
+                expected_channels: device_channels,
+                discontinuity: AtomicBool::new(false),
                 wakeup_signaled: AtomicBool::new(false),
             });
             let ctx_ptr = (&raw mut *callback_ctx).cast::<c_void>();
@@ -421,12 +792,6 @@ mod platform {
                 )));
             }
 
-            let frame_samples = samples_per_frame(
-                STREAM_AUDIO_SAMPLE_RATE,
-                STREAM_AUDIO_CHANNELS,
-                OPUS_AUDIO_FRAME_MS,
-            );
-            let encoder = OpusAudioEncoder::new_system_stereo()?;
             info!(
                 device_sample_rate,
                 device_channels,
@@ -441,28 +806,49 @@ mod platform {
                 aggregate_device_id,
                 io_proc_id,
                 callback_ctx,
-                resampler: StatefulResampler::new(
-                    device_sample_rate,
-                    device_channels,
-                    STREAM_AUDIO_SAMPLE_RATE,
-                    usize::from(STREAM_AUDIO_CHANNELS),
-                ),
+                ring_consumer,
+                resampler,
                 encoder,
                 seq: AtomicU32::new(1),
-                drain_scratch: Vec::with_capacity(frame_samples * 4),
-                resampled_scratch: Vec::with_capacity(frame_samples * 4),
-                pending: Vec::with_capacity(frame_samples * 8),
-                payload_scratch: Vec::with_capacity(256),
+                sample_clock: SampleClockTimestamp::new(
+                    now_unix_micros(),
+                    STREAM_AUDIO_SAMPLE_RATE,
+                ),
+                discontinuity_events: 0,
+                drain_scratch,
+                resampled_scratch,
+                pending,
+                payload_scratch,
             })
         }
 
-        /// 将无锁环形缓冲中可用样本批量取出并有状态重采样至 48kHz 双声道暂存队列。
+        /// 返回采集期间检测到的环形缓冲溢出/缓冲格式不连续事件计数。
+        pub const fn discontinuity_events(&self) -> u64 {
+            self.discontinuity_events
+        }
+
+        /// 将无锁环形缓冲中可用样本批量取出并有状态重采样至 48kHz 双声道暂存队列；
+        /// 检测到溢出或非法缓冲导致的不连续时重置重采样器与暂存队列并重新锚定单调采样时钟，绝不拼接破碎音频。
         fn drain_ring_into_pending(&mut self) {
-            self.drain_scratch.clear();
-            let popped = self
+            let callback_discontinuity = self
                 .callback_ctx
-                .ring
-                .pop_into(&mut self.drain_scratch, 4096);
+                .discontinuity
+                .swap(false, Ordering::AcqRel);
+            let dropped_samples = self.ring_consumer.take_dropped_samples();
+            if callback_discontinuity || dropped_samples > 0 {
+                self.discontinuity_events = self.discontinuity_events.saturating_add(1);
+                self.resampler.reset();
+                self.pending.clear();
+                self.sample_clock.resync(now_unix_micros());
+            }
+            self.drain_scratch.clear();
+            // 按完整交错帧批量出队：避免多声道下 4096 样本切分产生半帧，
+            // 导致重采样器在 chunk 边界丢尾或声道错位。
+            let channels = self.callback_ctx.expected_channels.max(1);
+            let max_samples = (4096 / channels * channels).max(channels);
+            let popped = self
+                .ring_consumer
+                .pop_into(&mut self.drain_scratch, max_samples);
             if popped == 0 {
                 return;
             }
@@ -546,9 +932,12 @@ mod platform {
             self.encoder
                 .encode_10ms_frame(&self.pending[..frame_samples], &mut self.payload_scratch)?;
             self.pending.drain(..frame_samples);
+            let timestamp_us = self
+                .sample_clock
+                .next_timestamp(OPUS_FRAME_SAMPLES_PER_CHANNEL as u64);
             Ok(Some(AudioFrame {
                 seq: self.seq.fetch_add(1, Ordering::Relaxed),
-                timestamp_us: now_unix_micros(),
+                timestamp_us,
                 sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                 channels: STREAM_AUDIO_CHANNELS,
                 frame_ms: OPUS_AUDIO_FRAME_MS,
@@ -572,36 +961,66 @@ mod platform {
             return 0;
         }
         // SAFETY: `client_data` 指向 `TapCallbackContext`，生命周期严格长于 IOProc 运行期。
-        let ctx = unsafe { &*client_data.cast::<TapCallbackContext>() };
+        let ctx = unsafe { &mut *client_data.cast::<TapCallbackContext>() };
         if !input_data.is_null() {
-            let list = unsafe { &*input_data };
-            let num_buffers = list.number_buffers as usize;
-            if num_buffers == 1 {
-                let buf = &list.buffers[0];
-                if !buf.data.is_null() && buf.data_byte_size >= mem::size_of::<f32>() as u32 {
-                    let count = (buf.data_byte_size as usize) / mem::size_of::<f32>();
-                    let slice =
-                        unsafe { std::slice::from_raw_parts(buf.data.cast::<f32>(), count) };
-                    ctx.ring.push_slice(slice);
+            // 直接从原始分配指针读取头部，并用同一起始指针加字段偏移取得柔性数组成员，
+            // 不经过 `&list.buffers[0]`，避免严格 provenance 下越界引用。
+            let num_buffers =
+                unsafe { std::ptr::addr_of!((*input_data).number_buffers).read() } as usize;
+            if num_buffers == 0 || num_buffers > MAC_MAX_TAP_CHANNELS {
+                ctx.discontinuity.store(true, Ordering::Release);
+            } else {
+                // 先在栈上提取每个 AudioBuffer 的声道数与字节大小并严格校验：
+                // 缺声道、空指针、半帧字节或平面帧数不一致都拒绝，绝不静默压缩声道或截断。
+                let mut descs = [MacAudioBufferDescriptor {
+                    number_channels: 0,
+                    data_byte_size: 0,
+                    is_null: true,
+                }; MAC_MAX_TAP_CHANNELS];
+                let mut ptrs: [*const f32; MAC_MAX_TAP_CHANNELS] =
+                    [ptr::null(); MAC_MAX_TAP_CHANNELS];
+                let buf_ptr = unsafe {
+                    input_data
+                        .cast::<u8>()
+                        .add(std::mem::offset_of!(AudioBufferList, buffers))
+                        .cast::<AudioBuffer>()
+                };
+                for idx in 0..num_buffers {
+                    let buf = unsafe { buf_ptr.add(idx).read() };
+                    descs[idx] = MacAudioBufferDescriptor {
+                        number_channels: buf.number_channels,
+                        data_byte_size: buf.data_byte_size,
+                        is_null: buf.data.is_null(),
+                    };
+                    ptrs[idx] = buf.data.cast::<f32>();
                 }
-            } else if num_buffers > 1 {
-                // `AudioBufferList` 柔性数组尾部按连续 `AudioBuffer` 排布，最多支持 8 声道零分配交织。
-                const MAX_PLANAR_BUFFERS: usize = 8;
-                let buf_ptr = list.buffers.as_ptr();
-                let usable = num_buffers.min(MAX_PLANAR_BUFFERS);
-                let mut planes: [&[f32]; MAX_PLANAR_BUFFERS] = [&[]; MAX_PLANAR_BUFFERS];
-                let mut valid_planes = 0usize;
-                for idx in 0..usable {
-                    let buf = unsafe { &*buf_ptr.add(idx) };
-                    if !buf.data.is_null() && buf.data_byte_size >= mem::size_of::<f32>() as u32 {
-                        let count = (buf.data_byte_size as usize) / mem::size_of::<f32>();
-                        planes[valid_planes] =
-                            unsafe { std::slice::from_raw_parts(buf.data.cast::<f32>(), count) };
-                        valid_planes += 1;
+                match validate_audio_buffer_list(&descs[..num_buffers], ctx.expected_channels) {
+                    Ok(MacAudioBufferLayout::Interleaved { frames }) => {
+                        let count = frames * ctx.expected_channels;
+                        // SAFETY: 校验已确认指针非空且 data_byte_size 精确覆盖 frames × channels × 4 字节。
+                        let slice = unsafe { std::slice::from_raw_parts(ptrs[0], count) };
+                        let written = ctx.producer.push_slice_frames(slice, ctx.expected_channels);
+                        if written != count {
+                            ctx.discontinuity.store(true, Ordering::Release);
+                        }
                     }
-                }
-                if valid_planes > 0 {
-                    push_planar_audio_to_ring(&ctx.ring, &planes[..valid_planes]);
+                    Ok(MacAudioBufferLayout::Planar { frames }) => {
+                        let mut planes: [&[f32]; MAC_MAX_TAP_CHANNELS] =
+                            [&[]; MAC_MAX_TAP_CHANNELS];
+                        for idx in 0..num_buffers {
+                            // SAFETY: 校验已确认每个平面缓冲均为单声道、非空且帧数一致。
+                            planes[idx] = unsafe { std::slice::from_raw_parts(ptrs[idx], frames) };
+                        }
+                        let written =
+                            push_planar_audio_to_ring(&mut ctx.producer, &planes[..num_buffers]);
+                        let expected = frames * ctx.expected_channels;
+                        if written != expected {
+                            ctx.discontinuity.store(true, Ordering::Release);
+                        }
+                    }
+                    Err(_) => {
+                        ctx.discontinuity.store(true, Ordering::Release);
+                    }
                 }
             }
         }
@@ -962,77 +1381,44 @@ mod platform {
         }
     }
 
-    /// 查询聚合设备实际生效的采样率与输入声道数（读取异常时安全回退至 48kHz / 2ch）。
-    fn query_aggregate_device_format(device_id: AudioObjectId) -> (u32, usize) {
-        let mut rate = STREAM_AUDIO_SAMPLE_RATE;
-        let mut channels = usize::from(STREAM_AUDIO_CHANNELS);
-
-        // SAFETY: 精确按 `AudioObjectGetPropertyDataSize` 分配缓冲并读取设备只读属性。
-        unsafe {
-            let sr_addr = AudioObjectPropertyAddress {
-                selector: K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE,
-                scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-                element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-            };
-            let mut actual_sr: f64 = 0.0;
-            let mut sr_size = mem::size_of::<f64>() as u32;
-            if audio_object_get_property_data(
+    /// 读取并严格校验聚合设备输入 `AudioStreamBasicDescription`（`'sfmt'`）：
+    /// 必须为小端 Float32 LinearPCM、采样率与声道数合法且帧布局一致，非法格式直接报错拒绝启用。
+    fn query_aggregate_device_format(device_id: AudioObjectId) -> Result<(u32, usize), AppError> {
+        let fmt_addr = AudioObjectPropertyAddress {
+            selector: K_AUDIO_DEVICE_PROPERTY_STREAM_FORMAT,
+            scope: K_AUDIO_DEVICE_PROPERTY_SCOPE_INPUT,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut asbd: AudioStreamBasicDescription = unsafe { mem::zeroed() };
+        let mut size = mem::size_of::<AudioStreamBasicDescription>() as u32;
+        // SAFETY: `asbd` 为栈上定长 ASBD，`size` 精确给出输出缓冲字节数。
+        let status = unsafe {
+            audio_object_get_property_data(
                 device_id,
-                &sr_addr,
+                &fmt_addr,
                 0,
                 ptr::null(),
-                &mut sr_size,
-                (&raw mut actual_sr).cast::<c_void>(),
-            ) == 0
-                && actual_sr.is_finite()
-                && (8_000.0..=384_000.0).contains(&actual_sr)
-            {
-                rate = actual_sr.round() as u32;
-            }
-
-            let cfg_addr = AudioObjectPropertyAddress {
-                selector: K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION,
-                scope: K_AUDIO_DEVICE_PROPERTY_SCOPE_INPUT,
-                element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-            };
-            let mut cfg_size: u32 = 0;
-            if audio_object_get_property_data_size(
-                device_id,
-                &cfg_addr,
-                0,
-                ptr::null(),
-                &mut cfg_size,
-            ) == 0
-                && cfg_size as usize >= mem::size_of::<AudioBufferList>()
-            {
-                let mut raw_buf = vec![0u8; cfg_size as usize];
-                if audio_object_get_property_data(
-                    device_id,
-                    &cfg_addr,
-                    0,
-                    ptr::null(),
-                    &mut cfg_size,
-                    raw_buf.as_mut_ptr().cast::<c_void>(),
-                ) == 0
-                {
-                    let list = &*(raw_buf.as_ptr().cast::<AudioBufferList>());
-                    let num_buffers = list.number_buffers as usize;
-                    let header_bytes = mem::offset_of!(AudioBufferList, buffers);
-                    let max_buffers = (cfg_size as usize).saturating_sub(header_bytes)
-                        / mem::size_of::<AudioBuffer>();
-                    let usable = num_buffers.min(max_buffers);
-                    let mut total_channels = 0usize;
-                    let buf_ptr = list.buffers.as_ptr();
-                    for idx in 0..usable {
-                        total_channels += (*buf_ptr.add(idx)).number_channels as usize;
-                    }
-                    if total_channels > 0 {
-                        channels = total_channels;
-                    }
-                }
-            }
+                &mut size,
+                (&raw mut asbd).cast::<c_void>(),
+            )
+        };
+        if status != 0 || (size as usize) < mem::size_of::<AudioStreamBasicDescription>() {
+            return Err(AppError::Media(format!(
+                "读取聚合设备输入 AudioStreamBasicDescription 失败：OSStatus={status}, size={size}"
+            )));
         }
-        (rate, channels)
+        let fmt = MacCoreAudioStreamFormat {
+            sample_rate: asbd.sample_rate,
+            format_id: asbd.format_id,
+            format_flags: asbd.format_flags,
+            bytes_per_packet: asbd.bytes_per_packet,
+            frames_per_packet: asbd.frames_per_packet,
+            bytes_per_frame: asbd.bytes_per_frame,
+            channels_per_frame: asbd.channels_per_frame,
+            bits_per_channel: asbd.bits_per_channel,
+        };
+        validate_coreaudio_stream_format(&fmt)
+            .map_err(|msg| AppError::Media(format!("聚合设备输入音频格式非法：{msg}")))
     }
 
     /// 由 Rust 字符串创建托管 `CFStringRef`（调用方需配对 `cf_release`）。

@@ -425,6 +425,7 @@ async fn webrtc_host_bridge_end_to_end_ctrl_pr_sctp_chunked_video_and_bulk_round
                 frame_ms: 20,
                 payload: vec![1, 2, 3, 4],
             })
+            .await
             .expect("send audio")
     );
     let host_sid = bridge.allocate_host_bulk_stream_id();

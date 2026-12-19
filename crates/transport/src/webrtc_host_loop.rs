@@ -8,7 +8,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -62,7 +62,11 @@ pub(crate) enum MediaBridgeCmd {
         is_keyframe: bool,
         wire: Vec<u8>,
     },
-    SendAudioDatagram(Vec<u8>),
+    SendAudioDatagram {
+        raw: Vec<u8>,
+        is_audio: bool,
+        ack: Option<tokio::sync::oneshot::Sender<bool>>,
+    },
 }
 
 pub(crate) struct LoopSharedState {
@@ -73,6 +77,7 @@ pub(crate) struct LoopSharedState {
     pub(crate) bulk_ready: Arc<AtomicBool>,
     pub(crate) soft_delayed: Arc<AtomicBool>,
     pub(crate) rtt_ms: Arc<AtomicU32>,
+    pub(crate) audio_datagram_drops: Arc<AtomicU64>,
     pub(crate) pframe_locks: Arc<StdMutex<DisplayPframeLockTable>>,
     pub(crate) ice_stats: Arc<StdMutex<SharedIceStats>>,
     pub(crate) on_idr_needed: DisplayIdrNeededCallback,

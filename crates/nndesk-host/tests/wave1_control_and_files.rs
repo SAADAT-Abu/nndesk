@@ -188,6 +188,8 @@ struct SlowMockPowerControl {
     events: Mutex<Vec<String>>,
     privacy_off_called: AtomicBool,
     audio_restore_called: AtomicBool,
+    audio_discard_called: AtomicBool,
+    audio_baseline_retained: AtomicBool,
     input_unlock_called: AtomicBool,
     display_restore_called: AtomicBool,
     display_restore_count: AtomicUsize,
@@ -202,13 +204,15 @@ impl SlowMockPowerControl {
             events: Mutex::new(Vec::new()),
             privacy_off_called: AtomicBool::new(false),
             audio_restore_called: AtomicBool::new(false),
+            audio_discard_called: AtomicBool::new(false),
+            audio_baseline_retained: AtomicBool::new(false),
             input_unlock_called: AtomicBool::new(false),
             display_restore_called: AtomicBool::new(false),
             display_restore_count: AtomicUsize::new(0),
         }
     }
 
-    /// 创建令全部状态变更型 OS 控制调用返回错误的替身，用于验证失败调用绝不提前置脏标记。
+    /// 创建令全部状态变更型 OS 控制调用返回错误的替身；静音失败仍模拟适配器保留恢复基线。
     fn failing() -> Self {
         Self {
             fail_mutations: true,
@@ -290,6 +294,7 @@ impl HostPowerControlPort for SlowMockPowerControl {
 
     fn set_host_audio_muted(&self, muted: bool) -> Result<(), AppError> {
         if self.fail_mutations {
+            self.audio_baseline_retained.store(true, Ordering::SeqCst);
             return Err(AppError::Internal("模拟宿主静音失败".to_owned()));
         }
         self.log(format!("audio_muted:{muted}"));
@@ -299,6 +304,12 @@ impl HostPowerControlPort for SlowMockPowerControl {
     fn restore_host_audio_state(&self) -> Result<(), AppError> {
         self.log("restore_host_audio_state");
         self.audio_restore_called.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn discard_saved_audio_state(&self) -> Result<(), AppError> {
+        self.log("discard_saved_audio_state");
+        self.audio_discard_called.store(true, Ordering::SeqCst);
         Ok(())
     }
 

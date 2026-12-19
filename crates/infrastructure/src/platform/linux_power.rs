@@ -36,6 +36,13 @@ use crate::{
     },
 };
 
+mod audio;
+
+pub use audio::{
+    AlsaMuteBaseline, LinuxAudioBackend, LinuxAudioBaseline, parse_amixer_mute_baseline,
+    parse_pactl_muted_output, parse_wpctl_inspect_id, parse_wpctl_muted_output,
+};
+
 /// 构造 Linux 宿主机真实平台能力声明（诚实上报当前支持项与缺失权限）。
 pub fn linux_host_capabilities(missing_permissions: Vec<String>) -> HostPlatformCapabilities {
     HostPlatformCapabilities {
@@ -68,27 +75,6 @@ pub fn sanitize_linux_inhibit_reason(reason: &str) -> String {
         "NNDesk remote desktop session active".to_owned()
     } else {
         trimmed.to_owned()
-    }
-}
-
-/// 解析 `wpctl get-volume @DEFAULT_AUDIO_SINK@` 输出中的 `[MUTED]` 标记（PipeWire WirePlumber）。
-pub fn parse_wpctl_muted_output(stdout: &str) -> Option<bool> {
-    let trimmed = stdout.trim();
-    if !trimmed.starts_with("Volume:") {
-        return None;
-    }
-    Some(trimmed.contains("[MUTED]"))
-}
-
-/// 解析 `pactl get-sink-mute @DEFAULT_SINK@` 输出中的静音状态（PulseAudio / PipeWire-Pulse）。
-pub fn parse_pactl_muted_output(stdout: &str) -> Option<bool> {
-    let lower = stdout.to_ascii_lowercase();
-    if lower.contains("yes") {
-        Some(true)
-    } else if lower.contains("no") {
-        Some(false)
-    } else {
-        None
     }
 }
 
@@ -299,20 +285,11 @@ impl LinuxSleepInhibitBackend for UnsupportedLinuxSleepBackend {
     }
 }
 
-/// 追踪 Linux 宿主机外放静音接管前的原始状态，供 `Drop` 时自动还原。
-#[cfg(target_os = "linux")]
-#[derive(Default)]
-struct LinuxMuteState {
-    original_muted: Option<bool>,
-    active: bool,
-}
-
 /// Linux 宿主机电源与外放静音控制适配器（`login1` D-Bus + PipeWire/PulseAudio）。
 #[derive(Default)]
 pub struct LinuxPowerControl {
     permission_checker: LinuxPermissionChecker,
-    #[cfg(target_os = "linux")]
-    mute_state: Mutex<LinuxMuteState>,
+    audio_controller: audio::AudioMuteController,
 }
 
 impl LinuxPowerControl {
@@ -373,77 +350,19 @@ impl HostPowerControlPort for LinuxPowerControl {
         }))
     }
 
-    /// 通过 PipeWire (`wpctl`) / PulseAudio (`pactl`) / ALSA (`amixer`) 切换默认输出静音并记住原态。
+    /// 通过 PipeWire/PulseAudio/ALSA 切换默认输出静音。
     fn set_host_audio_muted(&self, muted: bool) -> Result<(), AppError> {
-        #[cfg(target_os = "linux")]
-        {
-            let mut state = self.mute_state.lock().map_err(|_| {
-                AppError::from(InfraError::SystemControl {
-                    action: "host_audio_mute",
-                    reason: "Linux 静音状态锁已中毒".to_owned(),
-                })
-            })?;
-            if muted && state.active {
-                return Ok(());
-            }
-            if !muted && !state.active {
-                return Ok(());
-            }
-            let previous = linux_dbus::set_default_sink_muted(muted).map_err(AppError::from)?;
-            if muted {
-                if state.original_muted.is_none() {
-                    state.original_muted = Some(previous);
-                }
-                state.active = true;
-            } else {
-                state.active = false;
-                if state.original_muted == Some(false) {
-                    state.original_muted = None;
-                }
-            }
-            Ok(())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = muted;
-            Err(AppError::from(InfraError::Unsupported {
-                feature: "host_audio_mute",
-                reason: "当前非 Linux 平台，无法控制 PulseAudio/PipeWire 默认输出静音".to_owned(),
-            }))
-        }
+        self.audio_controller.set_muted(muted)
     }
 
-    /// 断开会话时恢复连接前的 Linux 默认输出静音态（未接管时幂等成功）。
+    /// 断开会话时按保存的后端与 sink 标识恢复精确原静音态。
     fn restore_host_audio_state(&self) -> Result<(), AppError> {
-        #[cfg(target_os = "linux")]
-        {
-            let original = {
-                let state = self.mute_state.lock().map_err(|_| {
-                    AppError::from(InfraError::SystemControl {
-                        action: "host_audio_mute",
-                        reason: "Linux 静音状态锁已中毒".to_owned(),
-                    })
-                })?;
-                state.original_muted
-            };
-            let Some(original_muted) = original else {
-                return Ok(());
-            };
-            linux_dbus::set_default_sink_muted(original_muted).map_err(AppError::from)?;
-            let mut state = self.mute_state.lock().map_err(|_| {
-                AppError::from(InfraError::SystemControl {
-                    action: "host_audio_mute",
-                    reason: "Linux 静音状态锁已中毒".to_owned(),
-                })
-            })?;
-            state.original_muted = None;
-            state.active = false;
-            Ok(())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Ok(())
-        }
+        self.audio_controller.restore()
+    }
+
+    /// 显式放弃已保存的 Linux 音频基线，防止 Drop 反向恢复用户刻意保留的静音。
+    fn discard_saved_audio_state(&self) -> Result<(), AppError> {
+        self.audio_controller.discard()
     }
 
     /// 枚举 `/usr/share/applications` 与 `~/.local/share/applications` 中的 `.desktop` 常用桌面应用。
@@ -575,21 +494,6 @@ fn parse_linux_desktop_entry(content: &str) -> Option<(String, String)> {
     Some((name?, exec_raw?))
 }
 
-impl Drop for LinuxPowerControl {
-    /// 销毁时自动恢复连接前宿主机扬声器原始静音状态，防止宿主机永久静音。
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(mut state) = self.mute_state.lock()
-                && let Some(original) = state.original_muted.take()
-            {
-                let _ = linux_dbus::set_default_sink_muted(original);
-                state.active = false;
-            }
-        }
-    }
-}
-
 #[cfg(target_os = "linux")]
 mod linux_dbus {
     use std::{
@@ -602,10 +506,7 @@ mod linux_dbus {
 
     use zbus::{Connection, zvariant::OwnedObjectPath};
 
-    use super::{
-        LinuxSleepInhibitBackend, SessionInhibitProvider, parse_pactl_muted_output,
-        parse_wpctl_muted_output,
-    };
+    use super::{LinuxSleepInhibitBackend, SessionInhibitProvider};
     use crate::error::InfraError;
 
     /// Session bus 长驻抑制线程句柄：保持 `zbus::Connection::session()` 存活，释放时发送 `UnInhibit`。
@@ -1057,93 +958,6 @@ mod linux_dbus {
         })
     }
 
-    /// 优先通过 PipeWire (`wpctl`)、其次 PulseAudio (`pactl`)、最后 ALSA (`amixer`) 切换默认输出静音并返回原静音态。
-    pub(super) fn set_default_sink_muted(muted: bool) -> Result<bool, InfraError> {
-        if let Ok(prev) = try_wpctl_mute(muted) {
-            return Ok(prev);
-        }
-        if let Ok(prev) = try_pactl_mute(muted) {
-            return Ok(prev);
-        }
-        try_amixer_mute(muted)
-    }
-
-    /// 使用 WirePlumber `wpctl` 读取并设置默认音频输出静音。
-    fn try_wpctl_mute(muted: bool) -> Result<bool, InfraError> {
-        let query = Command::new("wpctl")
-            .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-            .output()
-            .map_err(|err| InfraError::SystemControl {
-                action: "host_audio_mute",
-                reason: format!("执行 wpctl 失败：{err}"),
-            })?;
-        if !query.status.success() {
-            return Err(InfraError::SystemControl {
-                action: "host_audio_mute",
-                reason: "wpctl 查询默认音频输出失败".to_owned(),
-            });
-        }
-        let previous =
-            parse_wpctl_muted_output(&String::from_utf8_lossy(&query.stdout)).unwrap_or(false);
-        run_command_checked(
-            "host_audio_mute",
-            "wpctl",
-            &[
-                "set-mute",
-                "@DEFAULT_AUDIO_SINK@",
-                if muted { "1" } else { "0" },
-            ],
-        )?;
-        Ok(previous)
-    }
-
-    /// 使用 PulseAudio / PipeWire-Pulse `pactl` 读取并设置默认音频输出静音。
-    fn try_pactl_mute(muted: bool) -> Result<bool, InfraError> {
-        let query = Command::new("pactl")
-            .args(["get-sink-mute", "@DEFAULT_SINK@"])
-            .output()
-            .map_err(|err| InfraError::SystemControl {
-                action: "host_audio_mute",
-                reason: format!("执行 pactl 失败：{err}"),
-            })?;
-        if !query.status.success() {
-            return Err(InfraError::SystemControl {
-                action: "host_audio_mute",
-                reason: "pactl 查询默认音频输出失败".to_owned(),
-            });
-        }
-        let previous =
-            parse_pactl_muted_output(&String::from_utf8_lossy(&query.stdout)).unwrap_or(false);
-        run_command_checked(
-            "host_audio_mute",
-            "pactl",
-            &[
-                "set-sink-mute",
-                "@DEFAULT_SINK@",
-                if muted { "1" } else { "0" },
-            ],
-        )?;
-        Ok(previous)
-    }
-
-    /// 最终兜底：使用 ALSA `amixer` 切换 Master 静音状态。
-    fn try_amixer_mute(muted: bool) -> Result<bool, InfraError> {
-        let query = Command::new("amixer")
-            .args(["sget", "Master"])
-            .output()
-            .map_err(|err| InfraError::SystemControl {
-                action: "host_audio_mute",
-                reason: format!("PipeWire/PulseAudio 与 amixer 均不可用：{err}"),
-            })?;
-        let previous = String::from_utf8_lossy(&query.stdout).contains("[off]");
-        run_command_checked(
-            "host_audio_mute",
-            "amixer",
-            &["sset", "Master", if muted { "mute" } else { "unmute" }],
-        )?;
-        Ok(previous)
-    }
-
     /// 在独立单线程 Tokio 运行时上执行短周期 D-Bus 异步调用，避免在外部已有 Tokio 运行时线程内直接 `block_on` 引发 panic。
     fn run_dbus_blocking<F, T>(action: &'static str, future: F) -> Result<T, InfraError>
     where
@@ -1174,7 +988,7 @@ mod linux_dbus {
     }
 
     /// 执行外部系统命令并检查退出码。
-    fn run_command_checked(
+    pub(super) fn run_command_checked(
         action: &'static str,
         program: &str,
         args: &[&str],

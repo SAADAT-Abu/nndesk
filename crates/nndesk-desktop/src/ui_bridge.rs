@@ -38,7 +38,7 @@ use nndesk_application::{
 };
 use nndesk_domain::{
     Device, DeviceId, LinkDiagReport, PeerNetEnvSnapshot, QuickAppLaunchMode, QuickLaunchApp,
-    QuickLaunchPreset, SessionId, TransferId,
+    QuickLaunchPreset, RegistrationError, SessionId, TransferId,
 };
 use nndesk_ui::{
     AccountSessionSnapshot, ConsoleLinkDiagOutcome, FsDirectoryListing, HostServiceStatusSnapshot,
@@ -250,8 +250,9 @@ impl UiAppBridge for DesktopUiBridge {
         server_url: &str,
         username: &str,
         password: &str,
-    ) -> Result<AccountSessionSnapshot, String> {
-        self.register_account_impl(server_url, username, password)
+        invite_code: Option<&str>,
+    ) -> Result<AccountSessionSnapshot, RegistrationError> {
+        self.register_account_impl(server_url, username, password, invite_code)
     }
 
     fn logout_account(&self) -> Result<(), String> {
@@ -264,6 +265,13 @@ impl UiAppBridge for DesktopUiBridge {
 
     fn test_server_connection(&self, server_url: &str) -> Result<ServerProbeResult, String> {
         self.test_server_connection_impl(server_url)
+    }
+
+    fn probe_server_registration_policy(
+        &self,
+        server_url: &str,
+    ) -> Result<ServerProbeResult, String> {
+        self.probe_server_registration_policy_impl(server_url)
     }
 
     fn ui_preferences(&self) -> UiExtraPreferences {

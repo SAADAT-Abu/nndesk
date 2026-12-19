@@ -4,7 +4,7 @@
 //! @author kongweiguang
 
 use gpui_kit::{AnyElement, Context, SharedString, assets::IconName, div, prelude::*, px};
-use nndesk_domain::{DeviceOs, PrivacyScreenMode};
+use nndesk_domain::{AccessMode, DeviceOs, PrivacyScreenMode};
 
 use crate::{
     session::{
@@ -18,6 +18,78 @@ use crate::{
     },
     theme::ThemeTokens,
 };
+
+/// 远端扬声器静音与「断开后恢复远端声音设置」开关的统一门控结果。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostAudioSwitchGate {
+    pub mute_enabled: bool,
+    pub restore_enabled: bool,
+    /// 不可用时的清晰中文原因（仅观看/未串流/远端不支持）。
+    pub disabled_reason: Option<String>,
+    /// 仅断连恢复开关的附加门禁原因（例如能力矩阵尚未确认）。
+    pub restore_disabled_reason: Option<String>,
+}
+
+/// 统一计算宿主音频相关开关可用性：
+/// - 静音开关仅在「已串流 + 完整控制模式 + 远端支持静音 + 无在途静音请求」时可操作；
+/// - 断连恢复开关同样要求已串流、完整控制、远端支持静音且无在途恢复请求，避免仅观看/不支持时仍显示可点开关。
+pub fn evaluate_host_audio_switch_gates(
+    streaming: bool,
+    full_control: bool,
+    supports_host_mute: bool,
+    mute_pending: bool,
+    restore_pending: bool,
+) -> HostAudioSwitchGate {
+    let disabled_reason = if !streaming {
+        Some("会话尚未进入串流阶段，暂不可调整远端音频".to_owned())
+    } else if !full_control {
+        Some("当前为仅观看模式，无法控制远端扬声器与断连音频恢复".to_owned())
+    } else if !supports_host_mute {
+        Some("远端暂不支持远程静音外放，无法启用扬声器静音与断连恢复".to_owned())
+    } else {
+        None
+    };
+    HostAudioSwitchGate {
+        mute_enabled: streaming && full_control && supports_host_mute && !mute_pending,
+        restore_enabled: streaming && full_control && supports_host_mute && !restore_pending,
+        disabled_reason,
+        restore_disabled_reason: None,
+    }
+}
+
+/// 在通用门禁之上，要求断连恢复必须取得明确的远端能力矩阵；旧版未知能力不影响静音开关兼容行为。
+pub fn evaluate_host_audio_switch_gates_with_confirmation(
+    streaming: bool,
+    full_control: bool,
+    supports_host_mute: bool,
+    mute_pending: bool,
+    restore_pending: bool,
+    capability_confirmed: bool,
+) -> HostAudioSwitchGate {
+    let mut gate = evaluate_host_audio_switch_gates(
+        streaming,
+        full_control,
+        supports_host_mute,
+        mute_pending,
+        restore_pending,
+    );
+    if !capability_confirmed {
+        gate.restore_enabled = false;
+        if gate.disabled_reason.is_none() {
+            gate.restore_disabled_reason =
+                Some("尚未确认远端扬声器静音能力，暂不可恢复断连音频设置".to_owned());
+        }
+    }
+    gate
+}
+
+/// 恢复开关与动作共用的唯一门禁；当前已勾选状态绝不能绕过不可用原因。
+pub fn restore_host_audio_switch_disabled(
+    gate: &HostAudioSwitchGate,
+    _restore_host_audio: bool,
+) -> bool {
+    !gate.restore_enabled
+}
 
 /// 生成隐私防窥模式卡片底部的可读状态与行为说明（纯函数，便于外置回归测试校验双平台真熄屏与回退口径）。
 ///
@@ -137,10 +209,20 @@ pub(crate) fn render_security_tab(
     let privacy_reconcile = control_ack.privacy_reconcile_required();
     let privacy_recovery_pending = control_ack.privacy_recovery_pending;
     let mute_pending = control_ack.pending_host_mute.is_some();
+    // 恢复策略与静音共用同一控制通道且没有独立回执；静音请求在途时保守锁定恢复开关，避免竞态。
+    let restore_pending = mute_pending;
     let lock_pending = control_ack.pending_remote_input_lock.is_some();
     let lock_reconcile = control_ack.input_lock_reconcile_required();
     let lock_recovery_pending = control_ack.input_lock_recovery_pending;
     let privacy_mode = control_ack.privacy_mode;
+    let host_audio_gate = evaluate_host_audio_switch_gates_with_confirmation(
+        view.is_streaming(),
+        view.effective_access_mode() == AccessMode::FullControl,
+        mute_cap.enabled,
+        mute_pending,
+        restore_pending,
+        view.snapshot.remote_capabilities.is_some(),
+    );
 
     let privacy_disabled = !privacy_cap.enabled || privacy_pending;
     let privacy_reason = if privacy_pending {
@@ -255,10 +337,42 @@ pub(crate) fn render_security_tab(
     let mute_reason = if mute_pending {
         "正在等待被控端确认静音切换…".to_owned()
     } else {
-        mute_cap
+        host_audio_gate
             .disabled_reason
             .clone()
+            .or_else(|| mute_cap.disabled_reason.clone())
             .unwrap_or_else(|| "远端不支持静音外放".to_owned())
+    };
+    let mute_disabled_badge =
+        if !view.is_streaming() || view.effective_access_mode() != AccessMode::FullControl {
+            Some("不可用")
+        } else if !mute_cap.enabled {
+            Some(mute_cap.badge_or_default())
+        } else {
+            None
+        };
+    let restore_disabled =
+        restore_host_audio_switch_disabled(&host_audio_gate, control_ack.restore_host_audio);
+    let restore_reason = host_audio_gate
+        .restore_disabled_reason
+        .clone()
+        .or_else(|| host_audio_gate.disabled_reason.clone())
+        .unwrap_or_else(|| "当前不可设置断开后恢复远端声音".to_owned());
+    let restore_disabled_badge = if !view.is_streaming() {
+        Some("未串流")
+    } else if view.effective_access_mode() != AccessMode::FullControl {
+        Some("仅观看")
+    } else if !mute_cap.enabled {
+        Some("不支持")
+    } else if host_audio_gate.restore_disabled_reason.is_some() {
+        Some("待确认")
+    } else {
+        None
+    };
+    let restore_subtitle = if restore_disabled {
+        restore_reason.clone()
+    } else {
+        "结束远控时自动还原远端扬声器设置".to_owned()
     };
 
     let switches_card = apple_group_card(theme)
@@ -296,8 +410,8 @@ pub(crate) fn render_security_tab(
                     "静默远端本机外放，不影响主控端收听声音"
                 })),
                 checked: control_ack.host_muted,
-                disabled: !mute_cap.enabled || mute_pending,
-                disabled_badge: (!mute_cap.enabled).then(|| mute_cap.badge_or_default()),
+                disabled: !host_audio_gate.mute_enabled,
+                disabled_badge: mute_disabled_badge,
             },
             theme,
             cx.listener(|view, _, _, cx| {
@@ -326,16 +440,18 @@ pub(crate) fn render_security_tab(
             AppleSwitchRowSpec {
                 id: "cc-sec-restore-audio",
                 label: SharedString::from("断开后恢复远端音量"),
-                subtitle: None,
+                subtitle: Some(SharedString::from(restore_subtitle)),
                 checked: control_ack.restore_host_audio,
-                disabled: false,
-                disabled_badge: None,
+                disabled: restore_disabled,
+                disabled_badge: restore_disabled_badge,
             },
             theme,
             cx.listener(|view, checked: &bool, _, cx| {
                 view.set_restore_host_audio(*checked, cx);
             }),
-            None,
+            Some(Box::new(cx.listener(move |view, _, _, cx| {
+                view.show_banner_with_tone(BannerTone::Info, restore_reason.clone(), cx);
+            }))),
         ));
 
     let cad_sc = format_local_shortcut(LocalShortcutAction::SendCtrlAltDel);

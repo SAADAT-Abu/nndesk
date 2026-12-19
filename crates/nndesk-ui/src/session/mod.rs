@@ -85,7 +85,11 @@ pub use control_center_quality::{
     BitrateChoice, SOFTWARE_CODEC_LIMIT_NOTE, guard_software_codec_profile_change,
     resolve_bitrate_slider_event as evaluate_bitrate_slider_event, resolve_chroma_hdr_transition,
 };
-pub use control_center_security::format_privacy_mode_hint;
+pub use control_center_security::{
+    HostAudioSwitchGate, evaluate_host_audio_switch_gates,
+    evaluate_host_audio_switch_gates_with_confirmation, format_privacy_mode_hint,
+    restore_host_audio_switch_disabled,
+};
 pub use display_resolution_model::{
     DisplayResolutionMode, OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX, PendingResolutionTransition,
     ResolutionMenuSelectionState, VIRTUAL_DISPLAY_PRESET_MODES, VirtualDisplayFooterActions,

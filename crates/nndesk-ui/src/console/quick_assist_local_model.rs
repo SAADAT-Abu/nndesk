@@ -8,7 +8,10 @@
 use nndesk_application::ports::system::PlatformPermissionState;
 use nndesk_domain::PinRotationPolicy;
 
-use crate::bridge::{AssistAuthMode, HostServiceStatusSnapshot};
+use crate::{
+    bridge::{AssistAuthMode, HostServiceStatusSnapshot},
+    session::capabilities::localize_permission_label,
+};
 
 /// 已暂停外部接入时在凭证卡顶部展示的统一安全提示文案。
 const PAUSED_BANNER_TEXT: &str =
@@ -322,7 +325,8 @@ pub fn describe_local_assist_card(
 /// 依据本机权限巡检结果生成远程协助凭证卡内的权限就绪引导条文案与首选跳转权限项。
 ///
 /// 仅当 `missing_permissions` 非空时返回 `Some((summary, primary_permission))`；
-/// 授权完整后返回 `None`，卡片自动隐藏提示条且不产生布局抖动。
+/// 展示文案一律由缺失权限重新生成本地化标签，忽略可能携带原始键的旧版 `guidance`。
+/// `primary_permission` 仅供「去授权」动作内部路由，绝不能直接渲染到界面。
 pub fn permission_banner_summary(state: &PlatformPermissionState) -> Option<(String, String)> {
     let primary = state
         .missing_permissions
@@ -330,18 +334,19 @@ pub fn permission_banner_summary(state: &PlatformPermissionState) -> Option<(Str
         .find(|item| !item.trim().is_empty())?
         .trim()
         .to_owned();
-    let summary = state
-        .guidance
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            format!(
-                "需授予系统权限（{}）后方可被远控",
-                state.missing_permissions.join("、")
-            )
-        });
+    let mut labels: Vec<String> = Vec::new();
+    for raw in &state.missing_permissions {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let label = localize_permission_label(trimmed);
+        if !labels.iter().any(|existing| existing == &label) {
+            labels.push(label);
+        }
+    }
+    // 旧版 guidance 可能直接拼接 input_injection 等内部键；为保证 UI 零泄漏，这里不复用它。
+    let summary = format!("需授予系统权限（{}）后方可被远控", labels.join("、"));
     Some((summary, primary))
 }
 

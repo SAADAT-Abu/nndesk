@@ -22,9 +22,9 @@ use windows::{
     Win32::{
         Foundation::{E_NOINTERFACE, E_POINTER, PROPERTYKEY, S_FALSE, S_OK},
         Media::Audio::{
-            AUDCLNT_E_DEVICE_INVALIDATED, DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator,
-            IMMNotificationClient, IMMNotificationClient_Vtbl, MMDeviceEnumerator, eCapture,
-            eConsole, eMultimedia, eRender,
+            DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
+            IMMNotificationClient_Vtbl, MMDeviceEnumerator, eCapture, eConsole, eMultimedia,
+            eRender,
         },
         System::Com::{
             CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -354,11 +354,9 @@ fn bounded_join_watcher(worker: JoinHandle<()>, timeout: Duration) {
 
 /// 判断给定音频流错误文本或 HRESULT 是否命中 WASAPI 设备失效（`AUDCLNT_E_DEVICE_INVALIDATED` / `0x88890004`）。
 pub fn is_wasapi_device_invalidated_error(err_text: &str) -> bool {
-    let invalidated_hex = format!("{:08x}", AUDCLNT_E_DEVICE_INVALIDATED.0 as u32);
-    let lower = err_text.to_ascii_lowercase();
-    lower.contains(&invalidated_hex)
-        || lower.contains("audclnt_e_device_invalidated")
-        || lower.contains("device is no longer available")
-        || lower.contains("devicenotavailable")
-        || lower.contains("invalidated")
+    super::contains_ascii_case_insensitive(err_text, "88890004")
+        || super::contains_ascii_case_insensitive(err_text, "audclnt_e_device_invalidated")
+        || super::contains_ascii_case_insensitive(err_text, "device is no longer available")
+        || super::contains_ascii_case_insensitive(err_text, "devicenotavailable")
+        || super::contains_ascii_case_insensitive(err_text, "invalidated")
 }

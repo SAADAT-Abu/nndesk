@@ -102,6 +102,12 @@ impl HostPowerSessionGuard {
         self.host_muted_touched.store(touched, Ordering::SeqCst);
     }
 
+    /// 在适配器调用前登记恢复责任；部分写入或回滚失败也必须进入断连恢复/丢弃路径。
+    pub fn run_host_mute_operation(&self, muted: bool) -> Result<(), AppError> {
+        self.mark_host_muted(true);
+        self.power.set_host_audio_muted(muted)
+    }
+
     /// 记录被控端物理扬声器当前是否已由本会话静音，并同步置脏以便断开时按策略恢复。
     pub fn set_host_audio_muted_state(&self, muted: bool) {
         self.host_audio_muted.store(muted, Ordering::SeqCst);
@@ -248,11 +254,33 @@ impl HostPowerSessionGuard {
                 }
             }
         }
-        if self.host_muted_touched.swap(false, Ordering::SeqCst)
-            && self.restore_host_audio_on_disconnect.load(Ordering::SeqCst)
-        {
-            self.host_audio_muted.store(false, Ordering::SeqCst);
-            let _ = self.power.restore_host_audio_state();
+        // 先原子领取脏标记，避免并发清理重复恢复；失败时再放回，成功时不清除期间新产生的标记。
+        let host_muted_touched = self.host_muted_touched.swap(false, Ordering::SeqCst);
+        if self.restore_host_audio_on_disconnect.load(Ordering::SeqCst) {
+            if host_muted_touched {
+                match self.power.restore_host_audio_state() {
+                    Ok(()) => {
+                        // 若恢复期间又有新静音请求置脏，不得用旧恢复结果覆盖新状态。
+                        if !self.host_muted_touched.load(Ordering::SeqCst) {
+                            self.host_audio_muted.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    Err(err) => {
+                        self.host_muted_touched.store(true, Ordering::SeqCst);
+                        warn!("会话退出恢复宿主机音频静音状态失败，保留待重试标记：{err}");
+                    }
+                }
+            }
+        } else if host_muted_touched {
+            match self.power.discard_saved_audio_state() {
+                Ok(()) => {
+                    // 放弃基线不代表设备已取消静音，必须保留真实静音状态供 UI 与后续会话判断。
+                }
+                Err(err) => {
+                    self.host_muted_touched.store(true, Ordering::SeqCst);
+                    warn!("会话退出放弃宿主机音频恢复基线失败，保留待重试标记：{err}");
+                }
+            }
         }
         if self.display_mode_modified.swap(false, Ordering::SeqCst) {
             let _ = self.power.restore_display_settings();

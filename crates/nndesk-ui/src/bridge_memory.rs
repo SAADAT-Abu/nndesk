@@ -12,7 +12,7 @@ use nndesk_application::{
 };
 use nndesk_domain::{
     Device, DeviceId, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset,
-    SessionId, TransferDirection, TransferId, TransferState,
+    RegistrationError, SessionId, TransferDirection, TransferId, TransferState,
 };
 use uuid::Uuid;
 
@@ -255,11 +255,14 @@ impl UiAppBridge for InMemoryUiBridge {
         server_url: &str,
         username: &str,
         password: &str,
-    ) -> Result<AccountSessionSnapshot, String> {
+        invite_code: Option<&str>,
+    ) -> Result<AccountSessionSnapshot, RegistrationError> {
         if password.len() < 6 {
-            return Err("密码长度至少为 6 位".to_owned());
+            return Err(RegistrationError::other("密码长度至少为 6 位"));
         }
+        let _normalized_invite = invite_code.map(str::trim).filter(|s| !s.is_empty());
         self.login_account(server_url, username, password)
+            .map_err(RegistrationError::other)
     }
 
     fn logout_account(&self) -> Result<(), String> {
@@ -275,6 +278,13 @@ impl UiAppBridge for InMemoryUiBridge {
 
     fn test_server_connection(&self, server_url: &str) -> Result<ServerProbeResult, String> {
         ext::test_server_connection(server_url)
+    }
+
+    fn probe_server_registration_policy(
+        &self,
+        server_url: &str,
+    ) -> Result<ServerProbeResult, String> {
+        ext::probe_server_registration_policy(server_url)
     }
 
     fn ui_preferences(&self) -> UiExtraPreferences {

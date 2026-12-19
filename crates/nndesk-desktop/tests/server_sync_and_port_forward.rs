@@ -30,7 +30,7 @@ use nndesk_domain::{
     SessionPhase, StreamProfile,
 };
 use nndesk_infrastructure::DataDirLayout;
-use nndesk_ui::SessionLaunchRequest;
+use nndesk_ui::{RegistrationErrorKind, RegistrationMode, SessionLaunchRequest};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -48,6 +48,9 @@ struct MockServerState {
     tokens: HashMap<String, String>,
     devices: HashMap<String, Value>,
     patched_names: Vec<(String, String)>,
+    registration_mode: String,
+    invite_code: Option<String>,
+    legacy_registration_error: bool,
 }
 
 /// 启动环回 HTTP/1.1 测试服务器，返回基础 URL（`http://127.0.0.1:{port}`）与可观测状态引用。
@@ -145,6 +148,11 @@ fn route_mock_api(
     state: &Arc<Mutex<MockServerState>>,
 ) -> (&'static str, Value) {
     let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    let registration_mode = if guard.registration_mode.is_empty() {
+        "open".to_owned()
+    } else {
+        guard.registration_mode.clone()
+    };
     match (method, path) {
         ("GET", "/api/v1/health") => (
             "200 OK",
@@ -153,10 +161,37 @@ fn route_mock_api(
                 "version": "0.1.0-test",
                 "relay_url": null,
                 "embedded_relay_enabled": false,
-                "registration_mode": "open"
+                "registration_mode": registration_mode
             }),
         ),
         ("POST", "/api/v1/auth/register") => {
+            if guard.legacy_registration_error {
+                let message = if registration_mode == "closed" {
+                    "注册已关闭"
+                } else {
+                    "邀请码无效或缺失"
+                };
+                // 旧版服务器直接返回非信封文本；JSON 字符串仅便于复用现有响应写出逻辑。
+                return ("403 Forbidden", json!(message));
+            }
+            if registration_mode == "closed" {
+                return (
+                    "403 Forbidden",
+                    json!({ "error": { "code": "registration_closed", "message": "注册已关闭" } }),
+                );
+            }
+            if registration_mode == "invite" {
+                let provided = body["invite_code"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|code| !code.is_empty());
+                if provided != guard.invite_code.as_deref() {
+                    return (
+                        "403 Forbidden",
+                        json!({ "error": { "code": "invite_code_invalid", "message": "邀请码无效或缺失" } }),
+                    );
+                }
+            }
             let username = body["username"].as_str().unwrap_or_default().to_owned();
             let password = body["password"].as_str().unwrap_or_default().to_owned();
             guard.users.insert(username.clone(), password);

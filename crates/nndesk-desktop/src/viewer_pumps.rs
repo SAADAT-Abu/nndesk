@@ -37,7 +37,7 @@ pub use control::{
     ViewerAudioCommand, should_activate_uac_warning_for_rejection,
     should_auto_reconnect_for_service_takeover,
 };
-use control::{ViewerControlRxArgs, spawn_viewer_audio_worker, spawn_viewer_control_rx};
+use control::{ViewerControlRxArgs, spawn_viewer_control_rx};
 pub use telemetry::{
     FIRST_FRAME_IDR_RETRY_CAP, FrameRecoveryDecision, H264FallbackGate, ViewerFrameRecoveryGate,
     build_h264_fallback_profile, first_frame_idr_retry_delay, resolve_measured_rtt_ms,
@@ -381,19 +381,21 @@ pub(crate) async fn start_viewer_pipelines(
         termination: Arc::clone(&termination),
     }));
 
-    let audio_tx = if session.enable_audio_playback {
-        let tx = spawn_viewer_audio_worker(
+    let audio_frame_tx = if session.enable_audio_playback {
+        let (tx, frame_tx) = ViewerAudioCommand::spawn_worker_split(
             session.selected_local_audio_output_device(),
             Arc::clone(&session.aec_reference_tap),
         );
+        let frame_tx = frame_tx.with_generation(generation.0);
         *session
             .audio_cmd_tx
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
-        Some(tx)
+            .unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        Some(frame_tx)
     } else {
         None
     };
+    let mut last_audio_drop_report = 0u64;
     let t_dgram = Arc::clone(&transport);
     let clock_dgram = Arc::clone(&clock_sync);
     let enc_timing_dgram = Arc::clone(&encode_timing);
@@ -405,7 +407,12 @@ pub(crate) async fn start_viewer_pipelines(
                 _ = c_dgram.cancelled() => break,
                 res = t_dgram.recv_datagram() => match res {
                     Ok(Some(pkt)) => pkt,
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => break,
+                    Err(AppError::Protocol(_)) => {
+                        // 只有单包线缆/协议解码失败可跳过；传输终态必须交给会话重连逻辑。
+                        continue;
+                    }
+                    Err(_) => break,
                 }
             };
             match pkt {
@@ -422,8 +429,9 @@ pub(crate) async fn start_viewer_pipelines(
                     {
                         continue;
                     }
-                    if let Some(tx) = &audio_tx {
-                        let _ = tx.try_send(ViewerAudioCommand::Frame(
+                    if let Some(frame_tx) = &audio_frame_tx {
+                        // 独立可丢弃音频帧队列：满时丢弃最旧陈旧帧保留最新帧并显式计数，不阻塞控制命令。
+                        let _ = frame_tx.try_send_frame(
                             AudioFrame {
                                 seq,
                                 timestamp_us,
@@ -433,7 +441,15 @@ pub(crate) async fn start_viewer_pipelines(
                                 payload,
                             },
                             volume,
-                        ));
+                        );
+                        let dropped_now = frame_tx.dropped_frames();
+                        if dropped_now != last_audio_drop_report {
+                            last_audio_drop_report = dropped_now;
+                            tracing::debug!(
+                                dropped_audio_frames = dropped_now,
+                                "主控端音频帧队列满载，已丢弃最旧陈旧帧以保留最新音频"
+                            );
+                        }
                     }
                 }
                 DatagramPacket::TelemetryPong {

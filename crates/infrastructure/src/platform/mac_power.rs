@@ -11,7 +11,7 @@
 pub mod app_names;
 pub mod app_running;
 pub mod apps;
-mod mute;
+pub mod mute;
 #[cfg(target_os = "macos")]
 mod native;
 mod sleep;
@@ -31,6 +31,14 @@ use nndesk_application::{
 use nndesk_domain::PrivacyScreenMode;
 
 pub use apps::list_mac_installed_apps_v2;
+pub use mute::{
+    HostMuteProbe, HostMuteSupportMode, MacAudioBaseline, MacAudioTransactionStatus,
+    MacChannelValue, apply_mac_mute_targets, apply_mac_mute_transaction,
+    apply_mac_value_transaction, decide_host_mute_support, is_valid_core_audio_device_uid,
+    parse_stream_configuration_channel_count, probe_default_output_mute_support,
+    restore_mac_audio_baseline, restore_mac_audio_transaction,
+    should_reprobe_mac_default_after_set_failure,
+};
 pub use sleep::{
     MAC_ASSERTION_TYPE_DISPLAY_SLEEP, MAC_ASSERTION_TYPE_SYSTEM_SLEEP, MacSleepInhibitor,
     sanitize_mac_assertion_reason,
@@ -1412,6 +1420,16 @@ impl HostPowerControlPort for MacPowerControl {
                 crate::platform::mac_virtual_display::is_mac_virtual_display_supported();
             caps.supports_privacy_screen = self.privacy_exclusion_sync.is_some()
                 && crate::platform::mac_privacy_curtain::is_mac_privacy_curtain_supported();
+            let mute_probe = mute::probe_default_output_mute_support();
+            caps.supports_host_mute = mute_probe.mode.supports_host_mute();
+            tracing::info!(
+                device_uid = %mute_probe.device_uid,
+                device_name = %mute_probe.device_name,
+                channel_count = mute_probe.channel_count,
+                support_mode = ?mute_probe.mode,
+                detail = ?mute_probe.detail,
+                "macOS CoreAudio 默认输出静音能力探测"
+            );
             caps
         }
         #[cfg(not(target_os = "macos"))]
@@ -1504,6 +1522,11 @@ impl HostPowerControlPort for MacPowerControl {
     /// 断开会话时恢复连接前的 macOS 默认音频输出静音态。
     fn restore_host_audio_state(&self) -> Result<(), AppError> {
         self.mute.restore()
+    }
+
+    /// 用户选择断开后不恢复远端声音设置时放弃已捕获的 CoreAudio 基线，防止 `Drop` 反向取消静音。
+    fn discard_saved_audio_state(&self) -> Result<(), AppError> {
+        self.mute.discard_saved_audio_state()
     }
 
     /// 枚举 `/Applications` 与 `~/Applications` 下已安装的 `.app` 应用列表。

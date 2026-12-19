@@ -25,7 +25,8 @@ use crate::{
         RemoteSessionView, ResolutionPreset,
         capabilities::{
             BannerTone, ControlCapabilityDecision, SYSTEM_CONTROL_ACK_TIMEOUT, SessionFeature,
-            evaluate_feature_capability, sync_input_bridge_from_snapshot_with_overlay,
+            evaluate_feature_capability, resolve_effective_access_mode,
+            sync_input_bridge_from_snapshot_with_overlay,
         },
         capture_policy::{CanvasCaptureInput, clear_all_session_overlays, resolve_canvas_capture},
         control_center_quality::BitrateChoice,
@@ -534,10 +535,15 @@ impl RemoteSessionView {
         self.snapshot.phase == SessionPhase::Streaming
     }
 
+    /// 返回考虑本地观看覆盖后的实际访问模式，供所有控制类门禁共用。
+    pub fn effective_access_mode(&self) -> AccessMode {
+        resolve_effective_access_mode(self.snapshot.access_mode, self.local_view_only_override)
+    }
+
     /// 返回当前是否允许向远端注入键鼠输入（仅推流中且为完全控制模式）。
     pub fn can_control_remote(&self) -> bool {
         self.snapshot.phase == SessionPhase::Streaming
-            && self.snapshot.access_mode == AccessMode::FullControl
+            && self.effective_access_mode() == AccessMode::FullControl
     }
 
     /// 返回当前画布是否存在遮挡型本地菜单、确认弹窗或等待首帧覆盖层。

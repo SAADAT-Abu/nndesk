@@ -307,3 +307,145 @@ fn ui_bridge_port_forward_crud_toggle_and_remove_lifecycle() {
         .block_on(desktop_rt.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5))))
         .expect("shutdown desktop runtime");
 }
+
+/// 验证会话守卫在关闭断连音频恢复时调用 `discard_saved_audio_state()`，
+/// 并在恢复/丢弃失败及静音操作失败后保留 `host_muted_touched` 供重试。
+#[test]
+fn host_power_session_guard_discards_audio_when_restore_disabled_and_retains_on_failure() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use nndesk_application::{
+        AppError, RemotePowerAction,
+        ports::system::{HostPlatformCapabilities, HostPowerControlPort},
+    };
+    use nndesk_desktop::host_control::HostPowerSessionGuard;
+
+    #[derive(Default)]
+    struct TrackingPower {
+        restore_calls: AtomicUsize,
+        discard_calls: AtomicUsize,
+        fail_restore: AtomicBool,
+        fail_discard: AtomicBool,
+        fail_mute: AtomicBool,
+        baseline_retained: AtomicBool,
+    }
+
+    impl HostPowerControlPort for TrackingPower {
+        fn capabilities(&self) -> HostPlatformCapabilities {
+            HostPlatformCapabilities::default()
+        }
+
+        fn execute_power_action(&self, _action: RemotePowerAction) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn set_privacy_screen(&self, _enabled: bool) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn set_input_locked(&self, _locked: bool) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn set_host_audio_muted(&self, _muted: bool) -> Result<(), AppError> {
+            if self.fail_mute.load(Ordering::SeqCst) {
+                // 模拟适配器已保存恢复基线，但部分写入/回滚最终失败。
+                self.baseline_retained.store(true, Ordering::SeqCst);
+                return Err(AppError::InvalidState(
+                    "simulated partial mute failure".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn restore_host_audio_state(&self) -> Result<(), AppError> {
+            self.restore_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_restore.load(Ordering::SeqCst) {
+                Err(AppError::InvalidState(
+                    "simulated restore failure".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn discard_saved_audio_state(&self) -> Result<(), AppError> {
+            self.discard_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_discard.load(Ordering::SeqCst) {
+                Err(AppError::InvalidState(
+                    "simulated discard failure".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    // 1. Restore disabled: disconnect discards baseline, never calls restore, clears touched on success.
+    let keep_power = Arc::new(TrackingPower::default());
+    let keep_guard =
+        HostPowerSessionGuard::new(Arc::clone(&keep_power) as Arc<dyn HostPowerControlPort>);
+    keep_guard.set_host_audio_muted_state(true);
+    keep_guard.set_restore_host_audio_on_disconnect(false);
+    keep_guard.restore_safe_defaults();
+    assert_eq!(keep_power.restore_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(keep_power.discard_calls.load(Ordering::SeqCst), 1);
+    assert!(!keep_guard.has_pending_restore());
+    assert!(
+        keep_guard.is_host_audio_muted(),
+        "discard 只释放基线，不能谎报设备已经取消静音"
+    );
+    keep_guard.restore_safe_defaults();
+    assert_eq!(keep_power.discard_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Restore failure retains touched flag for retry and clears only after subsequent success.
+    let retry_power = Arc::new(TrackingPower::default());
+    let retry_guard =
+        HostPowerSessionGuard::new(Arc::clone(&retry_power) as Arc<dyn HostPowerControlPort>);
+    retry_guard.set_host_audio_muted_state(true);
+    retry_power.fail_restore.store(true, Ordering::SeqCst);
+    retry_guard.restore_safe_defaults();
+    assert_eq!(retry_power.restore_calls.load(Ordering::SeqCst), 1);
+    assert!(retry_guard.has_pending_restore());
+    retry_power.fail_restore.store(false, Ordering::SeqCst);
+    retry_guard.restore_safe_defaults();
+    assert_eq!(retry_power.restore_calls.load(Ordering::SeqCst), 2);
+    assert!(!retry_guard.has_pending_restore());
+    assert!(!retry_guard.is_host_audio_muted());
+
+    // 3. Discard failure retains touched flag so Drop/retry can still discard before unmuting.
+    let discard_power = Arc::new(TrackingPower::default());
+    let discard_guard =
+        HostPowerSessionGuard::new(Arc::clone(&discard_power) as Arc<dyn HostPowerControlPort>);
+    discard_guard.set_host_audio_muted_state(true);
+    discard_guard.set_restore_host_audio_on_disconnect(false);
+    discard_power.fail_discard.store(true, Ordering::SeqCst);
+    discard_guard.restore_safe_defaults();
+    assert_eq!(discard_power.discard_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(discard_power.restore_calls.load(Ordering::SeqCst), 0);
+    discard_power.fail_discard.store(false, Ordering::SeqCst);
+    discard_guard.restore_safe_defaults();
+    assert_eq!(discard_power.discard_calls.load(Ordering::SeqCst), 2);
+
+    // 4. Failed mute with a retained adapter baseline must still clean up under either policy.
+    for restore_enabled in [true, false] {
+        let power = Arc::new(TrackingPower::default());
+        power.fail_mute.store(true, Ordering::SeqCst);
+        let guard = HostPowerSessionGuard::new(Arc::clone(&power) as Arc<dyn HostPowerControlPort>);
+        guard.set_restore_host_audio_on_disconnect(restore_enabled);
+        assert!(guard.run_host_mute_operation(true).is_err());
+        assert!(power.baseline_retained.load(Ordering::SeqCst));
+
+        guard.restore_safe_defaults();
+        assert_eq!(
+            power.restore_calls.load(Ordering::SeqCst),
+            usize::from(restore_enabled),
+            "restore-enabled cleanup must restore a retained baseline"
+        );
+        assert_eq!(
+            power.discard_calls.load(Ordering::SeqCst),
+            usize::from(!restore_enabled),
+            "restore-disabled cleanup must discard a retained baseline"
+        );
+    }
+}

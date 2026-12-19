@@ -110,13 +110,51 @@ impl Default for AccountSessionSnapshot {
     }
 }
 
-/// 自建服务器连通性测试结果，包含实测 HTTP 往返延迟、中继状态与通告的自建中继地址/端口。
+/// 自建 `nndesk-server` 健康接口通告的注册策略模式。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RegistrationMode {
+    /// 开放注册，无需邀请码。
+    Open,
+    /// 邀请制注册，必须提供有效邀请码。
+    Invite,
+    /// 已关闭新账号注册，仅允许已有账号登录。
+    Closed,
+    /// 尚未探测、探测失败或旧版服务器未通告注册模式。
+    #[default]
+    Unknown,
+}
+
+impl RegistrationMode {
+    /// 从 `/api/v1/health` 的 `registration_mode` 字符串解析注册策略，未知值回退 `Unknown`。
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" => Self::Open,
+            "invite" => Self::Invite,
+            "closed" => Self::Closed,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// 返回用于诊断日志与协议对齐的规范线缆字符串。
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Invite => "invite",
+            Self::Closed => "closed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// 自建服务器连通性测试结果，包含实测 HTTP 往返延迟、中继状态、注册策略模式与通告的自建中继地址/端口。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ServerProbeResult {
     pub latency_ms: u32,
     pub relay_status: String,
     pub relay_url: Option<String>,
     pub relay_quic_port: Option<u16>,
+    pub registration_mode: RegistrationMode,
+    pub embedded_relay_enabled: bool,
 }
 
 /// 远程协助验证方式策略：仅临时验证码、仅固定无人值守密码或两者均可。

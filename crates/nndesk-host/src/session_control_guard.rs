@@ -11,7 +11,7 @@ use std::{
 };
 
 use nndesk_application::{
-    ControlMessage, SECURITY_RESOURCE_INPUT_LOCK, SECURITY_RESOURCE_PRIVACY_SCREEN,
+    AppError, ControlMessage, SECURITY_RESOURCE_INPUT_LOCK, SECURITY_RESOURCE_PRIVACY_SCREEN,
     StreamNegotiation, clear_security_resource_ownership,
     ports::system::{ClipboardPort, HostPowerControlPort},
     revoke_security_commands_for_owner, security_resource_has_owner, security_resource_owned_by,
@@ -70,6 +70,16 @@ impl SessionControlState {
             saved_hw_format: Mutex::new(None),
             input_lock_owner: "host-session".to_owned(),
         }
+    }
+
+    /// 在适配器调用前登记恢复责任，失败时也保留断连恢复或显式丢弃义务。
+    pub(crate) fn run_host_mute_operation(
+        &self,
+        control: &dyn HostPowerControlPort,
+        muted: bool,
+    ) -> Result<(), AppError> {
+        self.host_muted_touched.store(true, Ordering::SeqCst);
+        control.set_host_audio_muted(muted)
     }
 
     /// 绑定会话唯一标识，使退出时只释放本会话持有的物理输入锁引用。
@@ -571,13 +581,13 @@ pub(crate) async fn restore_system_control_bounded(
                 &owner,
                 SECURITY_RESOURCE_PRIVACY_SCREEN,
             ));
-    let restore_audio = state.host_muted_touched.swap(false, Ordering::SeqCst)
-        && state
-            .restore_host_audio_on_disconnect
-            .load(Ordering::SeqCst);
-    if restore_audio {
-        state.host_audio_muted.store(false, Ordering::SeqCst);
-    }
+    let restore_audio_enabled = state
+        .restore_host_audio_on_disconnect
+        .load(Ordering::SeqCst);
+    // 原子领取音频脏标记，失败时放回；成功时不覆盖清理期间新产生的脏标记。
+    let host_muted_touched = state.host_muted_touched.swap(false, Ordering::SeqCst);
+    let restore_audio = host_muted_touched && restore_audio_enabled;
+    let discard_audio = host_muted_touched && !restore_audio_enabled;
     let input_owned_by_self = security_resource_owned_by(&owner, SECURITY_RESOURCE_INPUT_LOCK);
     let input_owned_by_other =
         security_resource_has_owner(SECURITY_RESOURCE_INPUT_LOCK) && !input_owned_by_self;
@@ -598,7 +608,12 @@ pub(crate) async fn restore_system_control_bounded(
     let restore_display = state.display_mode_modified.swap(false, Ordering::SeqCst);
     let restore_viewport = state.viewport_fit_touched.swap(false, Ordering::SeqCst);
 
-    if !restore_privacy && !restore_audio && !unlock_input && !restore_display && !restore_viewport
+    if !restore_privacy
+        && !restore_audio
+        && !discard_audio
+        && !unlock_input
+        && !restore_display
+        && !restore_viewport
     {
         return;
     }
@@ -631,7 +646,29 @@ pub(crate) async fn restore_system_control_bounded(
             }
         }
         if restore_audio {
-            let _ = control.restore_host_audio_state();
+            match control.restore_host_audio_state() {
+                Ok(()) => {
+                    // 恢复期间的新静音请求已重新置脏，旧结果不得覆盖它。
+                    if !state.host_muted_touched.load(Ordering::SeqCst) {
+                        state.host_audio_muted.store(false, Ordering::SeqCst);
+                    }
+                }
+                Err(err) => {
+                    state.host_muted_touched.store(true, Ordering::SeqCst);
+                    warn!("会话退出恢复宿主机音频静音状态失败，保留待重试标记：{err}");
+                }
+            }
+        }
+        if discard_audio {
+            match control.discard_saved_audio_state() {
+                Ok(()) => {
+                    // 仅丢弃恢复基线，不改写设备真实静音态。
+                }
+                Err(err) => {
+                    state.host_muted_touched.store(true, Ordering::SeqCst);
+                    warn!("会话退出放弃宿主机音频恢复基线失败，保留待重试标记：{err}");
+                }
+            }
         }
         if restore_display {
             let _ = control.restore_display_settings();

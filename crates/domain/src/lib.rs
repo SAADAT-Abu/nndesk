@@ -11,6 +11,7 @@ pub mod diagnostics_rules;
 pub mod error;
 pub mod nat_profile;
 pub mod pinyin;
+pub mod registration;
 pub mod security;
 pub mod session;
 pub mod stream;
@@ -50,6 +51,7 @@ pub use nat_profile::{
     FilteringBehavior, MAX_OBSERVED_PUBLIC_ADDRS, MappingBehavior, NatProfile, PortAllocation,
 };
 pub use pinyin::{char_pinyin, matches_app_query, to_pinyin_full, to_pinyin_initials};
+pub use registration::{RegistrationError, RegistrationErrorKind};
 pub use security::{
     AccessDecision, AccessPolicy, BruteForceGuard, BruteForceRecord, PinRotationPolicy,
     TemporaryPin, TrustRecord,

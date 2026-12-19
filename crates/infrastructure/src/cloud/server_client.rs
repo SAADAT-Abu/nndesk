@@ -6,9 +6,10 @@
 
 use std::time::{Duration, Instant};
 
-use nndesk_domain::DeviceOs;
+use super::server_errors::{ServerRequestError, parse_server_error};
+use nndesk_domain::{DeviceOs, RegistrationError};
 use reqwest::{
-    Client, Method, StatusCode,
+    Client, Method,
     header::{AUTHORIZATION, CONTENT_TYPE},
 };
 use rustls::pki_types::{CertificateDer, pem::PemObject};
@@ -263,18 +264,6 @@ struct AuthRequest<'a> {
     invite_code: Option<&'a str>,
 }
 
-#[derive(Deserialize)]
-struct ApiErrorEnvelope {
-    error: ApiErrorDetail,
-}
-
-#[derive(Deserialize)]
-struct ApiErrorDetail {
-    code: String,
-    message: String,
-    retry_after_secs: Option<u64>,
-}
-
 /// 面向自建 `nndesk-server` 的异步 HTTP 客户端（复用内部连接池与 TLS 配置）。
 #[derive(Clone)]
 pub struct ServerApiClient {
@@ -323,20 +312,27 @@ impl ServerApiClient {
         username: &str,
         password: &str,
         invite_code: Option<&str>,
-    ) -> Result<ServerAuthResponse, String> {
-        let base = Self::normalize_base_url(server_url)?;
+    ) -> Result<ServerAuthResponse, RegistrationError> {
+        let base = Self::normalize_base_url(server_url).map_err(RegistrationError::other)?;
         let body = AuthRequest {
             username: username.trim(),
             password,
             invite_code: invite_code.map(str::trim).filter(|s| !s.is_empty()),
         };
-        self.send_json(
+        self.send_json_detailed(
             Method::POST,
             &format!("{base}/api/v1/auth/register"),
             None,
             Some(&body),
         )
         .await
+        .map_err(|err| {
+            RegistrationError::new(
+                err.registration_kind.unwrap_or_default(),
+                err.message,
+                err.retry_after_secs,
+            )
+        })
     }
 
     /// 调用 `POST /api/v1/auth/login` 登录并获取会话令牌。
@@ -474,7 +470,7 @@ impl ServerApiClient {
         Ok(())
     }
 
-    /// 统一发送 JSON 请求并按 `docs/api.md` 错误协议解析可读中文错误。
+    /// 统一发送 JSON 请求，并把详细错误压平为既有接口使用的可读字符串。
     async fn send_json<B, R>(
         &self,
         method: Method,
@@ -486,13 +482,30 @@ impl ServerApiClient {
         B: Serialize + ?Sized,
         R: for<'de> Deserialize<'de>,
     {
+        self.send_json_detailed(method, url, bearer_token, body)
+            .await
+            .map_err(|err| err.message)
+    }
+
+    /// 发送 JSON 请求并保留结构化错误分类；仅注册接口需要该详细版本。
+    async fn send_json_detailed<B, R>(
+        &self,
+        method: Method,
+        url: &str,
+        bearer_token: Option<&str>,
+        body: Option<&B>,
+    ) -> Result<R, ServerRequestError>
+    where
+        B: Serialize + ?Sized,
+        R: for<'de> Deserialize<'de>,
+    {
         let mut req = self.http.request(method, url);
         if let Some(token) = bearer_token {
             req = req.header(AUTHORIZATION, format!("Bearer {token}"));
         }
         if let Some(payload) = body {
-            let encoded =
-                serde_json::to_vec(payload).map_err(|err| format!("序列化请求体失败：{err}"))?;
+            let encoded = serde_json::to_vec(payload)
+                .map_err(|err| ServerRequestError::local(format!("序列化请求体失败：{err}")))?;
             req = req
                 .header(CONTENT_TYPE, "application/json; charset=utf-8")
                 .body(encoded);
@@ -501,22 +514,22 @@ impl ServerApiClient {
         let response = req
             .send()
             .await
-            .map_err(|err| format!("无法连接自建服务器：{err}"))?;
+            .map_err(|err| ServerRequestError::local(format!("无法连接自建服务器：{err}")))?;
         let status = response.status();
         let bytes = response
             .bytes()
             .await
-            .map_err(|err| format!("读取服务器响应失败：{err}"))?;
+            .map_err(|err| ServerRequestError::local(format!("读取服务器响应失败：{err}")))?;
 
         if !status.is_success() {
-            return Err(format_server_error(status, &bytes));
+            return Err(parse_server_error(status, &bytes));
         }
 
         serde_json::from_slice(&bytes).map_err(|err| {
-            format!(
+            ServerRequestError::local(format!(
                 "解析服务器 JSON 响应失败（HTTP {}）：{err}",
                 status.as_u16()
-            )
+            ))
         })
     }
 }
@@ -555,18 +568,4 @@ pub fn is_controller_device_view(view: &ServerDeviceView) -> bool {
         view.os.trim().to_ascii_lowercase().as_str(),
         "android" | "ios"
     )
-}
-
-/// 解析 `nndesk-server` 统一错误结构，保留防爆破 `retry_after_secs` 与可读中文说明。
-fn format_server_error(status: StatusCode, body: &[u8]) -> String {
-    if let Ok(env) = serde_json::from_slice::<ApiErrorEnvelope>(body) {
-        if let Some(retry) = env.error.retry_after_secs {
-            return format!(
-                "{}（错误码：{}，请 {} 秒后重试）",
-                env.error.message, env.error.code, retry
-            );
-        }
-        return format!("{}（{}）", env.error.message, env.error.code);
-    }
-    format!("自建服务器返回异常状态 HTTP {}", status.as_u16())
 }

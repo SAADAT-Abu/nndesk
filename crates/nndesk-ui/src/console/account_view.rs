@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString, Window,
+    AnyElement, Context, FontWeight, SharedString,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -19,6 +19,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    bridge::RegistrationMode,
     console::{
         AccountBusyState, ConsoleNav, MainConsoleView, NoticeKind,
         actions::relay_policy_matches_url, settings_view::SettingsTab,
@@ -27,6 +28,17 @@ use crate::{
         ThemeTokens,
         ui_surface::{panel_card, soft_tag, status_dot},
     },
+};
+
+pub(crate) use super::account_auth::submit_account_auth;
+pub use super::account_registration::{
+    AccountRequestScope, INVITE_REQUIRED_PLACEHOLDER, RegistrationPolicyPresentation,
+    UNKNOWN_INVITE_PLACEHOLDER, account_request_scope_matches, normalize_account_server_url,
+    registration_error_guidance, registration_invite_code, registration_mode_clears_invite,
+    registration_policy_presentation, validate_registration_submission,
+};
+pub(crate) use super::account_registration::{
+    on_server_url_changed, toggle_register_mode, trigger_registration_policy_probe,
 };
 
 /// 渲染「账号与同步」主内容区，根据当前登录态清晰切换未登录表单与已登录同步卡片。
@@ -86,6 +98,15 @@ fn render_signed_out_card(
     let register_mode = view.account_register_mode;
     let busy = view.account_busy.is_busy();
     let error_text = view.account_error.clone();
+    let policy = registration_policy_presentation(if register_mode {
+        view.account_registration_mode
+    } else {
+        RegistrationMode::Unknown
+    });
+    let status_badge = register_mode.then_some(policy.status_badge).flatten();
+    let closed_notice = register_mode.then_some(policy.notice).flatten();
+    let submit_blocked = register_mode && policy.submit_blocked;
+    let invite_error = view.account_invite_error;
 
     panel_card(theme)
         .bg(theme.surface)
@@ -121,7 +142,7 @@ fn render_signed_out_card(
                                 })),
                         ),
                 )
-                .child(Input::new(&view.server_url_input)),
+                .child(Input::new(&view.server_url_input).disabled(busy)),
         )
         .child(
             div()
@@ -130,13 +151,28 @@ fn render_signed_out_card(
                 .gap(px(10.0))
                 .child(
                     div()
-                        .text_size(theme.text_body)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(if register_mode {
-                            "注册新账号"
-                        } else {
-                            "登录自建账号"
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(theme.text_body)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if register_mode {
+                                    "注册新账号"
+                                } else {
+                                    "登录自建账号"
+                                }),
+                        )
+                        .when_some(status_badge, |row, badge| {
+                            row.child(soft_tag(theme, badge))
                         }),
+                )
+                .child(
+                    div()
+                        .text_size(theme.text_xs)
+                        .text_color(theme.muted)
+                        .child("自建 nndesk-server 同时支持「账号密码同步设备簿」与「内置 P2P 中继」。"),
                 )
                 .child(
                     div()
@@ -147,15 +183,74 @@ fn render_signed_out_card(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&view.account_username_input)),
+                                .child(Input::new(&view.account_username_input).disabled(busy)),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&view.account_password_input)),
+                                .child(Input::new(&view.account_password_input).disabled(busy)),
                         ),
                 )
+                .when(register_mode && policy.show_invite_code, |col| {
+                    let label = if policy.invite_code_required {
+                        "邀请码（必填）"
+                    } else {
+                        "邀请码（选填）"
+                    };
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(theme.text_xs)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if invite_error {
+                                        theme.danger
+                                    } else {
+                                        theme.muted
+                                    })
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .when(invite_error, |el| {
+                                        el.rounded(theme.radius_ctrl)
+                                            .border_2()
+                                            .border_color(theme.danger)
+                                            .p(px(1.0))
+                                    })
+                                    .child(Input::new(&view.account_invite_code_input).disabled(busy)),
+                            )
+                            .when_some(policy.invite_caption, |el, caption| {
+                                el.child(
+                                    div()
+                                        .text_size(theme.text_xs)
+                                        .text_color(if invite_error {
+                                            theme.danger
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .child(caption),
+                                )
+                            }),
+                    )
+                })
+                .when_some(closed_notice, |col, notice| {
+                    col.child(
+                        div()
+                            .rounded(theme.radius_ctrl)
+                            .border_1()
+                            .border_color(theme.border)
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .text_size(theme.text_xs)
+                            .text_color(theme.warning_text)
+                            .child(notice),
+                    )
+                })
                 .when_some(error_text, |col, err| {
                     col.child(
                         div()
@@ -180,13 +275,15 @@ fn render_signed_out_card(
                                     Button::new("account-submit-auth")
                                         .primary()
                                         .small()
-                                        .disabled(busy)
+                                        .disabled(busy || submit_blocked)
                                         .label(if busy {
                                             if register_mode {
                                                 "正在注册…"
                                             } else {
                                                 "正在登录…"
                                             }
+                                        } else if submit_blocked {
+                                            "注册已关闭"
                                         } else if register_mode {
                                             "注册并登录"
                                         } else {
@@ -206,11 +303,8 @@ fn render_signed_out_card(
                                         } else {
                                             "注册新账号"
                                         })
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.account_register_mode =
-                                                !view.account_register_mode;
-                                            view.account_error = None;
-                                            cx.notify();
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            toggle_register_mode(view, window, cx);
                                         })),
                                 ),
                         )
@@ -597,89 +691,4 @@ fn render_local_node_identity_card(
                 ),
         )
         .into_any_element()
-}
-
-/// 统一异步执行账号登录或注册请求（提交前自动保存服务器地址，登录后同步最新中继设置与设备簿）。
-pub(crate) fn submit_account_auth(
-    view: &mut MainConsoleView,
-    window: &mut Window,
-    cx: &mut Context<MainConsoleView>,
-) {
-    if view.account_busy.is_busy() {
-        return;
-    }
-    let input_server = view.server_url_input.read(cx).value().trim().to_owned();
-    let server_url = if !input_server.is_empty() {
-        input_server
-    } else {
-        effective_server_url(view)
-    };
-    if !server_url.is_empty()
-        && server_url != view.ui_prefs.server_url
-        && view.commit_ui_prefs_change(|prefs| prefs.server_url = server_url.clone(), cx)
-    {
-        view.account_snapshot.server_url = server_url.clone();
-    }
-    let username = view
-        .account_username_input
-        .read(cx)
-        .value()
-        .trim()
-        .to_owned();
-    let password = view.account_password_input.read(cx).value().to_string();
-    let register_mode = view.account_register_mode;
-    let bridge = Arc::clone(&view.bridge);
-
-    view.account_busy = AccountBusyState::Submitting;
-    view.account_error = None;
-    cx.notify();
-
-    cx.spawn_in(window, async move |this, cx| {
-        let result = cx
-            .background_executor()
-            .spawn(async move {
-                if register_mode {
-                    bridge.register_account(&server_url, &username, &password)
-                } else {
-                    bridge.login_account(&server_url, &username, &password)
-                }
-            })
-            .await;
-        let _ = this.update_in(cx, |view, window, cx| {
-            view.account_busy = AccountBusyState::Idle;
-            match result {
-                Ok(snapshot) => {
-                    view.account_snapshot = snapshot;
-                    view.account_error = None;
-                    let latest_settings = view.bridge.settings();
-                    view.sync_settings_from_saved(latest_settings, window, cx);
-                    view.refresh_snapshots(cx);
-                    view.show_notice(
-                        NoticeKind::Success,
-                        if register_mode {
-                            "账号注册并登录成功"
-                        } else {
-                            "已登录自建服务器账号"
-                        },
-                        cx,
-                    );
-                }
-                Err(err) => {
-                    view.account_error = Some(err);
-                    cx.notify();
-                }
-            }
-        });
-    })
-    .detach();
-}
-
-/// 获取当前生效的自建服务器地址（优先界面偏好，其次账号快照）。
-fn effective_server_url(view: &MainConsoleView) -> String {
-    let from_prefs = view.ui_prefs.server_url.trim();
-    if !from_prefs.is_empty() {
-        from_prefs.to_owned()
-    } else {
-        view.account_snapshot.server_url.trim().to_owned()
-    }
 }

@@ -11,6 +11,7 @@ use nndesk_application::{
 };
 use nndesk_domain::{
     AccessMode, Device, DeviceDiscoverySource, DeviceId, QuickAppLaunchMode, QuickLaunchApp,
+    RegistrationError,
 };
 use nndesk_ui::{AccountSessionSnapshot, ServerProbeResult, SessionLaunchRequest};
 use tracing::warn;
@@ -47,15 +48,17 @@ impl DesktopUiBridge {
         server_url: &str,
         username: &str,
         password: &str,
-    ) -> Result<AccountSessionSnapshot, String> {
+        invite_code: Option<&str>,
+    ) -> Result<AccountSessionSnapshot, RegistrationError> {
         let sync = Arc::clone(&self.runtime.account_sync);
         let url = server_url.to_owned();
         let user = username.to_owned();
         let pass = password.to_owned();
+        let invite = invite_code.map(str::to_owned);
         let res = await_off_gui(
             &self.runtime.runtime_handle,
             Duration::from_secs(15),
-            async move { sync.register(&url, &user, &pass).await },
+            async move { sync.register(&url, &user, &pass, invite.as_deref()).await },
         )?;
         self.runtime.trigger_background_devices_refresh();
         Ok(res)
@@ -95,6 +98,19 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(12),
             async move { sync.test_server_connection(&url).await },
+        )
+    }
+
+    pub(super) fn probe_server_registration_policy_impl(
+        &self,
+        server_url: &str,
+    ) -> Result<ServerProbeResult, String> {
+        let sync = Arc::clone(&self.runtime.account_sync);
+        let url = server_url.to_owned();
+        await_off_gui(
+            &self.runtime.runtime_handle,
+            Duration::from_secs(12),
+            async move { sync.probe_server_registration_policy(&url).await },
         )
     }
 

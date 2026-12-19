@@ -297,15 +297,14 @@ pub(crate) fn handle_media_cmd(
     shared: &LoopSharedState,
 ) {
     match cmd {
-        MediaBridgeCmd::SendAudioDatagram(raw) => {
-            if let Some(cid) = media_cid
-                && let Some(mut ch) = rtc.channel(cid)
-                && ch.buffered_amount() <= WEBRTC_MEDIA_BACKPRESSURE_BYTES
-                && let Ok(chunks) =
-                    split_webrtc_message(WebRtcChannelKind::AudioDatagram, *next_msg_id, &raw)
-            {
-                *next_msg_id = next_msg_id.wrapping_add(1);
-                let _ = write_media_chunks_to_channel(rtc, cid, &chunks);
+        MediaBridgeCmd::SendAudioDatagram { raw, is_audio, ack } => {
+            let accepted = write_audio_datagram_to_channel(rtc, media_cid, &raw, next_msg_id);
+            if !accepted && is_audio {
+                // writer 拒绝与 mpsc 入队拒绝使用同一计数口径，且不把 mouse/telemetry 误计为音频。
+                shared.audio_datagram_drops.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(ack) = ack {
+                let _ = ack.send(accepted);
             }
         }
         MediaBridgeCmd::SendVideo {
@@ -324,6 +323,32 @@ pub(crate) fn handle_media_cmd(
             );
         }
     }
+}
+
+/// 返回音频 Datagram 是否完整写入 PR-SCTP；任何背压、分片或 writer 失败都明确返回 `false`。
+fn write_audio_datagram_to_channel(
+    rtc: &mut Rtc,
+    media_cid: Option<ChannelId>,
+    raw: &[u8],
+    next_msg_id: &mut u32,
+) -> bool {
+    let Some(cid) = media_cid else {
+        return false;
+    };
+    let buffered = rtc
+        .channel(cid)
+        .map_or(usize::MAX, |mut ch| ch.buffered_amount());
+    if buffered > WEBRTC_MEDIA_BACKPRESSURE_BYTES
+        || buffered.saturating_add(raw.len()) > WEBRTC_SCTP_MAX_BUFFERED_BYTES
+    {
+        return false;
+    }
+    let Ok(chunks) = split_webrtc_message(WebRtcChannelKind::AudioDatagram, *next_msg_id, raw)
+    else {
+        return false;
+    };
+    *next_msg_id = next_msg_id.wrapping_add(1);
+    write_media_chunks_to_channel(rtc, cid, &chunks)
 }
 
 /// 将单帧视频按 15KiB 分片投递至 `nndesk-media` PR-SCTP 通道；若 SCTP 缓冲超阈值或分片写入失败，

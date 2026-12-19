@@ -4,6 +4,12 @@
 //!
 //! @author kongweiguang
 
+#[path = "permissions.rs"]
+mod permissions;
+
+use permissions::format_missing_permission_hint;
+pub use permissions::localize_permission_label;
+
 use nndesk_application::{
     HostPlatformCapabilities, ViewerSessionSnapshot, ports::media::VirtualDisplaySpec,
 };
@@ -89,6 +95,18 @@ pub const fn remote_os_display_name(os: Option<DeviceOs>) -> &'static str {
     }
 }
 
+/// 解析界面实际生效的访问模式：本地观看覆盖优于快照中的授权模式，防止瞬态快照重新开启控制。
+pub const fn resolve_effective_access_mode(
+    snapshot_mode: AccessMode,
+    local_view_only_override: bool,
+) -> AccessMode {
+    if local_view_only_override {
+        AccessMode::ViewOnly
+    } else {
+        snapshot_mode
+    }
+}
+
 /// 根据远端 `HostInfo` 下发的 `remote_os` 与 `remote_capabilities` 判定单项功能是否可用。
 ///
 /// 在 `capabilities` 尚未到达（例如旧版本被控端）时返回可用，避免误封；
@@ -102,11 +120,7 @@ pub fn evaluate_feature_capability(
         return ControlCapabilityDecision::allowed();
     };
     let os_name = remote_os_display_name(remote_os);
-    let missing_hint = if caps.missing_permissions.is_empty() {
-        String::new()
-    } else {
-        format!("（缺少权限：{}）", caps.missing_permissions.join("、"))
-    };
+    let missing_hint = format_missing_permission_hint(feature, caps);
 
     match feature {
         SessionFeature::PrivacyScreen if !caps.supports_privacy_screen => {

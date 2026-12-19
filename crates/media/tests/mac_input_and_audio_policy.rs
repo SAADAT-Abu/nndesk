@@ -233,38 +233,40 @@ fn coreaudio_tap_version_gate_and_lockfree_ring_buffer() {
 
     let ring = LockFreeAudioRingBuffer::with_min_capacity(1024);
     assert_eq!(ring.capacity(), 1024);
+    let (mut producer, mut consumer) = ring.split();
 
     let batch1: Vec<f32> = (0..700).map(|i| i as f32).collect();
-    assert_eq!(ring.push_slice(&batch1), 700);
-    assert_eq!(ring.available_read(), 700);
+    assert_eq!(producer.push_slice(&batch1), 700);
+    assert_eq!(consumer.available_read(), 700);
 
     let mut out = Vec::new();
-    assert_eq!(ring.pop_into(&mut out, 500), 500);
+    assert_eq!(consumer.pop_into(&mut out, 500), 500);
     assert_eq!(out, batch1[..500]);
 
     let batch2: Vec<f32> = (700..1400).map(|i| i as f32).collect();
-    assert_eq!(ring.push_slice(&batch2), 700);
-    assert_eq!(ring.available_read(), 900);
+    assert_eq!(producer.push_slice(&batch2), 700);
+    assert_eq!(consumer.available_read(), 900);
 
     out.clear();
-    assert_eq!(ring.pop_into(&mut out, 1000), 900);
+    assert_eq!(consumer.pop_into(&mut out, 1000), 900);
     let expected: Vec<f32> = (500..1400).map(|i| i as f32).collect();
     assert_eq!(out, expected);
-    assert_eq!(ring.available_read(), 0);
+    assert_eq!(consumer.available_read(), 0);
 }
 
 /// 验证 CoreAudio Process Tap 非交错（Planar）双声道缓冲零堆分配交织写入环形缓冲，绝不丢失右声道。
 #[test]
 fn coreaudio_tap_planar_audio_interleaves_left_and_right_channels_losslessly() {
     let ring = LockFreeAudioRingBuffer::with_min_capacity(2048);
+    let (mut producer, mut consumer) = ring.split();
     let left: Vec<f32> = (0..400).map(|i| (i as f32) + 0.1).collect();
     let right: Vec<f32> = (0..400).map(|i| -((i as f32) + 0.2)).collect();
 
-    let written = push_planar_audio_to_ring(&ring, &[&left, &right]);
+    let written = push_planar_audio_to_ring(&mut producer, &[&left, &right]);
     assert_eq!(written, 800);
 
     let mut interleaved = Vec::new();
-    let popped = ring.pop_into(&mut interleaved, 1024);
+    let popped = consumer.pop_into(&mut interleaved, 1024);
     assert_eq!(popped, 800);
     for idx in 0..400 {
         assert_eq!(interleaved[idx * 2], left[idx]);

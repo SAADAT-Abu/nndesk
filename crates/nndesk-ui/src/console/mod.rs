@@ -28,12 +28,14 @@ use nndesk_domain::{Device, DeviceId, TransferId};
 use crate::{
     bridge::{
         AccountSessionSnapshot, IncomingControllerSession, LocalNodeStatus,
-        PeripheralDriverSnapshot, PortForwardRuleView, TransferProgressItem, UiAppBridge,
-        UiExtraPreferences, UpdateStatusSnapshot,
+        PeripheralDriverSnapshot, PortForwardRuleView, RegistrationMode, TransferProgressItem,
+        UiAppBridge, UiExtraPreferences, UpdateStatusSnapshot,
     },
     theme::apply_theme_preference,
 };
 
+mod account_auth;
+mod account_registration;
 pub mod account_view;
 pub mod actions;
 mod actions_diagnostics;
@@ -170,10 +172,19 @@ pub struct MainConsoleView {
     pub(crate) driver_silent_refresh_in_flight: bool,
     pub(crate) driver_snapshot_generation: u64,
     pub(crate) account_register_mode: bool,
+    pub(crate) account_registration_mode: RegistrationMode,
+    pub(crate) account_policy_probe_generation: u64,
+    /// 账号表单编辑修订号，健康探测与登录/注册回调共同使用。
+    pub(crate) account_form_revision: u64,
+    /// 登录/注册提交代次，旧响应不得清除新提交的 busy 状态。
+    pub(crate) account_submit_generation: u64,
+    pub(crate) account_last_server_url: String,
+    pub(crate) account_invite_error: bool,
     pub(crate) account_busy: AccountBusyState,
     pub(crate) account_error: Option<String>,
     pub(crate) account_username_input: Entity<InputState>,
     pub(crate) account_password_input: Entity<InputState>,
+    pub(crate) account_invite_code_input: Entity<InputState>,
     pub(crate) settings_draft: AppSettings,
     pub(crate) settings_committed_revision: u64,
     pub(crate) settings_ui_sync_dirty: bool,
@@ -302,16 +313,61 @@ impl MainConsoleView {
         let account_username_input = cx.new(|cx| InputState::new(window, cx).placeholder("用户名"));
         let account_password_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true));
-        let account_pwd_sub = cx.subscribe_in(
-            &account_password_input,
+        let account_invite_code_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(account_view::UNKNOWN_INVITE_PLACEHOLDER)
+        });
+        let account_username_sub = cx.subscribe_in(
+            &account_username_input,
             window,
-            |view, input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. })
-                    && view.active_modal.is_none()
-                    && !crate::is_ime_composing(input, window, cx)
+            |view, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change if !view.account_busy.is_busy() => {
+                    account_registration::bump_account_form_revision(view);
+                }
+                InputEvent::PressEnter { .. }
+                    if view.active_modal.is_none()
+                        && !crate::is_ime_composing(input, window, cx) =>
                 {
                     account_view::submit_account_auth(view, window, cx);
                 }
+                _ => {}
+            },
+        );
+        let account_pwd_sub = cx.subscribe_in(
+            &account_password_input,
+            window,
+            |view, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change if !view.account_busy.is_busy() => {
+                    account_registration::bump_account_form_revision(view);
+                }
+                InputEvent::PressEnter { .. }
+                    if view.active_modal.is_none()
+                        && !crate::is_ime_composing(input, window, cx) =>
+                {
+                    account_view::submit_account_auth(view, window, cx);
+                }
+                _ => {}
+            },
+        );
+        let account_invite_sub = cx.subscribe_in(
+            &account_invite_code_input,
+            window,
+            |view, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if !view.account_busy.is_busy() {
+                        account_registration::bump_account_form_revision(view);
+                    }
+                    if view.account_invite_error {
+                        view.account_invite_error = false;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. }
+                    if view.active_modal.is_none()
+                        && !crate::is_ime_composing(input, window, cx) =>
+                {
+                    account_view::submit_account_auth(view, window, cx);
+                }
+                _ => {}
             },
         );
 
@@ -323,8 +379,23 @@ impl MainConsoleView {
         let server_url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://nndesk.example.com 或 192.168.1.10:8787")
-                .default_value(initial_server_url)
+                .default_value(initial_server_url.clone())
         });
+        let account_last_server_url = initial_server_url.trim().to_owned();
+        let server_url_sub = cx.subscribe_in(
+            &server_url_input,
+            window,
+            |view, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let new_url = input.read(cx).value().trim().to_owned();
+                    account_view::on_server_url_changed(view, new_url, window, cx);
+                }
+                InputEvent::Blur if view.account_register_mode => {
+                    account_view::trigger_registration_policy_probe(view, 0, window, cx);
+                }
+                _ => {}
+            },
+        );
         let unattended_password_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(
@@ -414,7 +485,10 @@ impl MainConsoleView {
             },
         );
         let mut input_subs = vec![
+            account_username_sub,
             account_pwd_sub,
+            account_invite_sub,
+            server_url_sub,
             unattended_pwd_sub,
             rename_sub,
             quick_app_sub,
@@ -481,10 +555,17 @@ impl MainConsoleView {
             driver_silent_refresh_in_flight: false,
             driver_snapshot_generation: 0,
             account_register_mode: false,
+            account_registration_mode: RegistrationMode::Unknown,
+            account_policy_probe_generation: 0,
+            account_form_revision: 0,
+            account_submit_generation: 0,
+            account_last_server_url,
+            account_invite_error: false,
             account_busy: AccountBusyState::Idle,
             account_error: None,
             account_username_input,
             account_password_input,
+            account_invite_code_input,
             settings_draft: settings,
             settings_committed_revision: committed_revision,
             settings_ui_sync_dirty: false,

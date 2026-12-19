@@ -27,7 +27,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 pub use audio::ViewerAudioCommand;
-pub(super) use audio::spawn_viewer_audio_worker;
 pub(super) use renegotiate::rebuild_secondary_decoders;
 pub(in crate::viewer_pumps) use renegotiate::spawn_service_takeover_auto_reconnect;
 use renegotiate::{handle_hot_stream_renegotiation, rebuild_viewer_decoder};

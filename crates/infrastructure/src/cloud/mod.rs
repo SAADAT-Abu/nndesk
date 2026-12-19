@@ -3,5 +3,6 @@
 //! @author kongweiguang
 
 pub mod server_client;
+mod server_errors;
 
 pub use server_client::*;

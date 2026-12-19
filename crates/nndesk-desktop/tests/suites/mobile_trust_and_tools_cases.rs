@@ -72,7 +72,7 @@ fn mobile_controller_pinless_trust_hygiene_prehandshake_and_revocation() {
 
     // 1. 桌面端先注册登录（此时尚无任何手机设备注册）
     let snap = bridge
-        .register_account(&server_url, "alice", "StrongPass!2026")
+        .register_account(&server_url, "alice", "StrongPass!2026", None)
         .expect("register alice");
     assert!(snap.signed_in);
 

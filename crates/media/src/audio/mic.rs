@@ -2,7 +2,7 @@
 //! 1. 通过有状态 `StatefulResampler` 将任意采样率与单/双声道麦克风输入平滑转换为 48kHz 单声道 10ms（480 samples）帧；
 //! 2. 实时桥接本地 `CpalAudioPlayer` 播放参考音频流（`AudioRenderReferenceTap`），经纯 Rust `sonora` + `sonora-aec3`
 //!    消除外放扬声器回声与啸叫；
-//! 3. 经 `OpusAudioEncoder::new_microphone_mono()`（`RestrictedLowDelay`、48kHz、1ch、56 kbps、In-band FEC）
+//! 3. 经 `OpusAudioEncoder::new_microphone_mono()`（`Application::Voip`、48kHz、1ch、56 kbps、In-band FEC、DTX 关闭）
 //!    压缩为约 70 字节的紧凑 `MicAudio` 载荷，并支持按设备 ID/名称热切换麦克风。
 //!
 //! @author kongweiguang
@@ -28,7 +28,7 @@ use crate::audio::{
     MIC_AUDIO_CHANNELS, MicrophoneAecProcessor, OPUS_AUDIO_FRAME_MS,
     OPUS_FRAME_SAMPLES_PER_CHANNEL, OpusAudioEncoder, STREAM_AUDIO_SAMPLE_RATE,
     capture::{
-        HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk, apply_hotswap_fade_in,
+        CpalOutputErrorSink, HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk, apply_hotswap_fade_in,
         build_raw_pcm_input_stream_from_device,
     },
     default_playback_reference_tap,
@@ -42,6 +42,7 @@ use crate::audio::{
 pub struct CpalMicrophoneCapturer {
     stream: Option<Stream>,
     rx: Receiver<RawPcmCaptureChunk>,
+    error_sink: CpalOutputErrorSink,
     aec: MicrophoneAecProcessor,
     encoder: OpusAudioEncoder,
     clean_pcm_scratch: Vec<f32>,
@@ -98,12 +99,13 @@ impl CpalMicrophoneCapturer {
         let rebind = AudioHotRebindTracker::new(epoch_handle, DEFAULT_AUDIO_REBIND_BACKOFF);
         let encoder = OpusAudioEncoder::new_microphone_mono()?;
         let aec = MicrophoneAecProcessor::new(reference_tap);
-        let (stream, rx) =
+        let (stream, rx, error_sink) =
             build_microphone_capture_stream(normalized.as_deref(), rebind.invalidated_flag())?;
 
         Ok(Self {
             stream: Some(stream),
             rx,
+            error_sink,
             aec,
             encoder,
             clean_pcm_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES_PER_CHANNEL),
@@ -128,12 +130,13 @@ impl CpalMicrophoneCapturer {
             let _ = resolve_input_device(&host, normalized.as_deref())?;
         }
         self.stream = None;
-        let (new_stream, new_rx) =
+        let (new_stream, new_rx, new_error_sink) =
             build_microphone_capture_stream(normalized.as_deref(), self.rebind.invalidated_flag())?;
         self.aec.reset_for_device_change();
         self.fade_in_remaining = HOTSWAP_FADE_IN_FRAMES_48K;
         self.stream = Some(new_stream);
         self.rx = new_rx;
+        self.error_sink = new_error_sink;
         self.selected_device = normalized;
         self.rebind.record_rebind_success(Instant::now());
         Ok(())
@@ -173,7 +176,7 @@ impl CpalMicrophoneCapturer {
         match try_open_with_default_fallback(self.selected_device.as_deref(), true, |target| {
             build_microphone_capture_stream(target, Arc::clone(&flag))
         }) {
-            Ok(((new_stream, new_rx), fell_back_to_default)) => {
+            Ok(((new_stream, new_rx, new_error_sink), fell_back_to_default)) => {
                 if fell_back_to_default {
                     info!(
                         previous = self.selected_device.as_deref().unwrap_or(""),
@@ -185,6 +188,7 @@ impl CpalMicrophoneCapturer {
                 self.fade_in_remaining = HOTSWAP_FADE_IN_FRAMES_48K;
                 self.stream = Some(new_stream);
                 self.rx = new_rx;
+                self.error_sink = new_error_sink;
                 self.rebind.record_rebind_success(now);
                 debug!(
                     rebind_count = self.rebind.rebind_count(),
@@ -218,6 +222,9 @@ impl AudioCapturer for CpalMicrophoneCapturer {
 
     fn capture_next(&mut self, timeout_ms: u32) -> Result<Option<AudioFrame>, AppError> {
         self.maybe_rebind_stream();
+        if let Some(kind) = self.error_sink.take_pending() {
+            warn!(?kind, "CPAL 麦克风输入流报告异步错误");
+        }
         if self.stream.is_none() {
             let sleep_ms = u64::from(timeout_ms).min(50);
             if sleep_ms > 0 {
@@ -269,7 +276,7 @@ impl AudioCapturer for CpalMicrophoneCapturer {
 fn build_microphone_capture_stream(
     device_selector: Option<&str>,
     invalidated: Arc<AtomicBool>,
-) -> Result<(Stream, Receiver<RawPcmCaptureChunk>), AppError> {
+) -> Result<(Stream, Receiver<RawPcmCaptureChunk>, CpalOutputErrorSink), AppError> {
     let host = cpal::default_host();
     let device = resolve_input_device(&host, device_selector)?;
     let supported = device

@@ -16,7 +16,7 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use nndesk_domain::{DeviceOs, PrivacyScreenMode};
+use nndesk_domain::{AccessMode, DeviceOs, PrivacyScreenMode};
 
 use crate::{
     session::{
@@ -24,6 +24,7 @@ use crate::{
         ack_tracker::SystemControlAckTracker,
         capabilities::{BannerTone, SessionFeature},
         capture_policy::can_open_session_topbar_popovers,
+        control_center_security::evaluate_host_audio_switch_gates,
     },
     theme::{
         ThemeTokens,
@@ -452,10 +453,19 @@ pub fn render_security_popover(
         .disabled_reason
         .clone()
         .unwrap_or_else(|| "远端暂不支持远程静音".to_owned());
-    let mute_subtitle = if !mute_cap.enabled {
-        mute_reason.clone()
-    } else if mute_pending {
+    let mute_gate = evaluate_host_audio_switch_gates(
+        view.is_streaming(),
+        view.effective_access_mode() == AccessMode::FullControl,
+        mute_cap.enabled,
+        mute_pending,
+        mute_pending,
+    );
+    let mute_subtitle = if mute_pending {
         "正在等待被控端确认…".to_owned()
+    } else if !mute_cap.enabled {
+        mute_reason.clone()
+    } else if let Some(reason) = mute_gate.disabled_reason.clone() {
+        reason
     } else if host_muted {
         "已静默远端外放（主控端仍可收听）".to_owned()
     } else {
@@ -464,7 +474,7 @@ pub fn render_security_popover(
 
     let privacy_disabled = !privacy_cap.enabled || privacy_pending;
     let lock_input_disabled = !lock_input_cap.enabled || lock_input_pending;
-    let mute_disabled = !mute_cap.enabled || mute_pending;
+    let mute_disabled = !mute_gate.mute_enabled;
     let priv_toast = if privacy_pending {
         "正在等待被控端确认防窥切换…".to_owned()
     } else {
@@ -478,7 +488,11 @@ pub fn render_security_popover(
     let mute_toast = if mute_pending {
         "正在等待被控端确认静音切换…".to_owned()
     } else {
-        mute_reason
+        mute_gate
+            .disabled_reason
+            .clone()
+            .or_else(|| mute_cap.disabled_reason.clone())
+            .unwrap_or_else(|| "远端暂不支持远程静音".to_owned())
     };
     let max_body_height = (f32::from(window.viewport_size().height) - 48.0).max(80.0);
 

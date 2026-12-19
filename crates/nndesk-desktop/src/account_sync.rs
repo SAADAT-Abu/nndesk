@@ -4,6 +4,8 @@
 //!
 //! @author kongweiguang
 
+#[path = "account_sync_registration.rs"]
+mod registration;
 #[path = "account_sync_relay.rs"]
 mod relay;
 #[path = "account_sync_tasks.rs"]
@@ -32,7 +34,7 @@ use nndesk_application::{
 use nndesk_domain::{AccessPolicy, EndpointIdentity};
 use nndesk_infrastructure::{EncryptedSecretVault, SqliteDeviceRepository, TomlSettingsStore};
 use nndesk_transport::IrohTransportEndpoint;
-use nndesk_ui::{AccountSessionSnapshot, ServerProbeResult};
+use nndesk_ui::{AccountSessionSnapshot, RegistrationMode, ServerProbeResult};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -502,36 +504,9 @@ impl AccountSyncManager {
             relay_status,
             relay_url: health.relay_url,
             relay_quic_port: effective_qad_port,
+            registration_mode: RegistrationMode::parse(&health.registration_mode),
+            embedded_relay_enabled: health.embedded_relay_enabled,
         })
-    }
-
-    /// 登录自建服务器账号：加密落盘 Token、同步中继地址、绑定本机设备并拉取账号设备清单。
-    pub async fn login(
-        self: &Arc<Self>,
-        server_url: &str,
-        username: &str,
-        password: &str,
-    ) -> Result<AccountSessionSnapshot, String> {
-        let normalized_url = ServerApiClient::normalize_base_url(server_url)?;
-        let auth = self.api.login(&normalized_url, username, password).await?;
-        self.finish_auth_session(normalized_url, auth.user.username, auth.token)
-            .await
-    }
-
-    /// 在自建服务器注册新账号并直接完成登录、设备注册与同步。
-    pub async fn register(
-        self: &Arc<Self>,
-        server_url: &str,
-        username: &str,
-        password: &str,
-    ) -> Result<AccountSessionSnapshot, String> {
-        let normalized_url = ServerApiClient::normalize_base_url(server_url)?;
-        let auth = self
-            .api
-            .register(&normalized_url, username, password, None)
-            .await?;
-        self.finish_auth_session(normalized_url, auth.user.username, auth.token)
-            .await
     }
 
     /// 退出登录（服务委派安全时序）：

@@ -15,6 +15,7 @@ use super::{
     AccountSessionSnapshot, InMemoryBridgeState, InstalledAppDescriptor, PortForwardRuleView,
     ServerProbeResult, TransferProgressItem, UiExtraPreferences,
 };
+use crate::RegistrationMode;
 
 #[path = "bridge_memory_fs.rs"]
 pub(super) mod fs;
@@ -86,7 +87,16 @@ pub(super) fn test_server_connection(server_url: &str) -> Result<ServerProbeResu
         relay_status: "自建中继就绪".to_owned(),
         relay_url: Some(trimmed.trim_end_matches('/').to_owned()),
         relay_quic_port: Some(7842),
+        registration_mode: RegistrationMode::Open,
+        embedded_relay_enabled: false,
     })
+}
+
+/// 模拟只读注册策略探测：内存桥接不联网，不修改中继偏好与会话，返回开放注册模式。
+pub(super) fn probe_server_registration_policy(
+    server_url: &str,
+) -> Result<ServerProbeResult, String> {
+    test_server_connection(server_url)
 }
 
 /// 一键更新内存态 `settings.relay_policy` 为指定自建私有中继并递增修订号。

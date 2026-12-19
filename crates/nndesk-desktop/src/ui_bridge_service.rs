@@ -33,17 +33,20 @@ use crate::{
 const HARDWARE_CODEC_COORDINATION_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// 在非 GPUI 主渲染线程（后台执行器或无头测试线程）有界等待 Tokio 异步任务完成，全模块严禁使用 `block_on`。
-pub(crate) fn await_off_gui<T, Fut>(
+pub(crate) fn await_off_gui<T, E, Fut>(
     runtime_handle: &tokio::runtime::Handle,
     timeout: Duration,
     fut: Fut,
-) -> Result<T, String>
+) -> Result<T, E>
 where
     T: Send + 'static,
-    Fut: Future<Output = Result<T, String>> + Send + 'static,
+    E: Send + From<String> + 'static,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
 {
     if is_real_gui_thread() {
-        return Err("内部安全拦截：禁止在 GPUI 主渲染线程同步等待网络或磁盘 I/O".to_owned());
+        return Err(E::from(
+            "内部安全拦截：禁止在 GPUI 主渲染线程同步等待网络或磁盘 I/O".to_owned(),
+        ));
     }
     let (tx, rx) = mpsc::sync_channel(1);
     runtime_handle.spawn(async move {
@@ -51,8 +54,10 @@ where
     });
     match rx.recv_timeout(timeout) {
         Ok(res) => res,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err("等待后台异步操作响应超时".to_owned()),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err("后台异步运行时已关闭".to_owned()),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(E::from("等待后台异步操作响应超时".to_owned())),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(E::from("后台异步运行时已关闭".to_owned()))
+        }
     }
 }
 
@@ -434,7 +439,7 @@ impl DesktopUiBridge {
                             "等待后台系统服务在途硬件编解码探测收敛未完成（保持已收敛偏好）：{err}"
                         );
                     }
-                    Ok(())
+                    Ok::<(), String>(())
                 },
             )
             .map_err(|err| (revision, err))

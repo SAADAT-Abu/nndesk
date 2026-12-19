@@ -1,9 +1,10 @@
 //! 基于纯 Rust `opus1`（RFC 6716 / libopus 1.6.1 等价移植）的超低延迟真 Opus 编解码引擎：
 //! - 采样率固定 `48_000 Hz`，标准帧长 `10 ms`（每声道 `480` 样本）；
-//! - 默认启用 `Application::RestrictedLowDelay`（算法前瞻仅 `2.5 ms`），彻底终结过去每秒 200 包裸 PCM16
-//!   占用 `1.56 Mbps` 的带宽浪费；
+//! - 系统立体声采用 `Application::Audio`（音乐/系统音质优先），麦克风语音采用 `Application::Voip`
+//!   （SILK/Hybrid 带内 LBRR FEC 实际生效）；关闭 DTX 防止系统音乐/环境音/语音尾音被门控切碎产生颤音；
 //! - 系统立体声默认 `112 kbps`（`96~128 kbps`）、麦克风单声道默认 `56 kbps`（`48~64 kbps`）；
-//! - 开启带内前向纠错（`InbandFec::On`）与预期丢包率提示，解码端原生支持 FEC 恢复与空包 PLC 插值隐藏。
+//! - 解码端诚实区分真带内 LBRR FEC（先校验 TOC 与 LBRR 标志）与原生 PLC，绝不把 CELT-only 的
+//!   `decode_fec` 回退静默误计为 FEC 恢复。
 //!
 //! @author kongweiguang
 
@@ -12,9 +13,10 @@ use std::num::NonZeroU32;
 use nndesk_application::AppError;
 use opus1::{Application, Bitrate, Channels, InbandFec, OpusDecoder, OpusEncoder, SampleRate};
 
+use crate::audio::STREAM_AUDIO_SAMPLE_RATE;
 use crate::audio::jitter_buffer::JitterPacketDecoder;
 #[cfg(feature = "desktop")]
-use crate::audio::{STREAM_AUDIO_SAMPLE_RATE, decode_pcm16_le_to_f32, samples_per_frame};
+use crate::audio::{decode_pcm16_le_to_f32, samples_per_frame};
 
 /// 真 Opus 超低延迟标准帧长（10 ms = 480 samples/ch @ 48kHz）。
 pub const OPUS_AUDIO_FRAME_MS: u8 = 10;
@@ -48,32 +50,57 @@ pub struct OpusAudioEncoder {
 }
 
 impl OpusAudioEncoder {
-    /// 创建被控端系统音频立体声超低延迟编码器（`RestrictedLowDelay`, 48kHz, 2ch, 112kbps, In-band FEC）。
+    /// 创建被控端系统音频立体声编码器（`Application::Audio`, 48kHz, 2ch, 112kbps, In-band FEC, DTX 关闭）。
+    ///
+    /// 设计取舍：系统音频包含音乐/视频/提示音与语音尾音，使用 `Application::Audio` 保留完整音质，
+    /// 并禁用 DTX 避免静音检测把弱音/尾音切碎成断续帧造成远端颤音。
     pub fn new_system_stereo() -> Result<Self, AppError> {
-        Self::new_with_application(
+        Self::new_with_options(
             2,
             OPUS_STEREO_DEFAULT_BITRATE_BPS,
-            Application::RestrictedLowDelay,
+            Application::Audio,
             10,
+            false,
         )
     }
 
-    /// 创建主控端麦克风单声道超低延迟编码器（`RestrictedLowDelay`, 48kHz, 1ch, 56kbps, In-band FEC）。
+    /// 创建主控端麦克风单声道编码器（`Application::Voip`, 48kHz, 1ch, 56kbps, In-band FEC, DTX 关闭）。
+    ///
+    /// 语音模式走 SILK/Hybrid 才能在后续包中携带真实的低码率 LBRR 冗余副本；
+    /// 禁用 DTX 避免说话停顿/尾音被门控切断造成断续感。
     pub fn new_microphone_mono() -> Result<Self, AppError> {
-        Self::new_with_application(
+        Self::new_with_options(
             1,
             OPUS_MONO_DEFAULT_BITRATE_BPS,
-            Application::RestrictedLowDelay,
+            Application::Voip,
             15,
+            false,
         )
     }
 
-    /// 创建指定声道、比特率与应用模式的 48kHz Opus 编码器（支持测试 VoIP SILK 带内 LBRR FEC 与超低延迟 CELT）。
+    /// 创建指定声道、比特率与应用模式的 48kHz Opus 编码器（兼容既有调用，默认关闭 DTX）。
     pub fn new_with_application(
         channels: u8,
         bitrate_bps: u32,
         application: Application,
         expected_loss_perc: u8,
+    ) -> Result<Self, AppError> {
+        Self::new_with_options(
+            channels,
+            bitrate_bps,
+            application,
+            expected_loss_perc,
+            false,
+        )
+    }
+
+    /// 创建指定声道、比特率、应用模式、预期丢包率与 DTX 开关的 48kHz Opus 编码器。
+    pub fn new_with_options(
+        channels: u8,
+        bitrate_bps: u32,
+        application: Application,
+        expected_loss_perc: u8,
+        dtx: bool,
     ) -> Result<Self, AppError> {
         let opus_ch = parse_opus_channels(channels)?;
         let clamped_bps = clamp_bitrate_for_channels(channels, bitrate_bps);
@@ -85,8 +112,7 @@ impl OpusAudioEncoder {
         let nz_bps = NonZeroU32::new(clamped_bps).unwrap_or(NonZeroU32::MIN);
         inner.set_bitrate(Bitrate::BitsPerSecond(nz_bps));
         inner.set_inband_fec(InbandFec::On);
-        // 启用 Opus DTX（不连续传输）：远端静音/无声时段将 10ms 帧自动压为 1~2B 舒适噪声包，显著降低空闲网络与解码 CPU 占用。
-        inner.set_dtx(true);
+        inner.set_dtx(dtx);
         inner
             .set_packet_loss_perc(expected_loss_perc.min(100))
             .map_err(|err| AppError::Media(format!("设置 Opus 丢包率预期失败：{err}")))?;
@@ -170,9 +196,23 @@ impl OpusAudioEncoder {
                 &mut self.packet_scratch,
             )
             .map_err(|err| AppError::Media(format!("Opus 帧编码失败：{err}")))?;
+        if encoded_len == 0 || encoded_len > MAX_OPUS_PACKET_BYTES {
+            return Err(AppError::Media(format!(
+                "Opus 10ms 编码输出长度异常：{encoded_len} 字节"
+            )));
+        }
+        let packet = &self.packet_scratch[..encoded_len];
+        // 校验编码产物 TOC 声明的实际帧时长确为 10ms（480 samples/ch @ 48kHz），防止帧长错位累积时间轴漂移。
+        let declared_samples = opus1::packet::nb_samples(packet, SampleRate::Hz48000)
+            .map_err(|err| AppError::Media(format!("Opus 编码包 TOC 帧长非法：{err}")))?;
+        if declared_samples != OPUS_FRAME_SAMPLES_PER_CHANNEL {
+            return Err(AppError::Media(format!(
+                "Opus 10ms 编码包实际声明帧长为 {declared_samples} samples/ch，期望 {OPUS_FRAME_SAMPLES_PER_CHANNEL}"
+            )));
+        }
 
         out.clear();
-        out.extend_from_slice(&self.packet_scratch[..encoded_len]);
+        out.extend_from_slice(packet);
         Ok(())
     }
 }
@@ -220,13 +260,34 @@ impl OpusAudioDecoder {
         Ok(decoded_per_ch)
     }
 
+    /// 重置解码器内部历史状态（流重启/序号重置时调用，避免旧流音频与预测状态串入新流）。
+    pub fn reset(&mut self) {
+        self.inner.reset_state();
+    }
+
+    /// 检查给定 Opus 包是否真的携带带内 LBRR FEC 冗余副本。
+    ///
+    /// 设计约束：`opus1::packet::has_lbrr` 对 CELT-only 包直接返回 `false`；
+    /// 只有返回 `true` 的包才允许调用 `decode_fec`，否则 libopus 会静默退化为 PLC，
+    /// 造成统计上把合成 PLC 误报为真 FEC 恢复。
+    pub fn packet_has_inband_fec(packet: &[u8]) -> bool {
+        !packet.is_empty() && opus1::packet::has_lbrr(packet).unwrap_or(false)
+    }
+
     /// 使用丢失包紧邻下一包（`seq + 1`）的带内 FEC 数据恢复 `frame_samples_per_ch` 帧音频写入 `out`。
+    ///
+    /// 若后续包未实际携带 LBRR FEC 冗余（例如 CELT-only 包），返回 `Ok(0)` 且不调用 `decode_fec`，
+    /// 交由抖动缓冲诚实回退到 PLC 并分别统计。
     pub fn decode_fec(
         &mut self,
         next_packet: &[u8],
         frame_samples_per_ch: usize,
         out: &mut Vec<f32>,
     ) -> Result<usize, AppError> {
+        if !Self::packet_has_inband_fec(next_packet) {
+            out.clear();
+            return Ok(0);
+        }
         let target = normalize_opus_plc_frame_size(frame_samples_per_ch);
         let ch = usize::from(self.channels);
         let decoded_per_ch = self
@@ -255,6 +316,18 @@ impl OpusAudioDecoder {
 }
 
 impl JitterPacketDecoder for OpusAudioDecoder {
+    fn validate_packet_duration(&self, payload: &[u8], frame_ms: u8) -> Result<(), AppError> {
+        let expected = (STREAM_AUDIO_SAMPLE_RATE as usize * usize::from(frame_ms) / 1000).max(1);
+        let actual = opus1::packet::nb_samples(payload, SampleRate::Hz48000)
+            .map_err(|err| AppError::Media(format!("Opus TOC 时长解析失败：{err}")))?;
+        if actual != expected {
+            return Err(AppError::Media(format!(
+                "Opus TOC 时长 {actual} samples/ch 与线缆 frame_ms={frame_ms}（期望 {expected}）不一致"
+            )));
+        }
+        Ok(())
+    }
+
     fn decode_packet(&mut self, payload: &[u8], out: &mut Vec<f32>) -> Result<(), AppError> {
         let _ = self.decode(payload, out)?;
         Ok(())
@@ -281,6 +354,10 @@ impl JitterPacketDecoder for OpusAudioDecoder {
         let _ = Self::decode_plc(self, frame_samples_per_ch, out)?;
         Ok(())
     }
+
+    fn reset(&mut self) {
+        OpusAudioDecoder::reset(self);
+    }
 }
 
 /// 播放器自适应载荷解码器：主路径走真 Opus FEC/PLC 解码，同时兼容本地单元测试直接注入的定长裸 PCM16 帧。
@@ -303,6 +380,15 @@ impl PlayerPacketDecoder {
 
 #[cfg(feature = "desktop")]
 impl JitterPacketDecoder for PlayerPacketDecoder {
+    fn validate_packet_duration(&self, payload: &[u8], frame_ms: u8) -> Result<(), AppError> {
+        let legacy_5ms_stereo_bytes =
+            samples_per_frame(STREAM_AUDIO_SAMPLE_RATE, 2, 5) * std::mem::size_of::<i16>();
+        if frame_ms == 5 && payload.len() == legacy_5ms_stereo_bytes {
+            return Ok(());
+        }
+        self.opus.validate_packet_duration(payload, frame_ms)
+    }
+
     fn decode_packet(&mut self, payload: &[u8], out: &mut Vec<f32>) -> Result<(), AppError> {
         // 仅当载荷字节数严格等于 5ms 48kHz 裸 PCM16 测试帧（960B 双声道）时按裸 PCM16 解包；
         // 真实 10ms Opus 包仅 60~200B，绝不会误命中该单测兼容分支。
@@ -339,6 +425,10 @@ impl JitterPacketDecoder for PlayerPacketDecoder {
     ) -> Result<(), AppError> {
         let _ = self.opus.decode_plc(frame_samples_per_ch, out)?;
         Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.opus.reset();
     }
 }
 

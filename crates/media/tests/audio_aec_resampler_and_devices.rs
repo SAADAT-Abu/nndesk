@@ -112,6 +112,8 @@ fn stateful_resampler_preserves_phase_continuity_across_chunk_boundaries() {
 fn microphone_aec3_cancels_speaker_playback_echo_via_reference_tap() {
     let tap = Arc::new(AudioRenderReferenceTap::new());
     let mut aec = MicrophoneAecProcessor::new(Some(Arc::clone(&tap)));
+    let mut reference_producer = tap.take_producer().expect("测试独占 AEC 参考生产者");
+    assert!(tap.prepare_render(STREAM_AUDIO_SAMPLE_RATE));
 
     // 模拟 3 秒宽带调制信号（全频带辅音噪声 + 语音包络，匹配真实外放会议频谱激励）。
     let total_frames = 300usize;
@@ -147,7 +149,7 @@ fn microphone_aec3_cancels_speaker_playback_echo_via_reference_tap() {
                 stereo_20ms.push(s);
                 stereo_20ms.push(s);
             }
-            tap.push_rendered_interleaved(&stereo_20ms, STREAM_AUDIO_SAMPLE_RATE, 2);
+            reference_producer.push_downmixed_mono(&stereo_20ms, 2);
         }
 
         let start = frame_idx * OPUS_FRAME_SAMPLES_PER_CHANNEL;

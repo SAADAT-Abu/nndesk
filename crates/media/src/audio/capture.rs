@@ -27,7 +27,7 @@ use nndesk_application::{
 use tracing::{debug, info, warn};
 
 pub(crate) use crate::audio::cpal_stream::{
-    HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk, apply_hotswap_fade_in,
+    CpalOutputErrorSink, HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk, apply_hotswap_fade_in,
     build_raw_pcm_input_stream_from_device,
 };
 #[cfg(windows)]
@@ -119,6 +119,7 @@ enum LoopbackBackend {
     Cpal {
         _stream: Stream,
         rx: Receiver<RawPcmCaptureChunk>,
+        errors: CpalOutputErrorSink,
     },
 }
 
@@ -224,6 +225,15 @@ impl CpalAudioCapturer {
         }
     }
 
+    /// Windows 诊断辅助：返回原生 WASAPI 采集队列因满载而丢弃的旧 PCM 块累计数。
+    #[cfg(windows)]
+    pub fn wasapi_dropped_chunks(&self) -> Option<u64> {
+        match &self.backend {
+            Some(LoopbackBackend::Wasapi(s)) => Some(s.dropped_chunks()),
+            _ => None,
+        }
+    }
+
     /// 主动触发一次默认音频设备重绑检查（供 UI 刷新或集成测试触发）。
     pub fn trigger_device_rebind(&self) {
         self.rebind.bump_epoch();
@@ -293,16 +303,17 @@ impl AudioCapturer for CpalAudioCapturer {
         };
 
         let timeout = Duration::from_millis(u64::from(timeout_ms));
+        if let LoopbackBackend::Cpal { errors, .. } = backend
+            && let Some(kind) = errors.take_pending()
+        {
+            warn!(?kind, "CPAL 环回音频输入流报告异步错误");
+        }
         let recv_result = match backend {
             #[cfg(windows)]
-            LoopbackBackend::Wasapi(s) => {
-                s.receiver()
-                    .recv_timeout(timeout)
-                    .map(|c| RawPcmCaptureChunk {
-                        samples: c.samples,
-                        timestamp_us: c.timestamp_us,
-                    })
-            }
+            LoopbackBackend::Wasapi(s) => s
+                .receiver()
+                .recv_timeout(timeout)
+                .map(|c| RawPcmCaptureChunk::new(c.samples, c.timestamp_us)),
             LoopbackBackend::Cpal { rx, .. } => rx.recv_timeout(timeout),
         };
 
@@ -389,7 +400,7 @@ fn open_loopback_backend(
         STREAM_AUDIO_CHANNELS,
         OPUS_AUDIO_FRAME_MS,
     );
-    let (stream, rx) = build_raw_pcm_input_stream_from_device(
+    let (stream, rx, errors) = build_raw_pcm_input_stream_from_device(
         &device,
         supported,
         usize::from(STREAM_AUDIO_CHANNELS),
@@ -400,5 +411,6 @@ fn open_loopback_backend(
     Ok(LoopbackBackend::Cpal {
         _stream: stream,
         rx,
+        errors,
     })
 }

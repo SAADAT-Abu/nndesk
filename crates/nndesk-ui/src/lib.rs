@@ -31,10 +31,11 @@ pub use bridge::{
     FsDirectoryListing, HardwareCodecMode, HardwareCodecStatusSnapshot, HostPlatformCapabilities,
     HostServiceStatusSnapshot, InMemoryUiBridge, IncomingControllerSession, InstalledAppDescriptor,
     LocalNetProbeSnapshot, LocalNodeStatus, MacKeyMapping, MacModifierTarget,
-    OfferedRemoteFilesSummary, PeripheralDriverSnapshot, PortForwardRuleView, RemoteFsEntry,
-    RemoteFsEntryKind, ServerProbeResult, SessionCommandBridge, SessionLaunchRequest,
-    SystemControlAck, SystemControlKind, TransferProgressItem, UiAppBridge, UiExtraPreferences,
-    UpdatePhase, UpdateStatusSnapshot, VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
+    OfferedRemoteFilesSummary, PeripheralDriverSnapshot, PortForwardRuleView, RegistrationError,
+    RegistrationErrorKind, RegistrationMode, RemoteFsEntry, RemoteFsEntryKind, ServerProbeResult,
+    SessionCommandBridge, SessionLaunchRequest, SystemControlAck, SystemControlKind,
+    TransferProgressItem, UiAppBridge, UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot,
+    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 pub use console::{
     ConsoleNav, MainConsoleView,
@@ -49,11 +50,13 @@ pub use console::{
 pub use controlled_banner::{HostControlledBannerView, format_duration_hms};
 pub use file_transfer::FileTransferView;
 pub use session::{
-    RemoteSessionView,
+    HostAudioSwitchGate, RemoteSessionView,
     capabilities::{
         AckOutcome, BannerTone, ControlCapabilityDecision, SessionFeature, SystemControlAckTracker,
-        TrackedSystemControlAck, evaluate_feature_capability, resolve_local_display_spec,
+        TrackedSystemControlAck, evaluate_feature_capability, localize_permission_label,
+        resolve_effective_access_mode, resolve_local_display_spec,
     },
+    evaluate_host_audio_switch_gates, evaluate_host_audio_switch_gates_with_confirmation,
     fullscreen_hud::{FULLSCREEN_INITIAL_REVEAL_DURATION, FullscreenHudState},
     input_bridge::{
         InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, LocalShortcutAction,
@@ -64,6 +67,7 @@ pub use session::{
         key_name_to_scancode, map_mouse_button, remote_passthrough_key_bindings,
         resolve_key_name_to_hid, settings_shortcut_labels_for_os, to_modifier_flags,
     },
+    restore_host_audio_switch_disabled,
     video_canvas::{
         CursorOverlayStore, ScaleMode, VideoFrameStore, ViewportGeometry,
         WHEEL_MICRO_STEPS_PER_NOTCH, WHEEL_PIXELS_PER_NOTCH, compute_cursor_overlay_bounds,

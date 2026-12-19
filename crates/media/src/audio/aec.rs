@@ -7,7 +7,7 @@
 //! @author kongweiguang
 
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
@@ -19,8 +19,10 @@ use sonora::{
 use sonora_aec3::config::EchoCanceller3Config;
 
 use crate::audio::{
-    STREAM_AUDIO_SAMPLE_RATE, opus_codec::OPUS_FRAME_SAMPLES_PER_CHANNEL,
-    resampler::StatefulResampler, ring_buffer::LockFreeAudioRingBuffer,
+    STREAM_AUDIO_SAMPLE_RATE,
+    opus_codec::OPUS_FRAME_SAMPLES_PER_CHANNEL,
+    resampler::StatefulResampler,
+    ring_buffer::{LockFreeAudioRingBuffer, SpscConsumer, SpscProducer},
 };
 
 /// 远端播放参考流无锁环形缓冲容量（32768 个单声道样本 ≈ 680ms @ 48kHz，吸收采集/播放启动抖动）。
@@ -41,7 +43,8 @@ pub fn default_playback_reference_tap() -> Arc<AudioRenderReferenceTap> {
 
 /// 本地播放远端音频的无锁旁路采集点（连接 `CpalAudioPlayer` 输出回调 -> `MicrophoneAecProcessor` 参考输入）。
 pub struct AudioRenderReferenceTap {
-    ring: LockFreeAudioRingBuffer,
+    producer: Mutex<Option<SpscProducer>>,
+    consumer: Mutex<Option<SpscConsumer>>,
     sample_rate: AtomicU32,
     device_epoch: AtomicU64,
     active: AtomicBool,
@@ -56,8 +59,11 @@ impl Default for AudioRenderReferenceTap {
 impl AudioRenderReferenceTap {
     /// 创建独立的远端播放参考音频无锁旁路缓冲。
     pub fn new() -> Self {
+        let (producer, consumer) =
+            LockFreeAudioRingBuffer::with_min_capacity(RENDER_TAP_CAPACITY_SAMPLES).split();
         Self {
-            ring: LockFreeAudioRingBuffer::with_min_capacity(RENDER_TAP_CAPACITY_SAMPLES),
+            producer: Mutex::new(Some(producer)),
+            consumer: Mutex::new(Some(consumer)),
             sample_rate: AtomicU32::new(STREAM_AUDIO_SAMPLE_RATE),
             device_epoch: AtomicU64::new(0),
             active: AtomicBool::new(false),
@@ -77,15 +83,44 @@ impl AudioRenderReferenceTap {
         self.device_epoch.load(Ordering::Acquire)
     }
 
-    /// 在实时播放回调中无锁推入即将送往扬声器渲染的交错 `f32` 样本（自动求均值下混为单声道，零锁零分配）。
-    pub fn push_rendered_interleaved(&self, samples: &[f32], sample_rate: u32, channels: usize) {
-        if samples.is_empty() || sample_rate == 0 || channels == 0 {
-            return;
+    /// 交接唯一实时参考生产者；仅播放器/渲染器构造期调用，回调内不持锁。
+    pub fn take_producer(&self) -> Option<SpscProducer> {
+        self.producer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    /// 交接唯一 AEC 参考消费者；仅处理器构造期调用。
+    pub fn take_consumer(&self) -> Option<SpscConsumer> {
+        self.consumer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    /// 设备重绑后归还生产者，允许下一个播放会话复用同一个参考 tap。
+    pub fn release_producer(&self, producer: SpscProducer) {
+        let mut slot = self.producer.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(producer);
         }
-        self.sample_rate.store(sample_rate, Ordering::Relaxed);
-        if self.active.load(Ordering::Relaxed) {
-            let _ = self.ring.push_downmixed_mono(samples, channels);
+    }
+
+    /// 处理器销毁后归还消费者，避免重复重绑时泄漏端点。
+    pub fn release_consumer(&self, consumer: SpscConsumer) {
+        let mut slot = self.consumer.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(consumer);
         }
+    }
+
+    /// 实时回调只更新原子采样率并读取订阅状态，返回是否需要写参考样本。
+    pub fn prepare_render(&self, sample_rate: u32) -> bool {
+        if sample_rate > 0 {
+            self.sample_rate.store(sample_rate, Ordering::Relaxed);
+        }
+        self.active.load(Ordering::Relaxed)
     }
 
     /// 标记当前是否有活跃麦克风回声消除器正在订阅参考音频（无麦克风开启时播放回调跳过拷贝零开销）。
@@ -97,17 +132,13 @@ impl AudioRenderReferenceTap {
     pub fn current_sample_rate(&self) -> u32 {
         self.sample_rate.load(Ordering::Relaxed).max(8_000)
     }
-
-    /// 消费者侧无锁拉取最多 `max_samples` 个单声道参考样本。
-    pub fn pop_mono_samples(&self, out: &mut Vec<f32>, max_samples: usize) -> usize {
-        self.ring.pop_into(out, max_samples)
-    }
 }
 
 /// 基于 WebRTC AEC3（`sonora` + `sonora-aec3`）的 48kHz 10ms 实时麦克风回声消除处理器。
 pub struct MicrophoneAecProcessor {
     apm: AudioProcessing,
     reference_tap: Option<Arc<AudioRenderReferenceTap>>,
+    reference_consumer: Option<SpscConsumer>,
     observed_render_epoch: u64,
     render_resampler: StatefulResampler,
     raw_render_scratch: Vec<f32>,
@@ -122,6 +153,7 @@ impl MicrophoneAecProcessor {
     /// 创建绑定可选远端播放参考旁路句柄的 WebRTC AEC3 处理器（采样率 48kHz，单声道 10ms = 480 samples）。
     pub fn new(reference_tap: Option<Arc<AudioRenderReferenceTap>>) -> Self {
         let observed_render_epoch = reference_tap.as_ref().map_or(0, |tap| tap.device_epoch());
+        let reference_consumer = reference_tap.as_ref().and_then(|tap| tap.take_consumer());
         if let Some(tap) = &reference_tap {
             tap.set_subscriber_active(true);
         }
@@ -147,6 +179,7 @@ impl MicrophoneAecProcessor {
         Self {
             apm,
             reference_tap,
+            reference_consumer,
             observed_render_epoch,
             render_resampler: StatefulResampler::new(
                 STREAM_AUDIO_SAMPLE_RATE,
@@ -165,9 +198,11 @@ impl MicrophoneAecProcessor {
 
     /// 在麦克风或本地扬声器发生设备热切换后重置参考队列、重采样相位与 AEC3 自适应延迟滤波器。
     pub fn reset_for_device_change(&mut self) {
-        if let Some(tap) = &self.reference_tap {
+        if let Some(consumer) = self.reference_consumer.as_mut() {
             self.raw_render_scratch.clear();
-            let _ = tap.pop_mono_samples(&mut self.raw_render_scratch, RENDER_TAP_CAPACITY_SAMPLES);
+            let _ = consumer.pop_into(&mut self.raw_render_scratch, RENDER_TAP_CAPACITY_SAMPLES);
+        }
+        if let Some(tap) = &self.reference_tap {
             self.observed_render_epoch = tap.device_epoch();
         }
         self.raw_render_scratch.clear();
@@ -251,7 +286,9 @@ impl MicrophoneAecProcessor {
             .ensure_format(tap_rate, 1, STREAM_AUDIO_SAMPLE_RATE, 1);
 
         self.raw_render_scratch.clear();
-        let popped = tap.pop_mono_samples(&mut self.raw_render_scratch, 8_192);
+        let popped = self.reference_consumer.as_mut().map_or(0, |consumer| {
+            consumer.pop_into(&mut self.raw_render_scratch, 8_192)
+        });
         if popped > 0 {
             self.render_resampler
                 .process(&self.raw_render_scratch, &mut self.resampled_render_scratch);
@@ -292,6 +329,9 @@ impl Drop for MicrophoneAecProcessor {
     fn drop(&mut self) {
         if let Some(tap) = &self.reference_tap {
             tap.set_subscriber_active(false);
+            if let Some(consumer) = self.reference_consumer.take() {
+                tap.release_consumer(consumer);
+            }
         }
     }
 }

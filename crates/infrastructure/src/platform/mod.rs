@@ -123,6 +123,8 @@ mod win_mtt_xml;
 pub(crate) mod win_policy_config_com;
 #[cfg(feature = "desktop")]
 pub mod win_power;
+#[cfg(all(feature = "desktop", windows))]
+pub(crate) mod win_power_audio;
 #[cfg(feature = "desktop")]
 pub(crate) mod win_power_backend;
 #[cfg(all(feature = "desktop", windows))]
@@ -153,9 +155,10 @@ pub mod wol;
 pub use clipboard::*;
 #[cfg(feature = "desktop")]
 pub use linux_power::{
-    DualLayerInhibitStatus, LinuxPowerControl, LinuxSleepInhibitBackend, LinuxSleepInhibitor,
-    SessionInhibitProvider, linux_host_capabilities, parse_pactl_muted_output,
-    parse_wpctl_muted_output, sanitize_linux_inhibit_reason,
+    AlsaMuteBaseline, DualLayerInhibitStatus, LinuxAudioBackend, LinuxAudioBaseline,
+    LinuxPowerControl, LinuxSleepInhibitBackend, LinuxSleepInhibitor, SessionInhibitProvider,
+    linux_host_capabilities, parse_amixer_mute_baseline, parse_pactl_muted_output,
+    parse_wpctl_inspect_id, parse_wpctl_muted_output, sanitize_linux_inhibit_reason,
 };
 #[cfg(feature = "desktop")]
 pub use linux_service::{
@@ -181,9 +184,14 @@ pub use mac_pasteboard_promise::{
 };
 #[cfg(feature = "desktop")]
 pub use mac_power::{
-    MAC_ASSERTION_TYPE_DISPLAY_SLEEP, MAC_ASSERTION_TYPE_SYSTEM_SLEEP, MacPowerControl,
-    MacSleepInhibitor, list_mac_installed_apps_v2, mac_host_capabilities,
-    mac_privacy_command_revoked, sanitize_mac_assertion_reason,
+    HostMuteProbe, HostMuteSupportMode, MAC_ASSERTION_TYPE_DISPLAY_SLEEP,
+    MAC_ASSERTION_TYPE_SYSTEM_SLEEP, MacAudioBaseline, MacAudioTransactionStatus, MacChannelValue,
+    MacPowerControl, MacSleepInhibitor, apply_mac_mute_targets, apply_mac_mute_transaction,
+    apply_mac_value_transaction, decide_host_mute_support, is_valid_core_audio_device_uid,
+    list_mac_installed_apps_v2, mac_host_capabilities, mac_privacy_command_revoked,
+    parse_stream_configuration_channel_count, probe_default_output_mute_support,
+    restore_mac_audio_baseline, restore_mac_audio_transaction, sanitize_mac_assertion_reason,
+    should_reprobe_mac_default_after_set_failure,
 };
 #[cfg(feature = "desktop")]
 pub use mac_privacy_curtain::*;

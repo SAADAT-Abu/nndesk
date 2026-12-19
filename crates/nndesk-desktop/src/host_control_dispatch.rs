@@ -369,12 +369,12 @@ pub(super) fn dispatch_authorized_side_effects(
         }
         ControlMessage::SystemControlAckTracked { .. } => {}
         ControlMessage::MuteHostAudio { muted } if ctx.granted_mode == AccessMode::FullControl => {
-            let sys = Arc::clone(&ctx.system_control);
+            let guard = ctx.power_guard.clone();
             spawn_bounded_system_ack_op(
                 Arc::clone(ctx),
                 SystemControlKind::MuteHostAudio,
                 "切换被控端物理扬声器静音",
-                move || sys.set_host_audio_muted(muted),
+                move || guard.run_host_mute_operation(muted),
                 move |guard| guard.set_host_audio_muted_state(muted),
             );
         }

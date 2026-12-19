@@ -278,7 +278,7 @@ fn login_auto_switches_default_n0_to_custom_relay_and_apply_custom_relay_persist
 
     // 2. 注册并登录：从 DefaultN0 自动切换并持久化为 Custom(ADVERTISED_RELAY_URL)
     let snap = bridge
-        .register_account(&server_url, "bob", "secret-pass-8b")
+        .register_account(&server_url, "bob", "secret-pass-8b", None)
         .expect("register account");
     assert!(snap.signed_in);
     assert_eq!(

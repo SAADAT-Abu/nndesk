@@ -239,53 +239,97 @@ impl ParameterSetCache {
         })
     }
 
-    /// 若当前帧为 IDR 且缺少 SPS/PPS（或 HEVC 缺少 VPS），则将缓存的参数集前置到 `out` 顶部。
+    /// 若当前帧为 IDR，则按编码标准规范顺序（H.264: `SPS, PPS`；HEVC: `VPS, SPS, PPS`）
+    /// 重排并补齐缺失参数集，再拼接全部非参数集载荷。
+    ///
+    /// 根因约束：历史实现仅在缺失槽位前追加，若 IDR 已内联 SPS 却缺 PPS，会把 PPS 插到
+    /// SPS 之前破坏 Annex-B 严格参数集顺序；此处统一重建规范序列，保证已存在与缓存补齐都严格有序。
     pub fn ensure_parameter_sets_on_idr(
         &self,
         codec: VideoCodecKind,
         summary: AccessUnitSummary,
         out: &mut Vec<u8>,
     ) {
-        if !summary.has_idr {
+        if !summary.has_idr || codec == VideoCodecKind::Av1 {
             return;
         }
-        let mut prefix = Vec::new();
-        match codec {
-            VideoCodecKind::H264 => {
-                if !summary.has_sps
-                    && let Some(sps) = &self.sps
-                {
-                    prefix.extend_from_slice(sps);
+        let nals = iter_annex_b_nals(out);
+        if nals.is_empty() {
+            return;
+        }
+        // 已经完整且有序的 IDR 必须逐字节保持不变，避免无意义重写吞掉空 NAL 或尾部填充。
+        if has_canonical_complete_parameter_sets(codec, &nals) {
+            return;
+        }
+        let mut existing_vps: Vec<&[u8]> = Vec::new();
+        let mut existing_sps: Vec<&[u8]> = Vec::new();
+        let mut existing_pps: Vec<&[u8]> = Vec::new();
+        let mut leading_aud: Vec<&[u8]> = Vec::new();
+        let mut payload: Vec<&[u8]> = Vec::new();
+        let mut in_leading_prefix = true;
+        for nal in &nals {
+            if nal.body.is_empty() {
+                continue;
+            }
+            if in_leading_prefix && is_access_unit_delimiter(codec, nal.body) {
+                leading_aud.push(nal.with_start_code);
+                continue;
+            }
+            in_leading_prefix = false;
+            match codec {
+                VideoCodecKind::H264 => match nal.body[0] & 0x1F {
+                    7 => existing_sps.push(nal.with_start_code),
+                    8 => existing_pps.push(nal.with_start_code),
+                    _ => payload.push(nal.with_start_code),
+                },
+                VideoCodecKind::Hevc => match (nal.body[0] >> 1) & 0x3F {
+                    32 => existing_vps.push(nal.with_start_code),
+                    33 => existing_sps.push(nal.with_start_code),
+                    34 => existing_pps.push(nal.with_start_code),
+                    _ => payload.push(nal.with_start_code),
+                },
+                VideoCodecKind::Av1 => continue,
+            }
+        }
+        let mut canonical = Vec::with_capacity(out.len());
+        // AUD 属于访问单元前缀，必须留在参数集之前；后续 AUD 则按普通载荷保留相对顺序。
+        for aud in leading_aud {
+            canonical.extend_from_slice(aud);
+        }
+        // 同类型参数集可能合法出现多份（例如多套 SPS/PPS），重排只能改变组间顺序，绝不能丢包。
+        if codec == VideoCodecKind::Hevc {
+            if existing_vps.is_empty() {
+                if let Some(vps) = self.vps.as_deref() {
+                    canonical.extend_from_slice(vps);
                 }
-                if !summary.has_pps
-                    && let Some(pps) = &self.pps
-                {
-                    prefix.extend_from_slice(pps);
+            } else {
+                for vps in existing_vps {
+                    canonical.extend_from_slice(vps);
                 }
             }
-            VideoCodecKind::Hevc => {
-                if !summary.has_vps
-                    && let Some(vps) = &self.vps
-                {
-                    prefix.extend_from_slice(vps);
-                }
-                if !summary.has_sps
-                    && let Some(sps) = &self.sps
-                {
-                    prefix.extend_from_slice(sps);
-                }
-                if !summary.has_pps
-                    && let Some(pps) = &self.pps
-                {
-                    prefix.extend_from_slice(pps);
-                }
+        }
+        if existing_sps.is_empty() {
+            if let Some(sps) = self.sps.as_deref() {
+                canonical.extend_from_slice(sps);
             }
-            VideoCodecKind::Av1 => {}
+        } else {
+            for sps in existing_sps {
+                canonical.extend_from_slice(sps);
+            }
         }
-        if !prefix.is_empty() {
-            prefix.extend_from_slice(out);
-            *out = prefix;
+        if existing_pps.is_empty() {
+            if let Some(pps) = self.pps.as_deref() {
+                canonical.extend_from_slice(pps);
+            }
+        } else {
+            for pps in existing_pps {
+                canonical.extend_from_slice(pps);
+            }
         }
+        for unit in payload {
+            canonical.extend_from_slice(unit);
+        }
+        *out = canonical;
     }
 }
 
@@ -298,6 +342,66 @@ pub const fn nal_unit_type(codec: VideoCodecKind, nal_body: &[u8]) -> Option<u8>
         VideoCodecKind::H264 => Some(nal_body[0] & 0x1F),
         VideoCodecKind::Hevc => Some((nal_body[0] >> 1) & 0x3F),
         VideoCodecKind::Av1 => None,
+    }
+}
+
+/// 判断裸 NAL 是否为 Access Unit Delimiter（H.264 type 9；HEVC type 35）。
+fn is_access_unit_delimiter(codec: VideoCodecKind, nal_body: &[u8]) -> bool {
+    matches!(
+        (codec, nal_unit_type(codec, nal_body)),
+        (VideoCodecKind::H264, Some(9)) | (VideoCodecKind::Hevc, Some(35))
+    )
+}
+
+/// 判断 IDR 是否已携带完整参数集且组内、组间顺序均规范；此类帧无需重写。
+fn has_canonical_complete_parameter_sets(codec: VideoCodecKind, nals: &[AnnexBNal<'_>]) -> bool {
+    let mut last_rank = 0u8;
+    let mut payload_started = false;
+    let mut in_leading_prefix = true;
+    let mut has_vps = false;
+    let mut has_sps = false;
+    let mut has_pps = false;
+    for nal in nals {
+        if nal.body.is_empty() {
+            continue;
+        }
+        if in_leading_prefix && is_access_unit_delimiter(codec, nal.body) {
+            continue;
+        }
+        in_leading_prefix = false;
+        let rank = match codec {
+            VideoCodecKind::H264 => match nal.body[0] & 0x1F {
+                7 => Some(0),
+                8 => Some(1),
+                _ => None,
+            },
+            VideoCodecKind::Hevc => match (nal.body[0] >> 1) & 0x3F {
+                32 => Some(0),
+                33 => Some(1),
+                34 => Some(2),
+                _ => None,
+            },
+            VideoCodecKind::Av1 => return false,
+        };
+        if let Some(rank) = rank {
+            if payload_started || rank < last_rank {
+                return false;
+            }
+            last_rank = rank;
+            match (codec, rank) {
+                (VideoCodecKind::Hevc, 0) => has_vps = true,
+                (VideoCodecKind::H264, 0) | (VideoCodecKind::Hevc, 1) => has_sps = true,
+                (VideoCodecKind::H264, 1) | (VideoCodecKind::Hevc, 2) => has_pps = true,
+                _ => return false,
+            }
+        } else {
+            payload_started = true;
+        }
+    }
+    match codec {
+        VideoCodecKind::H264 => has_sps && has_pps,
+        VideoCodecKind::Hevc => has_vps && has_sps && has_pps,
+        VideoCodecKind::Av1 => false,
     }
 }
 

@@ -42,7 +42,7 @@ fn account_http_sync_vault_restore_and_same_account_pinless_handshake() {
 
     // 2. 节点 A 注册账号，节点 B 登录同账号并拉取双端设备清单
     let snap_a = bridge_a
-        .register_account(&server_url, "alice", "strong-pass-99")
+        .register_account(&server_url, "alice", "strong-pass-99", None)
         .expect("node_a register");
     assert!(snap_a.signed_in);
     assert_eq!(snap_a.username.as_deref(), Some("alice"));
@@ -296,4 +296,110 @@ async fn plane3_tcp_port_forward_end_to_end_roundtrip() {
     let _ = viewer.disconnect_and_stop("pf done", sd).await;
     echo_task.abort();
     let _ = harness.shutdown().await;
+}
+
+#[test]
+fn invite_registration_policy_probe_and_structured_error_closure() {
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    let (server_url, server_state, server_task) = tokio_rt.block_on(spawn_mock_nndesk_server());
+    {
+        let mut st = server_state.lock().unwrap_or_else(|p| p.into_inner());
+        st.registration_mode = "invite".to_owned();
+        st.invite_code = Some("INV-2026".to_owned());
+    }
+    let dir = TempDir::new().expect("dir");
+    let layout = DataDirLayout::from_root(dir.path()).expect("layout");
+    let node = tokio_rt
+        .block_on(DesktopRuntime::start(
+            tokio_rt.handle().clone(),
+            layout,
+            true,
+        ))
+        .expect("start node");
+    let bridge = node.ui_bridge();
+
+    // 1. 只读策略探测返回 invite，不修改设置修订号也不改变登录态。
+    let before_settings = bridge.settings();
+    let probe = bridge
+        .probe_server_registration_policy(&server_url)
+        .expect("probe invite policy");
+    assert_eq!(probe.registration_mode, RegistrationMode::Invite);
+    assert!(!probe.embedded_relay_enabled);
+    assert_eq!(bridge.settings().revision, before_settings.revision);
+    assert!(!bridge.account_snapshot().signed_in);
+
+    // 2. 缺邀请码/错邀请码返回稳定结构化分类，绝不暴露原始 forbidden 死胡同。
+    let missing = bridge
+        .register_account(&server_url, "carol", "strong-pass-99", None)
+        .expect_err("missing invite must fail");
+    assert_eq!(missing.kind, RegistrationErrorKind::InviteCodeInvalid);
+    assert_eq!(missing.kind.as_wire(), "invite_code_invalid");
+    assert!(missing.message.contains("邀请码"), "err={missing}");
+    assert!(!missing.message.contains("(forbidden)"), "err={missing}");
+
+    let wrong = bridge
+        .register_account(&server_url, "carol", "strong-pass-99", Some("WRONG"))
+        .expect_err("wrong invite must fail");
+    assert_eq!(wrong.kind, RegistrationErrorKind::InviteCodeInvalid);
+
+    // 旧版无错误码的 403 文本仍在基础设施边界识别，UI 只收到稳定分类。
+    {
+        let mut st = server_state.lock().unwrap_or_else(|p| p.into_inner());
+        st.legacy_registration_error = true;
+    }
+    let legacy = bridge
+        .register_account(&server_url, "carol", "strong-pass-99", None)
+        .expect_err("legacy invite error must fail");
+    assert_eq!(legacy.kind, RegistrationErrorKind::InviteCodeInvalid);
+    {
+        let mut st = server_state.lock().unwrap_or_else(|p| p.into_inner());
+        st.legacy_registration_error = false;
+    }
+
+    // 3. 正确邀请码（自动裁剪首尾空白）完成注册并登录。
+    let snap = bridge
+        .register_account(&server_url, "carol", "strong-pass-99", Some(" INV-2026 "))
+        .expect("invite registration succeeds");
+    assert!(snap.signed_in);
+    assert_eq!(snap.username.as_deref(), Some("carol"));
+    bridge.logout_account().expect("logout");
+
+    // 4. 切换为 closed 后探测与注册均给出明确注册已关闭提示。
+    {
+        let mut st = server_state.lock().unwrap_or_else(|p| p.into_inner());
+        st.registration_mode = "closed".to_owned();
+    }
+    let closed_probe = bridge
+        .probe_server_registration_policy(&server_url)
+        .expect("probe closed policy");
+    assert_eq!(closed_probe.registration_mode, RegistrationMode::Closed);
+    {
+        let mut st = server_state.lock().unwrap_or_else(|p| p.into_inner());
+        st.legacy_registration_error = true;
+    }
+    let legacy_closed = bridge
+        .register_account(&server_url, "dave", "strong-pass-99", None)
+        .expect_err("legacy closed registration must fail");
+    assert_eq!(
+        legacy_closed.kind,
+        RegistrationErrorKind::RegistrationClosed
+    );
+    {
+        let mut st = server_state.lock().unwrap_or_else(|p| p.into_inner());
+        st.legacy_registration_error = false;
+    }
+    let closed = bridge
+        .register_account(&server_url, "dave", "strong-pass-99", None)
+        .expect_err("closed registration must fail");
+    assert_eq!(closed.kind, RegistrationErrorKind::RegistrationClosed);
+    assert_eq!(closed.kind.as_wire(), "registration_closed");
+    assert!(closed.message.contains("注册已关闭"));
+
+    tokio_rt
+        .block_on(node.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(5))))
+        .expect("shutdown node");
+    server_task.abort();
 }

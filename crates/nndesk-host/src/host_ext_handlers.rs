@@ -186,7 +186,7 @@ impl WebRtcSessionSlot {
         pkt: &DatagramPacket,
     ) -> Result<(), AppError> {
         if let Some(bridge) = self.current_bridge()
-            && bridge.try_send_datagram(pkt).unwrap_or(false)
+            && bridge.try_send_datagram(pkt).await.unwrap_or(false)
         {
             return Ok(());
         }

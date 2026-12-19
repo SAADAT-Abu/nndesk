@@ -24,6 +24,7 @@ use nndesk_application::{
 use nndesk_domain::{
     Device, DeviceId, QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset, SessionId, TransferId,
 };
+pub use nndesk_domain::{RegistrationError, RegistrationErrorKind};
 use uuid::Uuid;
 
 #[path = "bridge_memory.rs"]
@@ -40,9 +41,9 @@ pub use types::{
     DriverReadiness, FsDirectoryListing, HardwareCodecMode, HardwareCodecSettingError,
     HardwareCodecSource, HardwareCodecStatusSnapshot, HostServiceStatusSnapshot,
     IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus, OfferedRemoteFilesSummary,
-    PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
-    SystemControlAck, TransferProgressItem, UiExtraPreferences, VirtualAudioDriverSummary,
-    VirtualDisplayDriverSummary,
+    PeripheralDriverSnapshot, PortForwardRuleView, RegistrationMode, ServerProbeResult,
+    SessionLaunchRequest, SystemControlAck, TransferProgressItem, UiExtraPreferences,
+    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。
@@ -237,14 +238,17 @@ pub trait UiAppBridge: Send + Sync {
     ) -> Result<AccountSessionSnapshot, String> {
         Err("当前尚未接入自建服务器客户端，可先在设置→网络配置服务器或使用 P2P 直连".to_owned())
     }
-    /// 在自建 `nndesk-server` 注册新账号并登录。
+    /// 在自建 `nndesk-server` 注册新账号并登录；邀请注册时携带可选邀请码。
     fn register_account(
         &self,
         _server_url: &str,
         _username: &str,
         _password: &str,
-    ) -> Result<AccountSessionSnapshot, String> {
-        Err("当前尚未接入自建服务器客户端，暂无法在线注册账号".to_owned())
+        _invite_code: Option<&str>,
+    ) -> Result<AccountSessionSnapshot, RegistrationError> {
+        Err(RegistrationError::other(
+            "当前尚未接入自建服务器客户端，暂无法在线注册账号",
+        ))
     }
     /// 退出当前自建服务器账号并清理本地会话令牌。
     fn logout_account(&self) -> Result<(), String> {
@@ -257,6 +261,14 @@ pub trait UiAppBridge: Send + Sync {
     /// 探测自建 `nndesk-server` HTTP 连通性、往返延迟与中继节点状态。
     fn test_server_connection(&self, _server_url: &str) -> Result<ServerProbeResult, String> {
         Err("当前未接入服务器连通性探测服务".to_owned())
+    }
+    /// 只读探测自建 `nndesk-server` 注册策略（`registration_mode`）与内置中继通告；
+    /// 严禁修改本地中继偏好、持久化会话或接管证书提示。
+    fn probe_server_registration_policy(
+        &self,
+        _server_url: &str,
+    ) -> Result<ServerProbeResult, String> {
+        Err("当前未接入服务器注册策略探测服务".to_owned())
     }
     /// 读取扩展界面偏好配置。
     fn ui_preferences(&self) -> UiExtraPreferences {

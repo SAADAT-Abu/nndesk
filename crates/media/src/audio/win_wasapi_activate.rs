@@ -24,8 +24,8 @@ use windows::{
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
             AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
             AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-            AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, IAudioCaptureClient, IAudioClient, IMMDevice,
-            IMMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, IAudioCaptureClient, IAudioClient, IAudioClock,
+            IMMDevice, IMMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX,
             WAVEFORMATEXTENSIBLE, eConsole, eRender,
         },
@@ -86,6 +86,8 @@ pub(crate) enum WasapiSampleEncoding {
 pub(crate) struct ActivatedLoopbackCapture {
     pub audio_client: IAudioClient,
     pub capture_client: IAudioCaptureClient,
+    /// 可选设备时钟：用于区分瞬时调度超时与真实设备时间轴推进造成的采样缺口。
+    pub audio_clock: Option<IAudioClock>,
     pub src_rate: u32,
     pub src_channels: usize,
     pub encoding: WasapiSampleEncoding,
@@ -331,9 +333,11 @@ pub(crate) fn init_process_exclude_loopback(
                 "ProcessLoopback GetService(IAudioCaptureClient) 失败：{err}"
             ))
         })?;
+    let audio_clock: Option<IAudioClock> = unsafe { audio_client.GetService() }.ok();
     Ok(ActivatedLoopbackCapture {
         audio_client,
         capture_client,
+        audio_clock,
         src_rate: STREAM_AUDIO_SAMPLE_RATE,
         src_channels: usize::from(STREAM_AUDIO_CHANNELS),
         encoding: WasapiSampleEncoding::Float32,
@@ -393,9 +397,11 @@ pub(crate) fn init_endpoint_loopback(
         .map_err(|err| AppError::Media(format!("端点 Loopback SetEventHandle 失败：{err}")))?;
     let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }
         .map_err(|err| AppError::Media(format!("获取 IAudioCaptureClient 失败：{err}")))?;
+    let audio_clock: Option<IAudioClock> = unsafe { audio_client.GetService() }.ok();
     Ok(ActivatedLoopbackCapture {
         audio_client,
         capture_client,
+        audio_clock,
         src_rate,
         src_channels,
         encoding,

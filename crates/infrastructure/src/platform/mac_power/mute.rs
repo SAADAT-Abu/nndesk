@@ -1,26 +1,44 @@
 //! macOS 默认音频输出静音控制（CoreAudio）与 Process Tap 运行时能力探测。
 //!
-//! 设计取舍：`MacHostMute` 记住连接前的原始静音态并在 `Drop` 时还原，绝不造成宿主机永久静音；
-//! 非 macOS 平台编译为诚实的 `Unsupported` 占位，保证跨平台可编译与可测。
+//! 设计取舍：
+//! - 能力上报必须只读探测当前默认输出设备是否具备可读可写的原生静音属性或音量标量回退，
+//!   不再盲报 `supports_host_mute = true`；
+//! - 接管前先按稳定设备 UID 与真实 StreamConfiguration 通道列表完整读取基线，任一读取失败即拒绝修改；
+//! - 恢复按保存的设备 UID 重新解析 `AudioDeviceID`，绝不盲改当前默认设备；
+//! - 多通道写入失败立即回滚已写通道；`discard_saved_audio_state()` 释放快照后 `Drop` 不再反向取消静音。
 //!
 //! @author kongweiguang
 
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
 
+#[cfg(target_os = "macos")]
+mod core_audio;
+mod mute_policy;
+
+pub use mute_policy::{
+    HostMuteProbe, HostMuteSupportMode, MacAudioBaseline, MacAudioTransactionStatus,
+    MacChannelValue, apply_mac_mute_targets, apply_mac_mute_transaction,
+    apply_mac_value_transaction, decide_host_mute_support, is_valid_core_audio_device_uid,
+    parse_stream_configuration_channel_count, restore_mac_audio_baseline,
+    restore_mac_audio_transaction, should_reprobe_mac_default_after_set_failure,
+};
+
 use nndesk_application::AppError;
 
 use crate::error::InfraError;
 
-/// 追踪 macOS 宿主机扬声器静音接管前的原始状态，供 `Drop` 时自动还原。
+/// 追踪 macOS 宿主机扬声器静音接管前的完整基线，供恢复与 `Drop` 自动还原。
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct MacMuteState {
-    original_muted: Option<bool>,
+    baseline: Option<MacAudioBaseline>,
     active: bool,
+    /// 上次事务可能已部分写入，必须保留基线并允许重试，不能按普通幂等态短路。
+    recovery_pending: bool,
 }
 
-/// macOS 宿主机默认输出静音控制器（含接管前原始状态记忆）。
+/// macOS 宿主机默认输出静音控制器（含接管前完整设备基线记忆）。
 #[derive(Default)]
 pub(super) struct MacHostMute {
     #[cfg(target_os = "macos")]
@@ -28,30 +46,55 @@ pub(super) struct MacHostMute {
 }
 
 impl MacHostMute {
-    /// 通过 CoreAudio 开关默认输出设备静音，并记录首次静音前的原始状态以便 `Drop` 自动恢复。
+    /// 通过 CoreAudio 开关默认输出设备静音，并记录首次静音前的完整 UID/通道基线以便恢复。
     pub(super) fn set_muted(&self, muted: bool) -> Result<(), AppError> {
         #[cfg(target_os = "macos")]
         {
             let mut state = self.state.lock().map_err(|_| poisoned_error())?;
-            if muted && state.active {
+            if muted && state.active && !state.recovery_pending {
                 return Ok(());
             }
-            if !muted && !state.active {
+            if !muted && !state.active && !state.recovery_pending {
                 return Ok(());
             }
-            let previous = core_audio::set_default_output_muted(muted).map_err(AppError::from)?;
-            if muted {
-                if state.original_muted.is_none() {
-                    state.original_muted = Some(previous);
+            let previous_active = state.active;
+            if muted && state.baseline.is_none() {
+                let baseline =
+                    core_audio::capture_default_output_baseline().map_err(AppError::from)?;
+                state.baseline = Some(baseline);
+            }
+            let Some(baseline) = state.baseline.clone() else {
+                return Err(AppError::from(InfraError::SystemControl {
+                    action: "host_audio_mute",
+                    reason: "macOS 默认输出静音基线缺失，无法安全重试".to_owned(),
+                }));
+            };
+            let mut status = MacAudioTransactionStatus::default();
+            match core_audio::apply_baseline_target(&baseline, muted, &mut status) {
+                Ok(()) => {
+                    state.active = muted;
+                    state.recovery_pending = false;
+                    if !muted && baseline.can_clear_after_unmute() {
+                        state.baseline = None;
+                    }
+                    Ok(())
                 }
-                state.active = true;
-            } else {
-                state.active = false;
-                if state.original_muted == Some(false) {
-                    state.original_muted = None;
+                Err(err) => {
+                    if should_reprobe_mac_default_after_set_failure(status, previous_active) {
+                        // 零写入且当前未持有静音时可重新探测；已持有时仅 UID 解析失败清理旧基线。
+                        state.baseline = None;
+                        state.active = false;
+                        state.recovery_pending = false;
+                    } else {
+                        // 读失败或已开始写入都保守保留恢复责任，绝不把部分事务当成成功。
+                        state.recovery_pending = true;
+                        if status.write_started {
+                            state.active = muted || previous_active;
+                        }
+                    }
+                    Err(AppError::from(err))
                 }
             }
-            Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -63,21 +106,58 @@ impl MacHostMute {
         }
     }
 
-    /// 断开会话时恢复连接前的默认音频输出静音态（未接管时幂等成功）。
+    /// 断开会话时按保存的设备 UID 与通道基线恢复原始静音态（未接管时幂等成功）；
+    /// 恢复失败保留基线供重试，绝不谎报成功。
     pub(super) fn restore(&self) -> Result<(), AppError> {
         #[cfg(target_os = "macos")]
         {
-            let original = {
-                let state = self.state.lock().map_err(|_| poisoned_error())?;
-                state.original_muted
-            };
-            let Some(original_muted) = original else {
+            // 与 set_muted/discard 共用状态锁，恢复期间的并发切换不能覆盖基线。
+            let mut state = self.state.lock().map_err(|_| poisoned_error())?;
+            let previous_active = state.active;
+            let Some(baseline) = state.baseline.clone() else {
+                if state.recovery_pending {
+                    return Err(AppError::from(InfraError::SystemControl {
+                        action: "host_audio_mute",
+                        reason: "macOS 音频恢复基线缺失，无法完成挂起恢复".to_owned(),
+                    }));
+                }
                 return Ok(());
             };
-            core_audio::set_default_output_muted(original_muted).map_err(AppError::from)?;
+            let mut status = MacAudioTransactionStatus::default();
+            match core_audio::restore_baseline(&baseline, &mut status) {
+                Ok(()) => {
+                    state.baseline = None;
+                    state.active = false;
+                    state.recovery_pending = false;
+                    Ok(())
+                }
+                Err(err) => {
+                    if status.should_reprobe_default_device() {
+                        state.baseline = None;
+                        state.active = false;
+                        state.recovery_pending = false;
+                    } else {
+                        state.active = previous_active;
+                        state.recovery_pending = true;
+                    }
+                    Err(AppError::from(err))
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
+        }
+    }
+
+    /// 用户选择「断开后不恢复远端声音设置」时释放基线快照，确保 `Drop` 不会反向取消刻意保留的静音。
+    pub(super) fn discard_saved_audio_state(&self) -> Result<(), AppError> {
+        #[cfg(target_os = "macos")]
+        {
             let mut state = self.state.lock().map_err(|_| poisoned_error())?;
-            state.original_muted = None;
+            state.baseline = None;
             state.active = false;
+            state.recovery_pending = false;
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
@@ -88,16 +168,38 @@ impl MacHostMute {
 }
 
 impl Drop for MacHostMute {
-    /// 销毁时自动将默认音频输出恢复至连接前的原始静音态，防止宿主机永久静音。
+    /// 销毁时按保存的设备 UID 与完整通道基线恢复静音态，防止宿主机永久静音或误改另一台默认设备。
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         {
             if let Ok(mut state) = self.state.lock()
-                && let Some(original) = state.original_muted.take()
+                && let Some(baseline) = state.baseline.take()
             {
-                let _ = core_audio::set_default_output_muted(original);
+                let mut status = MacAudioTransactionStatus::default();
+                if let Err(err) = core_audio::restore_baseline(&baseline, &mut status) {
+                    tracing::warn!("macOS 宿主机静音退出兜底恢复失败：{err}");
+                }
                 state.active = false;
+                state.recovery_pending = false;
             }
+        }
+    }
+}
+
+/// 只读探测当前默认输出设备是否支持原生静音或音量标量回退（不产生任何写副作用）。
+pub fn probe_default_output_mute_support() -> HostMuteProbe {
+    #[cfg(target_os = "macos")]
+    {
+        core_audio::probe_default_output_mute_support()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        HostMuteProbe {
+            device_uid: String::new(),
+            device_name: String::new(),
+            channel_count: 0,
+            mode: HostMuteSupportMode::Unsupported,
+            detail: Some("当前平台非 macOS，无法探测 CoreAudio 输出设备".to_owned()),
         }
     }
 }
@@ -143,167 +245,4 @@ pub(super) fn supports_process_tap_runtime() -> bool {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
     matches!(major, Some(m) if m > 14 || (m == 14 && minor >= 2))
-}
-
-#[cfg(target_os = "macos")]
-mod core_audio {
-    use std::{ffi::c_void, mem::size_of, ptr};
-
-    use crate::error::InfraError;
-
-    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
-    const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = u32::from_be_bytes(*b"dOut");
-    const K_AUDIO_DEVICE_PROPERTY_MUTE: u32 = u32::from_be_bytes(*b"mute");
-    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
-    const K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT: u32 = u32::from_be_bytes(*b"outp");
-    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct AudioObjectPropertyAddress {
-        selector: u32,
-        scope: u32,
-        element: u32,
-    }
-
-    #[link(name = "CoreAudio", kind = "framework")]
-    unsafe extern "C" {
-        fn AudioObjectHasProperty(object_id: u32, address: *const AudioObjectPropertyAddress)
-        -> u8;
-        fn AudioObjectIsPropertySettable(
-            object_id: u32,
-            address: *const AudioObjectPropertyAddress,
-            out_is_settable: *mut u8,
-        ) -> i32;
-        fn AudioObjectGetPropertyData(
-            object_id: u32,
-            address: *const AudioObjectPropertyAddress,
-            qualifier_data_size: u32,
-            qualifier_data: *const c_void,
-            io_data_size: *mut u32,
-            out_data: *mut c_void,
-        ) -> i32;
-        fn AudioObjectSetPropertyData(
-            object_id: u32,
-            address: *const AudioObjectPropertyAddress,
-            qualifier_data_size: u32,
-            qualifier_data: *const c_void,
-            in_data_size: u32,
-            in_data: *const c_void,
-        ) -> i32;
-    }
-
-    /// 通过 CoreAudio 查询并设置默认输出设备的静音开关，返回变更前的原始静音状态。
-    pub(super) fn set_default_output_muted(muted: bool) -> Result<bool, InfraError> {
-        let device_id = default_output_device_id()?;
-        let elements = [K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN, 1, 2];
-        let mut applied_any = false;
-        let mut previous_muted = false;
-        let mut captured_previous = false;
-
-        for element in elements {
-            let addr = AudioObjectPropertyAddress {
-                selector: K_AUDIO_DEVICE_PROPERTY_MUTE,
-                scope: K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT,
-                element,
-            };
-            // SAFETY: `device_id` 为有效音频设备 ID，`addr` 指向合法属性结构。
-            if unsafe { AudioObjectHasProperty(device_id, &addr) } == 0 {
-                continue;
-            }
-            let mut settable: u8 = 0;
-            // SAFETY: 检查目标静音属性是否可写。
-            let settable_rc =
-                unsafe { AudioObjectIsPropertySettable(device_id, &addr, &mut settable) };
-            if settable_rc != 0 || settable == 0 {
-                continue;
-            }
-
-            if !captured_previous {
-                let mut current: u32 = 0;
-                let mut size = size_of::<u32>() as u32;
-                // SAFETY: 读取当前 4 字节整型静音标志。
-                let get_rc = unsafe {
-                    AudioObjectGetPropertyData(
-                        device_id,
-                        &addr,
-                        0,
-                        ptr::null(),
-                        &mut size,
-                        (&mut current as *mut u32).cast::<c_void>(),
-                    )
-                };
-                if get_rc == 0 {
-                    previous_muted = current != 0;
-                    captured_previous = true;
-                }
-            }
-
-            let target: u32 = u32::from(muted);
-            // SAFETY: 写入 4 字节整型静音标志（0=取消静音，1=静音）。
-            let set_rc = unsafe {
-                AudioObjectSetPropertyData(
-                    device_id,
-                    &addr,
-                    0,
-                    ptr::null(),
-                    size_of::<u32>() as u32,
-                    (&target as *const u32).cast::<c_void>(),
-                )
-            };
-            if set_rc != 0 {
-                return Err(InfraError::SystemControl {
-                    action: "host_audio_mute",
-                    reason: format!(
-                        "CoreAudio 设置默认输出静音（element={element}, muted={muted}）失败（OSStatus={set_rc}）"
-                    ),
-                });
-            }
-            applied_any = true;
-            // 若主通道（element 0）设置成功，直接完成，无需再逐声道重复写入。
-            if element == K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN {
-                break;
-            }
-        }
-
-        if applied_any {
-            Ok(previous_muted)
-        } else {
-            Err(InfraError::SystemControl {
-                action: "host_audio_mute",
-                reason: "当前 macOS 默认音频输出设备未暴露可写的 CoreAudio 静音属性".to_owned(),
-            })
-        }
-    }
-
-    /// 读取 macOS 系统默认音频输出设备 `AudioDeviceID`。
-    fn default_output_device_id() -> Result<u32, InfraError> {
-        let addr = AudioObjectPropertyAddress {
-            selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-        };
-        let mut device_id: u32 = 0;
-        let mut size = size_of::<u32>() as u32;
-        // SAFETY: 向系统根音频对象查询默认输出设备 ID。
-        let rc = unsafe {
-            AudioObjectGetPropertyData(
-                K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                &addr,
-                0,
-                ptr::null(),
-                &mut size,
-                (&mut device_id as *mut u32).cast::<c_void>(),
-            )
-        };
-        if rc != 0 || device_id == 0 {
-            return Err(InfraError::SystemControl {
-                action: "host_audio_mute",
-                reason: format!(
-                    "获取 macOS 默认音频输出设备失败（OSStatus={rc}, device_id={device_id}）"
-                ),
-            });
-        }
-        Ok(device_id)
-    }
 }

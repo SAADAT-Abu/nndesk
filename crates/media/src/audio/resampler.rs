@@ -9,6 +9,12 @@
 //!
 //! @author kongweiguang
 
+/// 稳态时钟漂移补偿上限（±500 ppm，约 ±0.05% 音高变化，人耳不可感知）。
+/// 两台独立设备（如 Mac Studio 与 MacBook Air）标称 48kHz 晶振漂移通常为 20~200 ppm。
+pub const MAX_STEADY_DRIFT_PPM: f64 = 500.0;
+/// 轻度积压追赶上限（±1000 ppm）：仅在缓冲区小幅超额时短时使用，防止长期音高偏移。
+pub const MAX_CATCHUP_DRIFT_PPM: f64 = 1_000.0;
+
 /// 跨回调有状态线性重采样与声道混音器。
 #[derive(Clone, Debug)]
 pub struct StatefulResampler {
@@ -16,8 +22,11 @@ pub struct StatefulResampler {
     src_channels: usize,
     dst_rate: u32,
     dst_channels: usize,
-    /// 精确源/目标采样率步长 `src_rate / dst_rate`，恒定不随回调块大小抖动。
-    step: f64,
+    /// 标称源/目标采样率步长 `src_rate / dst_rate`，不随回调块大小抖动。
+    nominal_step: f64,
+    /// 动态时钟漂移补偿（ppm）：正值加速播放（步长变大、产出更少目标帧、加快消耗输入积压），
+    /// 负值减速播放（步长变小、产出更多目标帧、积累缓冲）。
+    drift_ppm: f64,
     /// 下一个待输出目标帧在当前输入块局部坐标系中的浮点源帧位置；
     /// 当 `has_prev == true` 时允许处于 `(-1.0, 0.0)`，表示在 `prev_frame` 与本块第 0 帧之间插值。
     local_pos: f64,
@@ -37,7 +46,8 @@ impl StatefulResampler {
             src_channels,
             dst_rate,
             dst_channels,
-            step: f64::from(safe_src_rate) / f64::from(safe_dst_rate),
+            nominal_step: f64::from(safe_src_rate) / f64::from(safe_dst_rate),
+            drift_ppm: 0.0,
             local_pos: 0.0,
             prev_frame: vec![0.0; safe_dst_ch],
             has_prev: false,
@@ -52,6 +62,31 @@ impl StatefulResampler {
     /// 返回当前配置的目标采样率与声道数。
     pub const fn target_format(&self) -> (u32, usize) {
         (self.dst_rate, self.dst_channels)
+    }
+
+    /// 返回当前生效的时钟漂移补偿值（ppm）。
+    pub fn drift_ppm(&self) -> f64 {
+        self.drift_ppm
+    }
+
+    /// 设置稳态时钟漂移补偿（ppm，正值加速播放消耗积压，负值减速积累缓冲），钳位至 ±500 ppm。
+    pub fn set_drift_ppm(&mut self, ppm: f64) {
+        self.set_drift_ppm_capped(ppm, MAX_STEADY_DRIFT_PPM);
+    }
+
+    /// 按显式上限设置漂移补偿（上限被钳位至 ±1000 ppm），供轻度积压追赶时使用更快但仍平滑的比率。
+    pub fn set_drift_ppm_capped(&mut self, ppm: f64, max_abs_ppm: f64) {
+        let limit = max_abs_ppm.clamp(0.0, MAX_CATCHUP_DRIFT_PPM);
+        self.drift_ppm = if ppm.is_finite() {
+            ppm.clamp(-limit, limit)
+        } else {
+            0.0
+        };
+    }
+
+    /// 计算当前生效的源帧步长：正值 ppm 加速播放 -> 步长变大 -> 每输入帧产出更少目标帧，从而消耗积压。
+    fn effective_step(&self) -> f64 {
+        self.nominal_step * (1.0 + self.drift_ppm * 1e-6)
     }
 
     /// 当设备采样率或声道数在热重绑后发生变化时原地更新配置并重置历史状态；格式未变时保留连续相位。
@@ -71,7 +106,7 @@ impl StatefulResampler {
         }
     }
 
-    /// 清空历史末尾样本与相位累加器（用于流中断重连或显式 flush）。
+    /// 清空历史末尾样本与相位累加器（用于流中断重连或显式 flush），保留已收敛的漂移补偿设置。
     pub fn reset(&mut self) {
         self.local_pos = 0.0;
         self.prev_frame.fill(0.0);
@@ -94,8 +129,12 @@ impl StatefulResampler {
             return;
         }
 
-        // 同采样率快路径：无需插值，零相位损耗直通或纯声道混音。
-        if self.src_rate == self.dst_rate {
+        let step = self.effective_step();
+        let drift_active = self.drift_ppm != 0.0;
+
+        // 同采样率且无漂移补偿快路径：无需插值，零相位损耗直通或纯声道混音。
+        // 一旦启用漂移补偿（即使 src_rate == dst_rate == 48kHz），也必须走浮点插值路径以平滑增删亚样本相位。
+        if self.src_rate == self.dst_rate && !drift_active {
             if self.src_channels == self.dst_channels {
                 out.extend_from_slice(&input[..src_frames * self.src_channels]);
             } else {
@@ -122,8 +161,7 @@ impl StatefulResampler {
             return;
         }
 
-        let estimated_out_frames =
-            ((src_frames as f64 / self.step).ceil() as usize).saturating_add(2);
+        let estimated_out_frames = ((src_frames as f64 / step).ceil() as usize).saturating_add(2);
         out.reserve(estimated_out_frames * self.dst_channels);
 
         if !self.has_prev {
@@ -177,7 +215,7 @@ impl StatefulResampler {
                     }
                 }
             }
-            pos += self.step;
+            pos += step;
         }
 
         // 记录本块末帧并平移局部坐标至下一块坐标系（`pos - src_frames` 落在 `(-1.0, step)`）。

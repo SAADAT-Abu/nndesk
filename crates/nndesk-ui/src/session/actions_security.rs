@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use gpui_kit::{Context, Window};
-use nndesk_domain::{CursorMode, PrivacyScreenMode};
+use nndesk_domain::{AccessMode, CursorMode, PrivacyScreenMode};
 use uuid::Uuid;
 
 use crate::{
@@ -21,6 +21,9 @@ use crate::{
         RemoteSessionView,
         actions_controls::close_blocking_popovers_for_mini_mode,
         capabilities::{BannerTone, SessionFeature},
+        control_center_security::{
+            evaluate_host_audio_switch_gates_with_confirmation, restore_host_audio_switch_disabled,
+        },
         input_bridge::{LocalShortcutAction, format_local_shortcut},
         security_popover::next_input_lock_toggle_target,
     },
@@ -52,6 +55,26 @@ impl RemoteSessionView {
 
     /// 同步「远程结束后，恢复被控端声音设置」策略至被控端。
     pub(crate) fn set_restore_host_audio(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let control_ack = self.control_ack_snapshot();
+        let mute_cap = self.feature_capability(SessionFeature::HostMute);
+        let gate = evaluate_host_audio_switch_gates_with_confirmation(
+            self.is_streaming(),
+            self.effective_access_mode() == AccessMode::FullControl,
+            mute_cap.enabled,
+            control_ack.pending_host_mute.is_some(),
+            control_ack.pending_host_mute.is_some(),
+            self.snapshot.remote_capabilities.is_some(),
+        );
+        // 开关与动作使用同一门禁；即使当前已勾选，也不能在不可用状态下再次派发。
+        if restore_host_audio_switch_disabled(&gate, control_ack.restore_host_audio) {
+            let reason = gate
+                .restore_disabled_reason
+                .or(gate.disabled_reason)
+                .or(mute_cap.disabled_reason)
+                .unwrap_or_else(|| "当前不可设置断开后恢复远端声音".to_owned());
+            self.show_error_banner(reason, cx);
+            return;
+        }
         match self.bridge.set_restore_host_audio(enabled) {
             Ok(()) => {
                 self.with_control_ack(|ack| ack.restore_host_audio = enabled);
@@ -75,11 +98,19 @@ impl RemoteSessionView {
             return;
         }
         let decision = self.feature_capability(SessionFeature::HostMute);
-        if !decision.enabled {
+        let gate = evaluate_host_audio_switch_gates_with_confirmation(
+            self.is_streaming(),
+            self.effective_access_mode() == AccessMode::FullControl,
+            decision.enabled,
+            false,
+            control_ack.pending_host_mute.is_some(),
+            self.snapshot.remote_capabilities.is_some(),
+        );
+        if !gate.mute_enabled {
             self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "远端不支持远程静音".to_owned()),
+                gate.disabled_reason
+                    .or(decision.disabled_reason)
+                    .unwrap_or_else(|| "当前不可切换远端扬声器静音".to_owned()),
                 cx,
             );
             return;
