@@ -3,6 +3,12 @@
 
 use super::*;
 
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+use nndesk_desktop::session_bridge::{
+    NativeCursorRestoreRuntime, SharedNativeCursorRestoreCoordinator,
+};
+
 /// 回归测试 4：按设备 ID 持久化端口映射规则重启恢复、`assist_auth_mode` 热同步及跨平台自启/防休眠错误透传。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn port_forward_persistence_auth_mode_hot_sync_and_pref_error_propagation() {
@@ -165,6 +171,122 @@ fn brand_2b_tray_icon_png_decodes_and_scales_to_32x32_rgba() {
     );
 }
 
+/// 无头 CI 专用的成功光标运行时：只模拟 OS 确认和命令投递，不读写真实显示会话。
+struct SuccessfulCursorRuntime {
+    owners: AtomicUsize,
+    sequence: AtomicU64,
+    last_result: Mutex<Option<(bool, bool, u64)>>,
+    gui_thread_id: Mutex<Option<std::thread::ThreadId>>,
+    command_tx: crossbeam_channel::Sender<WindowCommand>,
+}
+
+impl SuccessfulCursorRuntime {
+    /// 创建独立计数与结果槽，避免与其他测试的生产全局光标状态互相污染。
+    fn new(command_tx: crossbeam_channel::Sender<WindowCommand>) -> Self {
+        Self {
+            owners: AtomicUsize::new(0),
+            sequence: AtomicU64::new(0),
+            last_result: Mutex::new(None),
+            gui_thread_id: Mutex::new(None),
+            command_tx,
+        }
+    }
+
+    /// 返回当前测试 runtime 的持有者计数，供跨线程断言使用。
+    fn owners(&self) -> usize {
+        self.owners.load(Ordering::Acquire)
+    }
+
+    /// 只登记当前测试的 GUI 线程，避免进程级线程身份让并行用例改变派发分支。
+    fn record_test_gui_thread(&self) {
+        *self
+            .gui_thread_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::thread::current().id());
+    }
+
+    /// 按测试私有线程身份判断直执路径，不读取生产全局 GUI 登记。
+    fn is_test_gui_thread(&self) -> bool {
+        *self
+            .gui_thread_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            == Some(std::thread::current().id())
+    }
+}
+
+impl NativeCursorRestoreRuntime for SuccessfulCursorRuntime {
+    /// 使用测试私有 GUI 线程身份，保留真实跨线程派发分支且不共享全局状态。
+    fn is_direct_thread(&self) -> bool {
+        self.is_test_gui_thread()
+    }
+
+    /// 原子增加测试持有者计数并返回递增前值。
+    fn increment_owners(&self) -> usize {
+        self.owners.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// 原子归还测试持有者计数，饱和到零以匹配生产约束。
+    fn decrement_owners(&self) -> usize {
+        self.owners
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some(current.saturating_sub(1))
+            })
+            .unwrap_or(0)
+    }
+
+    /// 读取当前测试持有者计数。
+    fn owner_count(&self) -> usize {
+        self.owners()
+    }
+
+    /// 成功 runtime 不产生原生隐藏失败。
+    fn hide_failed(&self) -> bool {
+        false
+    }
+
+    /// 直接确认当前目标可见性并记录单调结果，替代真实 Hide/Show OS 调用。
+    fn execute_sync_direct(&self) -> bool {
+        let should_hide = self.owner_count() > 0;
+        let sequence = self.next_sequence();
+        *self
+            .last_result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((should_hide, true, sequence));
+        true
+    }
+
+    /// 向测试通道投递与生产相同的 GUI 同步命令。
+    fn dispatch_gui_sync(&self) -> bool {
+        self.command_tx
+            .send(WindowCommand::SyncSystemCursorVisibility)
+            .is_ok()
+    }
+
+    /// 返回最近一次模拟原生执行结果。
+    fn last_result(&self) -> Option<(bool, bool, u64)> {
+        *self
+            .last_result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 分配测试结果序号，保持与生产序号门禁相同的严格递增语义。
+    fn next_sequence(&self) -> u64 {
+        self.sequence.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// 成功路径不需要后台重试，因此不创建可能跨测试泄漏的任务。
+    fn spawn_restore_retry(
+        &self,
+        _coordinator: Arc<SharedNativeCursorRestoreCoordinator>,
+        _generation: u64,
+        _cancel: tokio_util::sync::CancellationToken,
+        _min_result_seq: u64,
+    ) {
+    }
+}
+
 /// 回归测试 6：多会话进程级光标隐藏引用计数、跨线程 Drop 投递 `SyncSystemCursorVisibility` 及 `local_display_spec` 缓存回写。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_session_cursor_refcount_cross_thread_drop_and_display_spec_cache() {
@@ -206,15 +328,22 @@ async fn multi_session_cursor_refcount_cross_thread_drop_and_display_spec_cache(
     let (cmd_tx, cmd_rx) = unbounded::<WindowCommand>();
     let transfer_mgr = TransferManager::new(Arc::new(FileTransferService::new()));
 
-    let bridge_a = DesktopSessionBridge::with_desktop_hooks(
+    let cursor_runtime = Arc::new(SuccessfulCursorRuntime::new(cmd_tx.clone()));
+    let cursor_coordinator = SharedNativeCursorRestoreCoordinator::new(cursor_runtime.clone());
+    let cursor_runtime_trait: Arc<dyn NativeCursorRestoreRuntime> = cursor_runtime.clone();
+    let bridge_a = DesktopSessionBridge::with_desktop_hooks_and_cursor_runtime_for_test(
         Arc::clone(&session_a),
         cmd_tx.clone(),
         Arc::clone(&transfer_mgr),
+        cursor_runtime_trait.clone(),
+        cursor_coordinator.clone(),
     );
-    let bridge_b = DesktopSessionBridge::with_desktop_hooks(
+    let bridge_b = DesktopSessionBridge::with_desktop_hooks_and_cursor_runtime_for_test(
         Arc::clone(&session_b),
         cmd_tx.clone(),
         Arc::clone(&transfer_mgr),
+        cursor_runtime_trait,
+        cursor_coordinator.clone(),
     );
     // 保留组合根侧发送端，模拟 DesktopRuntime 持续持有窗口命令通道。
     let _runtime_cmd_tx = cmd_tx;
@@ -241,43 +370,53 @@ async fn multi_session_cursor_refcount_cross_thread_drop_and_display_spec_cache(
 
     // 2. 在独立模拟主线程中记录 GUI 线程 ID，并验证多会话光标隐藏计数与跨线程 Drop 恢复投递。
     let (gui_done_tx, gui_done_rx) = unbounded::<()>();
+    let cursor_runtime_for_assert = Arc::clone(&cursor_runtime);
+    let gui_coordinator = Arc::clone(&cursor_coordinator);
     let gui_thread = std::thread::spawn(move || {
-        record_gui_thread();
-        assert!(is_gui_thread(), "登记后的模拟主线程应被识别为 GUI 线程");
-        assert_eq!(hidden_cursor_owner_count(), 0);
+        cursor_runtime.record_test_gui_thread();
+        assert!(
+            cursor_runtime.is_test_gui_thread(),
+            "登记后的模拟主线程应被识别为测试 GUI 线程"
+        );
+        assert_eq!(cursor_runtime.owners(), 0);
 
         bridge_a.set_local_cursor_hidden(true);
         assert!(bridge_a.is_local_cursor_hidden());
-        assert_eq!(hidden_cursor_owner_count(), 1);
+        assert_eq!(cursor_runtime.owners(), 1);
         // 幂等重复隐藏不得重复累加计数
         bridge_a.set_local_cursor_hidden(true);
-        assert_eq!(hidden_cursor_owner_count(), 1);
+        assert_eq!(cursor_runtime.owners(), 1);
 
         bridge_b.set_local_cursor_hidden(true);
         assert!(bridge_b.is_local_cursor_hidden());
-        assert_eq!(hidden_cursor_owner_count(), 2);
+        assert_eq!(cursor_runtime.owners(), 2);
 
         // 在后台线程销毁 bridge_a：计数从 2 -> 1，因 bridge_b 仍持有隐藏态，不得提前派发恢复指令。
+        let drop_a_runtime = Arc::clone(&cursor_runtime);
         std::thread::spawn(move || {
-            assert!(!is_gui_thread(), "后台 Drop 线程不应被误判为 GUI 主线程");
+            assert!(
+                !drop_a_runtime.is_test_gui_thread(),
+                "后台 Drop 线程不应被误判为测试 GUI 主线程"
+            );
             drop(bridge_a);
         })
         .join()
         .expect("join drop bridge_a");
-        assert_eq!(hidden_cursor_owner_count(), 1);
+        assert_eq!(cursor_runtime.owners(), 1);
         assert!(
             matches!(cmd_rx.try_recv(), Err(TryRecvError::Empty)),
             "仍有其他会话隐藏光标时不得提前投递 SyncSystemCursorVisibility"
         );
 
         // 在后台线程销毁 bridge_b：计数从 1 -> 0，必须通过 WindowCommand 投递到 GUI 主线程恢复。
+        let drop_b_runtime = Arc::clone(&cursor_runtime);
         std::thread::spawn(move || {
-            assert!(!is_gui_thread());
+            assert!(!drop_b_runtime.is_test_gui_thread());
             drop(bridge_b);
         })
         .join()
         .expect("join drop bridge_b");
-        assert_eq!(hidden_cursor_owner_count(), 0);
+        assert_eq!(cursor_runtime.owners(), 0);
         assert!(
             matches!(
                 cmd_rx.try_recv(),
@@ -290,15 +429,17 @@ async fn multi_session_cursor_refcount_cross_thread_drop_and_display_spec_cache(
             "不得重复投递多余的光标同步指令"
         );
 
-        // 模拟 GPUI 主线程消费 SyncSystemCursorVisibility 并执行幂等 ShowCursor 归零恢复。
-        sync_system_cursor_visibility();
+        // 模拟 GPUI 主线程消费命令并确认恢复，随后清理本测试协调器的挂起态与重试槽。
+        assert!(cursor_runtime.execute_sync_direct());
+        assert!(gui_coordinator.poll_restore_completion(0));
+        gui_coordinator.cancel_native_restore_retry();
         let _ = gui_done_tx.send(());
     });
     gui_thread.join().expect("join gui thread");
     gui_done_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("gui thread completed");
-    assert_eq!(hidden_cursor_owner_count(), 0);
+    assert_eq!(cursor_runtime_for_assert.owners(), 0);
 
     let stop = ShutdownDeadline::from_timeout(Duration::from_secs(3));
     let _ = endpoint.shutdown(stop.as_instant()).await;

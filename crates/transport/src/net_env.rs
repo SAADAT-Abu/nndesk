@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 pub use crate::net_env_probe::{
     collect_os_interface_samples, detect_local_interface_env, detect_local_network_env,
     detect_local_proxy_listener, is_cloudflare_no_qad_relay, local_global_ipv6s,
-    local_private_ipv4s, local_routable_ipv4s, probe_proxy_ports_with_timeout,
-    probe_relay_disables_qad, shares_ipv4_lan_subnet,
+    local_private_ipv4s, local_routable_ipv4s, mdns_ipv4s_from_samples,
+    probe_proxy_ports_with_timeout, probe_relay_disables_qad, shares_ipv4_lan_subnet,
 };
 
 /// 本地常见代理软件监听端口与名称映射（用于 8ms 快速嗅探）。

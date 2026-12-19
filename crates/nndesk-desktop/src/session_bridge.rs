@@ -70,6 +70,12 @@ use crate::{
 
 const RELIABLE_INPUT_QUEUE_CAPACITY: usize = 512;
 
+/// 测试专用光标运行时及共享协调器；生产构造路径始终传入 `None`。
+type CursorRuntimeOverride = (
+    Arc<dyn NativeCursorRestoreRuntime>,
+    Arc<SharedNativeCursorRestoreCoordinator>,
+);
+
 /// 最近一次由桌面桥接登记的生产窗口命令通道与 tokio 运行时句柄。
 ///
 /// P2-02：进程级恢复协调器不持有具体桥接实例，通过本进程级绑定向 GPUI 主线程
@@ -329,6 +335,28 @@ impl DesktopSessionBridge {
         )
     }
 
+    /// 测试专用构造入口：注入成功/失败可控的光标运行时与共享协调器，避免无头 CI 触碰真实 OS。
+    ///
+    /// 该入口仅用于外部集成测试；生产组合并不使用它，真实 `DISPLAY`/Window System 检查保持不变。
+    #[doc(hidden)]
+    pub fn with_desktop_hooks_and_cursor_runtime_for_test(
+        session: Arc<LiveViewerSession>,
+        window_cmd_tx: Sender<WindowCommand>,
+        transfer_manager: Arc<TransferManager>,
+        runtime: Arc<dyn NativeCursorRestoreRuntime>,
+        coordinator: Arc<SharedNativeCursorRestoreCoordinator>,
+    ) -> Arc<Self> {
+        Self::build_with_cursor_runtime(
+            session,
+            None,
+            Some(window_cmd_tx),
+            Some(transfer_manager),
+            None,
+            None,
+            Some((runtime, coordinator)),
+        )
+    }
+
     /// 绑定主会话窗或单连接拆出副屏窗口（`secondary_display_id`）及端口映射计数引用。
     pub fn with_desktop_hooks_for_display(
         session: Arc<LiveViewerSession>,
@@ -378,6 +406,7 @@ impl DesktopSessionBridge {
         *self.window_target.lock().unwrap_or_else(|p| p.into_inner()) = Some(target);
     }
 
+    /// 所有生产构造器共用的默认装配路径，显式排除测试运行时覆盖。
     fn build(
         session: Arc<LiveViewerSession>,
         secondary_display_id: Option<u16>,
@@ -385,6 +414,27 @@ impl DesktopSessionBridge {
         transfer_manager: Option<Arc<TransferManager>>,
         port_forward_runtime: Option<Arc<PortForwardRuntime>>,
         ui_bridge: Option<Arc<dyn UiAppBridge>>,
+    ) -> Arc<Self> {
+        Self::build_with_cursor_runtime(
+            session,
+            secondary_display_id,
+            window_cmd_tx,
+            transfer_manager,
+            port_forward_runtime,
+            ui_bridge,
+            None,
+        )
+    }
+
+    /// 装配命令桥接；仅测试覆盖可替换光标运行时，其余输入、窗口和会话逻辑完全共用。
+    fn build_with_cursor_runtime(
+        session: Arc<LiveViewerSession>,
+        secondary_display_id: Option<u16>,
+        window_cmd_tx: Option<Sender<WindowCommand>>,
+        transfer_manager: Option<Arc<TransferManager>>,
+        port_forward_runtime: Option<Arc<PortForwardRuntime>>,
+        ui_bridge: Option<Arc<dyn UiAppBridge>>,
+        cursor_runtime: Option<CursorRuntimeOverride>,
     ) -> Arc<Self> {
         let (tx, mut rx) = mpsc::channel::<ReliableInputQueueItem>(RELIABLE_INPUT_QUEUE_CAPACITY);
         let pending_release_all = Arc::new(AtomicBool::new(false));
@@ -555,12 +605,19 @@ impl DesktopSessionBridge {
 
         let initial_ack_seq = session.latest_system_control_ack_seq();
         let initial_security_feedback_seq = session.latest_security_feedback_seq();
-        // P2-02：登记进程级生产光标运行环境，并接入进程级共享恢复协调器单例。
-        register_production_cursor_binding(&window_cmd_tx, &session.runtime);
-        let native_cursor_visibility = NativeCursorVisibilityState::with_coordinator(
-            Arc::new(ProductionNativeCursorRuntime),
-            shared_native_cursor_restore_coordinator(),
-        );
+        // 生产路径登记真实 OS 运行环境；测试覆盖则共用调用方提供的独立协调器。
+        let native_cursor_visibility = match cursor_runtime {
+            Some((runtime, coordinator)) => {
+                NativeCursorVisibilityState::with_coordinator(runtime, coordinator)
+            }
+            None => {
+                register_production_cursor_binding(&window_cmd_tx, &session.runtime);
+                NativeCursorVisibilityState::with_coordinator(
+                    Arc::new(ProductionNativeCursorRuntime),
+                    shared_native_cursor_restore_coordinator(),
+                )
+            }
+        };
         let bridge = Arc::new(Self {
             session,
             secondary_display_id,

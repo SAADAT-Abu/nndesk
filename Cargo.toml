@@ -13,6 +13,7 @@ members = [
     "crates/nndesk-desktop",
     "xtask",
 ]
+exclude = ["vendor/iroh-mdns-address-lookup"]
 
 [workspace.package]
 version = "0.1.32"
@@ -67,7 +68,7 @@ tokio-util = { version = "0.7", features = ["io-util", "rt"] }
 # P2P 网络与局域网发现（Wave 1 transport-eng 使用）
 if-addrs = "0.13"
 iroh = "1.5"
-iroh-mdns-address-lookup = "0.6"
+iroh-mdns-address-lookup = { path = "vendor/iroh-mdns-address-lookup", version = "0.6.1" }
 noq = { version = "1.5", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }
 noq-proto = { version = "1.5", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

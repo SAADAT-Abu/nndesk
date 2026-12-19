@@ -47,10 +47,7 @@ use nndesk_desktop::{
         DesktopRuntime, WindowCommand, resolve_launch_auth_strategy,
         select_auth_method_for_challenge,
     },
-    session_bridge::{
-        DesktopSessionBridge, hidden_cursor_owner_count, is_gui_thread, record_gui_thread,
-        sync_system_cursor_visibility,
-    },
+    session_bridge::DesktopSessionBridge,
     shared_peer::current_device_os,
     transfer_manager::TransferManager,
     tray::{BRAND_TRAY_ICON_PNG, TRAY_ICON_SIZE, build_brand_tray_icon, decode_tray_icon_rgba},

@@ -484,111 +484,68 @@ fn recv_pipe_until(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
 
 #[cfg(windows)]
 mod probe_child_job {
-    use std::{
-        ffi::c_void,
-        mem::{size_of, zeroed},
-        os::windows::io::AsRawHandle,
-        process::Child,
+    use std::{mem::size_of, os::windows::io::AsRawHandle, process::Child};
+
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, TerminateJobObject,
+            },
+        },
+        core::PCWSTR,
     };
 
-    type Handle = *mut c_void;
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
-
-    #[repr(C)]
-    struct JobObjectBasicLimitInformation {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    struct IoCounters {
-        read_operation_count: u64,
-        write_operation_count: u64,
-        other_operation_count: u64,
-        read_transfer_count: u64,
-        write_transfer_count: u64,
-        other_transfer_count: u64,
-    }
-
-    #[repr(C)]
-    struct JobObjectExtendedLimitInformation {
-        basic_limit_information: JobObjectBasicLimitInformation,
-        io_info: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
-        fn SetInformationJobObject(
-            job: Handle,
-            info_class: i32,
-            info: *const c_void,
-            info_len: u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
-        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
-    }
-
     /// 将隔离探针子进程绑定到随句柄关闭自动终止全树的 Job Object，确保后代进程不会泄漏管道写端。
+    ///
+    /// 使用 `windows` crate 的类型化 ABI 和 `Option<HANDLE>` 独占句柄，将结构体布局、
+    /// API 错误与句柄生命周期纳入显式类型约束，避免手写 ABI 和裸句柄所有权漂移。
     pub(super) struct ProbeChildJob {
-        handle: Handle,
+        handle: Option<HANDLE>,
     }
 
     impl ProbeChildJob {
         /// 尝试创建 Job Object 并绑定刚启动的子进程；任一步失败时安全降级为仅终止直接子进程。
         pub(super) fn attach(child: &Child) -> Self {
-            // SAFETY: 传入空安全属性与空名称创建匿名 Job Object，句柄在 Drop 中关闭。
-            let raw = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
-            if raw.is_null() {
-                return Self {
-                    handle: std::ptr::null_mut(),
-                };
-            }
-            // SAFETY: 仅设置基础限制结构体中的 KILL_ON_JOB_CLOSE 标志，结构体完整初始化为零后填充。
-            let ok = unsafe {
-                let mut limits: JobObjectExtendedLimitInformation = zeroed();
-                limits.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: 传入空安全属性与空名称创建匿名 Job Object；返回的 HANDLE 由本守卫独占。
+            let Ok(raw) = (unsafe { CreateJobObjectW(None, PCWSTR::null()) }) else {
+                return Self { handle: None };
+            };
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: 类型化结构体及其确切大小由 windows crate 提供，指针在同步调用期间有效。
+            let configured = unsafe {
                 SetInformationJobObject(
                     raw,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                    (&limits as *const JobObjectExtendedLimitInformation).cast(),
-                    size_of::<JobObjectExtendedLimitInformation>() as u32,
-                ) != 0
-            } && unsafe {
-                // SAFETY: 子进程刚 spawn 仍持有有效进程句柄，绑定到已配置的 Job Object。
-                AssignProcessToJobObject(raw, child.as_raw_handle() as Handle) != 0
+                    JobObjectExtendedLimitInformation,
+                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
             };
-            if !ok {
-                // SAFETY: 释放未成功绑定子进程的 Job Object 句柄。
+            let assigned = configured.is_ok()
+                && unsafe {
+                    // SAFETY: 子进程句柄仍由 `Child` 持有，仅借用本次同步绑定调用。
+                    AssignProcessToJobObject(raw, HANDLE(child.as_raw_handle()))
+                }
+                .is_ok();
+            if !assigned {
+                // SAFETY: 绑定未成功，关闭本守卫尚未接管的 Job Object 句柄。
                 unsafe {
                     let _ = CloseHandle(raw);
                 }
-                return Self {
-                    handle: std::ptr::null_mut(),
-                };
+                return Self { handle: None };
             }
-            Self { handle: raw }
+            Self { handle: Some(raw) }
         }
 
         /// 在超时路径立即终止 Job Object 内的全部进程树，随后由调用方回收直接子进程。
         pub(super) fn terminate(&self) {
-            if !self.handle.is_null() {
-                // SAFETY: 句柄有效且由本实例独占，TerminateJobObject 终止其中全部进程。
+            if let Some(handle) = self.handle {
+                // SAFETY: 句柄由本实例独占且仍未关闭，TerminateJobObject 只作用于该作业树。
                 unsafe {
-                    let _ = TerminateJobObject(self.handle, 1);
+                    let _ = TerminateJobObject(handle, 1);
                 }
             }
         }
@@ -597,10 +554,10 @@ mod probe_child_job {
     impl Drop for ProbeChildJob {
         /// 关闭 Job Object 句柄；配置了 KILL_ON_JOB_CLOSE 时同时兜底清除残留后代进程。
         fn drop(&mut self) {
-            if !self.handle.is_null() {
-                // SAFETY: 仅关闭本实例创建的 Job Object 句柄一次。
+            if let Some(handle) = self.handle.take() {
+                // SAFETY: `take` 确保句柄只关闭一次，且不会关闭 `Child` 自身的进程句柄。
                 unsafe {
-                    let _ = CloseHandle(self.handle);
+                    let _ = CloseHandle(handle);
                 }
             }
         }

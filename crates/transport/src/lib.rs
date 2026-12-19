@@ -25,6 +25,7 @@ pub mod multiplexer;
 pub(crate) mod multiplexer_peer;
 mod multiplexer_sidecar;
 pub mod net_env;
+pub(crate) mod net_env_mdns;
 pub(crate) mod net_env_probe;
 pub mod oob_punch_engine;
 pub mod oob_punch_wire;
@@ -109,9 +110,9 @@ pub use net_env::{
     detect_local_proxy_listener, direct_addr_priority, inspect_interface_samples,
     is_cloudflare_no_qad_relay, is_native_global_ipv6, is_tun_adapter_name, is_tun_fake_ipv4,
     is_tun_virtual_ip, is_tun_virtual_ipv6, is_unusable_direct_ip, is_virtual_adapter_name,
-    local_global_ipv6s, local_private_ipv4s, probe_proxy_ports_with_timeout,
-    probe_relay_disables_qad, rank_global_ipv6_from_samples, rank_private_ipv4_from_samples,
-    sanitize_direct_socket_addrs, shares_ipv4_lan_subnet,
+    local_global_ipv6s, local_private_ipv4s, mdns_ipv4s_from_samples,
+    probe_proxy_ports_with_timeout, probe_relay_disables_qad, rank_global_ipv6_from_samples,
+    rank_private_ipv4_from_samples, sanitize_direct_socket_addrs, shares_ipv4_lan_subnet,
 };
 pub use nndesk_application::ports::transport::{
     BulkStream, DEFAULT_VIDEO_BACKPRESSURE_LAG_THRESHOLD, DiscoveredLanPeer, IncomingVideoFrame,

@@ -9,6 +9,8 @@ use std::{
 
 use iroh::RelayUrl;
 
+pub use crate::net_env_mdns::mdns_ipv4s_from_samples;
+
 use crate::{
     net_env::{
         COMMON_LOCAL_PROXY_PORTS, InterfaceAddrSample, LOCAL_PROXY_PROBE_TIMEOUT, LocalNetEnvProbe,
@@ -74,6 +76,24 @@ pub fn collect_os_interface_samples() -> Vec<InterfaceAddrSample> {
 #[cfg(target_os = "android")]
 pub fn collect_os_interface_samples() -> Vec<InterfaceAddrSample> {
     Vec::new()
+}
+
+/// 返回当前主机明确允许承载 mDNS 的私网 LAN IPv4，Android 空枚举时返回空列表。
+///
+/// 路由探测只对已通过接口/地址过滤的结果排序，绝不把 WSL、VPN、TUN 或公网路由地址重新加入。
+pub(crate) fn local_mdns_ipv4s() -> Vec<Ipv4Addr> {
+    let mut selected = mdns_ipv4s_from_samples(&collect_os_interface_samples());
+    if selected.is_empty() {
+        return selected;
+    }
+    let route_probed = probe_route_ipv4s();
+    selected.sort_by_key(|ip| {
+        route_probed
+            .iter()
+            .position(|candidate| candidate == ip)
+            .unwrap_or(usize::MAX)
+    });
+    selected
 }
 
 /// 返回本机可用的全部可路由非环回 IPv4 地址列表（含私网 LAN、CGNAT `100.64/10` 及直连公网/PPPoE IPv4，

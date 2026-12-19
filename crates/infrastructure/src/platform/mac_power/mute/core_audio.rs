@@ -224,13 +224,8 @@ pub(super) fn apply_baseline_target(
     status: &mut MacAudioTransactionStatus,
 ) -> Result<(), InfraError> {
     *status = MacAudioTransactionStatus::default();
-    let device_id = match translate_uid_to_device_id(&baseline.device_uid) {
-        Ok(id) => {
-            status.device_resolved = true;
-            id
-        }
-        Err(err) => return Err(err),
-    };
+    let device_id = translate_uid_to_device_id(&baseline.device_uid)?;
+    status.device_resolved = true;
     let element_ids: Vec<u32> = baseline
         .elements
         .iter()
@@ -255,13 +250,8 @@ pub(super) fn restore_baseline(
     status: &mut MacAudioTransactionStatus,
 ) -> Result<(), InfraError> {
     *status = MacAudioTransactionStatus::default();
-    let device_id = match translate_uid_to_device_id(&baseline.device_uid) {
-        Ok(id) => {
-            status.device_resolved = true;
-            id
-        }
-        Err(err) => return Err(err),
-    };
+    let device_id = translate_uid_to_device_id(&baseline.device_uid)?;
+    status.device_resolved = true;
     let element_ids: Vec<u32> = baseline
         .elements
         .iter()

@@ -291,10 +291,17 @@ impl MdnsLanDiscovery {
             self.config.cadence
         };
 
-        let lookup = MdnsAddressLookup::builder()
+        let mut builder = MdnsAddressLookup::builder()
             .advertise(advertise)
             .service_name(self.config.service_name.clone())
-            .discovery_cadence(cadence)
+            .discovery_cadence(cadence);
+        // 只把明确的物理 LAN（或无物理网卡时的受控网桥）交给组播层；
+        // 空列表不调用新增方法，保留 Android 等环境的上游默认行为。
+        let interfaces = crate::net_env_probe::local_mdns_ipv4s();
+        if !interfaces.is_empty() {
+            builder = builder.multicast_interfaces_v4(interfaces);
+        }
+        let lookup = builder
             .build(raw_id)
             .map_err(|err| AppError::Transport(format!("启动局域网 mDNS 发现失败：{err}")))?;
 
