@@ -152,10 +152,19 @@ impl From<InfraError> for RestorePhysicalError {
     }
 }
 
+/// 统一首选驱动的空白与 `auto` 归一化，避免不同平台后端对自动选择产生不同理解。
+fn normalize_preferred_driver(preferred: Option<String>) -> Option<String> {
+    preferred
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
+}
+
 /// 实现 `VirtualDisplayPort` 的多槽位虚拟屏与超级屏拓扑安全管理器。
 #[derive(Clone)]
 pub struct SystemVirtualDisplayPort {
     backend: Arc<dyn VirtualDisplayDriverBackend>,
+    /// 端口层保存同一份首选状态，轻量及 macOS 后端即使没有原生偏好存储也不会静默丢失配置。
+    preferred_driver: Arc<Mutex<Option<String>>>,
     state: Arc<Mutex<VirtualDisplayRuntimeState>>,
     mount_lock: Arc<Mutex<()>>,
     pending_device_rebindings: Arc<Mutex<Vec<(String, String)>>>,
@@ -175,6 +184,7 @@ impl SystemVirtualDisplayPort {
     pub fn new() -> Self {
         Self {
             backend: Self::default_platform_backend(),
+            preferred_driver: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(VirtualDisplayRuntimeState::default())),
             mount_lock: Arc::default(),
             pending_device_rebindings: Arc::default(),
@@ -201,8 +211,15 @@ impl SystemVirtualDisplayPort {
 
     /// 注入后端仍需共享挂载锁，保证克隆端口不会同时认领一个槽位。
     pub fn with_backend(backend: Arc<dyn VirtualDisplayDriverBackend>) -> Self {
+        // 保留注入后端已有的首选值；若旧实现保存了未经归一化的字面值，同步写回，避免端口与后端读出不同状态。
+        let existing = backend.preferred_driver();
+        let preferred_driver = normalize_preferred_driver(existing.clone());
+        if existing != preferred_driver {
+            backend.set_preferred_driver(preferred_driver.clone());
+        }
         Self {
             backend,
+            preferred_driver: Arc::new(Mutex::new(preferred_driver)),
             state: Arc::new(Mutex::new(VirtualDisplayRuntimeState::default())),
             mount_lock: Arc::default(),
             pending_device_rebindings: Arc::default(),
@@ -227,12 +244,24 @@ impl SystemVirtualDisplayPort {
         self.backend.as_ref()
     }
     /// 设置用户首选虚拟显示器驱动标识（`None` 或 `"auto"` 表示自动选择）。
+    ///
+    /// 端口与原生后端同步更新：前者保证跨平台读回一致，后者保留 Windows 实际选驱所需的控制器状态。
     pub fn set_preferred_driver(&self, preferred: Option<String>) {
-        self.backend.set_preferred_driver(preferred);
+        let normalized = normalize_preferred_driver(preferred);
+        let mut stored = self
+            .preferred_driver
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 同一把锁覆盖后端与端口更新，避免并发设置让实际选驱状态和读回状态交错成不同值。
+        self.backend.set_preferred_driver(normalized.clone());
+        *stored = normalized;
     }
     /// 读取当前首选虚拟显示驱动；`None` 表示自动选择。
     pub fn preferred_driver(&self) -> Option<String> {
-        self.backend.preferred_driver()
+        self.preferred_driver
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
     /// 执行只读显示适配器探测。
     pub fn probe(&self) -> Result<VirtualDisplayProbeReport, AppError> {

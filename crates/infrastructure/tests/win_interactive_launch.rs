@@ -456,7 +456,105 @@ fn command_line_quoting_and_shell_activation_quote_safely() -> TestResult {
             "必须拒绝含引号/百分号/控制符的目标：{bad_target}"
         );
     }
+
+    // 绝对路径必须按 Windows 规则判定，不能因 CI 宿主是 Linux/macOS 而误拒或误收。
+    for bad_comspec in [
+        "",
+        "cmd.exe",
+        r"C:Windows\System32\cmd.exe",
+        r"C:foo",
+        r"\Windows\System32\cmd.exe",
+        r"\\server",
+    ] {
+        assert!(
+            win_user_process::build_shell_activation_command_line(
+                bad_comspec,
+                r"C:\My Apps\Demo.lnk",
+                &[],
+                None,
+            )
+            .is_err(),
+            "必须拒绝非 Windows 绝对路径的 ComSpec：{bad_comspec}"
+        );
+    }
+    for valid_comspec in [r"C:\foo", r"\\server\share\cmd.exe"] {
+        assert!(
+            win_user_process::build_shell_activation_command_line(
+                valid_comspec,
+                r"C:\My Apps\Demo.lnk",
+                &[],
+                None,
+            )
+            .is_ok(),
+            "Windows 绝对路径必须保持可接受：{valid_comspec}"
+        );
+    }
     Ok(())
+}
+
+/// 验证纯 Rust 解析器与公开入口共同覆盖 CRT 引号、反斜杠、Unicode 和空参数规则。
+///
+/// Windows 上 `split_windows_command_line` 走真实 `CommandLineToArgvW`，因此同一组断言也直接交叉验证两种实现；
+/// 非 Windows 上则锁定公开入口不得退化为空白分割。
+#[test]
+fn windows_command_line_parser_matches_crt_argument_rules() {
+    let cases: &[(&str, &[&str])] = &[
+        ("", &[]),
+        (" \t ", &[]),
+        ("\"\"", &[""]),
+        ("\"\"\"\"", &["\""]),
+        (
+            r#""first arg" "C:\Program Files\x.exe" plain"#,
+            &["first arg", r"C:\Program Files\x.exe", "plain"],
+        ),
+        (r#""中文 参数" 测试"#, &["中文 参数", "测试"]),
+        (r"\\server\share\x.exe", &[r"\\server\share\x.exe"]),
+        (r#""quote\"inside" plain"#, &[r#"quote"inside"#, "plain"]),
+        (r#""a""b" plain"#, &[r#"a"b plain"#]),
+        (r#""a\\\"b""#, &[r#"a\"b"#]),
+        (r#""C:\trailing\\""#, &[r#"C:\trailing\"#]),
+        (r#"C:\plain\"#, &[r#"C:\plain\"#]),
+        ("\"\" \"x\" \"\"", &["", "x", ""]),
+        (" \t\"first arg\" \t", &["first arg"]),
+        ("\"unterminated ", &["unterminated "]),
+        ("\u{3000}", &["\u{3000}"]),
+        ("one\ntwo", &["one\ntwo"]),
+    ];
+
+    for &(command_line, expected) in cases {
+        let expected: Vec<String> = expected.iter().map(|value| (*value).to_owned()).collect();
+        assert_eq!(
+            win_user_process::parse_windows_command_line_args(command_line),
+            expected,
+            "纯 Rust CRT 解析失败：{command_line}"
+        );
+        assert_eq!(
+            win_user_process::split_windows_command_line(command_line),
+            expected,
+            "公开命令行解析入口与 CRT 预期不一致：{command_line}"
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        // 穷举短命令行可覆盖引号与反斜杠组合的状态边界，避免手选样例遗漏 parity 漂移。
+        let alphabet = ['a', ' ', '\t', '"', '\\'];
+        for len in 0..=5u32 {
+            for mut case in 0..alphabet.len().pow(len) {
+                let mut command_line = String::with_capacity(len as usize);
+                for _ in 0..len {
+                    let digit = case % alphabet.len();
+                    case /= alphabet.len();
+                    command_line.push(alphabet[digit]);
+                }
+                assert_eq!(
+                    win_user_process::parse_windows_command_line_args(&command_line),
+                    win_user_process::split_windows_command_line(&command_line),
+                    "纯 Rust 解析器与 CommandLineToArgvW 不一致：{command_line:?}"
+                );
+            }
+        }
+    }
 }
 
 /// 真机回归：带空格与 Unicode 的工作目录 + 带空格/元字符参数必须真正被命令解释器正确执行。
