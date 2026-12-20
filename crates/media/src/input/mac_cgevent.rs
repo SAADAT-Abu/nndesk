@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 use nndesk_application::ports::media::DisplayInfo;
 use nndesk_protocol::{ModifierFlags, MouseButton, hid::usage};
 
+#[path = "mac_cgevent_mouse.rs"]
+mod mouse;
+pub use mouse::*;
+
 /// `CGEventKeyboardSetUnicodeString` 单次事件安全上限（Apple 官方截断边界为 20 个 `UniChar`）。
 pub const MAX_CGEVENT_UTF16_UNITS: usize = 20;
 
@@ -36,7 +40,8 @@ pub const CG_EVENT_FLAG_SECONDARY_FN: u64 = 0x0080_0000;
 
 /// 左右独立修饰键位追踪器：
 /// - 分别追踪 Left/Right Shift/Control/Option/Command，放开左侧 Shift 时若右侧 Shift 仍按下则保持 `SHIFT` 有效；
-/// - 收到普通非修饰键时不盲目覆盖物理按下记录，仅在无物理按键记录时以事件 `ModifierFlags` 作为兜底。
+/// - 收到普通非修饰键时不盲目覆盖物理按下记录，仅在无物理按键记录时以事件 `ModifierFlags` 作为兜底；
+///   普通键 KeyUp 只对兜底位做交集清理，避免滞后事件恢复已经释放的修饰键。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MacModifierTracker {
     left_shift: bool,
@@ -72,8 +77,11 @@ impl MacModifierTracker {
         }
         if is_modifier {
             self.fallback_flags = self.physical_flags();
-        } else {
+        } else if pressed {
             self.fallback_flags = event_modifiers;
+        } else {
+            // 普通键 KeyUp 只允许清除兜底位，不能把滞后事件中的旧修饰键重新置位。
+            self.fallback_flags = ModifierFlags(self.fallback_flags.0 & event_modifiers.0);
         }
         self.effective_flags()
     }
@@ -495,9 +503,9 @@ mod platform {
     };
 
     use super::{
-        CG_EVENT_FLAG_SHIFT, MacClickStateTracker, MacLogicalDisplayRect, MacModifierTracker,
-        build_authoritative_cg_flags, chunk_unicode_for_cgevent, compute_mac_scroll_action,
-        map_normalized_to_mac_logical_point,
+        CG_EVENT_FLAG_SHIFT, MacLogicalDisplayRect, MacModifierTracker, MacMouseLifecycle,
+        MouseEventKind, MouseEventPlan, build_authoritative_cg_flags, chunk_unicode_for_cgevent,
+        compose_cg_flags, compute_mac_scroll_action, map_normalized_to_mac_logical_point,
     };
 
     type CfTypeRef = *const c_void;
@@ -526,7 +534,9 @@ mod platform {
     const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
 
     // `CGEventField` 枚举常量
+    const K_CG_MOUSE_EVENT_NUMBER: u32 = 0;
     const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    const K_CG_MOUSE_EVENT_PRESSURE: u32 = 2;
     const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
     const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
     const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
@@ -545,12 +555,6 @@ mod platform {
     ];
 
     const K_VK_CAPS_LOCK: u16 = 0x39;
-
-    const BTN_BIT_LEFT: u8 = 1 << 0;
-    const BTN_BIT_RIGHT: u8 = 1 << 1;
-    const BTN_BIT_MIDDLE: u8 = 1 << 2;
-    const BTN_BIT_BACK: u8 = 1 << 3;
-    const BTN_BIT_FORWARD: u8 = 1 << 4;
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
@@ -601,6 +605,12 @@ mod platform {
         fn cg_event_source_create(state_id: i32) -> CgEventSourceRef;
         #[link_name = "CGEventSourceKeyState"]
         fn cg_event_source_key_state(state_id: i32, key: u16) -> bool;
+        #[link_name = "CGEventCreate"]
+        fn cg_event_create(source: CgEventSourceRef) -> CgEventRef;
+        #[link_name = "CGEventGetLocation"]
+        fn cg_event_get_location(event: CgEventRef) -> CgPoint;
+        #[link_name = "CGEventGetFlags"]
+        fn cg_event_get_flags(event: CgEventRef) -> u64;
         #[link_name = "CGEventCreateMouseEvent"]
         fn cg_event_create_mouse_event(
             source: CgEventSourceRef,
@@ -627,6 +637,8 @@ mod platform {
         fn cg_event_set_flags(event: CgEventRef, flags: u64);
         #[link_name = "CGEventSetIntegerValueField"]
         fn cg_event_set_integer_value_field(event: CgEventRef, field: u32, value: i64);
+        #[link_name = "CGEventSetDoubleValueField"]
+        fn cg_event_set_double_value_field(event: CgEventRef, field: u32, value: f64);
         #[link_name = "CGEventKeyboardSetUnicodeString"]
         fn cg_event_keyboard_set_unicode_string(
             event: CgEventRef,
@@ -646,9 +658,7 @@ mod platform {
         displays: HashMap<u16, MacLogicalDisplayRect>,
         primary_display_id: Option<u16>,
         keyboard_layout: MacKeyboardLayout,
-        cursor_pos: (f64, f64),
-        pressed_buttons: u8,
-        click_tracker: MacClickStateTracker,
+        mouse_state: MacMouseLifecycle,
         pressed_keycodes: HashSet<u16>,
         modifier_tracker: MacModifierTracker,
         held_modifiers: ModifierFlags,
@@ -679,9 +689,7 @@ mod platform {
                 displays: HashMap::new(),
                 primary_display_id: None,
                 keyboard_layout: MacKeyboardLayout::Ansi,
-                cursor_pos: initial_cursor,
-                pressed_buttons: 0,
-                click_tracker: MacClickStateTracker::default(),
+                mouse_state: MacMouseLifecycle::new(initial_cursor),
                 pressed_keycodes: HashSet::new(),
                 modifier_tracker: MacModifierTracker::default(),
                 held_modifiers: ModifierFlags::default(),
@@ -761,7 +769,13 @@ mod platform {
         }
 
         /// 将事件附带权威 `CGEventFlags` 与 NNDesk 来源标记投递至 `kCGHIDEventTap` 后释放。
-        fn post_event(&mut self, event: CgEventRef, flags: u64) -> Result<(), AppError> {
+        /// 只继承系统事件的 NonCoalesced 位，鼠标/滚轮强制该位，键盘则保持原有语义。
+        fn post_event(
+            &mut self,
+            event: CgEventRef,
+            flags: u64,
+            ensure_non_coalesced: bool,
+        ) -> Result<(), AppError> {
             if event.is_null() {
                 return Err(AppError::PermissionDenied(
                     "创建 CGEvent 失败，请检查 macOS 辅助功能（Accessibility）权限".to_owned(),
@@ -772,9 +786,13 @@ mod platform {
                 unsafe { cf_release(event as CfTypeRef) };
                 return Err(err);
             }
-            // SAFETY: `event` 非空且由本函数负责最终 `CFRelease`。
+            // SAFETY: `event` 非空且由本函数负责最终 `CFRelease`；读取标志不会转移所有权。
             unsafe {
-                cg_event_set_flags(event, flags);
+                let existing_flags = cg_event_get_flags(event);
+                cg_event_set_flags(
+                    event,
+                    compose_cg_flags(flags, existing_flags, ensure_non_coalesced),
+                );
                 cg_event_set_integer_value_field(
                     event,
                     K_CG_EVENT_SOURCE_USER_DATA,
@@ -786,60 +804,102 @@ mod platform {
             Ok(())
         }
 
-        /// 发送鼠标移动或拖拽事件（按当前按下键自动选择 `*MouseDragged`），可选写入 `kCGMouseEventDeltaX/Y`。
+        /// 将纯状态机生成的运动计划交给统一 FFI 执行器，保留相对移动的 delta。
+        /// 先完成权限预检，避免授权失败后仍留下已移动的内部坐标。
         fn send_mouse_motion(
             &mut self,
             pos: (f64, f64),
             delta: Option<(i32, i32)>,
         ) -> Result<(), AppError> {
-            let (event_type, cg_button, button_number) =
-                if (self.pressed_buttons & BTN_BIT_LEFT) != 0 {
-                    (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT, None)
-                } else if (self.pressed_buttons & BTN_BIT_RIGHT) != 0 {
-                    (
-                        K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
-                        K_CG_MOUSE_BUTTON_RIGHT,
-                        None,
-                    )
-                } else if (self.pressed_buttons & BTN_BIT_MIDDLE) != 0 {
-                    (
-                        K_CG_EVENT_OTHER_MOUSE_DRAGGED,
-                        K_CG_MOUSE_BUTTON_CENTER,
-                        Some(2),
-                    )
-                } else if (self.pressed_buttons & BTN_BIT_BACK) != 0 {
-                    (
-                        K_CG_EVENT_OTHER_MOUSE_DRAGGED,
-                        K_CG_MOUSE_BUTTON_CENTER,
-                        Some(3),
-                    )
-                } else if (self.pressed_buttons & BTN_BIT_FORWARD) != 0 {
-                    (
-                        K_CG_EVENT_OTHER_MOUSE_DRAGGED,
-                        K_CG_MOUSE_BUTTON_CENTER,
-                        Some(4),
-                    )
-                } else {
-                    (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT, None)
-                };
+            self.ensure_accessibility_trusted()?;
+            let flags = build_authoritative_cg_flags(self.held_modifiers, self.caps_lock_on, None);
+            let plan = self.mouse_state.plan_mouse_motion(pos, delta, flags);
+            self.execute_mouse_plan(&plan)
+        }
 
-            let pt = CgPoint { x: pos.0, y: pos.1 };
-            // SAFETY: `event_source` 允许为空或有效句柄，返回 `event` 立即转交 `post_event` 释放。
+        /// 按下时只采样一次真实光标，再由状态机决定是否补 Motion/Drag；抬起不采样。
+        /// 权限预检先于任何生命周期变更，防止拒绝投递后留下幽灵按键。
+        fn send_mouse_button(
+            &mut self,
+            button: MouseButton,
+            pressed: bool,
+            target_pos: Option<(f64, f64)>,
+        ) -> Result<(), AppError> {
+            self.ensure_accessibility_trusted()?;
+            let flags = build_authoritative_cg_flags(self.held_modifiers, self.caps_lock_on, None);
+            let plans = if pressed {
+                let observed = self.query_observed_cursor_pos();
+                self.mouse_state.plan_mouse_press(
+                    button,
+                    target_pos,
+                    observed,
+                    flags,
+                    Instant::now(),
+                )
+            } else {
+                self.mouse_state
+                    .plan_mouse_release(button, target_pos, flags)
+            };
+            self.execute_mouse_plans(&plans)
+        }
+
+        /// 通过临时 CGEvent 读取真实光标位置；创建失败或坐标非有限时回退且始终释放句柄。
+        fn query_observed_cursor_pos(&self) -> (f64, f64) {
+            // SAFETY: `CGEventCreate` 接受空 source，返回的临时事件由本函数独占并释放。
+            let event = unsafe { cg_event_create(ptr::null_mut()) };
+            if event.is_null() {
+                return self.mouse_state.cursor_pos();
+            }
+            // SAFETY: `event` 是有效的临时 CGEvent，读取坐标后立即释放。
+            let point = unsafe {
+                let point = cg_event_get_location(event);
+                cf_release(event as CfTypeRef);
+                point
+            };
+            if point.x.is_finite() && point.y.is_finite() {
+                (point.x, point.y)
+            } else {
+                self.mouse_state.cursor_pos()
+            }
+        }
+
+        /// 按计划顺序投递，前面的 Motion/Drag 成功后才继续 Down/Up，失败时保留原错误。
+        fn execute_mouse_plans(&mut self, plans: &[MouseEventPlan]) -> Result<(), AppError> {
+            for plan in plans {
+                self.execute_mouse_plan(plan)?;
+            }
+            Ok(())
+        }
+
+        /// 统一写入所有鼠标字段，避免 Down、Drag、Up 各自遗漏 numbering/pressure/clickState。
+        fn execute_mouse_plan(&mut self, plan: &MouseEventPlan) -> Result<(), AppError> {
+            let (event_type, cg_button) = mouse_event_type(plan);
+            let pt = CgPoint {
+                x: plan.pos.0,
+                y: plan.pos.1,
+            };
+            // SAFETY: `event_source` 允许为空或有效句柄，返回的事件立即转交 `post_event` 释放。
             let event = unsafe {
                 cg_event_create_mouse_event(self.event_source, event_type, pt, cg_button)
             };
             if event.is_null() {
                 return Err(AppError::PermissionDenied(
-                    "创建鼠标移动 CGEvent 失败".to_owned(),
+                    "创建鼠标 CGEvent 失败".to_owned(),
                 ));
             }
-            if let Some(num) = button_number {
-                unsafe {
-                    cg_event_set_integer_value_field(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER, num);
+            // SAFETY: `event` 非空；所有字段值均由纯状态机生成，投递后由 `post_event` 释放。
+            unsafe {
+                cg_event_set_integer_value_field(event, K_CG_MOUSE_EVENT_NUMBER, plan.event_number);
+                cg_event_set_integer_value_field(
+                    event,
+                    K_CG_MOUSE_EVENT_CLICK_STATE,
+                    plan.click_state,
+                );
+                cg_event_set_double_value_field(event, K_CG_MOUSE_EVENT_PRESSURE, plan.pressure);
+                if let Some(number) = plan.button_number {
+                    cg_event_set_integer_value_field(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER, number);
                 }
-            }
-            if let Some((dx, dy)) = delta {
-                unsafe {
+                if let Some((dx, dy)) = plan.delta {
                     cg_event_set_integer_value_field(
                         event,
                         K_CG_MOUSE_EVENT_DELTA_X,
@@ -852,86 +912,7 @@ mod platform {
                     );
                 }
             }
-            let flags = build_authoritative_cg_flags(self.held_modifiers, self.caps_lock_on, None);
-            self.post_event(event, flags)
-        }
-
-        /// 发送单次鼠标按键按下或抬起事件（支持左/右/中/后退/前进五键与双击/三击 `clickState`）。
-        fn send_mouse_button(
-            &mut self,
-            button: MouseButton,
-            pressed: bool,
-        ) -> Result<(), AppError> {
-            let bit = button_to_bit(button);
-            let click_state = if pressed {
-                self.pressed_buttons |= bit;
-                self.click_tracker
-                    .on_mouse_down(button, self.cursor_pos, Instant::now())
-            } else {
-                self.pressed_buttons &= !bit;
-                self.click_tracker.current_click_state(button)
-            };
-
-            let (event_type, cg_button, button_number) = match (button, pressed) {
-                (MouseButton::Left, true) => {
-                    (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT, None)
-                }
-                (MouseButton::Left, false) => {
-                    (K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT, None)
-                }
-                (MouseButton::Right, true) => {
-                    (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_RIGHT, None)
-                }
-                (MouseButton::Right, false) => {
-                    (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT, None)
-                }
-                (MouseButton::Middle, true) => (
-                    K_CG_EVENT_OTHER_MOUSE_DOWN,
-                    K_CG_MOUSE_BUTTON_CENTER,
-                    Some(2),
-                ),
-                (MouseButton::Middle, false) => {
-                    (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER, Some(2))
-                }
-                (MouseButton::Back, true) => (
-                    K_CG_EVENT_OTHER_MOUSE_DOWN,
-                    K_CG_MOUSE_BUTTON_CENTER,
-                    Some(3),
-                ),
-                (MouseButton::Back, false) => {
-                    (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER, Some(3))
-                }
-                (MouseButton::Forward, true) => (
-                    K_CG_EVENT_OTHER_MOUSE_DOWN,
-                    K_CG_MOUSE_BUTTON_CENTER,
-                    Some(4),
-                ),
-                (MouseButton::Forward, false) => {
-                    (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER, Some(4))
-                }
-            };
-
-            let pt = CgPoint {
-                x: self.cursor_pos.0,
-                y: self.cursor_pos.1,
-            };
-            // SAFETY: 构造鼠标按钮事件，设置 `clickState` 与侧键编号后投递释放。
-            let event = unsafe {
-                cg_event_create_mouse_event(self.event_source, event_type, pt, cg_button)
-            };
-            if event.is_null() {
-                return Err(AppError::PermissionDenied(
-                    "创建鼠标按键 CGEvent 失败".to_owned(),
-                ));
-            }
-            unsafe {
-                cg_event_set_integer_value_field(event, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
-                if let Some(num) = button_number {
-                    cg_event_set_integer_value_field(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER, num);
-                }
-            }
-            let flags = build_authoritative_cg_flags(self.held_modifiers, self.caps_lock_on, None);
-            self.post_event(event, flags)
+            self.post_event(event, plan.flags, true)
         }
 
         /// 发送单次键盘按下/抬起事件并附带权威 `CGEventFlags`。
@@ -941,7 +922,7 @@ mod platform {
                 unsafe { cg_event_create_keyboard_event(self.event_source, keycode, pressed) };
             let flags =
                 build_authoritative_cg_flags(self.held_modifiers, self.caps_lock_on, Some(keycode));
-            self.post_event(event, flags)
+            self.post_event(event, flags, false)
         }
 
         /// 将 UTF-8 文本按 Grapheme 簇且每块 <= 20 UTF-16 码元注入 macOS 键盘流。
@@ -959,7 +940,7 @@ mod platform {
                 unsafe {
                     cg_event_keyboard_set_unicode_string(down, chunk.len(), chunk.as_ptr());
                 }
-                self.post_event(down, flags)?;
+                self.post_event(down, flags, false)?;
 
                 let up = unsafe { cg_event_create_keyboard_event(self.event_source, 0, false) };
                 if up.is_null() {
@@ -970,7 +951,7 @@ mod platform {
                 unsafe {
                     cg_event_keyboard_set_unicode_string(up, chunk.len(), chunk.as_ptr());
                 }
-                self.post_event(up, flags)?;
+                self.post_event(up, flags, false)?;
             }
             Ok(())
         }
@@ -1024,6 +1005,8 @@ mod platform {
                         return Ok(());
                     };
                     let pressed = *state == KeyState::Pressed;
+                    // 与鼠标一致，先预检再更新修饰键和按键表，避免未投递的 Cmd 污染后续鼠标 flags。
+                    self.ensure_accessibility_trusted()?;
                     self.sync_modifier_state(hid, pressed, *modifiers);
                     if pressed {
                         self.pressed_keycodes.insert(mac_kc);
@@ -1039,10 +1022,11 @@ mod platform {
                     display_id,
                     pos,
                 } => {
-                    if let Some(coord) = pos {
-                        self.inject_mouse_move(*display_id, coord.x, coord.y)?;
-                    }
-                    self.send_mouse_button(*button, *state == KeyState::Pressed)
+                    let target_pos = (*pos).map(|coord| {
+                        let display = self.resolve_display(*display_id);
+                        map_normalized_to_mac_logical_point(display, coord.x, coord.y)
+                    });
+                    self.send_mouse_button(*button, *state == KeyState::Pressed, target_pos)
                 }
                 ReliableInputEvent::MouseWheel {
                     delta_x,
@@ -1072,7 +1056,7 @@ mod platform {
                     if action.clear_shift_flag {
                         flags &= !CG_EVENT_FLAG_SHIFT;
                     }
-                    self.post_event(ev, flags)
+                    self.post_event(ev, flags, true)
                 }
                 ReliableInputEvent::ReleaseAllModifiers => self.release_all_modifiers(),
             }
@@ -1086,7 +1070,6 @@ mod platform {
         ) -> Result<(), AppError> {
             let display = self.resolve_display(display_id);
             let pos = map_normalized_to_mac_logical_point(display, x_norm, y_norm);
-            self.cursor_pos = pos;
             self.send_mouse_motion(pos, None)
         }
 
@@ -1098,8 +1081,9 @@ mod platform {
                 .primary_display_id
                 .and_then(|id| self.displays.get(&id).copied())
                 .unwrap_or_else(query_main_display_logical_rect);
-            let mut next_x = self.cursor_pos.0 + f64::from(dx);
-            let mut next_y = self.cursor_pos.1 + f64::from(dy);
+            let cursor_pos = self.mouse_state.cursor_pos();
+            let mut next_x = cursor_pos.0 + f64::from(dx);
+            let mut next_y = cursor_pos.1 + f64::from(dy);
 
             // 临近屏幕边界 5% 安全区时回弹到屏幕中心，同时保留真实 delta 写入，确保 FPS/Pointer Lock 连续旋转不撞墙。
             let margin = (bounds.logical_width.min(bounds.logical_height) * 0.05).max(32.0);
@@ -1113,15 +1097,16 @@ mod platform {
             }
             let clamp_max_x = bounds.origin_x + (bounds.logical_width - 1.0).max(0.0);
             let clamp_max_y = bounds.origin_y + (bounds.logical_height - 1.0).max(0.0);
-            self.cursor_pos = (
+            let pos = (
                 next_x.clamp(bounds.origin_x, clamp_max_x),
                 next_y.clamp(bounds.origin_y, clamp_max_y),
             );
-            self.send_mouse_motion(self.cursor_pos, Some((i32::from(dx), i32::from(dy))))
+            self.send_mouse_motion(pos, Some((i32::from(dx), i32::from(dy))))
         }
 
         fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
             self.apply_displays(displays);
+            self.mouse_state.reset_click_tracking();
         }
 
         fn release_all_modifiers(&mut self) -> Result<(), AppError> {
@@ -1138,34 +1123,50 @@ mod platform {
             for kc in ALL_MAC_MODIFIER_KEYCODES {
                 let _ = self.send_keycode(kc, false);
             }
-            // 3. 释放残留按住的鼠标键，防止断链后卡在拖拽状态
-            let held_buttons = self.pressed_buttons;
-            self.pressed_buttons = 0;
-            self.click_tracker.reset();
-            for (bit, btn) in [
-                (BTN_BIT_LEFT, MouseButton::Left),
-                (BTN_BIT_RIGHT, MouseButton::Right),
-                (BTN_BIT_MIDDLE, MouseButton::Middle),
-                (BTN_BIT_BACK, MouseButton::Back),
-                (BTN_BIT_FORWARD, MouseButton::Forward),
-            ] {
-                if (held_buttons & bit) != 0 {
-                    let _ = self.send_mouse_button(btn, false);
-                }
+            // 3. 先保存每个按住键的 Up 身份，再由状态机统一清理，防止断链后卡在拖拽状态。
+            let flags = build_authoritative_cg_flags(self.held_modifiers, self.caps_lock_on, None);
+            let plans = self.mouse_state.plan_release_all_buttons(flags);
+            for plan in &plans {
+                let _ = self.execute_mouse_plan(plan);
             }
             Ok(())
         }
     }
 
-    /// 映射 `MouseButton` 到内部按下状态位。
-    const fn button_to_bit(button: MouseButton) -> u8 {
-        match button {
-            MouseButton::Left => BTN_BIT_LEFT,
-            MouseButton::Right => BTN_BIT_RIGHT,
-            MouseButton::Middle => BTN_BIT_MIDDLE,
-            MouseButton::Back => BTN_BIT_BACK,
-            MouseButton::Forward => BTN_BIT_FORWARD,
-        }
+    /// 将纯计划映射为 CoreGraphics 事件类型和创建事件所需的物理按钮。
+    fn mouse_event_type(plan: &MouseEventPlan) -> (u32, u32) {
+        let cg_button = match plan.button {
+            MouseButton::Left => K_CG_MOUSE_BUTTON_LEFT,
+            MouseButton::Right => K_CG_MOUSE_BUTTON_RIGHT,
+            MouseButton::Middle | MouseButton::Back | MouseButton::Forward => {
+                K_CG_MOUSE_BUTTON_CENTER
+            }
+        };
+        let event_type = match plan.kind {
+            MouseEventKind::Moved => K_CG_EVENT_MOUSE_MOVED,
+            MouseEventKind::Dragged => match plan.button {
+                MouseButton::Left => K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                MouseButton::Right => K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
+                MouseButton::Middle | MouseButton::Back | MouseButton::Forward => {
+                    K_CG_EVENT_OTHER_MOUSE_DRAGGED
+                }
+            },
+            MouseEventKind::Down => match plan.button {
+                MouseButton::Left => K_CG_EVENT_LEFT_MOUSE_DOWN,
+                MouseButton::Right => K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                MouseButton::Middle | MouseButton::Back | MouseButton::Forward => {
+                    K_CG_EVENT_OTHER_MOUSE_DOWN
+                }
+            },
+            MouseEventKind::Up => match plan.button {
+                MouseButton::Left => K_CG_EVENT_LEFT_MOUSE_UP,
+                MouseButton::Right => K_CG_EVENT_RIGHT_MOUSE_UP,
+                MouseButton::Middle | MouseButton::Back | MouseButton::Forward => {
+                    K_CG_EVENT_OTHER_MOUSE_UP
+                }
+            },
+        };
+        (event_type, cg_button)
     }
 
     /// 实时查询全部活跃显示器的 Quartz 浮点逻辑点边界，避免非整数缩放反推精度误差。
