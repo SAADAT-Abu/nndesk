@@ -13,7 +13,9 @@ use nndesk_protocol::ReliableInputEvent;
 use crate::{
     error::AppError,
     host::{
-        auth::{apply_software_codec_clamp, negotiate_stream_for_display},
+        auth::{
+            apply_software_codec_clamp, fit_dimensions_within_caps, negotiate_stream_for_display,
+        },
         display_slots::AUTO_VIRTUAL_DISPLAY_SLOT,
         host_orchestrator::{
             ActiveHostSession, CommittedHostMediaProfile, EffectiveStreamConstraint,
@@ -802,6 +804,7 @@ fn select_fallback_display(
 }
 
 /// 按指定 profile 纯计算会话协商，供候选事务快照与正式写回共用同一套钳制和回退规则。
+/// 拓扑尚未回报的显式虚拟屏几何也走同一等比尺寸函数，避免该瞬时路径重新引入独立宽高钳制。
 fn negotiate_session_stream(
     entry: &ActiveHostSession,
     profile: &StreamProfile,
@@ -823,12 +826,20 @@ fn negotiate_session_stream(
     if !in_snapshot {
         negotiated.display_id = active_id;
         if let Some((w, h)) = explicit_geometry {
-            negotiated.width = w
-                .min(entry.record.peer_capabilities.max_width)
-                .min(host_caps.max_width);
-            negotiated.height = h
-                .min(entry.record.peer_capabilities.max_height)
-                .min(host_caps.max_height);
+            (negotiated.width, negotiated.height) = fit_dimensions_within_caps(
+                w,
+                h,
+                entry
+                    .record
+                    .peer_capabilities
+                    .max_width
+                    .min(host_caps.max_width),
+                entry
+                    .record
+                    .peer_capabilities
+                    .max_height
+                    .min(host_caps.max_height),
+            );
         }
     }
     if !entry.prefer_hardware_codec {

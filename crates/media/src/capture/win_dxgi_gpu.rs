@@ -19,16 +19,21 @@ use windows::{
         Direct3D::{
             D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_9_1,
             D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY,
         },
         Direct3D11::{
             D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
-            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
-            ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, D3D11CreateDevice,
+            ID3D11BlendState, ID3D11ClassInstance, ID3D11DepthStencilState, ID3D11Device,
+            ID3D11DeviceContext, ID3D11InputLayout, ID3D11Multithread, ID3D11PixelShader,
+            ID3D11RasterizerState, ID3D11Resource, ID3D11Texture2D, ID3D11VertexShader,
         },
         Dxgi::{
-            Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN},
+            Common::{
+                DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+                DXGI_FORMAT_UNKNOWN,
+            },
             IDXGIAdapter1, IDXGIDevice,
         },
     },
@@ -78,6 +83,153 @@ pub enum GpuCaptureOutcome {
     Frame(GpuCapturedFrame),
     Unchanged,
     AccessLost,
+}
+
+/// 设备临界区 RAII 守卫；接口不可用时退化为无锁快照，存在时保证 Enter/Leave 严格配对。
+struct D3d11MultithreadGuard(Option<ID3D11Multithread>);
+
+impl D3d11MultithreadGuard {
+    /// 进入设备临界区，避免另一编码线程在“保存→绘制→恢复”之间插入自己的管线状态。
+    fn enter(device: &ID3D11Device) -> Self {
+        let multithread = device.cast::<ID3D11Multithread>().ok();
+        if let Some(multithread) = &multithread {
+            // SAFETY: D3D11 的 Enter 可重入；本守卫确保每个成功 Enter 都有对应 Leave。
+            unsafe { multithread.Enter() };
+        }
+        Self(multithread)
+    }
+}
+
+impl Drop for D3d11MultithreadGuard {
+    /// 快照正常恢复或提前销毁时都离开临界区，避免错误路径永久阻塞编码线程。
+    fn drop(&mut self) {
+        if let Some(multithread) = &self.0 {
+            // SAFETY: 与 `enter` 中的 Enter 一一对应，且 Drop 只执行一次。
+            unsafe { multithread.Leave() };
+        }
+    }
+}
+
+/// 旋转绘制前后的非资源管线状态快照。
+///
+/// 只保存本转换器会修改的状态；SRV/CB/RTV 由调用方显式清空，避免共享上下文残留 DWM 或编码器资源。
+pub(crate) struct D3d11DrawState {
+    multithread: Option<D3d11MultithreadGuard>,
+    blend_state: Option<ID3D11BlendState>,
+    blend_factor: [f32; 4],
+    sample_mask: u32,
+    depth_state: Option<ID3D11DepthStencilState>,
+    stencil_ref: u32,
+    rasterizer_state: Option<ID3D11RasterizerState>,
+    viewports: Vec<D3D11_VIEWPORT>,
+    input_layout: Option<ID3D11InputLayout>,
+    topology: D3D_PRIMITIVE_TOPOLOGY,
+    vertex_shader: Option<ID3D11VertexShader>,
+    vertex_classes: Vec<Option<ID3D11ClassInstance>>,
+    pixel_shader: Option<ID3D11PixelShader>,
+    pixel_classes: Vec<Option<ID3D11ClassInstance>>,
+}
+
+impl D3d11DrawState {
+    /// 在设备临界区内保存视口、着色器（含 class instances）及 OM/RS/IA 状态，getter 返回的 COM 引用均由 RAII 持有。
+    pub(crate) fn capture(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Self {
+        let multithread = D3d11MultithreadGuard::enter(device);
+        // SAFETY: 所有 getter 均按 Windows 签名传入有效输出指针；数组先查询容量再写入。
+        unsafe {
+            let mut blend_state = None;
+            let mut blend_factor = [0.0; 4];
+            let mut sample_mask = 0;
+            context.OMGetBlendState(
+                Some(&mut blend_state),
+                Some(&mut blend_factor),
+                Some(&mut sample_mask),
+            );
+            let mut depth_state = None;
+            let mut stencil_ref = 0;
+            context.OMGetDepthStencilState(Some(&mut depth_state), Some(&mut stencil_ref));
+            let rasterizer_state = context.RSGetState().ok();
+
+            let mut viewport_count = 0;
+            context.RSGetViewports(&mut viewport_count, None);
+            let mut viewports = vec![D3D11_VIEWPORT::default(); viewport_count as usize];
+            if viewport_count != 0 {
+                context.RSGetViewports(&mut viewport_count, Some(viewports.as_mut_ptr()));
+            }
+            viewports.truncate(viewport_count as usize);
+
+            let input_layout = context.IAGetInputLayout().ok();
+            let topology = context.IAGetPrimitiveTopology();
+
+            let mut vs_probe = None;
+            let mut vs_count = 0;
+            context.VSGetShader(&mut vs_probe, None, Some(&mut vs_count));
+            let mut vertex_classes = vec![None; vs_count as usize];
+            let mut vertex_shader = None;
+            context.VSGetShader(
+                &mut vertex_shader,
+                (!vertex_classes.is_empty()).then_some(vertex_classes.as_mut_ptr()),
+                Some(&mut vs_count),
+            );
+            vertex_classes.truncate(vs_count as usize);
+            drop(vs_probe);
+
+            let mut ps_probe = None;
+            let mut ps_count = 0;
+            context.PSGetShader(&mut ps_probe, None, Some(&mut ps_count));
+            let mut pixel_classes = vec![None; ps_count as usize];
+            let mut pixel_shader = None;
+            context.PSGetShader(
+                &mut pixel_shader,
+                (!pixel_classes.is_empty()).then_some(pixel_classes.as_mut_ptr()),
+                Some(&mut ps_count),
+            );
+            pixel_classes.truncate(ps_count as usize);
+            drop(ps_probe);
+
+            Self {
+                multithread: Some(multithread),
+                blend_state,
+                blend_factor,
+                sample_mask,
+                depth_state,
+                stencil_ref,
+                rasterizer_state,
+                viewports,
+                input_layout,
+                topology,
+                vertex_shader,
+                vertex_classes,
+                pixel_shader,
+                pixel_classes,
+            }
+        }
+    }
+
+    /// 原样恢复绘制前状态并离开临界区；不调用 `ClearState`，也不重新绑定调用方要求清空的资源槽。
+    pub(crate) fn restore(&mut self, context: &ID3D11DeviceContext) {
+        // SAFETY: 快照中的接口和数组在整个 restore 调用期间有效，数量与 capture 时完全一致。
+        unsafe {
+            context.OMSetBlendState(
+                self.blend_state.as_ref(),
+                Some(&self.blend_factor),
+                self.sample_mask,
+            );
+            context.OMSetDepthStencilState(self.depth_state.as_ref(), self.stencil_ref);
+            context.RSSetState(self.rasterizer_state.as_ref());
+            context.RSSetViewports(Some(self.viewports.as_slice()));
+            context.IASetInputLayout(self.input_layout.as_ref());
+            context.IASetPrimitiveTopology(self.topology);
+            context.VSSetShader(
+                self.vertex_shader.as_ref(),
+                Some(self.vertex_classes.as_slice()),
+            );
+            context.PSSetShader(
+                self.pixel_shader.as_ref(),
+                Some(self.pixel_classes.as_slice()),
+            );
+        }
+        drop(self.multithread.take());
+    }
 }
 
 /// 4 槽环形纯显存 `D3D11_USAGE_DEFAULT` 采集拷贝纹理池。
@@ -168,6 +320,54 @@ impl GpuCopyTextureCache {
             .ok_or_else(|| AppError::Media("CreateTexture2D 返回空环形显存纹理".to_owned()))?;
         self.slots[slot_idx] = Some(tex.clone());
         Ok(tex)
+    }
+
+    /// 将 CPU 旋转后的 BGRA 字节上传到当前环形槽，保留与 GPU `CopyResource` 相同的四帧隔离语义。
+    ///
+    /// 仅接受 UNORM/UNORM_SRGB 并原样保留 `desc.Format`；先完整校验再推进游标，上传后调用方即可回收池化字节。
+    pub fn upload_bgra(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        desc: &D3D11_TEXTURE2D_DESC,
+        data: &[u8],
+        src_stride: u32,
+    ) -> Result<ID3D11Texture2D, AppError> {
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        {
+            return Err(AppError::Media(format!(
+                "CPU 上传仅支持 BGRA8，实际格式 {:?}",
+                desc.Format
+            )));
+        }
+        let row_bytes = (desc.Width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| AppError::Media("CPU 上传 BGRA 行字节溢出".to_owned()))?;
+        let stride = src_stride as usize;
+        let required = (desc.Height as usize)
+            .checked_sub(1)
+            .and_then(|last_row| last_row.checked_mul(stride))
+            .and_then(|bytes| bytes.checked_add(row_bytes))
+            .ok_or_else(|| AppError::Media("CPU 上传 BGRA 尺寸无效".to_owned()))?;
+        if desc.Width == 0 || desc.Height == 0 || stride < row_bytes || data.len() < required {
+            return Err(AppError::Media(format!(
+                "CPU 上传 BGRA 缓冲无效：{}x{}, stride={stride}, len={}, required={required}",
+                desc.Width,
+                desc.Height,
+                data.len()
+            )));
+        }
+
+        let texture = self.ensure(device, desc)?;
+        // SAFETY: 内存布局已校验，目标为本设备当前环形槽；UpdateSubresource 同步完成系统内存消耗。
+        unsafe {
+            let resource: ID3D11Resource = texture
+                .cast()
+                .map_err(|err| AppError::Media(format!("CPU 上传目标转换 Resource 失败：{err}")))?;
+            context.UpdateSubresource(&resource, 0, None, data.as_ptr().cast(), src_stride, 0);
+        }
+        Ok(texture)
     }
 }
 

@@ -14,6 +14,7 @@ pub mod linux_wayland;
 pub mod linux_x11;
 #[cfg(target_os = "macos")]
 pub mod mac_sck;
+pub mod rotation;
 pub mod sck_cursor_state;
 pub mod stub;
 pub mod win_desktop_wake;
@@ -27,6 +28,8 @@ pub mod win_dxgi_enum;
 pub mod win_dxgi_gpu;
 #[cfg(windows)]
 pub mod win_dxgi_hdr;
+#[cfg(windows)]
+pub mod win_dxgi_rotate;
 #[cfg(windows)]
 pub mod win_gdi;
 #[cfg(windows)]

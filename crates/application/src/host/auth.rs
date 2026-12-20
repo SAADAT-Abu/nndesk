@@ -154,6 +154,52 @@ pub fn resolve_color_and_hdr_exclusivity(
     }
 }
 
+/// 将超出编解码能力的尺寸等比缩入上限，并向下对齐为正偶数。
+///
+/// 未超限、零尺寸或零能力上限时原样返回，避免无谓缩放；缩放使用 `u64` 整数交叉比较选择限制轴，防止浮点误差改变竖屏比例。
+pub fn fit_dimensions_within_caps(
+    width: u32,
+    height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> (u32, u32) {
+    /// 向下对齐到不超过 cap 的正偶数；cap 小于 2 时只能保留 cap 本身。
+    fn positive_even_within_cap(value: u64, cap: u32) -> u32 {
+        if cap < 2 {
+            return cap;
+        }
+        let bounded = value.clamp(2, u64::from(cap)) as u32;
+        (bounded & !1).max(2).min(cap)
+    }
+
+    if width == 0
+        || height == 0
+        || max_width == 0
+        || max_height == 0
+        || (width <= max_width && height <= max_height)
+    {
+        return (width, height);
+    }
+
+    let width_is_limiting =
+        u64::from(max_width) * u64::from(height) <= u64::from(max_height) * u64::from(width);
+    let (scaled_width, scaled_height) = if width_is_limiting {
+        (
+            u64::from(max_width),
+            u64::from(height) * u64::from(max_width) / u64::from(width),
+        )
+    } else {
+        (
+            u64::from(width) * u64::from(max_height) / u64::from(height),
+            u64::from(max_height),
+        )
+    };
+    (
+        positive_even_within_cap(scaled_width, max_width),
+        positive_even_within_cap(scaled_height, max_height),
+    )
+}
+
 /// 双方编解码能力求交集（默认针对主屏进行初始握手协商）。
 pub fn negotiate_stream_parameters(
     requested: &StreamProfile,
@@ -167,6 +213,7 @@ pub fn negotiate_stream_parameters(
 /// 针对指定目标显示器（或主显示器）执行流参数协商：
 /// - 修复旧版 `.min(disp_hz.max(60))` 导致的 60Hz 死锁钳制：当目标屏为虚拟屏、或主机支持虚拟显示器/超级屏高刷切换、
 ///   或显示器枚举未固定刷新率时，按双端编解码器真实 `max_fps` 放行 90 / 120 / 144fps；
+/// - 超出双端尺寸能力时等比缩放并偶数对齐，避免竖屏宽高被独立钳制成错误比例；
 /// - 显式返回色彩互斥与帧率钳制的 `adjustment_reasons`。
 pub fn negotiate_stream_for_display(
     requested: &StreamProfile,
@@ -204,8 +251,12 @@ pub fn negotiate_stream_for_display(
             )
         });
 
-    let width = disp_w.min(client_caps.max_width).min(host_caps.max_width);
-    let height = disp_h.min(client_caps.max_height).min(host_caps.max_height);
+    let (width, height) = fit_dimensions_within_caps(
+        disp_w,
+        disp_h,
+        client_caps.max_width.min(host_caps.max_width),
+        client_caps.max_height.min(host_caps.max_height),
+    );
 
     let codec_fps_ceiling = client_caps.max_fps.min(host_caps.max_fps).max(1);
     let can_unlock_high_refresh = is_virtual || host_caps.supports_virtual_display || disp_hz == 0;

@@ -205,6 +205,21 @@ impl CrossAdapterTextureBridge {
         Ok(enc_tex)
     }
 
+    /// 将已经旋转的 CPU BGRA 字节直接上传至编码侧四槽环，避免落回单张共享纹理或二次读回。
+    pub(crate) fn upload_rotated_bgra(
+        &mut self,
+        encoder_device: &ID3D11Device,
+        desc: &D3D11_TEXTURE2D_DESC,
+        data: &[u8],
+        src_stride: u32,
+    ) -> Result<ID3D11Texture2D, AppError> {
+        // SAFETY: 编码设备由调用方保证有效，立即上下文仅用于本次同步上传。
+        let encoder_context = unsafe { encoder_device.GetImmediateContext() }
+            .map_err(|err| AppError::Media(format!("获取编码设备 CPU 上传上下文失败：{err}")))?;
+        self.textures
+            .upload_bgra(encoder_device, &encoder_context, desc, data, src_stride)
+    }
+
     /// 编码侧只接收单层纹理，不继承采集设备的共享标志；设备或格式变化由环池统一失效。
     fn ensure_encoder_texture(
         &mut self,

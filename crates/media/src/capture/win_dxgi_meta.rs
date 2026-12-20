@@ -22,6 +22,7 @@ use crate::capture::{
         merge_cursor_info_updates, pointer_origin_to_hotspot,
         resolve_cursor_visibility_with_os_check,
     },
+    rotation::{DisplayRotation, rotate_dirty_rect},
     win_dxgi_enum::query_os_cursor_snapshot,
 };
 
@@ -249,13 +250,16 @@ impl DxgiMetadataExtractor {
         changed.then_some(converted)
     }
 
-    /// 提取当前帧的精确脏区矩形列表。
+    /// 提取原始桌面坐标中的脏区，并统一变换到 upright 帧坐标。
+    ///
+    /// 裁剪始终使用旋转前宽高，避免竖屏下把横向源矩形误裁到交换后的目标边界。
     pub(crate) fn extract_dirty_rects(
         &mut self,
         duplication: &IDXGIOutputDuplication,
         info: &DXGI_OUTDUPL_FRAME_INFO,
         width: u32,
         height: u32,
+        rotation: DisplayRotation,
     ) -> Vec<DirtyRect> {
         let total_meta = info.TotalMetadataBufferSize as usize;
         if total_meta == 0 {
@@ -288,12 +292,14 @@ impl DxgiMetadataExtractor {
                     (r.right.max(0) as u32).min(width),
                     (r.bottom.max(0) as u32).min(height),
                 );
-                (x1 > x0 && y1 > y0).then(|| DirtyRect {
-                    x: x0,
-                    y: y0,
-                    width: x1 - x0,
-                    height: y1 - y0,
-                })
+                (x1 > x0 && y1 > y0)
+                    .then(|| DirtyRect {
+                        x: x0,
+                        y: y0,
+                        width: x1 - x0,
+                        height: y1 - y0,
+                    })
+                    .and_then(|rect| rotate_dirty_rect(rect, width, height, rotation))
             })
             .collect()
     }
