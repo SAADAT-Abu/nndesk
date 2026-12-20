@@ -6,8 +6,10 @@ use std::{path::Path, sync::Arc};
 
 use nndesk_media::{
     CodecProbeReport, HardwareCodecGuardState, IsolatedCodecProbeOutcome,
-    current_guard_state_snapshot, is_hardware_codec_allowed, probe_local_codecs,
+    current_guard_state_snapshot, is_hardware_codec_allowed, is_hardware_codec_disabled_by_cli,
+    is_hardware_codec_disabled_by_env, platform_supports_hardware_codecs, probe_local_codecs,
     probe_local_codecs_isolated, set_hardware_codec_user_enabled, software_only_codec_probe_report,
+    try_short_circuit_isolated_probe_for_platform,
 };
 use nndesk_ui::{HardwareCodecMode, HardwareCodecStatusSnapshot, bridge::HardwareCodecSource};
 
@@ -38,6 +40,19 @@ pub(super) fn map_guard_state_to_ui_snapshot(
         },
         HardwareCodecGuardState::SoftwareOnlyNoHardware => HardwareCodecStatusSnapshot {
             mode: HardwareCodecMode::NoHardwareDetected,
+            hw_encoder: false,
+            hw_decoder: false,
+            fault_code_hex: None,
+            fault_reason: None,
+            freshly_tripped_fault: false,
+            source: HardwareCodecSource::Local,
+            service_delegated: false,
+            service_connected: false,
+            service_legacy_no_codec_dto: false,
+            fault_recorded_at_unix: None,
+        },
+        HardwareCodecGuardState::PlatformUnsupported => HardwareCodecStatusSnapshot {
+            mode: HardwareCodecMode::PlatformUnsupported,
             hw_encoder: false,
             hw_decoder: false,
             fault_code_hex: None,
@@ -130,14 +145,19 @@ pub(super) fn run_runtime_codec_probe(
         set_hardware_codec_user_enabled(hw_user_pref);
         return probe_local_codecs_isolated(Some(state_dir), force_reprobe);
     }
-    if !hw_user_pref || !is_hardware_codec_allowed() {
+    // isolation 测试入口也复用媒体层纯短路判断，Env/Cli/User 优先于平台不支持，且绝不进入本机硬件探测。
+    if let Some(outcome) = try_short_circuit_isolated_probe_for_platform(
+        is_hardware_codec_disabled_by_env(),
+        is_hardware_codec_disabled_by_cli(),
+        hw_user_pref,
+        platform_supports_hardware_codecs(),
+    ) {
+        return outcome;
+    }
+    if !is_hardware_codec_allowed() {
         return IsolatedCodecProbeOutcome {
             report: software_only_codec_probe_report(),
-            guard_state: if !hw_user_pref {
-                HardwareCodecGuardState::DisabledByUser
-            } else {
-                current_guard_state_snapshot()
-            },
+            guard_state: current_guard_state_snapshot(),
             freshly_tripped_fault: false,
         };
     }
@@ -196,6 +216,11 @@ impl DesktopRuntime {
 
     /// 按方向执行本机侧开关热切换：关闭立即软编并通知活跃主控会话，开启执行非强制隔离探测尊重真实熔断。
     pub fn apply_local_hardware_codec_toggle(&self, enabled: bool) -> HardwareCodecStatusSnapshot {
+        let current = self.hardware_codec_status();
+        // 平台不支持是权威终态，开启方向直接回读快照，避免无意义的本机/服务探测及忙碌闪烁。
+        if enabled && current.mode == HardwareCodecMode::PlatformUnsupported {
+            return current;
+        }
         if enabled {
             self.reprobe_hardware_codecs(false)
         } else {
@@ -254,6 +279,10 @@ impl DesktopRuntime {
 
     /// 在阻塞线程执行强制跨进程硬件编解码重新检测，同步更新本机与系统服务能力声明并返回最新 UI 快照。
     pub fn reprobe_hardware_codecs(&self, force_reprobe: bool) -> HardwareCodecStatusSnapshot {
+        let current = self.hardware_codec_status();
+        if current.mode == HardwareCodecMode::PlatformUnsupported {
+            return current;
+        }
         let user_enabled = self.prefs.ui_preferences().hardware_codec_enabled;
         let outcome = run_runtime_codec_probe(
             self.layout.root(),

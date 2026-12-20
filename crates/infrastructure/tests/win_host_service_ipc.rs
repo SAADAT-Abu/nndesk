@@ -140,6 +140,7 @@ fn host_hardware_codec_dto_roundtrip_covers_all_modes_and_legacy_snapshot_compat
         HostHardwareCodecModeDto::SoftwareOnlyNoHardware,
         HostHardwareCodecModeDto::DisabledByUser,
         HostHardwareCodecModeDto::DisabledByEnvOrCli,
+        HostHardwareCodecModeDto::DisabledByPolicy,
         HostHardwareCodecModeDto::DriverFaultFallback,
         HostHardwareCodecModeDto::ProbeUnavailable,
     ];
@@ -159,6 +160,7 @@ fn host_hardware_codec_dto_roundtrip_covers_all_modes_and_legacy_snapshot_compat
             fault_recorded_at_unix: (mode == HostHardwareCodecModeDto::DriverFaultFallback)
                 .then_some(1_760_000_000),
             freshly_tripped_fault: mode == HostHardwareCodecModeDto::DriverFaultFallback,
+            platform_unsupported: None,
         };
         let json = serde_json::to_string(&dto).expect("serialize dto");
         let decoded: HostHardwareCodecDto = serde_json::from_str(&json).expect("deserialize dto");
@@ -193,6 +195,7 @@ fn host_hardware_codec_dto_roundtrip_covers_all_modes_and_legacy_snapshot_compat
             fault_reason: Some("硬件编解码探测异常退出".to_owned()),
             fault_recorded_at_unix: Some(1_760_000_001),
             freshly_tripped_fault: true,
+            platform_unsupported: None,
         }),
         config_revision: None,
         assist_auth_mode: Some(HostAssistAuthModeDto::Both),
@@ -219,6 +222,50 @@ fn host_hardware_codec_dto_roundtrip_covers_all_modes_and_legacy_snapshot_compat
     };
     let serialized = serde_json::to_string(&without_codec).expect("serialize none codec");
     assert!(!serialized.contains("hardware_codec"));
+}
+
+/// 验证可选平台标记不破坏旧版桌面端与旧版服务 JSON 兼容性。
+#[test]
+fn platform_unsupported_dto_preserves_old_and_new_json_interoperability() {
+    let dto = HostHardwareCodecDto {
+        mode: HostHardwareCodecModeDto::SoftwareOnlyNoHardware,
+        user_enabled: true,
+        hw_encoder: false,
+        fault_code_hex: None,
+        fault_stage: None,
+        fault_reason: None,
+        fault_recorded_at_unix: None,
+        freshly_tripped_fault: false,
+        platform_unsupported: Some(true),
+    };
+    let value = serde_json::to_value(&dto).expect("serialize platform unsupported DTO");
+    assert_eq!(value["mode"], "software_only_no_hardware");
+    assert_eq!(value["platform_unsupported"], true);
+
+    // 旧版桌面端没有该字段，Serde 默认忽略未知字段；线缆 mode 仍是旧版可识别的软件态。
+    #[derive(serde::Deserialize)]
+    struct LegacyDesktopDto {
+        mode: HostHardwareCodecModeDto,
+        user_enabled: bool,
+        hw_encoder: bool,
+    }
+    let legacy_desktop: LegacyDesktopDto =
+        serde_json::from_value(value).expect("old desktop must ignore the optional field");
+    assert_eq!(
+        legacy_desktop.mode,
+        HostHardwareCodecModeDto::SoftwareOnlyNoHardware
+    );
+    assert!(legacy_desktop.user_enabled);
+    assert!(!legacy_desktop.hw_encoder);
+
+    // 旧版服务没有该字段时必须得到 None，绝不能把普通 SoftwareOnly 反推成平台不支持。
+    let legacy_json =
+        r#"{"mode":"software_only_no_hardware","user_enabled":true,"hw_encoder":false}"#;
+    let legacy: HostHardwareCodecDto =
+        serde_json::from_str(legacy_json).expect("deserialize legacy DTO");
+    assert_eq!(legacy.platform_unsupported, None);
+    let legacy_value = serde_json::to_value(&legacy).expect("serialize legacy DTO");
+    assert!(legacy_value.get("platform_unsupported").is_none());
 }
 
 #[cfg(windows)]

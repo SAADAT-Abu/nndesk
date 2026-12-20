@@ -16,12 +16,19 @@ use nndesk_infrastructure::{HostHardwareCodecDto, HostHardwareCodecModeDto};
 use nndesk_media::{
     CodecProbeReport, HardwareCodecGuardState, IsolatedCodecProbeOutcome,
     is_hardware_codec_disabled_by_cli, is_hardware_codec_disabled_by_env,
+    platform_supports_hardware_codecs,
 };
 
 use crate::headless_host::HeadlessHostRuntime;
 
-/// 由 `CodecProbeReport` 推导护盾运行态（供无隔离循环回退路径与外部报告注入复用）。
-pub(crate) fn guard_state_from_probe_report(report: &CodecProbeReport) -> HardwareCodecGuardState {
+/// 由 `CodecProbeReport` 及显式平台能力推导护盾运行态，生产路径和测试注入共用同一优先级。
+pub(crate) fn guard_state_from_probe_report(
+    report: &CodecProbeReport,
+    platform_supported: bool,
+) -> HardwareCodecGuardState {
+    if !platform_supported {
+        return HardwareCodecGuardState::PlatformUnsupported;
+    }
     let hw_encoder = report.has_hardware_encoder();
     let hw_decoder = report.has_hardware_decoder();
     if hw_encoder || hw_decoder {
@@ -37,13 +44,30 @@ pub(crate) fn guard_state_from_probe_report(report: &CodecProbeReport) -> Hardwa
 /// 纯函数：将媒体层护盾状态映射为跨进程 DTO，并叠加服务启动配置禁用与用户偏好优先级。
 ///
 /// 优先级：外部环境/CLI（`DisabledByEnvOrCli`）与启动配置/管理策略（`DisabledByPolicy`）>
-/// 用户主动关闭（`DisabledByUser`）>
-/// 驱动故障保护降级 > 临时探测不可用 > 真实硬件能力；确保配置显式禁用硬编时绝不误报可用。
+/// 用户主动关闭（`DisabledByUser`）> 平台暂不支持 > 驱动故障保护降级 > 临时探测不可用 > 真实硬件能力；
+/// 确保配置显式禁用硬编时绝不误报可用，且不把平台能力缺失伪装成 GPU 或驱动故障。
 pub(crate) fn host_hardware_codec_dto(
     guard_state: &HardwareCodecGuardState,
     user_enabled: bool,
     configured_prefer_hardware_encoder: bool,
     freshly_tripped_fault: bool,
+) -> HostHardwareCodecDto {
+    host_hardware_codec_dto_for_platform(
+        guard_state,
+        user_enabled,
+        configured_prefer_hardware_encoder,
+        freshly_tripped_fault,
+        platform_supports_hardware_codecs(),
+    )
+}
+
+/// 带显式平台能力的 DTO 映射，供合成报告回归测试复用且不改变既有内部调用接口。
+fn host_hardware_codec_dto_for_platform(
+    guard_state: &HardwareCodecGuardState,
+    user_enabled: bool,
+    configured_prefer_hardware_encoder: bool,
+    freshly_tripped_fault: bool,
+    platform_supported: bool,
 ) -> HostHardwareCodecDto {
     let base = HostHardwareCodecDto {
         mode: HostHardwareCodecModeDto::DisabledByEnvOrCli,
@@ -54,6 +78,7 @@ pub(crate) fn host_hardware_codec_dto(
         fault_reason: None,
         fault_recorded_at_unix: None,
         freshly_tripped_fault: false,
+        platform_unsupported: None,
     };
     if matches!(
         guard_state,
@@ -78,10 +103,24 @@ pub(crate) fn host_hardware_codec_dto(
             ..base
         };
     }
+    if !platform_supported {
+        return HostHardwareCodecDto {
+            mode: HostHardwareCodecModeDto::SoftwareOnlyNoHardware,
+            hw_encoder: false,
+            platform_unsupported: Some(true),
+            ..base
+        };
+    }
     match guard_state {
         HardwareCodecGuardState::Active { hw_encoder, .. } => HostHardwareCodecDto {
             mode: HostHardwareCodecModeDto::Active,
             hw_encoder: *hw_encoder,
+            ..base
+        },
+        HardwareCodecGuardState::PlatformUnsupported => HostHardwareCodecDto {
+            mode: HostHardwareCodecModeDto::SoftwareOnlyNoHardware,
+            hw_encoder: false,
+            platform_unsupported: Some(true),
             ..base
         },
         HardwareCodecGuardState::SoftwareOnlyNoHardware => HostHardwareCodecDto {
@@ -121,20 +160,27 @@ fn publish_hardware_codec_outcome_locked(
     host: &HeadlessHostRuntime,
     user_enabled: bool,
     outcome: IsolatedCodecProbeOutcome,
+    platform_supported: bool,
 ) {
     let allow_hardware_encoder = host.configured_prefer_hardware_encoder
         && user_enabled
+        && platform_supported
+        && !matches!(
+            outcome.guard_state,
+            HardwareCodecGuardState::PlatformUnsupported
+        )
         && (outcome.report.has_hardware_encoder() || host.has_encoder_override());
     host.prefer_hardware_encoder
         .store(allow_hardware_encoder, Ordering::Relaxed);
     host.orchestrator
         .update_host_capabilities(outcome.report.host_capabilities());
     nndesk_media::update_admitted_native_nvenc_codecs_from_report(&outcome.report);
-    let dto = host_hardware_codec_dto(
+    let dto = host_hardware_codec_dto_for_platform(
         &outcome.guard_state,
         user_enabled,
         host.configured_prefer_hardware_encoder,
         outcome.freshly_tripped_fault,
+        platform_supported,
     );
     *host
         .hardware_codec_status
@@ -148,7 +194,12 @@ pub(crate) fn publish_hardware_codec_outcome(
     outcome: IsolatedCodecProbeOutcome,
 ) {
     let prefs = host.runtime_prefs.lock().unwrap_or_else(|p| p.into_inner());
-    publish_hardware_codec_outcome_locked(host, prefs.hardware_codec_enabled, outcome);
+    publish_hardware_codec_outcome_locked(
+        host,
+        prefs.hardware_codec_enabled,
+        outcome,
+        platform_supports_hardware_codecs(),
+    );
 }
 
 /// 异步探测专用发布：代次不匹配时整份丢弃，不触碰任何主机或全局运行态。
@@ -162,7 +213,12 @@ fn publish_hardware_codec_outcome_if_generation(
         return false;
     }
     let outcome = nndesk_media::publish_deferred_codec_probe_outcome(deferred);
-    publish_hardware_codec_outcome_locked(host, prefs.hardware_codec_enabled, outcome);
+    publish_hardware_codec_outcome_locked(
+        host,
+        prefs.hardware_codec_enabled,
+        outcome,
+        platform_supports_hardware_codecs(),
+    );
     true
 }
 
@@ -203,6 +259,32 @@ pub(crate) fn apply_hardware_codec_preference(
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
+    // 开启方向在不支持平台上只收敛权威软件状态，绝不派生无意义的探测任务；外部策略仍保持最高优先级。
+    if hw_enabled
+        && (!platform_supports_hardware_codecs() || published.platform_unsupported == Some(true))
+    {
+        let externally_disabled = matches!(
+            published.mode,
+            nndesk_infrastructure::HostHardwareCodecModeDto::DisabledByEnvOrCli
+                | nndesk_infrastructure::HostHardwareCodecModeDto::DisabledByPolicy
+        );
+        {
+            let mut status = host
+                .hardware_codec_status
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            status.user_enabled = true;
+            status.hw_encoder = false;
+            if !externally_disabled {
+                status.mode =
+                    nndesk_infrastructure::HostHardwareCodecModeDto::SoftwareOnlyNoHardware;
+                status.platform_unsupported = Some(true);
+            }
+            clear_fault_fields(&mut status);
+        }
+        converge_software_runtime(host);
+        return;
+    }
     if !hw_enabled {
         {
             let mut status = host
@@ -279,7 +361,27 @@ pub(crate) fn apply_hardware_codec_preference(
     });
 }
 
-/// 按当前偏好与全局护盾在阻塞线程执行一次权威探测并发布结果；返回执行错误以便控制面诚实回执。
+/// 在派发阻塞任务前解析重测短路状态，显式禁用始终优先于平台能力。
+fn reprobe_short_circuit_guard_state(
+    configured_pref: bool,
+    hw_pref: bool,
+) -> Option<HardwareCodecGuardState> {
+    if is_hardware_codec_disabled_by_env() {
+        Some(HardwareCodecGuardState::DisabledByEnv)
+    } else if is_hardware_codec_disabled_by_cli() {
+        Some(HardwareCodecGuardState::DisabledByCli)
+    } else if !configured_pref {
+        Some(HardwareCodecGuardState::DisabledByPolicy)
+    } else if !hw_pref {
+        Some(HardwareCodecGuardState::DisabledByUser)
+    } else if !platform_supports_hardware_codecs() {
+        Some(HardwareCodecGuardState::PlatformUnsupported)
+    } else {
+        None
+    }
+}
+
+/// 按当前偏好与全局护盾执行一次权威探测并发布结果；短路路径不派发阻塞任务。
 pub(crate) async fn reprobe_hardware_codecs_and_refresh(
     host: &HeadlessHostRuntime,
     force_reprobe: bool,
@@ -295,33 +397,29 @@ pub(crate) async fn reprobe_hardware_codecs_and_refresh(
         (host.codec_pref_generation.load(Ordering::Acquire), hw_pref)
     };
     let configured_pref = host.configured_prefer_hardware_encoder;
+    if let Some(guard_state) = reprobe_short_circuit_guard_state(configured_pref, hw_pref) {
+        let deferred = nndesk_media::DeferredCodecProbeOutcome::new(IsolatedCodecProbeOutcome {
+            report: nndesk_media::software_only_codec_probe_report(),
+            guard_state,
+            freshly_tripped_fault: false,
+        });
+        if !publish_hardware_codec_outcome_if_generation(host, generation, deferred) {
+            tracing::debug!(generation, "丢弃已过期的硬编短路结果");
+        }
+        return Ok(());
+    }
+
     let root = host.layout.root().to_path_buf();
     let probe_override = host.codec_probe_override.clone();
     let deferred = tokio::task::spawn_blocking(move || {
         if let Some(probe) = probe_override {
             return nndesk_media::DeferredCodecProbeOutcome::new(probe(force_reprobe));
         }
-        if !hw_pref || !configured_pref {
-            let guard_state = if is_hardware_codec_disabled_by_env() {
-                HardwareCodecGuardState::DisabledByEnv
-            } else if is_hardware_codec_disabled_by_cli() {
-                HardwareCodecGuardState::DisabledByCli
-            } else if !configured_pref {
-                // 启动配置/管理策略与 Env/Cli 分开建模，保留本机另一角色能力。
-                HardwareCodecGuardState::DisabledByPolicy
-            } else {
-                HardwareCodecGuardState::DisabledByUser
-            };
-            return nndesk_media::DeferredCodecProbeOutcome::new(IsolatedCodecProbeOutcome {
-                report: nndesk_media::software_only_codec_probe_report(),
-                guard_state,
-                freshly_tripped_fault: false,
-            });
-        }
         if loopback_only {
             // 恢复探测忽略旧的临时失败门控，但所有全局副作用仍延后到代次校验后的发布。
             let report = nndesk_media::probe_local_codecs_unpublished();
-            let guard_state = guard_state_from_probe_report(&report);
+            let guard_state =
+                guard_state_from_probe_report(&report, platform_supports_hardware_codecs());
             return nndesk_media::DeferredCodecProbeOutcome::new(IsolatedCodecProbeOutcome {
                 report,
                 guard_state,
@@ -338,15 +436,33 @@ pub(crate) async fn reprobe_hardware_codecs_and_refresh(
     Ok(())
 }
 
-/// 兼容既有公开注入入口：将外部权威探针报告按统一发布规则应用到服务宿主。
+/// 兼容既有公开注入入口：将外部权威探针报告按编译目标平台能力应用到服务宿主。
 pub fn apply_hardware_codec_reprobe_report(host: &HeadlessHostRuntime, report: &CodecProbeReport) {
-    let guard_state = guard_state_from_probe_report(report);
-    publish_hardware_codec_outcome(
+    apply_hardware_codec_reprobe_report_for_platform(
         host,
-        IsolatedCodecProbeOutcome {
-            report: report.clone(),
-            guard_state,
-            freshly_tripped_fault: false,
-        },
+        report,
+        platform_supports_hardware_codecs(),
+    );
+}
+
+/// 供跨平台回归测试显式模拟支持硬件的目标平台；真实生产入口始终使用编译期平台能力。
+#[doc(hidden)]
+pub fn apply_hardware_codec_reprobe_report_for_platform(
+    host: &HeadlessHostRuntime,
+    report: &CodecProbeReport,
+    platform_supported: bool,
+) {
+    let guard_state = guard_state_from_probe_report(report, platform_supported);
+    let outcome = IsolatedCodecProbeOutcome {
+        report: report.clone(),
+        guard_state,
+        freshly_tripped_fault: false,
+    };
+    let prefs = host.runtime_prefs.lock().unwrap_or_else(|p| p.into_inner());
+    publish_hardware_codec_outcome_locked(
+        host,
+        prefs.hardware_codec_enabled,
+        outcome,
+        platform_supported,
     );
 }

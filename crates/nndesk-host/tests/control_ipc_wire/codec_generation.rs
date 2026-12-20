@@ -66,6 +66,7 @@ impl CodecGuardReset {
         nndesk_media::set_hardware_codec_disabled_by_cli(false);
         nndesk_media::set_hardware_codec_user_enabled(true);
         nndesk_media::clear_hardware_codec_probe_unavailable();
+        nndesk_media::set_guard_state_snapshot(HardwareCodecGuardState::SoftwareOnlyNoHardware);
         nndesk_media::clear_admitted_native_nvenc_codecs();
     }
 }

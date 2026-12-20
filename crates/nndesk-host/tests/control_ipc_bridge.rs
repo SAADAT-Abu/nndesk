@@ -22,8 +22,48 @@ use nndesk_infrastructure::{
 };
 use tempfile::tempdir;
 
-static CONTROL_IPC_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// 控制面用例共享进程级硬编护盾；锁守卫在获取和释放时均复位，防止真实探测或 panic 跨用例污染。
+pub(crate) struct ControlIpcTestLock {
+    inner: tokio::sync::Mutex<()>,
+}
+
+pub(crate) struct ControlIpcTestGuard<'a> {
+    _inner: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl ControlIpcTestLock {
+    fn new() -> Self {
+        Self {
+            inner: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) async fn lock(&self) -> ControlIpcTestGuard<'_> {
+        let inner = self.inner.lock().await;
+        reset_codec_guard();
+        ControlIpcTestGuard { _inner: inner }
+    }
+}
+
+impl Drop for ControlIpcTestGuard<'_> {
+    fn drop(&mut self) {
+        reset_codec_guard();
+    }
+}
+
+/// 只重置测试替身可控的进程级状态，不修改调用方环境变量。
+fn reset_codec_guard() {
+    nndesk_media::set_hardware_codec_driver_fault(None);
+    nndesk_media::set_hardware_codec_disabled_by_cli(false);
+    nndesk_media::set_hardware_codec_user_enabled(true);
+    nndesk_media::clear_hardware_codec_probe_unavailable();
+    nndesk_media::set_guard_state_snapshot(
+        nndesk_media::HardwareCodecGuardState::SoftwareOnlyNoHardware,
+    );
+    nndesk_media::clear_admitted_native_nvenc_codecs();
+}
+
+static CONTROL_IPC_TEST_LOCK: LazyLock<ControlIpcTestLock> = LazyLock::new(ControlIpcTestLock::new);
 
 #[tokio::test]
 async fn control_ipc_handles_snapshot_rotate_pin_update_config_and_adopt_restart() {
@@ -323,10 +363,13 @@ async fn control_ipc_publishes_hardware_codec_dto_across_toggle_and_reprobe() {
         .hardware_codec
         .expect("启动快照必须携带硬件编解码权威 DTO");
     assert!(startup_hw.user_enabled);
-    assert!(matches!(
-        startup_hw.mode,
-        HostHardwareCodecModeDto::Active | HostHardwareCodecModeDto::SoftwareOnlyNoHardware
-    ));
+    assert!(
+        matches!(
+            startup_hw.mode,
+            HostHardwareCodecModeDto::Active | HostHardwareCodecModeDto::SoftwareOnlyNoHardware
+        ),
+        "unexpected startup hardware codec state: {startup_hw:?}"
+    );
     assert_eq!(
         host.effective_session_prefer_hardware_encoder(),
         startup_hw.hw_encoder
@@ -848,7 +891,9 @@ async fn build_snapshot_and_hardware_codec_publishing_never_deadlocks_under_conc
         }
     };
 
-    tokio::time::timeout(Duration::from_secs(10), run)
+    // 完整保留 240 次交错操作；负载较高的 CI/WSL 可能超过旧的 10s 壁钟预算，
+    // 因此使用有界的 30s 超时检测死锁，不减少并发量、不断言，也不忽略用例。
+    tokio::time::timeout(Duration::from_secs(30), run)
         .await
         .expect("并发 build_snapshot 与硬编发布不得发生 ABBA 死锁");
 

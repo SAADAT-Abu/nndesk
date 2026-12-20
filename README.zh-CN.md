@@ -157,7 +157,7 @@ nndesk-host.exe --uninstall-service
 | --- | --- | --- |
 | **Windows 11 (x64)** | 已原生实测 | DXGI、Native NVENC / MF / D3D11VA、WASAPI + AEC3、`SendInput`、`IddCx` 虚拟屏、Windows Service |
 | **macOS (Apple Silicon)** | 原生后端与 CI 已接入 | ScreenCaptureKit、VideoToolbox、CoreAudio Process Tap、`CGEvent`（实机回归完善中） |
-| **Linux (x64, X11 / Wayland)** | 原生后端与 CI 已接入 | Wayland PipeWire Portal / X11 XShm、OpenH264、`.monitor` 音频、Portal / XTest / `uinput`（实机回归完善中） |
+| **Linux (x64, X11 / Wayland)** | 原生后端与 CI 已接入；**视频编解码暂仅软件实现** | Wayland PipeWire Portal / X11 XShm、OpenH264 软件视频编解码（VA-API / NVENC 硬件加速尚未实现）、`.monitor` 音频、Portal / XTest / `uinput`（实机回归完善中） |
 | **Android (9+, API 28+)** | 纯主控端（见 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)） | Jetpack Compose、NDK `AMediaCodec`、Opus、共享 `nndesk-mobile-core` Rust 内核 |
 | **iOS / iPadOS (17+)** | 纯主控端（见 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)） | SwiftUI、`AVSampleBufferVideoRenderer`、Opus、XCFramework + `xtool` |
 | **浏览器（现代桌面/移动浏览器）** | 纯主控端（见 [nnDesk Web](https://github.com/kongweiguang/nndesk-web)） | 纯 Rust/WASM Iroh QUIC、WebRTC P2P 升级、WebCodecs H.264/HEVC 硬解、64 KiB 流式传输 |

@@ -53,10 +53,32 @@ pub(super) fn external_disable_subtitle(status: &HardwareCodecStatusSnapshot) ->
     }
 }
 
+/// 平台不支持文案的单一来源，设置行与操作结果通知共用，避免两处角色描述漂移。
+pub(super) fn platform_unsupported_subtitle(status: &HardwareCodecStatusSnapshot) -> &'static str {
+    match (status.service_delegated, status.source, status.hw_decoder) {
+        (true, HardwareCodecSource::HostService, true) => {
+            "后台服务所在平台暂不支持硬件编码，本机硬件解码可用（软编 / 硬解）"
+        }
+        (true, HardwareCodecSource::HostService, false) => {
+            "后台服务所在平台暂不支持硬件编码，当前使用软件编解码"
+        }
+        (true, HardwareCodecSource::Local, _) if status.hw_encoder => {
+            "本机平台暂不支持硬件解码，后台硬件编码可用（硬编 / 软解）"
+        }
+        _ => "当前平台暂不支持硬件编解码，当前使用软件编解码",
+    }
+}
+
 /// 纯函数：按真实角色能力（硬编/硬解、服务在线/旧版未知/离线）生成操作结果轻提示，绝不过度宣称完整就绪。
 pub fn describe_hardware_codec_outcome_notice(
     status: &HardwareCodecStatusSnapshot,
 ) -> (NoticeKind, String) {
+    if status.mode == HardwareCodecMode::PlatformUnsupported {
+        return (
+            NoticeKind::Info,
+            platform_unsupported_subtitle(status).to_owned(),
+        );
+    }
     if status.service_delegated && !status.service_connected {
         return (
             NoticeKind::Info,
@@ -130,6 +152,10 @@ pub fn describe_hardware_codec_outcome_notice(
             };
             (NoticeKind::Info, text.to_owned())
         }
+        HardwareCodecMode::PlatformUnsupported => (
+            NoticeKind::Info,
+            platform_unsupported_subtitle(status).to_owned(),
+        ),
         HardwareCodecMode::NoHardwareDetected => (
             NoticeKind::Info,
             "未检测到可用 GPU 硬件编解码器，当前使用软件编解码".to_owned(),

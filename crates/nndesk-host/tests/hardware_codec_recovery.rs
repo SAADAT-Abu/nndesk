@@ -3,24 +3,32 @@
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use nndesk_application::ShutdownDeadline;
 use nndesk_domain::VideoCodecKind;
 use nndesk_host::{
-    HeadlessHostConfig, HeadlessHostRuntime, control_ipc::apply_hardware_codec_reprobe_report,
+    HeadlessHostConfig, HeadlessHostRuntime,
+    control_ipc::{
+        apply_hardware_codec_reprobe_report_for_platform, build_snapshot, execute_control_request,
+    },
 };
 use nndesk_infrastructure::{
-    DataDirLayout, HostServiceRequest, HostServiceResponse, LocalSealedKeyFileProvider,
+    DataDirLayout, HostHardwareCodecModeDto, HostServiceConfigPatch, HostServiceRequest,
+    HostServiceResponse, LocalSealedKeyFileProvider,
 };
 use nndesk_media::{
     CodecBackendKind, CodecDescriptor, CodecProbeReport, HardwareCodecFaultRecord,
-    build_capabilities_from_descriptors, clear_admitted_native_nvenc_codecs,
-    clear_hardware_codec_probe_unavailable, current_gpu_driver_fingerprint,
-    set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
-    set_hardware_codec_probe_unavailable, set_hardware_codec_user_enabled,
+    HardwareCodecGuardState, IsolatedCodecProbeOutcome, build_capabilities_from_descriptors,
+    clear_admitted_native_nvenc_codecs, clear_hardware_codec_probe_unavailable,
+    current_gpu_driver_fingerprint, set_guard_state_snapshot, set_hardware_codec_disabled_by_cli,
+    set_hardware_codec_driver_fault, set_hardware_codec_probe_unavailable,
+    set_hardware_codec_user_enabled, software_only_codec_probe_report,
 };
 use tempfile::TempDir;
 
@@ -38,6 +46,7 @@ impl Drop for HostGuardResetOnDrop {
         set_hardware_codec_disabled_by_cli(false);
         set_hardware_codec_user_enabled(true);
         clear_hardware_codec_probe_unavailable();
+        set_guard_state_snapshot(HardwareCodecGuardState::SoftwareOnlyNoHardware);
         clear_admitted_native_nvenc_codecs();
     }
 }
@@ -74,6 +83,12 @@ fn hardware_probe_report() -> CodecProbeReport {
         capabilities,
         preprobed_format_support: None,
     }
+}
+
+/// 合成硬件报告显式模拟支持平台，保留 Linux 上原有的恢复、配置优先级与显存联动回归覆盖。
+/// 真实 Linux 的公开入口仍由平台短路测试验证，不得用此替身证明本机具备 GPU 加速。
+fn apply_hardware_codec_reprobe_report(host: &HeadlessHostRuntime, report: &CodecProbeReport) {
+    apply_hardware_codec_reprobe_report_for_platform(host, report, true);
 }
 
 /// 写入一条真实原生崩溃形态的进程内熔断态，强制被测宿主启动时走软件回退且不触发真实硬件探测。
@@ -280,6 +295,87 @@ async fn configured_hardware_disable_survives_reprobe() -> TestResult {
     assert_eq!(response, HostServiceResponse::Ok);
     assert!(!host.effective_session_prefer_hardware_encoder());
     assert!(!host.effective_session_prefer_vram_zero_copy());
+
+    shutdown_host(&host).await?;
+    Ok(())
+}
+
+/// 验证主机发布可选平台标记，且重新开启不会再次执行探针。
+#[tokio::test]
+async fn platform_unsupported_dto_and_reenable_short_circuit_are_published() -> TestResult {
+    let _lock = HOST_RECOVERY_TEST_LOCK.lock().await;
+    let _reset = HostGuardResetOnDrop;
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_disabled_by_cli(false);
+    set_hardware_codec_user_enabled(true);
+    clear_hardware_codec_probe_unavailable();
+    trip_in_memory_driver_fault();
+
+    let temp = TempDir::new()?;
+    let layout = DataDirLayout::from_root(temp.path().to_path_buf())?;
+    let mut cfg = isolated_config(layout, true, false);
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_probe = Arc::clone(&probe_calls);
+    cfg.codec_probe_override = Some(Arc::new(move |_| {
+        calls_for_probe.fetch_add(1, Ordering::SeqCst);
+        IsolatedCodecProbeOutcome {
+            report: software_only_codec_probe_report(),
+            guard_state: HardwareCodecGuardState::PlatformUnsupported,
+            freshly_tripped_fault: false,
+        }
+    }));
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg).await?;
+
+    let (response, _) =
+        execute_control_request(&host, HostServiceRequest::ReprobeHardwareCodecs).await;
+    assert_eq!(response, HostServiceResponse::Ok);
+    let published = build_snapshot(&host)
+        .hardware_codec
+        .expect("platform result must publish a codec DTO");
+    assert_eq!(
+        published.mode,
+        HostHardwareCodecModeDto::SoftwareOnlyNoHardware
+    );
+    assert_eq!(published.platform_unsupported, Some(true));
+    assert!(!published.hw_encoder);
+    let calls_after_probe = probe_calls.load(Ordering::SeqCst);
+
+    let (response, _) = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            hardware_codec_enabled: Some(false),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(response, HostServiceResponse::Ok);
+    let disabled = build_snapshot(&host)
+        .hardware_codec
+        .expect("disabled codec DTO");
+    assert_eq!(disabled.mode, HostHardwareCodecModeDto::DisabledByUser);
+
+    let (response, _) = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            hardware_codec_enabled: Some(true),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(response, HostServiceResponse::Ok);
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        calls_after_probe,
+        "re-enabling an unsupported platform must not start another probe"
+    );
+    let enabled = build_snapshot(&host)
+        .hardware_codec
+        .expect("re-enabled codec DTO");
+    assert_eq!(
+        enabled.mode,
+        HostHardwareCodecModeDto::SoftwareOnlyNoHardware
+    );
+    assert_eq!(enabled.platform_unsupported, Some(true));
 
     shutdown_host(&host).await?;
     Ok(())

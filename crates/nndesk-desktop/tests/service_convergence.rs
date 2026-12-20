@@ -86,6 +86,7 @@ fn snapshot(
             fault_reason: None,
             fault_recorded_at_unix: None,
             freshly_tripped_fault: false,
+            platform_unsupported: None,
         }),
         config_revision: Some(revision),
         assist_auth_mode: config.assist_auth_mode,

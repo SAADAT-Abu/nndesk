@@ -37,6 +37,35 @@ pub const DISABLE_HW_CODEC_ENV_VAR: &str = "NNDESK_DISABLE_HW_CODEC";
 /// 持久化于数据根目录的显卡驱动异常熔断文件名。
 pub const HW_CODEC_GUARD_FILENAME: &str = "hw_codec_guard.json";
 
+/// 在编译期比较操作系统名称，避免 `const fn` 依赖尚未稳定的 `str` 常量相等比较。
+/// 仅用于平台能力判断，不参与任何运行时 I/O。
+const fn os_name_eq(actual: &str, expected: &str) -> bool {
+    let actual = actual.as_bytes();
+    let expected = expected.as_bytes();
+    if actual.len() != expected.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < actual.len() {
+        if actual[index] != expected[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// 返回指定操作系统是否已有可调用的 GPU 硬件编解码后端。
+/// Linux 当前仅提供 OpenH264 软件编解码，VA-API/NVENC/NVDEC 尚未实现，因此必须明确返回 `false`。
+pub const fn platform_supports_hardware_codecs_for_os(target_os: &str) -> bool {
+    os_name_eq(target_os, "windows") || os_name_eq(target_os, "macos")
+}
+
+/// 返回当前编译目标是否支持 GPU 硬件编解码探测与创建。
+pub const fn platform_supports_hardware_codecs() -> bool {
+    cfg!(any(windows, target_os = "macos"))
+}
+
 /// 记录一次隔离探针捕获到的显卡驱动异常（崩溃或超时），用于免重蹈覆辙与驱动升级自愈。
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HardwareCodecFaultRecord {
@@ -61,6 +90,8 @@ pub enum HardwareCodecGuardState {
     Active { hw_encoder: bool, hw_decoder: bool },
     /// 允许硬件编解码但本机未探测到可用硬件编解码器，自动使用软件编解码。
     SoftwareOnlyNoHardware,
+    /// 当前操作系统尚未实现 GPU 硬件编解码后端，不是「没检测到 GPU」或驱动故障。
+    PlatformUnsupported,
     /// 通过环境变量 `NNDESK_DISABLE_HW_CODEC` 强制禁用硬件编解码。
     DisabledByEnv,
     /// 通过命令行参数 `--disable-hw-codec` 强制禁用硬件编解码。
@@ -102,6 +133,34 @@ impl HardwareCodecGuardState {
             Self::DisabledByEnv | Self::DisabledByCli | Self::DisabledByPolicy
         )
     }
+}
+
+/// 纯函数按统一优先级解析有效护盾状态，便于在任意开发主机上穷举测试其他平台分支。
+/// `DisabledByPolicy` 等显式策略也可由底层快照携带；平台不支持绝不能覆盖 Env/Cli/Policy/User 禁用。
+pub fn resolve_effective_guard_state(
+    env_disabled: bool,
+    cli_disabled: bool,
+    user_enabled: bool,
+    platform_supported: bool,
+    underlying: impl std::borrow::Borrow<HardwareCodecGuardState>,
+) -> HardwareCodecGuardState {
+    let underlying = underlying.borrow();
+    if env_disabled || matches!(underlying, HardwareCodecGuardState::DisabledByEnv) {
+        return HardwareCodecGuardState::DisabledByEnv;
+    }
+    if cli_disabled || matches!(underlying, HardwareCodecGuardState::DisabledByCli) {
+        return HardwareCodecGuardState::DisabledByCli;
+    }
+    if matches!(underlying, HardwareCodecGuardState::DisabledByPolicy) {
+        return HardwareCodecGuardState::DisabledByPolicy;
+    }
+    if !user_enabled || matches!(underlying, HardwareCodecGuardState::DisabledByUser) {
+        return HardwareCodecGuardState::DisabledByUser;
+    }
+    if !platform_supported || matches!(underlying, HardwareCodecGuardState::PlatformUnsupported) {
+        return HardwareCodecGuardState::PlatformUnsupported;
+    }
+    underlying.clone()
 }
 
 static HW_CODEC_DISABLED_BY_CLI: AtomicBool = AtomicBool::new(false);
@@ -218,7 +277,8 @@ pub fn is_hardware_codec_driver_fault_tripped() -> bool {
     HW_CODEC_DRIVER_FAULT_TRIPPED.load(Ordering::SeqCst)
 }
 
-/// 进程级统一门控：仅当环境变量、CLI、用户偏好、驱动熔断与临时探测失败门控均放行时才允许接触硬件编解码驱动。
+/// 进程级策略与故障门控：仅检查环境变量、CLI、用户偏好、驱动熔断与临时探测失败。
+/// 平台能力由探测入口和编解码器工厂边界单独裁决，避免污染纯策略与合成报告逻辑。
 pub fn is_hardware_codec_allowed() -> bool {
     !is_hardware_codec_disabled_by_env()
         && !is_hardware_codec_disabled_by_cli()
@@ -230,10 +290,14 @@ pub fn is_hardware_codec_allowed() -> bool {
 /// 当进程级硬件编解码护盾禁止启用硬件加速时，返回面向用户的清晰中文拒绝原因；放行时返回 `None`。
 /// 供被控端处理远端 `SetHardwareCodec(true)` 时诚实回执，避免底层强落软编却假回报成功。
 pub fn hardware_codec_block_reason() -> Option<String> {
-    if is_hardware_codec_allowed() {
+    let state = current_guard_state_snapshot();
+    // 策略门控与平台能力分属不同边界；平台不支持即使策略放行也必须诚实拒绝硬件创建。
+    if is_hardware_codec_allowed()
+        && !matches!(&state, HardwareCodecGuardState::PlatformUnsupported)
+    {
         return None;
     }
-    match current_guard_state_snapshot() {
+    match state {
         HardwareCodecGuardState::DisabledByEnv => {
             Some("被控端已通过环境变量（NNDESK_DISABLE_HW_CODEC）禁用硬件编解码".to_owned())
         }
@@ -245,6 +309,9 @@ pub fn hardware_codec_block_reason() -> Option<String> {
         }
         HardwareCodecGuardState::DisabledByUser => {
             Some("被控端已在「设置 → 常规」关闭硬件编解码加速".to_owned())
+        }
+        HardwareCodecGuardState::PlatformUnsupported => {
+            Some("被控端当前平台暂不支持 GPU 硬件编解码，当前使用 OpenH264 软件编解码".to_owned())
         }
         HardwareCodecGuardState::TrippedByDriverFault(fault) => {
             let code = fault
@@ -278,21 +345,19 @@ pub fn set_guard_state_snapshot(state: HardwareCodecGuardState) {
     }
 }
 
-/// 读取当前进程级硬件编解码护盾运行态快照（按环境变量/CLI/用户策略覆盖优先于底层探测/故障态实时派生）。
+/// 读取当前进程级硬件编解码护盾运行态快照，显式禁用优先于平台能力与底层探测/故障态。
 pub fn current_guard_state_snapshot() -> HardwareCodecGuardState {
-    if is_hardware_codec_disabled_by_env() {
-        return HardwareCodecGuardState::DisabledByEnv;
-    }
-    if is_hardware_codec_disabled_by_cli() {
-        return HardwareCodecGuardState::DisabledByCli;
-    }
-    if !is_hardware_codec_user_enabled() {
-        return HardwareCodecGuardState::DisabledByUser;
-    }
-    guard_state_slot()
+    let underlying = guard_state_slot()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .clone()
+        .clone();
+    resolve_effective_guard_state(
+        is_hardware_codec_disabled_by_env(),
+        is_hardware_codec_disabled_by_cli(),
+        is_hardware_codec_user_enabled(),
+        platform_supports_hardware_codecs(),
+        underlying,
+    )
 }
 
 /// 将进程原始退出码格式化为标准无符号 32 位十六进制字符串（如 `-1073741676 -> "0xC0000094"`）。

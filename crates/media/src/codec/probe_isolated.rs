@@ -31,7 +31,8 @@ use crate::codec::{
         current_gpu_driver_fingerprint, current_unix_secs, describe_probe_exit_code,
         format_exit_code_hex, in_memory_driver_fault_record, is_genuine_native_crash_exit_code,
         is_hardware_codec_disabled_by_cli, is_hardware_codec_disabled_by_env,
-        is_hardware_codec_user_enabled, load_driver_fault_record, save_driver_fault_record,
+        is_hardware_codec_user_enabled, load_driver_fault_record,
+        platform_supports_hardware_codecs, save_driver_fault_record,
         set_hardware_codec_driver_fault, should_reuse_driver_fault_record,
     },
     probe::{CodecProbeReport, probe_local_codecs_with_stages, software_only_codec_probe_report},
@@ -90,6 +91,32 @@ fn finish_successful_outcome(
     )
 }
 
+/// 在不启动子进程、不读写熔断文件的前提下解析隔离探测的显式策略与平台短路结果。
+/// Env/Cli/User 的先后顺序不可调整；只有这些显式意愿都放行时，不支持平台才返回 PlatformUnsupported。
+pub fn try_short_circuit_isolated_probe_for_platform(
+    env_disabled: bool,
+    cli_disabled: bool,
+    user_enabled: bool,
+    platform_supported: bool,
+) -> Option<IsolatedCodecProbeOutcome> {
+    let guard_state = if env_disabled {
+        HardwareCodecGuardState::DisabledByEnv
+    } else if cli_disabled {
+        HardwareCodecGuardState::DisabledByCli
+    } else if !user_enabled {
+        HardwareCodecGuardState::DisabledByUser
+    } else if !platform_supported {
+        HardwareCodecGuardState::PlatformUnsupported
+    } else {
+        return None;
+    };
+    Some(IsolatedCodecProbeOutcome {
+        report: software_only_codec_probe_report(),
+        guard_state,
+        freshly_tripped_fault: false,
+    })
+}
+
 /// 纯函数判断命令行参数是否命中 `<exe> --probe-codecs` 隔离探针子进程入口。
 pub fn is_codec_probe_child_args<I, S>(args: I) -> bool
 where
@@ -125,14 +152,19 @@ pub fn maybe_run_codec_probe_child_from_args() -> Option<ExitCode> {
         return None;
     }
     suppress_native_crash_dialogs();
-    // 子进程只负责探测真实硬件，清除可能残留的进程内熔断位；但若外部环境变量已显式禁用硬件编解码，
-    // 仍必须严格短路返回纯软件报告，确保直接 CLI 调用也绝不触碰显卡驱动。
-    set_hardware_codec_driver_fault(None);
-    let report = if is_hardware_codec_disabled_by_env() {
-        let report = software_only_codec_probe_report();
-        update_admitted_native_nvenc_codecs_from_report(&report);
-        report
+    // 直接 CLI 调用也遵循同一短路顺序；不支持平台不得清理或扫描驱动状态、不得进入任何硬件后端。
+    let early = try_short_circuit_isolated_probe_for_platform(
+        is_hardware_codec_disabled_by_env(),
+        is_hardware_codec_disabled_by_cli(),
+        is_hardware_codec_user_enabled(),
+        platform_supports_hardware_codecs(),
+    );
+    let report = if let Some(outcome) = early {
+        update_admitted_native_nvenc_codecs_from_report(&outcome.report);
+        outcome.report
     } else {
+        // 子进程只负责探测真实硬件，清除可能残留的进程内熔断位。
+        set_hardware_codec_driver_fault(None);
         probe_local_codecs_with_stages(|stage| {
             let mut err = io::stderr().lock();
             let _ = writeln!(err, "{CODEC_PROBE_STAGE_PREFIX}{stage}");
@@ -219,7 +251,7 @@ fn probe_local_codecs_in_process_guarded(
         return early;
     }
     let report = probe_local_codecs_with_stages(|_| {});
-    let guard_state = guard_state_from_report(&report);
+    let guard_state = guard_state_from_report(&report, platform_supports_hardware_codecs());
     finish_successful_outcome(report, guard_state, state_dir)
 }
 
@@ -247,7 +279,30 @@ pub fn probe_local_codecs_isolated_with_executable(
     ))
 }
 
-/// 可延迟发布的显式可执行文件探测实现。
+/// 供跨平台回归测试注入目标平台能力；生产调用方应使用上述编译期平台入口。
+/// 该隐藏接口让 Windows 测试也能证明 `platform_supported = false` 在子进程启动前返回。
+#[doc(hidden)]
+pub fn probe_local_codecs_isolated_with_executable_for_platform(
+    executable: Option<&Path>,
+    probe_args: &[&str],
+    state_dir: Option<&Path>,
+    force_reprobe: bool,
+    timeout: Duration,
+    platform_supported: bool,
+) -> IsolatedCodecProbeOutcome {
+    publish_deferred_codec_probe_outcome(
+        probe_local_codecs_isolated_deferred_with_executable_and_platform(
+            executable,
+            probe_args,
+            state_dir,
+            force_reprobe,
+            timeout,
+            platform_supported,
+        ),
+    )
+}
+
+/// 可延迟发布的显式可执行文件探测实现，默认使用当前编译目标的平台能力。
 fn probe_local_codecs_isolated_deferred_with_executable(
     executable: Option<&Path>,
     probe_args: &[&str],
@@ -255,7 +310,28 @@ fn probe_local_codecs_isolated_deferred_with_executable(
     force_reprobe: bool,
     timeout: Duration,
 ) -> DeferredCodecProbeOutcome {
-    if let Some(early) = evaluate_policy_short_circuit(state_dir, force_reprobe) {
+    probe_local_codecs_isolated_deferred_with_executable_and_platform(
+        executable,
+        probe_args,
+        state_dir,
+        force_reprobe,
+        timeout,
+        platform_supports_hardware_codecs(),
+    )
+}
+
+/// 带显式平台能力的探测实现；短路判定必须位于指纹读取、熔断文件访问和子进程创建之前。
+fn probe_local_codecs_isolated_deferred_with_executable_and_platform(
+    executable: Option<&Path>,
+    probe_args: &[&str],
+    state_dir: Option<&Path>,
+    force_reprobe: bool,
+    timeout: Duration,
+    platform_supported: bool,
+) -> DeferredCodecProbeOutcome {
+    if let Some(early) =
+        evaluate_policy_short_circuit_for_platform(state_dir, force_reprobe, platform_supported)
+    {
         return early;
     }
 
@@ -283,7 +359,7 @@ fn probe_local_codecs_isolated_deferred_with_executable(
     // 防止误在探针子进程内嵌套拉起子进程导致无限递归。
     if env::var_os(CODEC_PROBE_CHILD_ENV_VAR).is_some() {
         let report = probe_local_codecs_with_stages(|_| {});
-        let guard_state = guard_state_from_report(&report);
+        let guard_state = guard_state_from_report(&report, platform_supported);
         return finish_outcome(report, guard_state, false);
     }
 
@@ -298,7 +374,7 @@ fn probe_local_codecs_isolated_deferred_with_executable(
 
     match probe_result {
         Ok(report) => {
-            let guard_state = guard_state_from_report(&report);
+            let guard_state = guard_state_from_report(&report, platform_supported);
             info!(
                 hw_encoder = report.has_hardware_encoder(),
                 hw_decoder = report.has_hardware_decoder(),
@@ -360,33 +436,31 @@ fn probe_local_codecs_isolated_deferred_with_executable(
 }
 
 /// 统一执行外部禁用、用户关闭与同指纹历史熔断短路判定；命中时 0ms 返回软编解结果，无需启动子进程。
+#[cfg(not(windows))]
 fn evaluate_policy_short_circuit(
     state_dir: Option<&Path>,
     force_reprobe: bool,
 ) -> Option<DeferredCodecProbeOutcome> {
-    if is_hardware_codec_disabled_by_env() {
-        let guard_state = HardwareCodecGuardState::DisabledByEnv;
-        return Some(finish_outcome(
-            software_only_codec_probe_report(),
-            guard_state,
-            false,
-        ));
-    }
-    if is_hardware_codec_disabled_by_cli() {
-        let guard_state = HardwareCodecGuardState::DisabledByCli;
-        return Some(finish_outcome(
-            software_only_codec_probe_report(),
-            guard_state,
-            false,
-        ));
-    }
-    if !is_hardware_codec_user_enabled() {
-        let guard_state = HardwareCodecGuardState::DisabledByUser;
-        return Some(finish_outcome(
-            software_only_codec_probe_report(),
-            guard_state,
-            false,
-        ));
+    evaluate_policy_short_circuit_for_platform(
+        state_dir,
+        force_reprobe,
+        platform_supports_hardware_codecs(),
+    )
+}
+
+/// 带显式平台能力的短路判定，保持生产路径与跨平台测试完全一致。
+fn evaluate_policy_short_circuit_for_platform(
+    state_dir: Option<&Path>,
+    force_reprobe: bool,
+    platform_supported: bool,
+) -> Option<DeferredCodecProbeOutcome> {
+    if let Some(outcome) = try_short_circuit_isolated_probe_for_platform(
+        is_hardware_codec_disabled_by_env(),
+        is_hardware_codec_disabled_by_cli(),
+        is_hardware_codec_user_enabled(),
+        platform_supported,
+    ) {
+        return Some(DeferredCodecProbeOutcome::new(outcome));
     }
 
     if !force_reprobe {
@@ -436,8 +510,14 @@ fn evaluate_policy_short_circuit(
     None
 }
 
-/// 根据探针返回的报告推导当前护盾运行态。
-fn guard_state_from_report(report: &CodecProbeReport) -> HardwareCodecGuardState {
+/// 根据探针返回的报告及显式平台能力推导护盾运行态，保持真实路径与注入测试一致。
+fn guard_state_from_report(
+    report: &CodecProbeReport,
+    platform_supported: bool,
+) -> HardwareCodecGuardState {
+    if !platform_supported {
+        return HardwareCodecGuardState::PlatformUnsupported;
+    }
     let hw_encoder = report.has_hardware_encoder();
     let hw_decoder = report.has_hardware_decoder();
     if hw_encoder || hw_decoder {

@@ -14,10 +14,11 @@ use nndesk_ui::{
         CONSOLE_NOTICE_DURATION, ConsoleNotice, NoticeKind, SettingsSyncOperation,
         console_notice_should_expire,
         settings_hw_codec::{
-            HardwareCodecBusyKind, config_sync_error_is_stale,
-            describe_hardware_codec_outcome_notice, hardware_codec_fault_notice_key,
-            hardware_codec_status_colors, settings_sync_error_cleared_by_operation,
-            settings_sync_error_recovered, take_new_hardware_codec_fault_notice,
+            HardwareCodecBusyKind, can_reprobe_hardware_codecs, can_toggle_hardware_codec,
+            config_sync_error_is_stale, describe_hardware_codec_outcome_notice,
+            hardware_codec_fault_notice_key, hardware_codec_status_colors,
+            settings_sync_error_cleared_by_operation, settings_sync_error_recovered,
+            take_new_hardware_codec_fault_notice,
         },
         settings_view::{
             SettingsBannerTone, describe_settings_status_banner, resolve_last_settings_error,
@@ -718,4 +719,89 @@ fn resolve_last_settings_error_prefers_save_error_then_sync_error() {
         Some("后台同步失败")
     );
     assert_eq!(resolve_last_settings_error(None, None), None);
+}
+
+/// 验证平台不支持文案、角色分叉及只读开关状态。
+#[test]
+fn platform_unsupported_presentation_is_readonly_and_role_aware() {
+    let local = snapshot(HardwareCodecMode::PlatformUnsupported, false, false);
+    let local_view = describe_hardware_codec_setting(&local, true, None);
+    assert_eq!(local_view.status_label, "平台暂不支持");
+    assert_eq!(
+        local_view.subtitle,
+        "当前平台暂不支持硬件编解码，当前使用软件编解码"
+    );
+    assert_eq!(local_view.tone, HardwareCodecTone::Muted);
+    assert!(local_view.switch_checked);
+    assert!(local_view.switch_disabled);
+    assert!(!local_view.show_reprobe_button);
+
+    let user_off_view = describe_hardware_codec_setting(&local, false, None);
+    assert!(!user_off_view.switch_checked);
+    assert!(user_off_view.switch_disabled);
+    let busy_view =
+        describe_hardware_codec_setting(&local, true, Some(HardwareCodecBusyKind::Reprobing));
+    assert_eq!(busy_view.status_label, "平台暂不支持");
+    assert!(!busy_view.show_reprobe_button);
+
+    let mut service_decoder = snapshot(HardwareCodecMode::PlatformUnsupported, false, true);
+    service_decoder.service_delegated = true;
+    service_decoder.service_connected = true;
+    service_decoder.source = HardwareCodecSource::HostService;
+    let service_decoder_view = describe_hardware_codec_setting(&service_decoder, true, None);
+    assert_eq!(
+        service_decoder_view.subtitle,
+        "后台服务所在平台暂不支持硬件编码，本机硬件解码可用（软编 / 硬解）"
+    );
+
+    let mut service_software = snapshot(HardwareCodecMode::PlatformUnsupported, false, false);
+    service_software.service_delegated = true;
+    service_software.service_connected = true;
+    service_software.source = HardwareCodecSource::HostService;
+    let service_software_view = describe_hardware_codec_setting(&service_software, true, None);
+    assert_eq!(
+        service_software_view.subtitle,
+        "后台服务所在平台暂不支持硬件编码，当前使用软件编解码"
+    );
+
+    let mut local_with_service_encoder =
+        snapshot(HardwareCodecMode::PlatformUnsupported, true, false);
+    local_with_service_encoder.service_delegated = true;
+    local_with_service_encoder.service_connected = true;
+    local_with_service_encoder.source = HardwareCodecSource::Local;
+    let local_encoder_view =
+        describe_hardware_codec_setting(&local_with_service_encoder, true, None);
+    assert_eq!(
+        local_encoder_view.subtitle,
+        "本机平台暂不支持硬件解码，后台硬件编码可用（硬编 / 软解）"
+    );
+
+    for status in [
+        &local,
+        &service_decoder,
+        &service_software,
+        &local_with_service_encoder,
+    ] {
+        let (kind, text) = describe_hardware_codec_outcome_notice(status);
+        assert_eq!(kind, NoticeKind::Info);
+        assert_eq!(
+            text,
+            describe_hardware_codec_setting(status, true, None).subtitle
+        );
+    }
+}
+
+/// 验证平台不支持时开关和重测动作均被纯守卫拒绝。
+#[test]
+fn platform_unsupported_action_guards_reject_toggle_and_reprobe() {
+    let unsupported = snapshot(HardwareCodecMode::PlatformUnsupported, false, false);
+    assert!(!can_toggle_hardware_codec(&unsupported));
+    assert!(!can_reprobe_hardware_codecs(&unsupported));
+
+    let active = snapshot(HardwareCodecMode::Active, true, true);
+    assert!(can_toggle_hardware_codec(&active));
+    assert!(can_reprobe_hardware_codecs(&active));
+    let external = snapshot(HardwareCodecMode::DisabledByEnvOrCli, false, false);
+    assert!(!can_toggle_hardware_codec(&external));
+    assert!(!can_reprobe_hardware_codecs(&external));
 }

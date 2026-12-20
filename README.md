@@ -157,7 +157,7 @@ nndesk-host.exe --uninstall-service
 | --- | --- | --- |
 | **Windows 11 (x64)** | Verified on hardware | DXGI, Native NVENC / MF / D3D11VA, WASAPI + AEC3, `SendInput`, `IddCx` Virtual Displays, Windows Service |
 | **macOS (Apple Silicon)** | Native backends &amp; CI enabled | ScreenCaptureKit, VideoToolbox, CoreAudio Process Tap, `CGEvent` (hardware regression ongoing) |
-| **Linux (x64, X11 / Wayland)** | Native backends &amp; CI enabled | Wayland PipeWire Portal / X11 XShm, OpenH264, `.monitor` audio, Portal / XTest / `uinput` (hardware regression ongoing) |
+| **Linux (x64, X11 / Wayland)** | Native backends &amp; CI enabled; **software video codec only** | Wayland PipeWire Portal / X11 XShm, OpenH264 software video encode/decode (VA-API / NVENC hardware acceleration not yet implemented), `.monitor` audio, Portal / XTest / `uinput` (hardware regression ongoing) |
 | **Android (9+, API 28+)** | Controller-only ([nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)) | Jetpack Compose, NDK `AMediaCodec`, Opus, shared `nndesk-mobile-core` Rust runtime |
 | **iOS / iPadOS (17+)** | Controller-only ([nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)) | SwiftUI, `AVSampleBufferVideoRenderer`, Opus, XCFramework + `xtool` |
 | **Web (Modern Browsers)** | Controller-only ([nnDesk Web](https://github.com/kongweiguang/nndesk-web)) | Pure Rust/WASM Iroh QUIC, WebRTC P2P upgrade, WebCodecs H.264/HEVC, `64 KiB` streaming files |

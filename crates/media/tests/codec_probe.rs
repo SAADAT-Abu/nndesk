@@ -144,19 +144,23 @@ fn capabilities_advertise_hevc_only_when_both_encode_and_decode_exist() {
     );
     assert!(
         enc_only_report
-            .host_capabilities()
+            .host_capabilities_for_platform(true)
             .supported_codecs
             .contains(&VideoCodecKind::Hevc)
     );
     assert!(
         !enc_only_report
-            .viewer_capabilities()
+            .viewer_capabilities_for_platform(true)
             .supported_codecs
             .contains(&VideoCodecKind::Hevc)
     );
     assert!(
-        !enc_only_report.viewer_capabilities().supports_hdr10
-            && !enc_only_report.viewer_capabilities().supports_yuv444,
+        !enc_only_report
+            .viewer_capabilities_for_platform(true)
+            .supports_hdr10
+            && !enc_only_report
+                .viewer_capabilities_for_platform(true)
+                .supports_yuv444,
         "仅有 OpenH264 软解时 viewer_capabilities 不得虚报 HDR10 或 4:4:4"
     );
 
@@ -178,13 +182,13 @@ fn capabilities_advertise_hevc_only_when_both_encode_and_decode_exist() {
     );
     assert!(
         !dec_only_report
-            .host_capabilities()
+            .host_capabilities_for_platform(true)
             .supported_codecs
             .contains(&VideoCodecKind::Hevc)
     );
     assert!(
         dec_only_report
-            .viewer_capabilities()
+            .viewer_capabilities_for_platform(true)
             .supported_codecs
             .contains(&VideoCodecKind::Hevc)
     );
@@ -287,8 +291,8 @@ fn h264_444_capability_does_not_promote_hevc_444() {
             viewer_yuv444: true,
         }),
     };
-    let host = report.host_capabilities();
-    let viewer = report.viewer_capabilities();
+    let host = report.host_capabilities_for_platform(true);
+    let viewer = report.viewer_capabilities_for_platform(true);
     assert!(!host.supported_codecs.contains(&VideoCodecKind::Hevc));
     assert!(!viewer.supported_codecs.contains(&VideoCodecKind::Hevc));
     assert!(!host.supports_hdr10 && !host.supports_yuv444);
@@ -331,7 +335,7 @@ fn reprobe_replaces_stale_capability_generation() {
         }),
     };
     assert!(
-        old.host_capabilities()
+        old.host_capabilities_for_platform(true)
             .supported_codecs
             .contains(&VideoCodecKind::Hevc)
     );
@@ -353,7 +357,7 @@ fn reprobe_replaces_stale_capability_generation() {
         capabilities: build_capabilities_from_descriptors(&[], &[]),
         preprobed_format_support: None,
     };
-    let host = fresh.host_capabilities();
+    let host = fresh.host_capabilities_for_platform(true);
     assert!(!host.supported_codecs.contains(&VideoCodecKind::Hevc));
     assert!(!host.supports_hdr10 && !host.supports_yuv444);
 }
@@ -811,7 +815,7 @@ fn backend_priority_scores_and_constrained_baseline_rule_are_exact() {
     assert!(sw_h264_report.capabilities.prefers_constrained_baseline);
     assert!(
         sw_h264_report
-            .viewer_capabilities()
+            .viewer_capabilities_for_platform(true)
             .prefers_constrained_baseline
     );
 
@@ -825,7 +829,7 @@ fn backend_priority_scores_and_constrained_baseline_rule_are_exact() {
     assert!(!hw_h264_report.capabilities.prefers_constrained_baseline);
     assert!(
         !hw_h264_report
-            .viewer_capabilities()
+            .viewer_capabilities_for_platform(true)
             .prefers_constrained_baseline
     );
 }

@@ -14,7 +14,7 @@
 mod outcome;
 
 pub use outcome::describe_hardware_codec_outcome_notice;
-use outcome::external_disable_subtitle;
+use outcome::{external_disable_subtitle, platform_unsupported_subtitle};
 
 use gpui_kit::{
     AnyElement, Context, Hsla,
@@ -122,12 +122,52 @@ fn busy_presentation(
     }
 }
 
+/// 平台不支持时的只读展示模型；保留用户持久化意愿，但不提供会触发无效探测的开关或重测入口。
+fn platform_unsupported_presentation(
+    status: &HardwareCodecStatusSnapshot,
+    user_enabled: bool,
+) -> HardwareCodecRowPresentation {
+    HardwareCodecRowPresentation {
+        subtitle: platform_unsupported_subtitle(status).to_owned(),
+        status_label: "平台暂不支持",
+        tone: HardwareCodecTone::Muted,
+        switch_checked: user_enabled,
+        switch_disabled: true,
+        show_reprobe_button: false,
+    }
+}
+
+/// 判断开关动作是否允许进入异步流程；外部策略与平台不支持均不得产生忙碌态。
+pub fn can_toggle_hardware_codec(status: &HardwareCodecStatusSnapshot) -> bool {
+    !matches!(
+        status.mode,
+        HardwareCodecMode::PlatformUnsupported
+            | HardwareCodecMode::DisabledByEnvOrCli
+            | HardwareCodecMode::DisabledByPolicy
+    )
+}
+
+/// 判断重测动作是否允许进入异步流程；用户关闭及外部/平台禁用时没有可执行的硬件探测。
+pub fn can_reprobe_hardware_codecs(status: &HardwareCodecStatusSnapshot) -> bool {
+    !matches!(
+        status.mode,
+        HardwareCodecMode::PlatformUnsupported
+            | HardwareCodecMode::DisabledByEnvOrCli
+            | HardwareCodecMode::DisabledByPolicy
+            | HardwareCodecMode::DisabledByUser
+    )
+}
+
 /// 纯函数：根据当前硬件编解码快照、用户开关偏好与忙碌操作推导清晰、克制、无闪烁的设置行文案与控件态。
 pub fn describe_hardware_codec_setting(
     status: &HardwareCodecStatusSnapshot,
     user_enabled: bool,
     busy: Option<HardwareCodecBusyKind>,
 ) -> HardwareCodecRowPresentation {
+    // 即使调用方误传了忙碌标记，平台终态也不得被「启用中/检测中」覆盖。
+    if status.mode == HardwareCodecMode::PlatformUnsupported {
+        return platform_unsupported_presentation(status, user_enabled);
+    }
     if let Some(kind) = busy {
         return busy_presentation(kind, user_enabled);
     }
@@ -181,6 +221,9 @@ pub fn describe_hardware_codec_setting(
     match status.mode {
         HardwareCodecMode::DisabledByEnvOrCli | HardwareCodecMode::DisabledByPolicy => {
             unreachable!("外部禁用已在前置分支处理")
+        }
+        HardwareCodecMode::PlatformUnsupported => {
+            platform_unsupported_presentation(status, user_enabled)
         }
         HardwareCodecMode::DisabledByUser => HardwareCodecRowPresentation {
             subtitle: "已手动关闭硬件加速，当前使用 OpenH264 软件编解码".to_owned(),

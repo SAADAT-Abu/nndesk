@@ -183,8 +183,9 @@ pub use hw_guard::{
     is_hardware_codec_disabled_by_cli, is_hardware_codec_disabled_by_env,
     is_hardware_codec_driver_fault_tripped, is_hardware_codec_probe_unavailable,
     is_hardware_codec_user_enabled, load_driver_fault_record, parse_truthy_env_flag,
-    save_driver_fault_record, score_dxgi_hardware_adapter_candidate, set_guard_state_snapshot,
-    set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
+    platform_supports_hardware_codecs, platform_supports_hardware_codecs_for_os,
+    resolve_effective_guard_state, save_driver_fault_record, score_dxgi_hardware_adapter_candidate,
+    set_guard_state_snapshot, set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
     set_hardware_codec_probe_unavailable, set_hardware_codec_user_enabled,
     should_reuse_driver_fault_record,
 };
@@ -220,8 +221,9 @@ pub use probe_isolated::{
     DEFAULT_CODEC_PROBE_TIMEOUT, DeferredCodecProbeOutcome, IsolatedCodecProbeOutcome,
     is_codec_probe_child_args, maybe_run_codec_probe_child_from_args, parse_last_probe_stage,
     probe_local_codecs_isolated, probe_local_codecs_isolated_deferred,
-    probe_local_codecs_isolated_with_executable, publish_deferred_codec_probe_outcome,
-    run_codec_probe_child_and_exit_if_matched,
+    probe_local_codecs_isolated_with_executable,
+    probe_local_codecs_isolated_with_executable_for_platform, publish_deferred_codec_probe_outcome,
+    run_codec_probe_child_and_exit_if_matched, try_short_circuit_isolated_probe_for_platform,
 };
 #[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
 use tracing::info;
@@ -255,6 +257,11 @@ impl EncoderFactory {
         config: EncoderConfig,
         h264_profile_hint: H264ProfileHint,
     ) -> Result<(CodecBackendKind, Box<dyn VideoEncoder>), AppError> {
+        if !hw_guard::platform_supports_hardware_codecs() {
+            return Err(AppError::Media(
+                "当前平台暂不支持 GPU 硬件编解码，当前使用 OpenH264 软件编解码".to_owned(),
+            ));
+        }
         if !hw_guard::is_hardware_codec_allowed() {
             return Err(AppError::Media(
                 "当前硬件编解码受环境、用户偏好或驱动护盾禁用".to_owned(),
@@ -357,7 +364,9 @@ impl EncoderFactory {
         config: EncoderConfig,
         prefer_hardware: bool,
     ) -> Result<(CodecBackendKind, Box<dyn VideoEncoder>), AppError> {
-        let prefer_hardware = prefer_hardware && hw_guard::is_hardware_codec_allowed();
+        let prefer_hardware = prefer_hardware
+            && hw_guard::platform_supports_hardware_codecs()
+            && hw_guard::is_hardware_codec_allowed();
         if prefer_hardware && let Ok(hw) = Self::create_hardware(codec, config.clone()) {
             return Ok(hw);
         }
@@ -381,7 +390,9 @@ impl DecoderFactory {
         codec: VideoCodecKind,
         prefer_hardware: bool,
     ) -> Result<(CodecBackendKind, Box<dyn VideoDecoder>), AppError> {
-        let prefer_hardware = prefer_hardware && hw_guard::is_hardware_codec_allowed();
+        let prefer_hardware = prefer_hardware
+            && hw_guard::platform_supports_hardware_codecs()
+            && hw_guard::is_hardware_codec_allowed();
         #[cfg(windows)]
         if prefer_hardware && matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
             match win_mf_dec::MfHardwareDecoder::new(codec) {

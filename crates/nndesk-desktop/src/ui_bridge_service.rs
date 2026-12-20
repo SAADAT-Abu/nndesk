@@ -19,7 +19,8 @@ use nndesk_infrastructure::{
     launch_elevated_host_driver_setup, query_windows_service_status,
 };
 use nndesk_ui::{
-    HardwareCodecStatusSnapshot, HostServiceStatusSnapshot, bridge::HardwareCodecSettingError,
+    HardwareCodecMode, HardwareCodecStatusSnapshot, HostServiceStatusSnapshot,
+    bridge::HardwareCodecSettingError,
 };
 use tracing::warn;
 
@@ -412,6 +413,10 @@ impl DesktopUiBridge {
         &self,
         enabled: bool,
     ) -> Result<HardwareCodecStatusSnapshot, HardwareCodecSettingError> {
+        let current = self.runtime.hardware_codec_status();
+        if enabled && current.mode == HardwareCodecMode::PlatformUnsupported {
+            return Ok(current);
+        }
         self.runtime
             .persist_hardware_codec_preference(enabled)
             .map_err(|err| {
@@ -463,6 +468,10 @@ impl DesktopUiBridge {
     pub(super) fn reprobe_hardware_codecs_impl(
         &self,
     ) -> Result<HardwareCodecStatusSnapshot, String> {
+        let current = self.runtime.hardware_codec_status();
+        if current.mode == HardwareCodecMode::PlatformUnsupported {
+            return Ok(current);
+        }
         let local_status = self.runtime.reprobe_hardware_codecs(true);
         let service_result = if let Some(svc) = self.runtime.service_host.clone() {
             await_off_gui(

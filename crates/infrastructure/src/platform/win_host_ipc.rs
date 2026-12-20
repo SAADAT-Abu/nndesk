@@ -89,6 +89,9 @@ pub struct HostHardwareCodecDto {
     pub fault_recorded_at_unix: Option<u64>,
     #[serde(default)]
     pub freshly_tripped_fault: bool,
+    /// 服务端所在平台暂不支持硬件编解码（采用可选布尔字段保持与旧版桌面端 JSON 向前/向后兼容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_unsupported: Option<bool>,
 }
 
 /// 系统服务被控端运行状态完整只读快照（供桌面端 0ms 缓存渲染主控制台与被控胶囊）。

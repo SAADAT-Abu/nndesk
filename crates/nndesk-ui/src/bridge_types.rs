@@ -246,6 +246,8 @@ pub enum HardwareCodecMode {
     Active,
     /// 已允许硬件加速，但本机未检测到可用硬件编解码器，自动使用软件编解码。
     NoHardwareDetected,
+    /// 当前平台尚未实现 GPU 硬件编解码后端，明确区别于未检测到硬件或驱动故障。
+    PlatformUnsupported,
     /// 用户在设置中手动关闭硬件编解码加速。
     DisabledByUser,
     /// 外部启动参数或环境变量强制禁用硬件编解码（设置开关置灰只读）。

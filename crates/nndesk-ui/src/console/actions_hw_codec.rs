@@ -6,6 +6,9 @@ use std::sync::Arc;
 
 use gpui_kit::Context;
 
+pub use crate::console::settings_hw_codec::{
+    can_reprobe_hardware_codecs, can_toggle_hardware_codec,
+};
 use crate::{
     bridge::HardwareCodecStatusSnapshot,
     console::{
@@ -17,7 +20,9 @@ use crate::{
 impl MainConsoleView {
     /// 协调切换「硬件编解码加速」全局开关：后台落盘偏好、本机安全切换、串行等待服务同步并据实提示。
     pub(crate) fn toggle_hardware_codec_async(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.hardware_codec_busy.is_some() {
+        if !can_toggle_hardware_codec(&self.hardware_codec_status)
+            || self.hardware_codec_busy.is_some()
+        {
             return;
         }
         self.hardware_codec_busy = Some(if enabled {
@@ -86,7 +91,9 @@ impl MainConsoleView {
 
     /// 在后台线程触发强制跨进程硬件编解码重新检测，完成后更新设置状态并给出明确中文反馈。
     pub(crate) fn reprobe_hardware_codecs_async(&mut self, cx: &mut Context<Self>) {
-        if self.hardware_codec_busy.is_some() {
+        if !can_reprobe_hardware_codecs(&self.hardware_codec_status)
+            || self.hardware_codec_busy.is_some()
+        {
             return;
         }
         self.hardware_codec_busy = Some(HardwareCodecBusyKind::Reprobing);

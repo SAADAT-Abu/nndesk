@@ -39,6 +39,7 @@ fn service_dto(mode: HostHardwareCodecModeDto, hw_encoder: bool) -> HostHardware
         fault_reason: None,
         fault_recorded_at_unix: None,
         freshly_tripped_fault: false,
+        platform_unsupported: None,
     }
 }
 
@@ -315,4 +316,97 @@ fn role_matrix_policy_disable_preserves_local_decoder_without_claiming_encoder()
     assert!(!offline.service_connected);
     assert!(!offline.hw_encoder);
     assert!(offline.hw_decoder);
+}
+
+/// 验证单侧平台不支持时保留另一侧真实硬件角色。
+#[test]
+fn platform_unsupported_merge_preserves_each_healthy_role() {
+    let local_with_decoder = local_snapshot(HardwareCodecMode::Active, false, true);
+    let mut service_unsupported =
+        service_dto(HostHardwareCodecModeDto::SoftwareOnlyNoHardware, false);
+    service_unsupported.platform_unsupported = Some(true);
+    let service = service_snapshot(Some(service_unsupported));
+    let merged = merge_hardware_codec_status(&local_with_decoder, true, true, Some(&service));
+    assert_eq!(merged.mode, HardwareCodecMode::PlatformUnsupported);
+    assert_eq!(merged.source, HardwareCodecSource::HostService);
+    assert!(!merged.hw_encoder);
+    assert!(merged.hw_decoder);
+
+    let local_unsupported = local_snapshot(HardwareCodecMode::PlatformUnsupported, false, false);
+    let service_with_encoder =
+        service_snapshot(Some(service_dto(HostHardwareCodecModeDto::Active, true)));
+    let merged =
+        merge_hardware_codec_status(&local_unsupported, true, true, Some(&service_with_encoder));
+    assert_eq!(merged.mode, HardwareCodecMode::PlatformUnsupported);
+    assert_eq!(merged.source, HardwareCodecSource::Local);
+    assert!(merged.hw_encoder);
+    assert!(!merged.hw_decoder);
+}
+
+/// 验证本机、服务及双侧平台状态，且不从旧版软件态反推不支持。
+#[test]
+fn platform_unsupported_merge_covers_local_service_and_both_without_inference() {
+    let local_unsupported = local_snapshot(HardwareCodecMode::PlatformUnsupported, false, false);
+    let service_supported = service_snapshot(Some(service_dto(
+        HostHardwareCodecModeDto::SoftwareOnlyNoHardware,
+        false,
+    )));
+    let local_only =
+        merge_hardware_codec_status(&local_unsupported, true, true, Some(&service_supported));
+    assert_eq!(local_only.mode, HardwareCodecMode::PlatformUnsupported);
+    assert_eq!(local_only.source, HardwareCodecSource::Local);
+
+    let local_supported = local_snapshot(HardwareCodecMode::Active, false, false);
+    let mut dto = service_dto(HostHardwareCodecModeDto::SoftwareOnlyNoHardware, false);
+    dto.platform_unsupported = Some(true);
+    let service_unsupported = service_snapshot(Some(dto));
+    let service_only =
+        merge_hardware_codec_status(&local_supported, true, true, Some(&service_unsupported));
+    assert_eq!(service_only.mode, HardwareCodecMode::PlatformUnsupported);
+    assert_eq!(service_only.source, HardwareCodecSource::HostService);
+
+    let both =
+        merge_hardware_codec_status(&local_unsupported, true, true, Some(&service_unsupported));
+    assert_eq!(both.mode, HardwareCodecMode::PlatformUnsupported);
+    assert_eq!(both.source, HardwareCodecSource::Both);
+    assert!(!both.hw_encoder && !both.hw_decoder);
+
+    // None 和 Some(false) 都是旧版/已支持语义，不能仅凭 SoftwareOnly 模式推断平台不支持。
+    let legacy =
+        merge_hardware_codec_status(&local_supported, true, true, Some(&service_supported));
+    assert_eq!(legacy.mode, HardwareCodecMode::NoHardwareDetected);
+    let mut explicit_supported =
+        service_dto(HostHardwareCodecModeDto::SoftwareOnlyNoHardware, false);
+    explicit_supported.platform_unsupported = Some(false);
+    let explicit_supported = service_snapshot(Some(explicit_supported));
+    let supported =
+        merge_hardware_codec_status(&local_supported, true, true, Some(&explicit_supported));
+    assert_eq!(supported.mode, HardwareCodecMode::NoHardwareDetected);
+}
+
+/// 验证 Env/Cli、Policy 和 User 禁用均高于平台不支持。
+#[test]
+fn explicit_disables_outrank_platform_unsupported_in_merge() {
+    let local_unsupported = local_snapshot(HardwareCodecMode::PlatformUnsupported, false, false);
+    for (mode, expected) in [
+        (
+            HostHardwareCodecModeDto::DisabledByEnvOrCli,
+            HardwareCodecMode::DisabledByEnvOrCli,
+        ),
+        (
+            HostHardwareCodecModeDto::DisabledByPolicy,
+            HardwareCodecMode::DisabledByPolicy,
+        ),
+        (
+            HostHardwareCodecModeDto::DisabledByUser,
+            HardwareCodecMode::DisabledByUser,
+        ),
+    ] {
+        let mut dto = service_dto(mode, false);
+        dto.platform_unsupported = Some(true);
+        let service = service_snapshot(Some(dto));
+        let merged = merge_hardware_codec_status(&local_unsupported, true, true, Some(&service));
+        assert_eq!(merged.mode, expected);
+        assert_ne!(merged.mode, HardwareCodecMode::PlatformUnsupported);
+    }
 }

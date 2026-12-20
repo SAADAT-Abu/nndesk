@@ -17,7 +17,7 @@ use crate::codec::{
     hw_guard::{
         is_hardware_codec_allowed, is_hardware_codec_disabled_by_cli,
         is_hardware_codec_disabled_by_env, is_hardware_codec_driver_fault_tripped,
-        is_hardware_codec_user_enabled,
+        is_hardware_codec_user_enabled, platform_supports_hardware_codecs,
     },
     probe_admission::update_admitted_native_nvenc_codecs_from_report,
 };
@@ -114,6 +114,12 @@ impl CodecProbeReport {
     /// 返回作为被控端（编码侧）对外声明的协议能力清单，如实反映 NVENC / QSV / AMF 的 4:4:4 与 10-bit HDR10
     /// 真实硬件能力、互斥约束、真 Opus 支持及本机可用音频输出/输入设备列表。
     pub fn host_capabilities(&self) -> CodecCapabilities {
+        self.host_capabilities_for_platform(platform_supports_hardware_codecs())
+    }
+
+    /// 供合成报告测试显式模拟目标平台；公开生产入口始终使用当前编译目标能力。
+    #[doc(hidden)]
+    pub fn host_capabilities_for_platform(&self, platform_supported: bool) -> CodecCapabilities {
         let mut caps = build_role_capabilities(&self.encoders);
         let can_capture_audio = crate::audio::has_audio_capture_endpoint();
         caps.supports_opus_audio = can_capture_audio;
@@ -123,7 +129,7 @@ impl CodecProbeReport {
 
         // 用户关闭/守护熔断硬件编解码必须覆盖预探测缓存，只保留真实软件描述，
         // 否则历史预探测报告会继续宣告 HEVC 或 HDR/4:4:4 等硬件专属能力。
-        if !is_hardware_codec_allowed() {
+        if !is_hardware_codec_allowed() || !platform_supported {
             let software: Vec<CodecDescriptor> = self
                 .encoders
                 .iter()
@@ -220,6 +226,12 @@ impl CodecProbeReport {
     /// 返回作为主控端（解码侧）对外声明的协议能力清单，仅包含本机真实可解码的视频格式（含 D3D11VA P010 / AYUV 实测）
     /// 与真 Opus 音频播放能力。
     pub fn viewer_capabilities(&self) -> CodecCapabilities {
+        self.viewer_capabilities_for_platform(platform_supports_hardware_codecs())
+    }
+
+    /// 解码侧与编码侧使用相同的显式平台注入约束，避免测试替身绕过真实公开入口。
+    #[doc(hidden)]
+    pub fn viewer_capabilities_for_platform(&self, platform_supported: bool) -> CodecCapabilities {
         let mut caps = build_role_capabilities(&self.decoders);
         caps.prefers_constrained_baseline =
             best_h264_decoder_requires_constrained_baseline(&self.decoders);
@@ -229,7 +241,7 @@ impl CodecProbeReport {
         caps.audio_output_devices = crate::audio::enumerate_audio_output_devices();
         caps.audio_input_devices = crate::audio::enumerate_audio_input_devices();
 
-        if !is_hardware_codec_allowed() {
+        if !is_hardware_codec_allowed() || !platform_supported {
             let software: Vec<CodecDescriptor> = self
                 .decoders
                 .iter()
@@ -429,7 +441,7 @@ fn probe_mf_hardware_baseline_for(codec: VideoCodecKind) -> Option<AdmittedMfEnc
 /// 执行本机硬件与软件编解码能力探测，并按优先级降序生成 `CodecProbeReport`。
 /// 当全局硬件编解码护盾处于禁用或驱动异常熔断态时，立即 0ms 返回纯软件编解码报告，绝不触碰显卡驱动。
 pub fn probe_local_codecs() -> CodecProbeReport {
-    if !is_hardware_codec_allowed() {
+    if !is_hardware_codec_allowed() || !platform_supports_hardware_codecs() {
         let report = software_only_codec_probe_report();
         update_admitted_native_nvenc_codecs_from_report(&report);
         return report;
@@ -437,9 +449,10 @@ pub fn probe_local_codecs() -> CodecProbeReport {
     probe_local_codecs_with_stages(|_| {})
 }
 
-/// 恢复探测用的无副作用进程内入口：忽略旧的临时 ProbeUnavailable，但尊重环境、CLI、用户和驱动熔断。
+/// 恢复探测用的无副作用进程内入口：忽略旧的临时 ProbeUnavailable，但尊重平台、环境、CLI、用户和驱动熔断。
 pub fn probe_local_codecs_unpublished() -> CodecProbeReport {
-    if is_hardware_codec_disabled_by_env()
+    if !platform_supports_hardware_codecs()
+        || is_hardware_codec_disabled_by_env()
         || is_hardware_codec_disabled_by_cli()
         || !is_hardware_codec_user_enabled()
         || is_hardware_codec_driver_fault_tripped()
@@ -466,6 +479,14 @@ fn probe_local_codecs_with_stages_impl(
     mut on_stage: impl FnMut(&str),
     publish_admission: bool,
 ) -> CodecProbeReport {
+    // 平台能力在进入任何后端前再次fail-closed，防止直接子进程入口或未来调用方绕过外层门控。
+    if !platform_supports_hardware_codecs() {
+        let report = software_only_codec_probe_report();
+        if publish_admission {
+            update_admitted_native_nvenc_codecs_from_report(&report);
+        }
+        return report;
+    }
     let probe_started = Instant::now();
     let mut last_stage_at = probe_started;
     let mut mark_stage = |stage: &str| {
@@ -578,11 +599,8 @@ fn probe_local_codecs_with_stages_impl(
         }
     }
 
-    #[cfg(target_os = "linux")]
-    {
-        mark_stage("linux_hw_probe");
-        let _linux_diag = crate::codec::linux_probe::probe_linux_hardware_codecs();
-    }
+    // Linux 暂未实现 VA-API/NVENC/NVDEC 后端；不在此执行动态库或 DRM 扫描，
+    // 由平台门控直接返回 OpenH264 软件报告，避免把「平台不支持」误报为硬件检测失败。
 
     encoders.push(CodecDescriptor {
         codec: VideoCodecKind::H264,

@@ -271,6 +271,7 @@ fn test_codec_snapshot(
             fault_reason: None,
             fault_recorded_at_unix: None,
             freshly_tripped_fault: false,
+            platform_unsupported: None,
         }),
         assist_auth_mode: None,
         allow_same_account: None,
@@ -300,6 +301,7 @@ async fn service_host_client_codec_only_snapshot_diff_notifies_console() {
         fault_reason: None,
         fault_recorded_at_unix: None,
         freshly_tripped_fault: false,
+        platform_unsupported: None,
     });
     let (tx, rx) = unbounded();
     let client = ServiceHostClient::from_test_snapshot(
@@ -431,6 +433,7 @@ async fn service_host_client_reprobe_await_refreshes_snapshot_immediately() {
         fault_reason: None,
         fault_recorded_at_unix: None,
         freshly_tripped_fault: false,
+        platform_unsupported: None,
     });
     let (tx, _rx) = unbounded();
     let client = ServiceHostClient::from_test_snapshot(
@@ -513,6 +516,7 @@ async fn service_host_client_sync_preference_await_updates_snapshot() {
         fault_reason: None,
         fault_recorded_at_unix: None,
         freshly_tripped_fault: false,
+        platform_unsupported: None,
     });
     let (tx, _rx) = unbounded();
     let client = ServiceHostClient::from_test_snapshot(
@@ -588,6 +592,7 @@ async fn service_host_client_late_connect_reconciles_desired_codec_preference() 
         fault_reason: None,
         fault_recorded_at_unix: None,
         freshly_tripped_fault: false,
+        platform_unsupported: None,
     });
     let (tx, rx) = unbounded();
     let client = ServiceHostClient::from_test_snapshot(

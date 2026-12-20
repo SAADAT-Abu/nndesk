@@ -21,14 +21,44 @@ use nndesk_media::{
     format_exit_code_hex, hardware_codec_block_reason, is_codec_probe_child_args,
     is_genuine_native_crash_exit_code, is_hardware_codec_allowed,
     is_hardware_codec_driver_fault_tripped, load_driver_fault_record, parse_last_probe_stage,
-    parse_truthy_env_flag, probe_local_codecs_isolated_with_executable, save_driver_fault_record,
-    score_dxgi_hardware_adapter_candidate, select_encoder, set_hardware_codec_disabled_by_cli,
+    parse_truthy_env_flag, save_driver_fault_record, score_dxgi_hardware_adapter_candidate,
+    select_encoder, set_guard_state_snapshot, set_hardware_codec_disabled_by_cli,
     set_hardware_codec_driver_fault, set_hardware_codec_probe_unavailable,
     set_hardware_codec_user_enabled, should_reuse_driver_fault_record,
     software_only_codec_probe_report,
 };
 
 static GLOBAL_GUARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// 伪子进程测试显式模拟「平台支持硬件」，让 POSIX 崩溃、超时和管道排空用例在 Linux 上仍真实执行。
+/// 真实 Linux 的平台短路由 `platform_hw_codec_support.rs` 单独验证，不能在这里被测试替身绕过。
+fn probe_local_codecs_isolated_with_executable(
+    executable: Option<&Path>,
+    probe_args: &[&str],
+    state_dir: Option<&Path>,
+    force_reprobe: bool,
+    timeout: Duration,
+) -> nndesk_media::IsolatedCodecProbeOutcome {
+    nndesk_media::probe_local_codecs_isolated_with_executable_for_platform(
+        executable,
+        probe_args,
+        state_dir,
+        force_reprobe,
+        timeout,
+        true,
+    )
+}
+
+/// 按真实平台求可见状态；底层诊断的纯优先级由同一 resolver 验证，不把 Linux 误判为驱动故障。
+fn visible_guard_state(state: HardwareCodecGuardState) -> HardwareCodecGuardState {
+    nndesk_media::resolve_effective_guard_state(
+        false,
+        false,
+        true,
+        nndesk_media::platform_supports_hardware_codecs(),
+        state,
+    )
+}
 
 /// 确保全局静态护盾状态在每次测试退出（含 panic）后可靠复位，避免跨用例污染。
 struct GuardResetOnDrop;
@@ -39,6 +69,7 @@ impl Drop for GuardResetOnDrop {
         set_hardware_codec_user_enabled(true);
         set_hardware_codec_driver_fault(None);
         clear_hardware_codec_probe_unavailable();
+        set_guard_state_snapshot(HardwareCodecGuardState::SoftwareOnlyNoHardware);
     }
 }
 
@@ -249,7 +280,10 @@ fn raw_off_then_on_preserves_underlying_probe_unavailable_diagnostic() {
         stage: "hardware_encoder_admission".to_owned(),
         reason: "模拟临时超时".to_owned(),
     };
-    assert_eq!(current_guard_state_snapshot(), expected_probe_unavailable);
+    assert_eq!(
+        current_guard_state_snapshot(),
+        visible_guard_state(expected_probe_unavailable.clone())
+    );
 
     set_hardware_codec_user_enabled(false);
     assert_eq!(
@@ -259,8 +293,8 @@ fn raw_off_then_on_preserves_underlying_probe_unavailable_diagnostic() {
     set_hardware_codec_user_enabled(true);
     assert_eq!(
         current_guard_state_snapshot(),
-        expected_probe_unavailable,
-        "重新开启后必须恢复底层 ProbeUnavailable 诊断而非残留 DisabledByUser"
+        visible_guard_state(expected_probe_unavailable.clone()),
+        "重新开启后必须恢复底层诊断；不支持平台则明确显示 PlatformUnsupported"
     );
 
     set_hardware_codec_disabled_by_cli(true);
@@ -269,7 +303,10 @@ fn raw_off_then_on_preserves_underlying_probe_unavailable_diagnostic() {
         HardwareCodecGuardState::DisabledByCli
     );
     set_hardware_codec_disabled_by_cli(false);
-    assert_eq!(current_guard_state_snapshot(), expected_probe_unavailable);
+    assert_eq!(
+        current_guard_state_snapshot(),
+        visible_guard_state(expected_probe_unavailable)
+    );
 
     let record = HardwareCodecFaultRecord {
         exit_code: Some(0xC000_0005u32 as i32),
@@ -288,7 +325,7 @@ fn raw_off_then_on_preserves_underlying_probe_unavailable_diagnostic() {
     set_hardware_codec_user_enabled(true);
     assert_eq!(
         current_guard_state_snapshot(),
-        HardwareCodecGuardState::TrippedByDriverFault(record)
+        visible_guard_state(HardwareCodecGuardState::TrippedByDriverFault(record))
     );
 }
 
@@ -518,7 +555,11 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
     assert!(!crash_outcome.report.has_hardware_decoder());
     assert!(!is_hardware_codec_allowed());
     let fault_block_reason = hardware_codec_block_reason().expect("熔断态应返回明确拒绝原因");
-    assert!(fault_block_reason.contains("防崩溃保护"));
+    if nndesk_media::platform_supports_hardware_codecs() {
+        assert!(fault_block_reason.contains("防崩溃保护"));
+    } else {
+        assert!(fault_block_reason.contains("平台暂不支持"));
+    }
     let fault = match &crash_outcome.guard_state {
         HardwareCodecGuardState::TrippedByDriverFault(record) => record.clone(),
         other => panic!("期望自动进入驱动异常熔断态，实际为 {other:?}"),
@@ -581,9 +622,24 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
         "探测恢复后必须清理历史驱动熔断文件"
     );
     // 验证预探测格式支持缓存直接生效，不触发父进程二次 MFT 激活
-    assert!(healed.report.host_capabilities().supports_hdr10);
-    assert!(!healed.report.host_capabilities().supports_yuv444);
-    assert!(healed.report.viewer_capabilities().supports_yuv444);
+    assert!(
+        healed
+            .report
+            .host_capabilities_for_platform(true)
+            .supports_hdr10
+    );
+    assert!(
+        !healed
+            .report
+            .host_capabilities_for_platform(true)
+            .supports_yuv444
+    );
+    assert!(
+        healed
+            .report
+            .viewer_capabilities_for_platform(true)
+            .supports_yuv444
+    );
 
     // 5. CLI / 用户禁用开关优先级与软编解报告一致性
     set_hardware_codec_user_enabled(false);
@@ -620,7 +676,11 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
     assert!(!is_hardware_codec_allowed());
     let transient_block_reason =
         hardware_codec_block_reason().expect("临时探测未完成态应返回明确拒绝原因");
-    assert!(transient_block_reason.contains("重新检测"));
+    if nndesk_media::platform_supports_hardware_codecs() {
+        assert!(transient_block_reason.contains("重新检测"));
+    } else {
+        assert!(transient_block_reason.contains("平台暂不支持"));
+    }
     assert!(!transient_block_reason.contains("驱动异常"));
     assert!(
         !driver_fault_guard_path(state_dir).exists(),
@@ -878,7 +938,7 @@ fn run_simulated_crash_probe(state_dir: &Path) -> nndesk_media::IsolatedCodecPro
 #[cfg(not(windows))]
 fn run_simulated_crash_probe(state_dir: &Path) -> nndesk_media::IsolatedCodecProbeOutcome {
     let script = format!(
-        "printf '%s\\n' '{CODEC_PROBE_STAGE_PREFIX}host_encoder_format_probe' >&2; exit 136"
+        "printf '%s\\n' '{CODEC_PROBE_STAGE_PREFIX}host_encoder_format_probe' >&2; kill -FPE $$"
     );
     probe_local_codecs_isolated_with_executable(
         Some(Path::new("/bin/sh")),
@@ -928,11 +988,11 @@ fn disabling_hardware_overrides_preprobed_capabilities() {
             viewer_yuv444: true,
         }),
     };
-    let host = report.host_capabilities();
+    let host = report.host_capabilities_for_platform(true);
     assert_eq!(host.supported_codecs, vec![VideoCodecKind::H264]);
     assert!(!host.supports_hdr10 && !host.supports_yuv444);
     assert_eq!(host.max_width, 1920);
-    let viewer = report.viewer_capabilities();
+    let viewer = report.viewer_capabilities_for_platform(true);
     assert_eq!(viewer.supported_codecs, vec![VideoCodecKind::H264]);
     assert!(!viewer.supports_hdr10 && !viewer.supports_yuv444);
     assert!(viewer.prefers_constrained_baseline);
@@ -975,7 +1035,15 @@ fn runtime_session_exhaustion_does_not_trip_driver_fault_guard() {
         is_hardware_codec_allowed(),
         "临时硬件会话耗尽不得触发驱动熔断护盾"
     );
-    assert!(hardware_codec_block_reason().is_none());
+    let block_reason = hardware_codec_block_reason();
+    if nndesk_media::platform_supports_hardware_codecs() {
+        assert!(block_reason.is_none());
+    } else {
+        assert!(
+            block_reason.is_some_and(|reason| reason.contains("平台暂不支持")),
+            "不支持平台必须返回平台原因，而不得把临时会话耗尽误报为驱动熔断"
+        );
+    }
 }
 
 #[cfg(windows)]

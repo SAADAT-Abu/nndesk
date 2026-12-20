@@ -85,8 +85,9 @@ fn disabled_by_user_snapshot(source: HardwareCodecSource) -> HardwareCodecStatus
 /// 3. 旧版服务在线但缺失 DTO：标记 `service_connected = true` 与 `service_legacy_no_codec_dto = true`；
 /// 4. 外部禁用按角色保留健康侧能力并用 `source` 标明禁用侧（服务离线时仍保留本机外部禁用）；
 /// 5. 用户关闭收敛到禁用态；
-/// 6. 驱动崩溃优先于临时探测失败：保留本机 `DriverFaultFallback` 证据与 `freshly_tripped_fault`；
-/// 7. 其余两侧能力按角色组合 `硬编 / 硬解`、`硬编 / 软解` 或 `软编 / 硬解`。
+/// 6. 平台不支持优先于驱动/探测故障，并按角色保留另一侧真实硬件能力；
+/// 7. 驱动崩溃优先于临时探测失败：保留本机 `DriverFaultFallback` 证据与 `freshly_tripped_fault`；
+/// 8. 其余两侧能力按角色组合 `硬编 / 硬解`、`硬编 / 软解` 或 `软编 / 硬解`。
 pub fn merge_hardware_codec_status(
     local: &HardwareCodecStatusSnapshot,
     service_delegated: bool,
@@ -168,6 +169,34 @@ pub fn merge_hardware_codec_status(
             HardwareCodecSource::Local
         };
         return disabled_by_user_snapshot(source);
+    }
+
+    // 只有新版 DTO 的显式可选标记才能表示服务平台不支持；缺失或 Some(false) 永远按旧版/已支持处理。
+    let service_platform_unsupported = service.platform_unsupported == Some(true);
+    let local_platform_unsupported = local.mode == HardwareCodecMode::PlatformUnsupported;
+    if service_platform_unsupported || local_platform_unsupported {
+        let source = match (service_platform_unsupported, local_platform_unsupported) {
+            (true, true) => HardwareCodecSource::Both,
+            (true, false) => HardwareCodecSource::HostService,
+            (false, true) => HardwareCodecSource::Local,
+            (false, false) => unreachable!("由外层条件保证至少一侧平台不支持"),
+        };
+        return HardwareCodecStatusSnapshot {
+            mode: HardwareCodecMode::PlatformUnsupported,
+            // 服务侧不支持只影响编码角色；本机侧不支持只影响解码角色，健康一侧能力必须保留。
+            hw_encoder: !service_platform_unsupported
+                && service.mode == HostHardwareCodecModeDto::Active
+                && service.hw_encoder,
+            hw_decoder: !local_platform_unsupported && local_decoder_ready(local),
+            fault_code_hex: None,
+            fault_reason: None,
+            freshly_tripped_fault: false,
+            source,
+            service_delegated: true,
+            service_connected: true,
+            service_legacy_no_codec_dto: false,
+            fault_recorded_at_unix: None,
+        };
     }
 
     let service_hw_encoder = service.mode == HostHardwareCodecModeDto::Active && service.hw_encoder;

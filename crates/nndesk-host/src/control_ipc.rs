@@ -141,7 +141,9 @@ pub async fn run_host_control_pipe_server(
 pub(crate) mod codec;
 #[path = "control_ipc_revision.rs"]
 mod revision;
-pub use codec::apply_hardware_codec_reprobe_report;
+pub use codec::{
+    apply_hardware_codec_reprobe_report, apply_hardware_codec_reprobe_report_for_platform,
+};
 
 /// 执行单条控制面请求，返回响应消息以及是否需要在刷出响应后触发 Worker 优雅重启。
 pub async fn execute_control_request(
