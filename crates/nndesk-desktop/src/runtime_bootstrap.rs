@@ -22,7 +22,6 @@ use nndesk_application::{
         storage::{AppSettings, SecretVault},
         system::{ClipboardPort, HostPowerControlPort, PlatformPermissionPort},
         terminal::PersistentTerminalPort,
-        transport::LanDiscovery,
     },
 };
 use nndesk_domain::{DeviceId, PortMappingRule};
@@ -45,7 +44,7 @@ use uuid::Uuid;
 
 use super::{
     PIN_WATCHDOG_INTERVAL, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY, VIEWER_IDENTITY_SEED_VAULT_KEY,
-    WindowCommand,
+    WindowCommand, initialize_lan_advertising,
 };
 use crate::{
     account_sync::{ACCOUNT_SESSION_VAULT_KEY, decode_stored_account_session_json},
@@ -53,7 +52,7 @@ use crate::{
     host_service::{HostRuntimeDeps, HostRuntimeService},
     port_forward_runtime::PortForwardRuntime,
     service_host_client::{ServiceHostClient, map_ui_auth_mode_to_dto},
-    shared_peer::{current_device_os, generate_pin_entropy},
+    shared_peer::generate_pin_entropy,
     transfer_manager::TransferManager,
 };
 
@@ -467,12 +466,11 @@ pub(super) fn build_startup_endpoint_config(
     ep_config
 }
 
-/// 初始化局域网 mDNS 发现：委派模式下仅做被动发现，内嵌模式下按配置广播本机被控节点。
+/// 初始化局域网 mDNS 发现：常规启动保留被动发现，仅在策略允许时广播，禁止广播时复用已有被动会话。
 pub(super) async fn init_lan_discovery(
     loopback_only: bool,
-    enable_advertising: bool,
+    settings: &AppSettings,
     is_service_delegated: bool,
-    device_name: &str,
     endpoint: &Arc<IrohTransportEndpoint>,
 ) -> Option<Arc<MdnsLanDiscovery>> {
     if loopback_only {
@@ -480,10 +478,10 @@ pub(super) async fn init_lan_discovery(
     }
     match MdnsLanDiscovery::attach_to_transport(endpoint, LanDiscoveryConfig::default()).await {
         Ok(mdns) => {
-            if enable_advertising && !is_service_delegated {
-                let _ = mdns
-                    .start_advertising(device_name, current_device_os())
-                    .await;
+            if let Err(err) =
+                initialize_lan_advertising(mdns.as_ref(), settings, is_service_delegated).await
+            {
+                warn!("初始化局域网 mDNS 广播状态失败：{err}");
             }
             Some(mdns)
         }

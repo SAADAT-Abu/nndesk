@@ -7,15 +7,16 @@ use nndesk_ui::{
     console::{
         quick_assist_local::{
             DelegatedHostReadiness, LocalAssistCardPresentation, LocalAssistPrimaryAction,
-            LocalAssistStatusTone, classify_delegated_host_readiness, copy_guard_rejection_notice,
+            LocalAssistStatusTone, PAUSED_TICKET_COPY_SUCCESS_NOTICE,
+            classify_delegated_host_readiness, copy_guard_rejection_notice,
             describe_local_assist_card, is_valid_share_ticket, is_valid_temporary_pin,
+            ticket_copy_guard_rejection_notice,
         },
         settings_view::auto_start_setting_description,
     },
 };
 
-const EXPECTED_PAUSED_BANNER_TEXT: &str =
-    "已暂停外部设备接入，非同账号设备暂时无法通过票据、验证码或无人值守密码连接本机";
+const EXPECTED_PAUSED_BANNER_TEXT: &str = "外部临时验证码与无人值守密码已暂停，仅已授权的受信任设备可连接本机；本机票据仅提供直连地址与节点身份，不包含访问授权";
 
 /// 构造指定字段的后台系统服务状态快照，简化各平台、过渡态与委派激活状态组合测试。
 fn host_service_snapshot(
@@ -192,7 +193,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 primary_button_disabled: false,
             },
         ),
-        // 7-12: allow_incoming = false (统一切换「已暂停」、显示暂停横幅、禁用所有复制/刷新及主按钮并保留原模式槽位预览)
+        // 7-12: allow_incoming = false（暂停 PIN/刷新/完整分享；就绪票据仍允许离线寻址复制）
         (
             false,
             AssistAuthMode::PinOnly,
@@ -209,7 +210,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 show_unattended_only_slot: false,
                 unattended_only_ready: false,
                 show_credential_initializing_hint: false,
-                copy_ticket_disabled: true,
+                copy_ticket_disabled: false,
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::CopyShareBundle,
@@ -233,7 +234,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 show_unattended_only_slot: false,
                 unattended_only_ready: false,
                 show_credential_initializing_hint: false,
-                copy_ticket_disabled: true,
+                copy_ticket_disabled: false,
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::CopyShareBundle,
@@ -257,7 +258,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 show_unattended_only_slot: true,
                 unattended_only_ready: false,
                 show_credential_initializing_hint: false,
-                copy_ticket_disabled: true,
+                copy_ticket_disabled: false,
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::GoToSecuritySettings,
@@ -281,7 +282,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 show_unattended_only_slot: true,
                 unattended_only_ready: true,
                 show_credential_initializing_hint: false,
-                copy_ticket_disabled: true,
+                copy_ticket_disabled: false,
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::CopyTicketOnly,
@@ -305,7 +306,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 show_unattended_only_slot: false,
                 unattended_only_ready: false,
                 show_credential_initializing_hint: false,
-                copy_ticket_disabled: true,
+                copy_ticket_disabled: false,
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::CopyShareBundle,
@@ -329,7 +330,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 show_unattended_only_slot: false,
                 unattended_only_ready: false,
                 show_credential_initializing_hint: false,
-                copy_ticket_disabled: true,
+                copy_ticket_disabled: false,
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::CopyShareBundle,
@@ -728,6 +729,76 @@ fn delegated_host_readiness_gates_status_and_copy_actions_honestly() {
     assert!(paused_while_disconnected.copy_pin_disabled);
     assert!(paused_while_disconnected.primary_button_disabled);
     assert!(copy_guard_rejection_notice(false, &delegated_ready).is_some());
+}
+
+/// 验证暂停外部接入只放开就绪票据的离线寻址复制，PIN/刷新/完整分享及陈旧缓存复制仍严格受阻。
+#[test]
+fn paused_access_allows_only_ready_ticket_copy_and_blocks_stale_credentials() {
+    let local_ready = HostServiceStatusSnapshot::default();
+    for ticket_ready in [false, true] {
+        let card = describe_local_assist_card(
+            false,
+            AssistAuthMode::Both,
+            true,
+            true,
+            ticket_ready,
+            &local_ready,
+        );
+        assert_eq!(card.status_tag, "已暂停");
+        assert!(card.show_paused_banner);
+        assert_eq!(card.paused_banner_text, EXPECTED_PAUSED_BANNER_TEXT);
+        assert!(card.paused_banner_text.contains("不包含访问授权"));
+        assert_eq!(card.copy_ticket_disabled, !ticket_ready);
+        assert!(card.copy_pin_disabled);
+        assert!(card.refresh_pin_disabled);
+        assert!(card.primary_button_disabled);
+    }
+
+    assert_eq!(ticket_copy_guard_rejection_notice(&local_ready), None);
+    assert!(copy_guard_rejection_notice(false, &local_ready).is_some());
+    assert!(PAUSED_TICKET_COPY_SUCCESS_NOTICE.contains("仅用于已信任/同账号设备寻址"));
+    assert!(PAUSED_TICKET_COPY_SUCCESS_NOTICE.contains("外部接入当前已暂停"));
+
+    let delegated_ready = HostServiceStatusSnapshot {
+        ipc_online: true,
+        desired_config_revision: 3,
+        synced_config_revision: 3,
+        ..host_service_snapshot(true, true, true, true, false, false)
+    };
+    assert_eq!(ticket_copy_guard_rejection_notice(&delegated_ready), None);
+
+    let unavailable = [
+        host_service_snapshot(true, true, false, true, false, false),
+        host_service_snapshot(true, true, true, true, true, false),
+        HostServiceStatusSnapshot {
+            ipc_connection_failed: true,
+            ..host_service_snapshot(true, true, true, true, false, false)
+        },
+        HostServiceStatusSnapshot {
+            ipc_online: true,
+            desired_config_revision: 4,
+            synced_config_revision: 3,
+            ..host_service_snapshot(true, true, true, true, false, false)
+        },
+    ];
+    for snapshot in unavailable {
+        assert!(
+            ticket_copy_guard_rejection_notice(&snapshot).is_some(),
+            "委派未就绪时不得复制陈旧票据：{snapshot:?}"
+        );
+        let card = describe_local_assist_card(
+            false,
+            AssistAuthMode::PinOnly,
+            false,
+            true,
+            true,
+            &snapshot,
+        );
+        assert!(card.copy_ticket_disabled);
+        assert!(card.copy_pin_disabled);
+        assert!(card.refresh_pin_disabled);
+        assert!(card.primary_button_disabled);
+    }
 }
 
 /// 验证「开机自动启动」设置行描述仅在受支持、已安装、运行中、非启停过渡且委派模式已激活时切换为托管文案。

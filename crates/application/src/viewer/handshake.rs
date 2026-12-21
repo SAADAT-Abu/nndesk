@@ -7,8 +7,8 @@ use std::sync::Arc;
 use nndesk_domain::{AccessMode, DeviceOs};
 pub use nndesk_protocol::compute_auth_proof_digest;
 use nndesk_protocol::{
-    AuthProof, ControlMessage, DisplayDescriptor, HandshakeHello, HostPlatformCapabilities,
-    PROTOCOL_VERSION, PeerCapabilitiesExtInfo, StreamNegotiation,
+    AuthMethod, AuthProof, ControlMessage, DisplayDescriptor, HandshakeHello,
+    HostPlatformCapabilities, PROTOCOL_VERSION, PeerCapabilitiesExtInfo, StreamNegotiation,
 };
 use uuid::Uuid;
 
@@ -49,6 +49,17 @@ pub async fn recv_control_with_deadline(
     received.ok_or_else(|| AppError::Transport("对端提前关闭了控制通道".to_owned()))
 }
 
+/// 将线缆鉴权枚举映射为面向用户的中文名称，避免把 Rust 内部标识泄漏到失败覆盖层。
+///
+/// 这里故意不实现 `Debug` 格式化：新增鉴权方式时必须显式补充本地化文案，才能通过穷尽性检查。
+fn auth_method_label(method: AuthMethod) -> &'static str {
+    match method {
+        AuthMethod::TrustedPeerKey => "受信任设备免密接入",
+        AuthMethod::TemporaryPin => "临时验证码",
+        AuthMethod::UnattendedPassword => "无人值守密码",
+    }
+}
+
 /// 执行主控端 `Hello` → `AuthChallenge` → `AuthResponse` → `AuthResult` 鉴权子流程。
 pub async fn execute_viewer_auth(
     transport: &Arc<dyn PeerTransport>,
@@ -84,8 +95,8 @@ pub async fn execute_viewer_auth(
 
     if !allowed_methods.contains(&request.auth_method) {
         return Err(AppError::AuthFailed(format!(
-            "被控端未启用所选鉴权方式：{:?}",
-            request.auth_method
+            "被控端未启用所选鉴权方式：{}",
+            auth_method_label(request.auth_method)
         )));
     }
 

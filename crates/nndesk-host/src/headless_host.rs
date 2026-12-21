@@ -72,6 +72,43 @@ pub(super) const SESSION_RECLAIM_TIMEOUT: Duration = Duration::from_secs(3);
 /// 加密 Vault 中持久化无人值守挑战响应密钥的命名键。
 pub const UNATTENDED_CHALLENGE_SECRET_VAULT_KEY: &str = "nndesk/unattended/challenge-secret/v1";
 
+/// 无头服务仅在发现开关与外部接入开关同时开启时广播；发现开关同时门控广播，关闭时只停广播并保留被动会话。
+pub const fn should_advertise_lan(enable_lan_discovery: bool, allow_incoming: bool) -> bool {
+    enable_lan_discovery && allow_incoming
+}
+
+/// 冷启动复用 `attach_to_transport` 已建立的被动会话，仅在策略允许时开启广播，禁止广播时不重复建会话。
+pub async fn initialize_lan_advertising(
+    discovery: &dyn LanDiscovery,
+    settings: &AppSettings,
+) -> Result<(), AppError> {
+    if !should_advertise_lan(
+        settings.enable_lan_discovery,
+        settings.access_policy.allow_incoming,
+    ) {
+        return Ok(());
+    }
+    discovery
+        .start_advertising(&settings.device_name, current_device_os())
+        .await
+}
+
+/// 统一 IPC 热更新的广播动作，并显式返回失败供调用方记录。
+pub async fn sync_lan_advertising(
+    discovery: &dyn LanDiscovery,
+    device_name: &str,
+    enable_lan_discovery: bool,
+    allow_incoming: bool,
+) -> Result<(), AppError> {
+    if should_advertise_lan(enable_lan_discovery, allow_incoming) {
+        discovery
+            .start_advertising(device_name, current_device_os())
+            .await
+    } else {
+        discovery.stop_advertising().await
+    }
+}
+
 /// 生产级无头被控端运行实例。
 pub struct HeadlessHostRuntime {
     pub(crate) layout: DataDirLayout,
@@ -359,10 +396,8 @@ impl HeadlessHostRuntime {
                 .await
             {
                 Ok(mdns) => {
-                    if settings.enable_lan_discovery {
-                        let _ = mdns
-                            .start_advertising(&settings.device_name, current_device_os())
-                            .await;
+                    if let Err(err) = initialize_lan_advertising(mdns.as_ref(), &settings).await {
+                        warn!("无头被控端 mDNS 广播初始化失败：{err}");
                     }
                     Some(mdns)
                 }

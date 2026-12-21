@@ -19,6 +19,7 @@ fn every_console_modal_variant_participates_in_dialog_focus_containment() {
             "QuickAppPicker",
             "QuickAppManager",
             "PortForward",
+            "ConnectLanPeer",
             "ConfirmDisableHostService",
             "ConfirmClearUnattendedPassword",
         ]
@@ -60,6 +61,7 @@ fn end_sentinel_ownership_matches_quick_app_child_views() {
         "ConfirmDeleteDevice",
         "ConfirmPowerAction",
         "PortForward",
+        "ConnectLanPeer",
         "ConfirmDisableHostService",
         "ConfirmClearUnattendedPassword",
     ] {
@@ -127,6 +129,10 @@ fn all_modals_use_unified_ime_guarded_escape_and_tab_routing() {
         policy_for("PortForward").ime_guard_inputs(),
         port_forward_inputs
     );
+    assert_eq!(
+        policy_for("ConnectLanPeer").ime_guard_inputs(),
+        ["lan_connect_credential_input"]
+    );
     for kind in [
         "ConfirmDeleteDevice",
         "ConfirmPowerAction",
@@ -169,6 +175,7 @@ fn picker_shortcuts_and_confirm_classification_stay_scoped() {
         "QuickAppPicker",
         "QuickAppManager",
         "PortForward",
+        "ConnectLanPeer",
     ] {
         assert!(!policy_for(kind).is_confirm(), "{kind}");
     }

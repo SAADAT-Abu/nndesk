@@ -19,11 +19,12 @@ use gpui_kit::{
     px,
 };
 use nndesk_application::RemotePowerAction;
-use nndesk_domain::DeviceId;
+use nndesk_domain::{DeviceId, DeviceOs};
 
 use crate::{
     console::{
         MainConsoleView, NoticeKind, port_forward_drawer, quick_apps_manage, quick_apps_picker,
+        quick_assist_lan_connect,
     },
     theme::{ThemeTokens, ui_popup::popup_surface},
 };
@@ -59,6 +60,13 @@ pub(crate) enum ConsoleModal {
     PortForward {
         device_id: Option<DeviceId>,
     },
+    /// 局域网设备连接凭据确认弹层，目标票据仅保存在内存中且不在界面展示。
+    ConnectLanPeer {
+        peer_name: String,
+        peer_address_label: String,
+        peer_os: DeviceOs,
+        target_ticket: String,
+    },
     /// 停用并卸载 Windows 后台系统服务二次确认弹层。
     ConfirmDisableHostService,
     /// 清除固定无人值守密码二次确认弹层（处于仅无人值守密码模式时提示将自动回退临时验证码）。
@@ -85,6 +93,7 @@ pub(crate) enum ModalInputScope {
     QuickApps,
     Rename,
     PortForward,
+    LanConnect,
 }
 
 impl ModalInputScope {
@@ -104,6 +113,7 @@ impl ModalInputScope {
                 "pf_remote_host_input",
                 "pf_remote_port_input",
             ],
+            Self::LanConnect => &["lan_connect_credential_input"],
         }
     }
 }
@@ -118,6 +128,7 @@ pub(crate) fn modal_input_scope(modal: &ConsoleModal) -> ModalInputScope {
             ModalInputScope::Rename
         }
         ConsoleModal::PortForward { .. } => ModalInputScope::PortForward,
+        ConsoleModal::ConnectLanPeer { .. } => ModalInputScope::LanConnect,
         ConsoleModal::ConfirmDeleteDevice { .. }
         | ConsoleModal::ConfirmPowerAction { .. }
         | ConsoleModal::ConfirmDisableHostService
@@ -207,6 +218,7 @@ fn modal_kind(modal: &ConsoleModal) -> &'static str {
         ConsoleModal::QuickAppPicker { .. } => "QuickAppPicker",
         ConsoleModal::QuickAppManager { .. } => "QuickAppManager",
         ConsoleModal::PortForward { .. } => "PortForward",
+        ConsoleModal::ConnectLanPeer { .. } => "ConnectLanPeer",
         ConsoleModal::ConfirmDisableHostService => "ConfirmDisableHostService",
         ConsoleModal::ConfirmClearUnattendedPassword { .. } => "ConfirmClearUnattendedPassword",
     }
@@ -270,6 +282,12 @@ impl MainConsoleView {
             ConsoleModal::QuickAppManager { device_id },
             ConsoleModal::PortForward {
                 device_id: Some(device_id),
+            },
+            ConsoleModal::ConnectLanPeer {
+                peer_name: "测试设备".to_owned(),
+                peer_address_label: "192.168.1.20".to_owned(),
+                peer_os: DeviceOs::Windows,
+                target_ticket: "nnd1:test-peer".to_owned(),
             },
             ConsoleModal::ConfirmDisableHostService,
             ConsoleModal::ConfirmClearUnattendedPassword {
@@ -343,6 +361,7 @@ impl MainConsoleView {
     pub(crate) fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.active_modal = None;
         self.rename_error = None;
+        self.lan_connect_error = None;
         self.picker = Default::default();
         self.port_forward_error = None;
         self.pending_root_focus = true;
@@ -351,7 +370,7 @@ impl MainConsoleView {
 }
 
 /// 渲染模态弹层统一标题行（左侧语义图标 + 标题，右侧固定 `X` 关闭按钮）。
-fn render_modal_header(
+pub(super) fn render_modal_header(
     theme: ThemeTokens,
     icon: IconName,
     icon_color: Hsla,
@@ -383,8 +402,8 @@ fn render_modal_header(
                 .ghost()
                 .xsmall()
                 .icon(IconName::X)
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.close_modal(cx);
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.close_modal_and_clear_lan_credential(window, cx);
                 })),
         )
         .into_any_element()
@@ -680,6 +699,19 @@ pub fn render_console_modal(
                 cx,
             )
         }
+        ConsoleModal::ConnectLanPeer {
+            peer_name,
+            peer_address_label,
+            peer_os,
+            ..
+        } => quick_assist_lan_connect::render_lan_connect_modal(
+            view,
+            peer_name,
+            peer_address_label,
+            *peer_os,
+            theme,
+            cx,
+        ),
         ConsoleModal::QuickAppManager { device_id } => {
             quick_apps_manage::render(view, *device_id, theme, window, cx)
         }

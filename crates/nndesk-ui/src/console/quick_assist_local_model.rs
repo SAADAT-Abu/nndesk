@@ -14,8 +14,11 @@ use crate::{
 };
 
 /// 已暂停外部接入时在凭证卡顶部展示的统一安全提示文案。
-const PAUSED_BANNER_TEXT: &str =
-    "已暂停外部设备接入，非同账号设备暂时无法通过票据、验证码或无人值守密码连接本机";
+const PAUSED_BANNER_TEXT: &str = "外部临时验证码与无人值守密码已暂停，仅已授权的受信任设备可连接本机；本机票据仅提供直连地址与节点身份，不包含访问授权";
+
+/// 暂停外部接入时复制票据的成功提示，明确票据只用于离线寻址而非授权。
+pub const PAUSED_TICKET_COPY_SUCCESS_NOTICE: &str =
+    "已复制本机票据，仅用于已信任/同账号设备寻址；外部接入当前已暂停";
 
 /// 协助凭证尚未生成或仍为占位值时点击复制统一提示文案。
 pub(super) const CREDENTIAL_NOT_READY_NOTICE: &str = "当前协助凭证尚未就绪，请稍候";
@@ -125,6 +128,16 @@ pub fn copy_guard_rejection_notice(
     if !allow_incoming {
         return Some(PAUSED_ACTION_NOTICE);
     }
+    ticket_copy_guard_rejection_notice(host_service)
+}
+
+/// 仅校验委派服务就绪度的票据复制门禁，不把「暂停外部接入」误判为票据不可离线寻址。
+///
+/// PIN、刷新和完整分享口令仍经过 `copy_guard_rejection_notice`；此处独立拆分是为了让票据复制
+/// 在暂停态可用，同时继续阻止服务离线或配置未收敛时泄露陈旧缓存票据。
+pub fn ticket_copy_guard_rejection_notice(
+    host_service: &HostServiceStatusSnapshot,
+) -> Option<&'static str> {
     match classify_delegated_host_readiness(host_service) {
         DelegatedHostReadiness::NotDelegated | DelegatedHostReadiness::Ready => None,
         DelegatedHostReadiness::Connecting => Some(HOST_SERVICE_CONNECTING_NOTICE),
@@ -150,7 +163,8 @@ pub fn is_valid_share_ticket(ticket: &str) -> bool {
 
 /// 依据外部接入开关、鉴权模式、无人值守密码配置、凭证就绪态及委派服务就绪度，推导左卡完整展示语义。
 ///
-/// 权衡：当 `allow_incoming == false` 时优先保留「已暂停」安全态并禁用全部操作；当 `allow_incoming == true`
+/// 权衡：当 `allow_incoming == false` 时保留「已暂停」安全态并禁用 PIN、刷新及完整分享，
+/// 但服务就绪且票据有效时允许复制仅含寻址信息的票据；当 `allow_incoming == true`
 /// 但委派后台服务未就绪（离线、断开/端点校验拒绝、启动/连接/同步中）时，状态胶囊如实降级为服务状态、
 /// 展示横幅说明并禁用所有凭证复制与刷新动作，同时保留「前往安全设置」导航入口不被阻塞。
 pub fn describe_local_assist_card(
@@ -274,7 +288,13 @@ pub fn describe_local_assist_card(
         show_credential_initializing_hint,
         primary_button_disabled,
     ) = if !allow_incoming {
-        (true, true, true, false, true)
+        (
+            !host_service_ready || !ticket_ready,
+            true,
+            true,
+            false,
+            true,
+        )
     } else if !host_service_ready {
         let primary_disabled = !matches!(
             primary_action,

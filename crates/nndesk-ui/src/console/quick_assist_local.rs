@@ -12,7 +12,7 @@ pub use model::*;
 
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Focusable as _, FontWeight, Hsla, Pixels,
-    SharedString, Stateful, Window,
+    SharedString, Stateful, TestSupportExt as _, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -163,17 +163,46 @@ pub fn render_local_device_card(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .opacity(if credentials_active { 1.0 } else { 0.52 })
-        .child(render_ticket_block(view, &presentation, theme, cx))
+        .child(
+            div()
+                .opacity(if presentation.host_service_ready {
+                    1.0
+                } else {
+                    0.52
+                })
+                .child(render_ticket_block(view, &presentation, theme, cx)),
+        )
+        .when(!allow_assist, |col| {
+            // 暂停态用独立分组标题分隔仍可离线复制的票据与禁用的访问凭据，避免把两种权限混成同一操作区。
+            col.child(
+                div()
+                    .id("assist-paused-access-divider")
+                    .test_support()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .pt(px(4.0))
+                    .text_size(theme.text_xs)
+                    .text_color(theme.muted)
+                    .child("以下凭据与分享操作已暂停"),
+            )
+        })
         .when(presentation.show_temp_pin_block, |col| {
-            col.child(render_temp_pin_block(view, &presentation, theme, cx))
+            col.child(
+                div()
+                    .opacity(if credentials_active { 1.0 } else { 0.52 })
+                    .child(render_temp_pin_block(view, &presentation, theme, cx)),
+            )
         })
         .when(presentation.show_unattended_only_slot, |col| {
-            col.child(render_unattended_only_slot(
-                credentials_active,
-                presentation.unattended_only_ready,
-                theme,
-            ))
+            col.child(
+                div()
+                    .opacity(if credentials_active { 1.0 } else { 0.52 })
+                    .child(render_unattended_only_slot(
+                        credentials_active,
+                        presentation.unattended_only_ready,
+                        theme,
+                    )),
+            )
         });
 
     panel_card(theme)
@@ -643,13 +672,24 @@ fn guard_copy_ready(view: &mut MainConsoleView, cx: &mut Context<MainConsoleView
     true
 }
 
+/// 仅用实时委派服务状态守卫票据复制，避免暂停外部接入时误拦离线寻址，同时拒绝陈旧缓存。
+fn guard_ticket_copy_ready(view: &mut MainConsoleView, cx: &mut Context<MainConsoleView>) -> bool {
+    let latest_host_service = view.bridge.host_service_status();
+    view.host_service_status = latest_host_service.clone();
+    if let Some(reason) = ticket_copy_guard_rejection_notice(&latest_host_service) {
+        view.show_notice(NoticeKind::Info, reason, cx);
+        return false;
+    }
+    true
+}
+
 /// 校验委派服务与本机协助票据有效性后写入剪贴板，避免未就绪或陈旧缓存文本误复制。
 fn copy_verified_ticket(
     view: &mut MainConsoleView,
     success_message: &'static str,
     cx: &mut Context<MainConsoleView>,
 ) {
-    if !guard_copy_ready(view, cx) {
+    if !guard_ticket_copy_ready(view, cx) {
         return;
     }
     let latest = view.bridge.local_share_ticket();
@@ -658,6 +698,11 @@ fn copy_verified_ticket(
         view.show_notice(NoticeKind::Info, CREDENTIAL_NOT_READY_NOTICE, cx);
         return;
     }
+    let success_message = if view.settings_draft.access_policy.allow_incoming {
+        success_message
+    } else {
+        PAUSED_TICKET_COPY_SUCCESS_NOTICE
+    };
     view.copy_text(&latest, success_message, cx);
 }
 

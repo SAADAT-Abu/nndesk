@@ -10,7 +10,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 use nndesk_application::{
-    AssistAuthMode as AppAssistAuthMode, AuthMethod, is_placeholder_device_name,
+    AppError, AssistAuthMode as AppAssistAuthMode, AuthMethod, is_placeholder_device_name,
     ports::{
         media::{DisplayInfo, VirtualDisplaySpec},
         storage::{AppSettings, DeviceRepository, SettingsStore, ThemePreference},
@@ -34,6 +34,52 @@ pub(crate) struct PendingSettingsSave {
     pub(crate) draft: AppSettings,
     pub(crate) expected_revision: u64,
     pub(crate) prev_launch_on_startup: bool,
+}
+
+/// 判断本机是否应对外广播 mDNS：发现开关除了用于发现功能，还直接门控对外广播；关闭时只停止广播，
+/// 已附着的被动发现会话继续保留。外部接入关闭或服务委派时也必须停止广播（隔离测试显式禁用整个网络发现的路径例外）。
+pub const fn should_advertise_lan(
+    enable_lan_discovery: bool,
+    allow_incoming: bool,
+    service_delegated: bool,
+) -> bool {
+    enable_lan_discovery && allow_incoming && !service_delegated
+}
+
+/// 冷启动时在 `attach_to_transport` 已建立的 `advertise = false` 被动会话上按需开启广播。
+/// 禁止广播时直接返回，避免再次调用 `stop_advertising` 销毁并重建 mDNS 会话；热更新仍使用下方同步函数。
+pub async fn initialize_lan_advertising(
+    discovery: &dyn LanDiscovery,
+    settings: &AppSettings,
+    service_delegated: bool,
+) -> Result<(), AppError> {
+    if !should_advertise_lan(
+        settings.enable_lan_discovery,
+        settings.access_policy.allow_incoming,
+        service_delegated,
+    ) {
+        return Ok(());
+    }
+    discovery
+        .start_advertising(&settings.device_name, current_device_os())
+        .await
+}
+
+/// 按统一策略启动或停止广播，并把底层失败返回给调用方记录，避免静默留下与设置相反的广播状态。
+pub async fn sync_lan_advertising(
+    discovery: &dyn LanDiscovery,
+    device_name: &str,
+    enable_lan_discovery: bool,
+    allow_incoming: bool,
+    service_delegated: bool,
+) -> Result<(), AppError> {
+    if should_advertise_lan(enable_lan_discovery, allow_incoming, service_delegated) {
+        discovery
+            .start_advertising(device_name, current_device_os())
+            .await
+    } else {
+        discovery.stop_advertising().await
+    }
 }
 
 /// `last_confirmed` 快照登记项：以弱引用绑定缓存实例，运行期销毁后可自动清理而不污染后续运行时。
@@ -574,13 +620,17 @@ impl DesktopRuntime {
                             enable_lan_discovery: Some(saved.enable_lan_discovery),
                             ..nndesk_infrastructure::HostServiceConfigPatch::default()
                         });
-                    } else if let Some(mdns) = &self.lan_discovery {
-                        let _ = if saved.enable_lan_discovery {
-                            mdns.start_advertising(&saved.device_name, current_device_os())
-                                .await
-                        } else {
-                            mdns.stop_advertising().await
-                        };
+                    } else if let Some(mdns) = &self.lan_discovery
+                        && let Err(err) = sync_lan_advertising(
+                            mdns.as_ref(),
+                            &saved.device_name,
+                            saved.enable_lan_discovery,
+                            saved.access_policy.allow_incoming,
+                            false,
+                        )
+                        .await
+                    {
+                        warn!("后台设置保存后更新局域网 mDNS 广播状态失败：{err}");
                     }
                     let _ = self
                         .window_cmd_tx

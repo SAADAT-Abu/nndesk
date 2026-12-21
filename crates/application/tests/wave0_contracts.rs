@@ -2063,3 +2063,82 @@ async fn unoffered_vs_revoked_auth_method_produces_distinct_rejection_and_brute_
     .expect("挑战后方法被撤销的拒绝不得误计入防爆破失败");
     ok_task_b.await.expect("join ok b").expect("accept ok b");
 }
+
+/// 验证主控端在本地发现挑战未提供所选方式时只返回中文业务名称，
+/// 不泄漏 Rust 枚举、不发送 `AuthResponse`，也不改动服务端信任或防爆破状态。
+#[tokio::test]
+async fn unoffered_viewer_auth_method_errors_are_localized_without_enum_leaks() {
+    let cases = [
+        (AuthMethod::TrustedPeerKey, "受信任设备免密接入"),
+        (AuthMethod::TemporaryPin, "临时验证码"),
+        (AuthMethod::UnattendedPassword, "无人值守密码"),
+    ];
+
+    for (method, expected_label) in cases {
+        let viewer_id = make_endpoint_id("viewer-localized-method");
+        let host_id = make_endpoint_id("host-localized-method");
+        let (client, server) = MemoryPeerTransport::pair(viewer_id, host_id.clone());
+        let sent_messages = Arc::clone(&client.sent_control_messages);
+        let client: Arc<dyn PeerTransport> = Arc::new(client);
+        let server: Arc<dyn PeerTransport> = Arc::new(server);
+        let request = ViewerConnectRequest {
+            target: PeerAddress::from_endpoint(host_id),
+            device_id: None,
+            access_mode: AccessMode::FullControl,
+            profile: StreamProfile::balanced(),
+            auth_method: method,
+            credential: b"unused-secret".to_vec(),
+            capabilities: CodecCapabilities::baseline(),
+            client_name: "LocalizedClient".to_owned(),
+            client_os: DeviceOs::Windows,
+        };
+
+        let server_task = tokio::spawn(async move {
+            let hello = server
+                .recv_control()
+                .await
+                .expect("recv hello")
+                .expect("hello message");
+            assert!(matches!(hello, ControlMessage::Hello(_)));
+            server
+                .send_control(&ControlMessage::AuthChallenge {
+                    nonce: [0x19; 32],
+                    methods: Vec::new(),
+                })
+                .await
+                .expect("send empty challenge");
+        });
+
+        let error = nndesk_application::viewer::handshake::execute_viewer_auth(
+            &client,
+            &request,
+            ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+        )
+        .await
+        .expect_err("unoffered method must fail before AuthResponse");
+        server_task.await.expect("join challenge server");
+
+        let message = match error {
+            AppError::AuthFailed(message) => message,
+            other => panic!("期望 AuthFailed，实际：{other:?}"),
+        };
+        assert_eq!(
+            message,
+            format!("被控端未启用所选鉴权方式：{expected_label}")
+        );
+        for enum_name in ["TrustedPeerKey", "TemporaryPin", "UnattendedPassword"] {
+            assert!(
+                !message.contains(enum_name),
+                "错误文本不得泄漏 {enum_name}：{message}"
+            );
+        }
+        assert_eq!(
+            sent_messages
+                .lock()
+                .expect("control log mutex poisoned")
+                .len(),
+            1,
+            "本地拒绝分支只能发送 Hello，不得提交凭据或改变服务端核验状态"
+        );
+    }
+}

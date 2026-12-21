@@ -21,7 +21,7 @@ use nndesk_application::{
     AppError, AssistAuthMode, AuthMethod, ControlMessage, ShutdownDeadline,
     clean_peer_display_name_for_os,
     ports::{
-        storage::{SecretVault, SettingsStore},
+        storage::{AppSettings, SecretVault, SettingsStore},
         transport::{LanDiscovery, PeerTransport, TransportEndpoint},
     },
 };
@@ -41,7 +41,9 @@ use tracing::warn;
 
 use crate::{
     cloud_sync::{HOST_ACCOUNT_SESSION_VAULT_KEY, StoredHostAccountSession},
-    headless_host::{HeadlessHostRuntime, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY},
+    headless_host::{
+        HeadlessHostRuntime, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY, sync_lan_advertising,
+    },
     host_prefs::{map_app_auth_mode_to_dto, map_dto_auth_mode},
     shared_peer::{current_device_os, generate_pin_entropy, resolve_effective_device_name},
 };
@@ -459,6 +461,38 @@ fn decode_account_session_patch(
     }
 }
 
+/// 判断配置事务是否需要刷新广播；仅切换 `allow_incoming` 或设备名也必须立即停止/恢复广播。
+pub fn should_refresh_lan_advertising(
+    previous: &AppSettings,
+    next: &AppSettings,
+    lan_patch_present: bool,
+) -> bool {
+    lan_patch_present
+        || previous.enable_lan_discovery != next.enable_lan_discovery
+        || previous.access_policy.allow_incoming != next.access_policy.allow_incoming
+        || previous.device_name != next.device_name
+}
+
+/// 将 IPC 配置前后快照、刷新判定和底层广播动作组成单一热更新入口，返回是否实际执行了刷新。
+pub async fn sync_lan_advertising_after_config(
+    discovery: &dyn LanDiscovery,
+    previous: &AppSettings,
+    next: &AppSettings,
+    lan_patch_present: bool,
+) -> Result<bool, AppError> {
+    if !should_refresh_lan_advertising(previous, next, lan_patch_present) {
+        return Ok(false);
+    }
+    sync_lan_advertising(
+        discovery,
+        &next.device_name,
+        next.enable_lan_discovery,
+        next.access_policy.allow_incoming,
+    )
+    .await?;
+    Ok(true)
+}
+
 async fn apply_config_patch(
     host: &Arc<HeadlessHostRuntime>,
     patch: HostServiceConfigPatch,
@@ -560,7 +594,6 @@ async fn apply_config_patch_inner(
         .access_policy
         .validate()
         .map_err(|err| format!("服务访问策略无效：{err}"))?;
-
     let prev_prefs = {
         host.runtime_prefs
             .lock()
@@ -829,7 +862,7 @@ async fn apply_config_patch_inner(
             }
         }
     } else {
-        prev_settings
+        prev_settings.clone()
     };
     let relay_policy_changed = settings.relay_policy != prev_relay_policy;
 
@@ -937,15 +970,16 @@ async fn apply_config_patch_inner(
             || (relay_patch_present && host.endpoint.relay_policy() != settings.relay_policy));
 
     if !host.loopback_only
-        && lan_patch_present
         && let Some(ref mdns) = host.lan_discovery
+        && let Err(err) = sync_lan_advertising_after_config(
+            mdns.as_ref(),
+            &prev_settings,
+            &settings,
+            lan_patch_present,
+        )
+        .await
     {
-        let _ = if settings.enable_lan_discovery {
-            mdns.start_advertising(&settings.device_name, current_device_os())
-                .await
-        } else {
-            mdns.stop_advertising().await
-        };
+        warn!("IPC 配置热更新后刷新 mDNS 广播状态失败：{err}");
     }
 
     // 修订已在 Step 2 与偏好原子落盘并提交内存，先完成事务修订确认再异步派发中继热切换与云端同步，

@@ -20,6 +20,19 @@ use crate::{
 impl Render for MainConsoleView {
     /// 组装无框极简标题栏、固定侧栏、主内容区、右侧文件传输抽屉、确认弹层与底部轻提示。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 导航等无 Window 的关闭路径也必须在下一帧前清密，失败重试时则因模态仍打开而保留输入。
+        let should_clear_lan_credential = !matches!(
+            &self.active_modal,
+            Some(modals::ConsoleModal::ConnectLanPeer { .. })
+        ) && (self.lan_connect_error.is_some()
+            || !self
+                .lan_connect_credential_input
+                .read(cx)
+                .value()
+                .is_empty());
+        if should_clear_lan_credential {
+            self.clear_lan_connect_credential(window, cx);
+        }
         if self.pending_root_focus {
             self.pending_root_focus = false;
             if matches!(

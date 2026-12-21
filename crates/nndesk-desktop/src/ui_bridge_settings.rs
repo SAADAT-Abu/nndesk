@@ -6,16 +6,16 @@ use std::{sync::Arc, time::Duration};
 
 use nndesk_application::ports::{
     storage::{AppSettings, SettingsStore},
-    transport::{LanDiscovery, RelayPolicy},
+    transport::RelayPolicy,
 };
 use nndesk_transport::validate_relay_policy;
 use tracing::warn;
 
 use super::{DesktopUiBridge, await_off_gui};
 use crate::{
-    runtime::PendingSettingsSave,
+    runtime::{PendingSettingsSave, sync_lan_advertising},
     session_bridge::is_real_gui_thread,
-    shared_peer::{current_device_os, resolve_effective_device_name},
+    shared_peer::resolve_effective_device_name,
 };
 
 impl DesktopUiBridge {
@@ -179,16 +179,17 @@ impl DesktopUiBridge {
                         ..nndesk_infrastructure::HostServiceConfigPatch::default()
                     })
                     .await?;
-                } else if let Some(mdns) = &rt.lan_discovery {
-                    let mdns_res = if saved.enable_lan_discovery {
-                        mdns.start_advertising(&saved.device_name, current_device_os())
-                            .await
-                    } else {
-                        mdns.stop_advertising().await
-                    };
-                    if let Err(err) = mdns_res {
-                        warn!("更新局域网 mDNS 广播状态失败：{err}");
-                    }
+                } else if let Some(mdns) = &rt.lan_discovery
+                    && let Err(err) = sync_lan_advertising(
+                        mdns.as_ref(),
+                        &saved.device_name,
+                        saved.enable_lan_discovery,
+                        saved.access_policy.allow_incoming,
+                        false,
+                    )
+                    .await
+                {
+                    warn!("更新局域网 mDNS 广播状态失败：{err}");
                 }
                 rt.notify_theme_changed(saved.theme, saved.reduce_motion);
                 Ok(saved)

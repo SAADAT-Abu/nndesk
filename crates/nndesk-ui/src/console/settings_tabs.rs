@@ -331,7 +331,7 @@ pub(crate) fn render_network_tab(
         })
         .child(setting_row(
             "局域网 mDNS 自动发现",
-            "同子网自动探测其他 nnDesk 设备，实现零延迟局域网直连",
+            "同子网自动探测其他 nnDesk 设备；仅在开启「允许外部设备接入」时对外广播本机",
             false,
             theme,
             Switch::new("settings-mdns-switch")

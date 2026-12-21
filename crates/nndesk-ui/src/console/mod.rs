@@ -56,7 +56,9 @@ mod quick_apps_picker;
 mod quick_apps_state;
 pub mod quick_assist;
 mod quick_assist_lan;
+mod quick_assist_lan_connect;
 pub mod quick_assist_local;
+mod quick_assist_recent;
 mod render;
 mod settings_about;
 pub mod settings_drivers;
@@ -249,6 +251,9 @@ pub struct MainConsoleView {
     pub(crate) assist_target_input: Entity<InputState>,
     pub(crate) assist_credential_input: Entity<InputState>,
     pub(crate) assist_error: Option<String>,
+    /// 仅在 LAN 连接模态存活期间保存临时凭据，关闭后立即清空且不持久化。
+    pub(crate) lan_connect_credential_input: Entity<InputState>,
+    pub(crate) lan_connect_error: Option<String>,
     pub(crate) custom_relay_input: Entity<InputState>,
     pub(crate) editing_custom_relay: bool,
     pub(crate) link_diag: crate::link_diagnostics_panel::LinkDiagViewState,
@@ -309,6 +314,8 @@ impl MainConsoleView {
 
         let (assist_target_input, assist_credential_input, assist_subs) =
             quick_assist::init_assist_inputs(window, cx);
+        let (lan_connect_credential_input, lan_connect_sub) =
+            quick_assist_lan_connect::init_lan_connect_input(window, cx);
 
         let account_username_input = cx.new(|cx| InputState::new(window, cx).placeholder("用户名"));
         let account_password_input =
@@ -494,6 +501,7 @@ impl MainConsoleView {
             quick_app_sub,
         ];
         input_subs.extend(assist_subs);
+        input_subs.push(lan_connect_sub);
         input_subs.extend(pf_subs);
 
         let (display_driver_select, audio_driver_select, driver_select_subs) =
@@ -626,6 +634,8 @@ impl MainConsoleView {
             assist_target_input,
             assist_credential_input,
             assist_error: None,
+            lan_connect_credential_input,
+            lan_connect_error: None,
             custom_relay_input,
             editing_custom_relay,
             link_diag: crate::link_diagnostics_panel::LinkDiagViewState::default(),

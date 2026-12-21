@@ -22,8 +22,9 @@ mod types;
 pub use bootstrap::{LoadedVaultServiceSecrets, load_vault_service_secrets};
 pub(crate) use types::PendingSettingsSave;
 pub use types::{
-    WindowCommand, map_ui_assist_auth_mode, primary_local_display_spec,
-    resolve_launch_auth_strategy, select_auth_method_for_challenge,
+    WindowCommand, initialize_lan_advertising, map_ui_assist_auth_mode, primary_local_display_spec,
+    resolve_launch_auth_strategy, select_auth_method_for_challenge, should_advertise_lan,
+    sync_lan_advertising,
 };
 
 use std::{
@@ -353,9 +354,8 @@ impl DesktopRuntime {
 
         let lan_discovery = init_lan_discovery(
             loopback_only || (isolated_env && !settings.enable_lan_discovery),
-            settings.enable_lan_discovery,
+            &settings,
             service_host.is_some(),
-            &settings.device_name,
             &endpoint,
         )
         .await;

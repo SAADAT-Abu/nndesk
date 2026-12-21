@@ -62,6 +62,16 @@ pub fn classify_failed_card_guidance(reason: &str) -> Option<&'static str> {
             "排查建议：远端前台为管理员高权限进程（UIPI 隔离），请在被控端启用「后台系统服务」或将焦点切回普通窗口后重试。",
         );
     }
+    if reason.contains("受信任设备免密接入") || reason.contains("TrustedPeerKey") {
+        return Some(
+            "排查建议：对端尚未将本机列入受信任设备，或双方未登录同一账号。请退出返回主控台，输入临时验证码或无人值守密码后重连。",
+        );
+    }
+    if reason.contains("未启用所选鉴权方式") {
+        return Some(
+            "排查建议：请确认对端启用的是临时验证码还是无人值守密码，并选择匹配的验证方式后重连。",
+        );
+    }
     if reason.contains("鉴权")
         || reason.contains("PIN")
         || reason.contains("密码")
@@ -86,6 +96,15 @@ fn contains_raw_technical_detail(clean: &str) -> bool {
         || lower.contains("e_accessdenied")
         || lower.contains("dxgi_error_")
         || lower.contains("hresult")
+}
+
+/// 规范化旧版错误中的 Rust 鉴权枚举名，保证失败卡片主文案只展示稳定的中文业务术语。
+///
+/// 保留原始诊断复制文本不变，仅净化直接呈现给用户的 `summary`，避免旧被控端也导致界面泄漏。
+fn localize_auth_method_enum_names(text: &str) -> String {
+    text.replace("TrustedPeerKey", "受信任设备免密接入")
+        .replace("TemporaryPin", "临时验证码")
+        .replace("UnattendedPassword", "无人值守密码")
 }
 
 /// 将底层会话错误文本提炼为分层展示模型：主文一句点明原因，引导只讲下一步，底层英文/API 异常退居等宽诊断行。
@@ -119,10 +138,11 @@ pub fn build_failed_card_presentation(reason: &str) -> FailedCardPresentation {
         };
     }
 
-    let summary = if clean.is_empty() {
+    let localized_clean = localize_auth_method_enum_names(clean);
+    let summary = if localized_clean.is_empty() {
         "远端拒绝接入或连接异常中断，请稍后重试。".to_owned()
     } else {
-        clean.to_owned()
+        localized_clean
     };
     FailedCardPresentation {
         summary,

@@ -2,6 +2,13 @@
 //!
 //! @author kongweiguang
 
+use crate::{
+    console::{MainConsoleView, quick_assist_lan_connect::lan_peer_os_label},
+    theme::{
+        ThemeTokens,
+        ui_surface::{empty_state, os_badge, panel_card, soft_tag, status_dot},
+    },
+};
 use gpui_kit::{
     AnyElement, Context, FontWeight, SharedString,
     assets::IconName,
@@ -10,18 +17,8 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use nndesk_domain::{AccessMode, DeviceOs};
 
-use crate::{
-    bridge::SessionLaunchRequest,
-    console::{MainConsoleView, NoticeKind},
-    theme::{
-        ThemeTokens,
-        ui_surface::{empty_state, os_badge, panel_card, soft_tag, status_dot},
-    },
-};
-
-/// 渲染右卡`局域网附近设备 (mDNS)`：与左卡本机凭证 50% / 50% 并排对称，展示在线绿点、OS 徽标与一键连接。
+/// 渲染右卡`局域网附近设备 (mDNS)`：展示在线绿点、OS 徽标，并在点击连接后打开凭据确认模态。
 pub fn render_lan_discovery_card(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -88,25 +85,8 @@ pub fn render_lan_discovery_card(
         for (idx, peer) in view.lan_peers.iter().enumerate() {
             let is_last = idx + 1 == view.lan_peers.len();
             let addr_summary = preferred_lan_address_label(&peer.addresses);
-            let os_label = match peer.os {
-                DeviceOs::Windows => "Windows",
-                DeviceOs::MacOs => "macOS",
-                DeviceOs::Linux => "Linux",
-                DeviceOs::Unknown => "未知系统",
-            };
-            let endpoint_str = peer.endpoint_id.as_str().to_owned();
-            let target_ticket = nndesk_application::ShareTicket {
-                address: nndesk_application::ports::transport::PeerAddress {
-                    endpoint_id: peer.endpoint_id.clone(),
-                    relay_url: None,
-                    direct_addrs: peer.addresses.clone(),
-                },
-                device_name: Some(peer.device_name.clone()),
-                os: Some(peer.os),
-            }
-            .encode()
-            .unwrap_or_else(|_| endpoint_str.clone());
-            let peer_name = peer.device_name.clone();
+            let peer = (*peer).clone();
+            let peer_address_label = addr_summary.clone();
             let stable_id = SharedString::from(format!("lan-peer-{}", peer.endpoint_id));
 
             list =
@@ -148,7 +128,11 @@ pub fn render_lan_discovery_card(
                                                 .text_size(theme.text_xs)
                                                 .text_color(theme.muted)
                                                 .truncate()
-                                                .child(format!("{os_label} · {addr_summary}")),
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    lan_peer_os_label(peer.os),
+                                                    peer_address_label
+                                                )),
                                         ),
                                 ),
                         )
@@ -166,28 +150,13 @@ pub fn render_lan_discovery_card(
                                     )))
                                     .xsmall()
                                     .label("连接")
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        let req = SessionLaunchRequest {
-                                            device_id: None,
-                                            target_input: target_ticket.clone(),
-                                            credential: None,
-                                            access_mode: AccessMode::FullControl,
-                                            profile: view.settings_draft.default_profile.clone(),
-                                            preferred_display_id: None,
-                                        };
-                                        match view.bridge.open_session(req) {
-                                            Ok(()) => {
-                                                view.record_recent_assist_target(&target_ticket);
-                                                view.show_notice(
-                                                    NoticeKind::Success,
-                                                    format!("正在通过局域网直连 {peer_name}…"),
-                                                    cx,
-                                                );
-                                            }
-                                            Err(err) => {
-                                                view.show_notice(NoticeKind::Error, err, cx)
-                                            }
-                                        }
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.open_lan_connect_modal(
+                                            &peer,
+                                            &peer_address_label,
+                                            window,
+                                            cx,
+                                        );
                                     })),
                                 ),
                         ),

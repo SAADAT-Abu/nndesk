@@ -117,6 +117,9 @@ impl MainConsoleView {
             ]
             .into_iter()
             .find(|input| input.read(cx).focus_handle(cx).is_focused(window)),
+            ModalInputScope::LanConnect => [&self.lan_connect_credential_input]
+                .into_iter()
+                .find(|input| input.read(cx).focus_handle(cx).is_focused(window)),
             ModalInputScope::None => None,
         };
         if policy.guards_escape_ime()
@@ -146,7 +149,7 @@ impl MainConsoleView {
             return;
         }
         if matches!(key, "escape" | "esc") && policy.closes_on_escape() {
-            self.close_modal(cx);
+            self.close_modal_and_clear_lan_credential(window, cx);
             window.prevent_default();
             cx.stop_propagation();
             return;

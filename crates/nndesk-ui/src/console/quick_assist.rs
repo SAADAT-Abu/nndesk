@@ -6,10 +6,10 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, Entity, FontWeight, MouseButton, SharedString, Subscription, Window,
+    AnyElement, Context, Entity, FontWeight, Subscription, Window,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        Icon,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
     },
@@ -17,19 +17,27 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use nndesk_domain::{AccessMode, Device, DeviceId, EndpointIdentity};
+use nndesk_domain::AccessMode;
 
 use crate::{
     bridge::SessionLaunchRequest,
     console::{
         MainConsoleView, NoticeKind, quick_assist_lan::render_lan_discovery_card,
-        quick_assist_local::render_local_device_card,
+        quick_assist_local::render_local_device_card, quick_assist_recent::render_recent_chips_bar,
     },
     theme::ThemeTokens,
 };
 
 pub use crate::console::quick_assist_lan::{
     compact_ticket, format_pin, parse_assist_share_input, preferred_lan_address_label,
+};
+pub use crate::console::quick_assist_lan_connect::{
+    LAN_CONNECT_CREDENTIAL_HELP, LAN_CONNECT_CREDENTIAL_PLACEHOLDER,
+    build_lan_connect_session_request, build_lan_peer_target_ticket,
+};
+pub use crate::console::quick_assist_recent::{
+    RECENT_ACTION_HIT_SIZE_PX, RECENT_CHIP_MIN_HEIGHT_PX, RecentTargetResolved,
+    recent_action_icon_color, recent_favorite_change_notice, resolve_recent_target_info,
 };
 
 /// 渲染现代三段式快速连接主内容区：顶部焦点连接命令卡 + 下方自适应对称双卡（本机凭证 / mDNS 局域网发现）。
@@ -264,7 +272,7 @@ fn render_focus_connect_card(
                     div()
                         .flex_1()
                         .min_w(px(200.0))
-                        .child(Input::new(&view.assist_target_input)),
+                        .child(Input::new(&view.assist_target_input).id("assist-target-input")),
                 )
                 .child(
                     div()
@@ -294,169 +302,5 @@ fn render_focus_connect_card(
                     .child(err),
             )
         })
-        .into_any_element()
-}
-
-/// 最近连接条目解析与设备簿关联结果（支持 `nnd1:` 分享票据与裸 `EndpointId`）。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecentTargetResolved {
-    pub matched_device_id: Option<DeviceId>,
-    pub display_name: Option<String>,
-    pub chip_label: String,
-}
-
-/// 解析最近连接记录中的 `nnd1:` 票据（提取 `endpoint_id` 与对端真实 `device_name`）并与本地设备簿匹配。
-pub fn resolve_recent_target_info(target: &str, devices: &[Device]) -> RecentTargetResolved {
-    let trimmed = target.trim();
-    let (parsed_ep, ticket_name) = if trimmed.starts_with("nnd1:") {
-        match nndesk_application::ShareTicket::decode(trimmed) {
-            Ok(ticket) => (Some(ticket.address.endpoint_id), ticket.device_name),
-            Err(_) => (None, None),
-        }
-    } else {
-        (EndpointIdentity::parse(trimmed).ok(), None)
-    };
-
-    let matched = devices.iter().find(|dev| {
-        if let Some(ep) = &parsed_ep {
-            &dev.endpoint_id == ep
-        } else {
-            dev.endpoint_id.as_str().eq_ignore_ascii_case(trimmed)
-        }
-    });
-
-    let clean_ticket_name = ticket_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty() && !nndesk_application::is_placeholder_device_name(n))
-        .map(str::to_owned);
-    let display_name = matched
-        .map(|d| d.name.clone())
-        .filter(|n| !nndesk_application::is_placeholder_device_name(n))
-        .or(clean_ticket_name);
-
-    let short_code = parsed_ep
-        .as_ref()
-        .map(EndpointIdentity::short_label)
-        .unwrap_or_else(|| compact_ticket(trimmed));
-    let chip_label = match &display_name {
-        Some(name) => format!("{name} · {short_code}"),
-        None => short_code,
-    };
-
-    RecentTargetResolved {
-        matched_device_id: matched.map(|d| d.id),
-        display_name,
-        chip_label,
-    }
-}
-
-/// 渲染输入栏下方的紧凑「最近连接」胶囊行，支持点击回填、单条移除与一键清空。
-fn render_recent_chips_bar(
-    view: &MainConsoleView,
-    recent_targets: Vec<String>,
-    theme: ThemeTokens,
-    cx: &mut Context<MainConsoleView>,
-) -> AnyElement {
-    let mut tags_row = div().flex().flex_wrap().items_center().gap(px(6.0));
-    for target in recent_targets {
-        let info = resolve_recent_target_info(&target, &view.devices);
-        let chip_label = info.chip_label;
-        let target_fill = target.clone();
-        let target_remove = target.clone();
-        let fill_id = SharedString::from(format!("assist-recent-fill-{target}"));
-        let rm_id = SharedString::from(format!("assist-recent-rm-{target}"));
-
-        tags_row = tags_row.child(
-            div()
-                .h(px(26.0))
-                .pl(px(8.0))
-                .pr(px(4.0))
-                .rounded_full()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.surface_subtle)
-                .flex()
-                .items_center()
-                .gap(px(2.0))
-                .text_size(px(11.5))
-                .text_color(theme.muted)
-                .child(
-                    div()
-                        .id(fill_id)
-                        .h_full()
-                        .px(px(4.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .font_family(ThemeTokens::mono_font_family())
-                        .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            let val = target_fill.clone();
-                            view.assist_target_input.update(cx, |state, cx| {
-                                state.set_value(val, window, cx);
-                            });
-                            view.assist_error = None;
-                            cx.notify();
-                        }))
-                        .child(chip_label),
-                )
-                .child(
-                    div()
-                        .id(rm_id)
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(theme.subtle)
-                        .hover(move |style| style.bg(theme.selected).text_color(theme.foreground))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            cx.stop_propagation();
-                            view.recent_assist_targets
-                                .retain(|item| item != &target_remove);
-                            view.persist_recent_assist_targets();
-                            cx.notify();
-                        }))
-                        .child(Icon::new(IconName::X).size(px(11.5))),
-                ),
-        );
-    }
-
-    div()
-        .pt(px(2.0))
-        .border_t_1()
-        .border_color(theme.border)
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(theme.text_xs)
-                        .text_color(theme.subtle)
-                        .child("最近连接"),
-                )
-                .child(
-                    Button::new("assist-clear-recent")
-                        .ghost()
-                        .xsmall()
-                        .label("清空")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.recent_assist_targets.clear();
-                            view.persist_recent_assist_targets();
-                            cx.notify();
-                        })),
-                ),
-        )
-        .child(tags_row)
         .into_any_element()
 }
