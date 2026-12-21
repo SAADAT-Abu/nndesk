@@ -9,6 +9,7 @@
 
 use std::{
     cmp::Ordering as CmpOrdering,
+    collections::HashSet,
     path::{Component, Path, PathBuf},
     sync::Arc,
     time::UNIX_EPOCH,
@@ -16,7 +17,11 @@ use std::{
 
 use nndesk_application::ports::transport::BulkStream;
 use nndesk_domain::AccessMode;
-use nndesk_infrastructure::{FileAccessOperation, HostFileAccessGuard};
+use nndesk_infrastructure::{
+    AuthorizedRootDirectory, FileAccessOperation, HostFileAccessGuard, InfraError,
+    canonical_compare_key, collect_restricted_root_directories, dir_modified_unix_secs,
+    normalize_display_path, resolve_authorized_root_directory,
+};
 use nndesk_protocol::{BulkFrame, FileBrowserFrame, RemoteFsEntry, RemoteFsEntryKind};
 use tokio_util::sync::CancellationToken;
 
@@ -164,95 +169,89 @@ pub fn list_roots_blocking() -> FileBrowserFrame {
     list_roots_with_guard_blocking(None)
 }
 
-/// 枚举被控端“此电脑”盘符与快捷目录；若当前为未开启文件权限的临时协助会话或受限空根集合，直接拒绝枚举。
+/// 将共享受限根目录结果转换为桌面端协议帧，保持与无头端相同的空结果和身份错误语义。
+fn restricted_root_listing_result(
+    result: Result<Vec<AuthorizedRootDirectory>, InfraError>,
+) -> FileBrowserFrame {
+    match result {
+        Ok(directories) => {
+            let entries: Vec<_> = directories
+                .into_iter()
+                .map(|directory| RemoteFsEntry {
+                    name: directory.label,
+                    path: directory.display_path,
+                    kind: RemoteFsEntryKind::Directory,
+                    size_bytes: 0,
+                    modified_unix_secs: directory.modified_unix_secs,
+                })
+                .collect();
+            if entries.is_empty() {
+                FileBrowserFrame::DirListing {
+                    path: String::new(),
+                    parent: None,
+                    entries,
+                    error: Some(
+                        "当前未找到可用的已授权根目录，请确认被控端已有用户登录或刷新/重连后重试"
+                            .to_owned(),
+                    ),
+                }
+            } else {
+                FileBrowserFrame::DirListing {
+                    path: String::new(),
+                    parent: None,
+                    entries,
+                    error: None,
+                }
+            }
+        }
+        Err(err) => FileBrowserFrame::DirListing {
+            path: String::new(),
+            parent: None,
+            entries: Vec::new(),
+            error: Some(HostFileAccessGuard::format_error_for_user(&err)),
+        },
+    }
+}
+
+/// 枚举被控端“此电脑”盘符与快捷目录；受限态空结果和身份漂移都显式返回错误。
 pub fn list_roots_with_guard_blocking(guard: Option<&HostFileAccessGuard>) -> FileBrowserFrame {
-    if let Some(g) = guard
-        && let Err(err) = g.check_list_roots_permitted()
+    if let Some(guard) = guard
+        && guard.allowed_roots().is_some()
+    {
+        return restricted_root_listing_result(collect_restricted_root_directories(guard));
+    }
+    if let Some(guard) = guard
+        && let Err(err) = guard.check_list_roots_permitted()
     {
         return FileBrowserFrame::DirListing {
             path: String::new(),
             parent: None,
             entries: Vec::new(),
-            error: Some(err.to_string()),
+            error: Some(HostFileAccessGuard::format_error_for_user(&err)),
         };
     }
-    let mut entries = Vec::new();
-
-    #[cfg(windows)]
-    {
-        if let Some(allowed) = guard.and_then(HostFileAccessGuard::allowed_roots) {
-            for root in allowed {
-                if guard.is_none_or(|g| g.authorize(root, FileAccessOperation::ListDir).is_ok()) {
-                    append_quick_dirs(root, &mut entries);
-                    let path_str = root.to_string_lossy().into_owned();
-                    if !entries.iter().any(|e| e.path == path_str) {
-                        let label = root
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("用户目录")
-                            .to_owned();
-                        entries.push(RemoteFsEntry {
-                            name: label,
-                            path: path_str,
-                            kind: RemoteFsEntryKind::Directory,
-                            size_bytes: 0,
-                            modified_unix_secs: dir_modified_unix_secs(root),
-                        });
-                    }
-                }
-            }
-        } else if let Some(home) = dirs::home_dir()
-            && guard.is_none_or(|g| g.authorize(&home, FileAccessOperation::ListDir).is_ok())
-        {
-            append_quick_dirs(&home, &mut entries);
-        }
-        for letter in b'A'..=b'Z' {
-            let root_str = format!("{}:\\", letter as char);
-            let root_path = Path::new(&root_str);
-            if root_path.exists()
-                && guard
-                    .is_none_or(|g| g.authorize(root_path, FileAccessOperation::ListDir).is_ok())
-            {
-                entries.push(RemoteFsEntry {
-                    name: root_str.clone(),
-                    path: root_str,
-                    kind: RemoteFsEntryKind::Drive,
-                    size_bytes: 0,
-                    modified_unix_secs: 0,
-                });
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        entries.push(RemoteFsEntry {
-            name: "/".to_owned(),
-            path: "/".to_owned(),
-            kind: RemoteFsEntryKind::Drive,
-            size_bytes: 0,
-            modified_unix_secs: 0,
-        });
-        if let Some(home) = dirs::home_dir() {
-            if home.is_dir() {
-                entries.push(RemoteFsEntry {
-                    name: "主目录".to_owned(),
-                    path: home.to_string_lossy().into_owned(),
-                    kind: RemoteFsEntryKind::Directory,
-                    size_bytes: 0,
-                    modified_unix_secs: dir_modified_unix_secs(&home),
-                });
-            }
-            append_quick_dirs(&home, &mut entries);
-        }
-    }
-
-    FileBrowserFrame::DirListing {
-        path: String::new(),
-        parent: None,
-        entries,
-        error: None,
+    match collect_root_entries(guard) {
+        Ok(entries) if entries.is_empty() && guard.is_some() => FileBrowserFrame::DirListing {
+            path: String::new(),
+            parent: None,
+            entries,
+            error: Some(
+                "当前未找到可用的已授权根目录，请确认被控端已有用户登录或刷新/重连后重试"
+                    .to_owned(),
+            ),
+        },
+        Ok(entries) => FileBrowserFrame::DirListing {
+            path: String::new(),
+            parent: None,
+            entries,
+            error: None,
+        },
+        Err(err) => FileBrowserFrame::DirListing {
+            path: String::new(),
+            parent: None,
+            entries: Vec::new(),
+            error: Some(HostFileAccessGuard::format_error_for_user(&err)),
+        },
     }
 }
 
@@ -291,7 +290,7 @@ pub fn list_directory_with_guard_blocking(
             path: trimmed.to_owned(),
             parent: None,
             entries: Vec::new(),
-            error: Some(err.to_string()),
+            error: Some(HostFileAccessGuard::format_error_for_user(&err)),
         };
     }
 
@@ -328,7 +327,15 @@ pub fn list_directory_with_guard_blocking(
             } else {
                 FileAccessOperation::ReadDownload
             };
-            if guard.authorize(&entry_path, check_op).is_err() {
+            if let Err(err) = guard.authorize(&entry_path, check_op) {
+                if HostFileAccessGuard::is_identity_mismatch_error(&err) {
+                    return FileBrowserFrame::DirListing {
+                        path: trimmed.to_owned(),
+                        parent: parent.clone(),
+                        entries: Vec::new(),
+                        error: Some(HostFileAccessGuard::format_error_for_user(&err)),
+                    };
+                }
                 continue;
             }
         }
@@ -406,14 +413,6 @@ pub fn create_directory_with_guard_blocking(
             error: Some("父目录路径不得包含相对回溯组件 `..`".to_owned()),
         };
     }
-    if !parent.is_dir() {
-        return FileBrowserFrame::OpResult {
-            ok: false,
-            path: trimmed_parent.to_owned(),
-            error: Some(format!("目标父目录不存在或非目录：{trimmed_parent}")),
-        };
-    }
-
     let target = parent.join(&safe_name);
     if target.parent() != Some(parent) {
         return FileBrowserFrame::OpResult {
@@ -422,13 +421,21 @@ pub fn create_directory_with_guard_blocking(
             error: Some(format!("新建目录路径越出父目录：{safe_name}")),
         };
     }
+    // 先完成 Guard 的语法、活体身份和写入边界校验，再探测父目录，避免身份失效时提前产生文件系统 I/O。
     if let Some(guard) = file_guard
         && let Err(err) = guard.authorize(&target, FileAccessOperation::WriteUpload)
     {
         return FileBrowserFrame::OpResult {
             ok: false,
             path: trimmed_parent.to_owned(),
-            error: Some(err.to_string()),
+            error: Some(HostFileAccessGuard::format_error_for_user(&err)),
+        };
+    }
+    if !parent.is_dir() {
+        return FileBrowserFrame::OpResult {
+            ok: false,
+            path: trimmed_parent.to_owned(),
+            error: Some(format!("目标父目录不存在或非目录：{trimmed_parent}")),
         };
     }
 
@@ -469,8 +476,8 @@ fn compare_fs_entries(a: &RemoteFsEntry, b: &RemoteFsEntry) -> CmpOrdering {
         .then_with(|| a.name.cmp(&b.name))
 }
 
-/// 向根目录清单追加真实存在的常用用户快捷目录（优先 `dirs` 平台目录并兜底拼接主目录）。
-fn append_quick_dirs(home: &Path, entries: &mut Vec<RemoteFsEntry>) {
+/// 生成非服务态快捷目录候选，保留 `dirs` 平台目录优先及主目录子目录兜底行为。
+fn quick_dir_candidates(home: &Path) -> Vec<(&'static str, PathBuf)> {
     let candidates: [(&str, Option<PathBuf>, &str); 6] = [
         ("桌面", dirs::desktop_dir(), "Desktop"),
         ("我的文档", dirs::document_dir(), "Documents"),
@@ -479,26 +486,112 @@ fn append_quick_dirs(home: &Path, entries: &mut Vec<RemoteFsEntry>) {
         ("视频", dirs::video_dir(), "Videos"),
         ("音乐", dirs::audio_dir(), "Music"),
     ];
-    for (display_name, resolved, fallback_sub) in candidates {
-        let candidate = resolved.unwrap_or_else(|| home.join(fallback_sub));
-        if candidate.is_dir() {
-            entries.push(RemoteFsEntry {
-                name: display_name.to_owned(),
-                path: candidate.to_string_lossy().into_owned(),
-                kind: RemoteFsEntryKind::Directory,
-                size_bytes: 0,
-                modified_unix_secs: dir_modified_unix_secs(&candidate),
-            });
-        }
-    }
+    candidates
+        .into_iter()
+        .map(|(label, resolved, fallback)| (label, resolved.unwrap_or_else(|| home.join(fallback))))
+        .collect()
 }
 
-/// 读取目录修改时间（秒级 UNIX 时间戳），读取失败时返回 `0` 避免因权限错误阻断枚举。
-fn dir_modified_unix_secs(path: &Path) -> i64 {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|dur| dur.as_secs().min(i64::MAX as u64) as i64)
-        .unwrap_or(0)
+/// 采集非受限态根候选；受限态快照与允许根由基础设施共享辅助统一处理。
+fn collect_root_entries(
+    guard: Option<&HostFileAccessGuard>,
+) -> Result<Vec<RemoteFsEntry>, InfraError> {
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+
+    #[cfg(windows)]
+    {
+        if let Some(home) = dirs::home_dir() {
+            for (label, path) in quick_dir_candidates(&home) {
+                append_root_candidate(
+                    guard,
+                    false,
+                    &path,
+                    label,
+                    RemoteFsEntryKind::Directory,
+                    &mut entries,
+                    &mut seen,
+                )?;
+            }
+        }
+        for letter in b'A'..=b'Z' {
+            let root = PathBuf::from(format!("{}:\\", letter as char));
+            let label = root.to_string_lossy().into_owned();
+            append_root_candidate(
+                guard,
+                false,
+                &root,
+                &label,
+                RemoteFsEntryKind::Drive,
+                &mut entries,
+                &mut seen,
+            )?;
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        append_root_candidate(
+            guard,
+            false,
+            Path::new("/"),
+            "/",
+            RemoteFsEntryKind::Drive,
+            &mut entries,
+            &mut seen,
+        )?;
+        if let Some(home) = dirs::home_dir() {
+            append_root_candidate(
+                guard,
+                false,
+                &home,
+                "主目录",
+                RemoteFsEntryKind::Directory,
+                &mut entries,
+                &mut seen,
+            )?;
+            for (label, path) in quick_dir_candidates(&home) {
+                append_root_candidate(
+                    guard,
+                    false,
+                    &path,
+                    label,
+                    RemoteFsEntryKind::Directory,
+                    &mut entries,
+                    &mut seen,
+                )?;
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// 授权并追加根候选；身份错误立即中止，其他拒绝只跳过当前候选。
+fn append_root_candidate(
+    guard: Option<&HostFileAccessGuard>,
+    restricted: bool,
+    candidate: &Path,
+    label: &str,
+    kind: RemoteFsEntryKind,
+    entries: &mut Vec<RemoteFsEntry>,
+    seen: &mut HashSet<String>,
+) -> Result<(), InfraError> {
+    let Some(canonical) = resolve_authorized_root_directory(guard, candidate, restricted)? else {
+        return Ok(());
+    };
+    if !seen.insert(canonical_compare_key(&canonical)) {
+        return Ok(());
+    }
+    entries.push(RemoteFsEntry {
+        name: label.to_owned(),
+        path: normalize_display_path(&canonical),
+        kind,
+        size_bytes: 0,
+        modified_unix_secs: if kind == RemoteFsEntryKind::Drive {
+            0
+        } else {
+            dir_modified_unix_secs(&canonical)
+        },
+    });
+    Ok(())
 }

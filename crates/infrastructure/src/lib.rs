@@ -30,6 +30,11 @@ pub use paths::{CONFIG_ROOT_ENV_VAR, DEV_DATA_DIR_NAME, DataDirLayout, RELEASE_D
 pub use platform::*;
 #[cfg(feature = "desktop")]
 pub use security::SystemKeyringMasterKeyProvider;
+pub use security::file_access_guard::{
+    AuthorizedRootDirectory, ConsoleIdentityProbe, canonical_compare_key,
+    collect_restricted_root_directories, dir_modified_unix_secs, is_filesystem_root,
+    normalize_display_path, resolve_authorized_root_directory,
+};
 pub use security::{
     Argon2Params, EncryptedSecretVault, FileAccessOperation, FileSessionTrust, HostFileAccessGuard,
     HostFileAccessPolicy, HybridMasterKeyProvider, LocalSealedKeyFileProvider,

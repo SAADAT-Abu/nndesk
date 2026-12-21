@@ -3,7 +3,7 @@
 
 use nndesk_application::AuthMethod;
 use nndesk_host::host_file_security::build_headless_file_access_guard;
-use nndesk_infrastructure::FileAccessOperation;
+use nndesk_infrastructure::{FileAccessOperation, canonical_compare_key};
 
 /// 在独立进程覆盖服务数据根，避免修改并行测试的共享环境。
 #[cfg(windows)]
@@ -160,4 +160,46 @@ fn nested_downloads_do_not_expose_config_files() {
         )
         .is_err()
     );
+}
+
+/// 服务态工厂不得把 config_root/downloads 单独固化为允许根或配置下载例外。
+#[test]
+fn system_service_config_downloads_never_become_allowed_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("config");
+    let downloads = root.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let safe = downloads.join("safe.txt");
+    std::fs::write(&safe, b"safe").unwrap();
+    let guard = build_headless_file_access_guard(
+        Some(&root),
+        &downloads,
+        true,
+        AuthMethod::TrustedPeerKey,
+        true,
+    );
+
+    let allowed = guard
+        .allowed_roots()
+        .expect("system service must always use restricted roots");
+    let download_key = canonical_compare_key(&downloads);
+    assert!(
+        !allowed
+            .iter()
+            .any(|root| canonical_compare_key(root) == download_key),
+        "调用方下载目录不得单独进入服务态允许根"
+    );
+    assert!(
+        guard
+            .authorize(&downloads, FileAccessOperation::ListDir)
+            .is_err()
+    );
+    assert!(
+        guard
+            .authorize(&safe, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+    if allowed.is_empty() {
+        assert!(guard.check_list_roots_permitted().is_err());
+    }
 }

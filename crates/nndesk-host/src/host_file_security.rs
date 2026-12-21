@@ -9,10 +9,7 @@
 //!
 //! @author kongweiguang
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use nndesk_application::{AuthMethod, ports::system::HostPowerControlPort};
 use nndesk_infrastructure::{
@@ -55,41 +52,36 @@ pub fn build_headless_file_access_guard(
         .unwrap_or_else(|| download_dir.join(".nndesk-protected"));
     let session_trust = map_auth_to_file_trust(auth_method);
 
-    if !is_path_within_root(download_dir, &resolved_root) {
+    // 服务态只使用统一快照构造器；即使 download_dir 位于 config_root/downloads，
+    // 也不得在无有效交互用户时把调用方目录追加为允许根或配置例外。
+    if is_system_service {
         return Arc::new(HostFileAccessGuard::for_current_host(
             &resolved_root,
-            is_system_service,
+            true,
             session_trust,
             allow_assist_file_transfer,
         ));
     }
 
-    let forbidden_roots: Vec<PathBuf> = collect_default_forbidden_roots(&resolved_root)
+    if !is_path_within_root(download_dir, &resolved_root) {
+        return Arc::new(HostFileAccessGuard::for_current_host(
+            &resolved_root,
+            false,
+            session_trust,
+            allow_assist_file_transfer,
+        ));
+    }
+
+    let forbidden_roots: Vec<_> = collect_default_forbidden_roots(&resolved_root)
         .into_iter()
         .filter(|root| {
             !is_path_within_root(root, &resolved_root) || !is_path_within_root(&resolved_root, root)
         })
         .collect();
-    let allowed_roots = if cfg!(windows) && is_system_service {
-        let mut allowed = vec![download_dir.to_path_buf()];
-        let mut has_user = false;
-        if let Some(dirs) = nndesk_infrastructure::resolve_active_console_user_known_dirs()
-            && let Some(profile) = dirs.profile
-        {
-            allowed.push(profile);
-            has_user = true;
-        }
-        if has_user && let Some(public_dir) = std::env::var_os("PUBLIC").map(PathBuf::from) {
-            allowed.push(public_dir);
-        }
-        Some(allowed)
-    } else {
-        None
-    };
     Arc::new(
         HostFileAccessGuard::with_policy(HostFileAccessPolicy {
             forbidden_roots,
-            allowed_roots,
+            allowed_roots: None,
             session_trust,
             allow_assist_file_transfer,
         })

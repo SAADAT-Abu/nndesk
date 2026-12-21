@@ -8,6 +8,7 @@ use std::{
     collections::BTreeMap,
     error::Error,
     fs,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -18,11 +19,12 @@ use std::{
 
 use nndesk_application::ports::system::{ClipboardPayload, ClipboardPort, MobileViewportFitParams};
 use nndesk_infrastructure::{
-    ClipboardBackend, ClipboardLoopSuppressor, ClipboardReadDecision, DisconnectOutcome,
-    FileAccessOperation, FileSessionTrust, HostFileAccessGuard, HostFileAccessPolicy,
-    HostViewportFitController, InfraError, OwnerKind, SystemClipboardPort, VirtualFileDescriptor,
-    VirtualFileDragOutcome, WindowFitBackend, WindowRect, WindowState, canonical_clipboard_digest,
-    is_path_within_root, spawn_virtual_file_drag_with_runner,
+    ActiveConsoleUserDirs, ClipboardBackend, ClipboardLoopSuppressor, ClipboardReadDecision,
+    ConsoleIdentityProbe, DisconnectOutcome, FileAccessOperation, FileSessionTrust,
+    HostFileAccessGuard, HostFileAccessPolicy, HostViewportFitController, InfraError, OwnerKind,
+    SystemClipboardPort, VirtualFileDescriptor, VirtualFileDragOutcome, WindowFitBackend,
+    WindowRect, WindowState, canonical_clipboard_digest, is_path_within_root,
+    spawn_virtual_file_drag_with_runner,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -521,4 +523,263 @@ fn file_guard_blocks_unc_ads_and_win_apps_utf8_never_panics() {
         ),
         None
     );
+}
+
+const TEST_CONSOLE_SID: &str = "S-1-5-21-111-222-333-1001";
+
+/// 构造仅含身份和 Profile 的确定性控制台快照，其他 Known Folder 显式保持缺失。
+fn test_console_dirs(profile: Option<PathBuf>) -> ActiveConsoleUserDirs {
+    ActiveConsoleUserDirs {
+        session_id: Some(1),
+        user_sid: Some(TEST_CONSOLE_SID.to_owned()),
+        profile,
+        desktop: None,
+        downloads: None,
+        documents: None,
+        pictures: None,
+        videos: None,
+        music: None,
+    }
+}
+
+/// P0-6 身份回归：注销、换用户或会话漂移必须先于文件 I/O 和既有 Offer 白名单 fail closed。
+#[test]
+fn p0_6_console_identity_change_fails_closed_before_io_and_offer() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let alice_dir = temp.path().join("alice");
+    let bob_dir = temp.path().join("bob");
+    let config_dir = temp.path().join("config");
+    for dir in [&alice_dir, &bob_dir, &config_dir] {
+        fs::create_dir_all(dir)?;
+    }
+    let alice_doc = alice_dir.join("doc.txt");
+    let bob_secret = bob_dir.join("private.txt");
+    fs::write(&alice_doc, b"alice")?;
+    fs::write(&bob_secret, b"bob")?;
+
+    let live_identity = Arc::new(Mutex::new(Some((1, TEST_CONSOLE_SID.to_owned()))));
+    let probe_identity = Arc::clone(&live_identity);
+    let probe: ConsoleIdentityProbe = Arc::new(move || {
+        probe_identity
+            .lock()
+            .ok()
+            .and_then(|identity| identity.clone())
+    });
+    let guard = HostFileAccessGuard::with_policy(HostFileAccessPolicy {
+        forbidden_roots: vec![config_dir],
+        allowed_roots: Some(vec![alice_dir.clone()]),
+        session_trust: FileSessionTrust::TrustedOwner,
+        allow_assist_file_transfer: true,
+    })
+    .with_console_identity_binding(1, TEST_CONSOLE_SID)
+    .with_console_identity_probe(probe);
+
+    // SID 比较大小写不敏感；同一身份下的常规操作及 Offer 外部分享均保持原有语义。
+    *live_identity.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((1, TEST_CONSOLE_SID.to_ascii_lowercase()));
+    assert!(guard.verify_console_identity().is_ok());
+    assert!(guard.check_list_roots_permitted().is_ok());
+    assert!(
+        guard
+            .authorize(&alice_dir, FileAccessOperation::ListDir)
+            .is_ok()
+    );
+    assert!(
+        guard
+            .authorize(&alice_doc, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+    assert!(
+        guard
+            .authorize(&alice_dir.join("new.bin"), FileAccessOperation::WriteUpload)
+            .is_ok()
+    );
+    assert_eq!(
+        guard.replace_clipboard_offered_files(std::slice::from_ref(&bob_secret)),
+        vec![fs::canonicalize(&bob_secret)?]
+    );
+    assert!(
+        guard
+            .authorize(&bob_secret, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+
+    // 相对路径的不存在祖先用于证明 WriteUpload 也先验身份：若提前解析会得到普通路径错误。
+    let missing_relative = PathBuf::from("__nndesk_identity_missing_parent__/child.bin");
+    assert!(!missing_relative.exists());
+    for mismatched in [
+        None,
+        Some((1, "S-1-5-21-111-222-333-1002".to_owned())),
+        Some((2, TEST_CONSOLE_SID.to_owned())),
+    ] {
+        *live_identity.lock().unwrap_or_else(|e| e.into_inner()) = mismatched;
+        let results = [
+            guard.check_list_roots_permitted(),
+            guard
+                .authorize(&alice_dir, FileAccessOperation::ListDir)
+                .map(|_| ()),
+            guard
+                .authorize(&bob_secret, FileAccessOperation::ReadDownload)
+                .map(|_| ()),
+            guard
+                .authorize(&missing_relative, FileAccessOperation::WriteUpload)
+                .map(|_| ()),
+        ];
+        for result in results {
+            let err = result.expect_err("身份漂移必须拒绝所有文件操作");
+            assert!(
+                HostFileAccessGuard::is_identity_mismatch_error(&err),
+                "应返回身份错误而非提前触碰文件系统或 Offer：{err}"
+            );
+        }
+        assert!(
+            guard
+                .replace_clipboard_offered_files(std::slice::from_ref(&bob_secret))
+                .is_empty(),
+            "身份失效时不得登记新的 Offer"
+        );
+        assert!(!guard.is_offered_clipboard_file(&bob_secret));
+        let err = guard
+            .check_list_roots_permitted()
+            .expect_err("身份失效必须拒绝根枚举");
+        let user_message = HostFileAccessGuard::format_error_for_user(&err);
+        assert!(user_message.contains("重新连接会话"));
+        assert!(!user_message.contains("file_access_identity"));
+        assert!(!user_message.contains("S-1-"));
+    }
+    // 身份恢复后也不得重放失效前登记的陈旧 Offer。
+    *live_identity.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((1, TEST_CONSOLE_SID.to_owned()));
+    assert!(!guard.is_offered_clipboard_file(&bob_secret));
+    Ok(())
+}
+
+/// P0-6 允许根回归：Profile 和 PUBLIC 都重新校验，非法候选及盘符根绝不进入白名单。
+#[test]
+fn p0_6_system_service_roots_validate_profile_and_public() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let config_dir = temp.path().join("config");
+    let profile = temp.path().join("users/alice");
+    let public = temp.path().join("Public");
+    let systemprofile = temp.path().join("systemprofile");
+    for dir in [&config_dir, &profile, &public, &systemprofile] {
+        fs::create_dir_all(dir)?;
+    }
+    let regular_file = temp.path().join("not-a-dir");
+    fs::write(&regular_file, b"file")?;
+    let missing = temp.path().join("missing");
+    let traversal = public.join("..").join("alice");
+    #[cfg(windows)]
+    let filesystem_root = PathBuf::from(r"C:\");
+    #[cfg(not(windows))]
+    let filesystem_root = PathBuf::from("/");
+    let canonical_profile = fs::canonicalize(&profile)?;
+    let canonical_public = fs::canonicalize(&public)?;
+
+    let invalid_candidates = vec![
+        PathBuf::new(),
+        missing.clone(),
+        regular_file.clone(),
+        config_dir.clone(),
+        systemprofile.clone(),
+        traversal,
+        filesystem_root.clone(),
+    ];
+    for invalid_public in invalid_candidates.iter().cloned() {
+        let guard = HostFileAccessGuard::for_system_service_with_snapshot(
+            &config_dir,
+            FileSessionTrust::TrustedOwner,
+            true,
+            Some(test_console_dirs(Some(profile.clone()))),
+            Some(invalid_public),
+        );
+        assert_eq!(
+            guard.allowed_roots().unwrap_or(&[]),
+            std::slice::from_ref(&canonical_profile),
+            "非法 PUBLIC 不得进入允许根"
+        );
+    }
+    for invalid_profile in invalid_candidates {
+        let guard = HostFileAccessGuard::for_system_service_with_snapshot(
+            &config_dir,
+            FileSessionTrust::TrustedOwner,
+            true,
+            Some(test_console_dirs(Some(invalid_profile))),
+            Some(public.clone()),
+        );
+        assert!(
+            guard.allowed_roots().is_some_and(|roots| roots.is_empty()),
+            "Profile 非法时连 PUBLIC 也不得放行"
+        );
+        assert!(guard.check_list_roots_permitted().is_err());
+    }
+
+    #[cfg(windows)]
+    for invalid in [
+        PathBuf::from(r"\\192.0.2.99\share\public"),
+        PathBuf::from(r"\\?\C:\"),
+    ] {
+        let guard = HostFileAccessGuard::for_system_service_with_snapshot(
+            &config_dir,
+            FileSessionTrust::TrustedOwner,
+            true,
+            Some(test_console_dirs(Some(profile.clone()))),
+            Some(invalid),
+        );
+        assert_eq!(
+            guard.allowed_roots().unwrap_or(&[]),
+            std::slice::from_ref(&canonical_profile),
+            "UNC 和 Verbatim 盘符根不得进入允许根"
+        );
+    }
+
+    let valid_guard = HostFileAccessGuard::for_system_service_with_snapshot(
+        &config_dir,
+        FileSessionTrust::TrustedOwner,
+        true,
+        Some(test_console_dirs(Some(profile))),
+        Some(public),
+    )
+    .with_console_identity_probe(Arc::new(|| Some((1, TEST_CONSOLE_SID.to_owned()))));
+    assert!(valid_guard.check_list_roots_permitted().is_ok());
+    assert_eq!(
+        valid_guard.allowed_roots().unwrap_or(&[]),
+        &[canonical_profile, canonical_public]
+    );
+    Ok(())
+}
+
+/// P0-6 无登录用户回归：即使下载目录位于 config_root/downloads 且叠加配置例外，仍默认拒绝。
+#[test]
+fn p0_6_system_service_without_user_never_uses_config_downloads_as_root() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let config_dir = temp.path().join("config");
+    let downloads = config_dir.join("downloads");
+    fs::create_dir_all(&downloads)?;
+    fs::write(downloads.join("safe.txt"), b"safe")?;
+    let guard = HostFileAccessGuard::for_system_service_with_snapshot(
+        &config_dir,
+        FileSessionTrust::TrustedOwner,
+        true,
+        None,
+        Some(downloads.clone()),
+    )
+    .with_config_download_exception(&config_dir, &downloads);
+
+    assert!(guard.allowed_roots().is_some_and(|roots| roots.is_empty()));
+    assert!(guard.check_list_roots_permitted().is_err());
+    assert!(
+        guard
+            .authorize(&downloads, FileAccessOperation::ListDir)
+            .is_err()
+    );
+    assert!(
+        guard
+            .authorize(
+                &downloads.join("safe.txt"),
+                FileAccessOperation::ReadDownload
+            )
+            .is_err()
+    );
+    Ok(())
 }

@@ -21,7 +21,7 @@ mod paths;
 
 use std::{
     collections::BTreeSet,
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -29,11 +29,16 @@ use std::{
     },
 };
 
-pub use self::paths::is_path_within_root;
-use self::paths::{
-    canonical_compare_key, is_key_within_root, normalize_root_list, resolve_canonical_target,
-    validate_raw_path_syntax,
+pub use self::paths::{
+    AuthorizedRootDirectory, canonical_compare_key, collect_restricted_root_directories,
+    dir_modified_unix_secs, is_filesystem_root, is_path_within_root, normalize_display_path,
+    resolve_authorized_root_directory,
 };
+use self::paths::{
+    is_key_within_root, normalize_root_list, resolve_canonical_target, validate_raw_path_syntax,
+};
+#[cfg(feature = "desktop")]
+use crate::platform::win_session::ActiveConsoleUserDirs;
 use crate::{
     error::InfraError,
     paths::{DEV_DATA_DIR_NAME, DataDirLayout, RELEASE_DATA_DIR_NAME},
@@ -41,6 +46,12 @@ use crate::{
 
 /// 剪贴板显式 Offer 文件白名单上限，防止异常批次无限增长内存。
 pub const MAX_OFFERED_CLIPBOARD_FILES: usize = 512;
+
+/// 活体控制台身份探针；测试可注入确定性身份变化，生产默认查询已验证的活动控制台用户。
+pub type ConsoleIdentityProbe = Arc<dyn Fn() -> Option<(u32, String)> + Send + Sync>;
+
+const CONSOLE_IDENTITY_MISMATCH_REASON: &str =
+    "当前控制台会话用户已切换或注销，请重新连接会话后再访问文件";
 
 /// 被控端文件操作类型。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,7 +87,7 @@ pub struct HostFileAccessPolicy {
 }
 
 /// 线程安全的被控端文件访问安全边界验证器（支持动态刷新剪贴板显式 Offer 文件白名单）。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HostFileAccessGuard {
     forbidden_keys: Vec<String>,
     config_root_keys: Vec<String>,
@@ -84,10 +95,29 @@ pub struct HostFileAccessGuard {
     config_download_keys: Vec<String>,
     allowed_roots: Option<Vec<PathBuf>>,
     allowed_keys: Option<Vec<String>>,
+    /// 构造期固化的用户目录快照；根枚举不得重新解析并混入其他用户的目录。
+    #[cfg(feature = "desktop")]
+    system_user_dirs: Option<ActiveConsoleUserDirs>,
+    bound_console_identity: Option<(u32, String)>,
+    console_identity_probe: Option<ConsoleIdentityProbe>,
     session_trust: FileSessionTrust,
     allow_assist_file_transfer: bool,
     dynamic_assist_toggle: Option<Arc<AtomicBool>>,
     offered_files: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl fmt::Debug for HostFileAccessGuard {
+    /// 避免派生 Debug 意外把用户 SID、会话身份或探针实现打入日志。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HostFileAccessGuard")
+            .field("session_trust", &self.session_trust)
+            .field(
+                "has_bound_console_identity",
+                &self.bound_console_identity.is_some(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl HostFileAccessGuard {
@@ -102,6 +132,10 @@ impl HostFileAccessGuard {
             config_download_keys: Vec::new(),
             allowed_roots: policy.allowed_roots,
             allowed_keys,
+            #[cfg(feature = "desktop")]
+            system_user_dirs: None,
+            bound_console_identity: None,
+            console_identity_probe: None,
             session_trust: policy.session_trust,
             allow_assist_file_transfer: policy.allow_assist_file_transfer,
             dynamic_assist_toggle: None,
@@ -111,48 +145,163 @@ impl HostFileAccessGuard {
 
     /// 按当前宿主机真实运行环境构造默认安全边界验证器：
     /// - 自动收集当前 `config_root`、全部已知 NNDesk 数据目录及操作系统敏感目录入黑名单；
-    /// - 当 `is_system_service == true` 时，自动采集当前活动控制台登录用户 Profile（与 `Public` 目录）作为唯一允许根集合；
-    ///   若在非 `SYSTEM` 普通用户进程中以 `--worker` 运行导致 `WTSQueryUserToken` 不可用，仅当 `dirs::home_dir()`
-    ///   不属于 `systemprofile` 等绝对黑名单时才安全收敛至该用户主目录，真实 `SYSTEM` 无登录用户时仍严格默认拒绝。
+    /// - `SYSTEM` 服务态只采集同一次已验证控制台身份对应的 Profile 与校验后的 `%PUBLIC%`，
+    ///   无有效交互用户时允许根为空并默认拒绝，绝不回退到 `dirs::home_dir()` 或调用方下载目录。
     pub fn for_current_host(
         config_root: &Path,
         is_system_service: bool,
         session_trust: FileSessionTrust,
         allow_assist_file_transfer: bool,
     ) -> Self {
-        let forbidden_roots = collect_default_forbidden_roots(config_root);
-        let forbidden_keys = normalize_root_list(&forbidden_roots);
-        let allowed_roots = if is_system_service {
-            let mut roots = collect_system_service_allowed_roots();
-            if roots.is_empty()
-                && let Some(home) = dirs::home_dir()
-                && let Ok(canon) = fs::canonicalize(&home)
+        if is_system_service {
+            #[cfg(feature = "desktop")]
             {
-                let key = canonical_compare_key(&canon);
-                let hits_forbidden = key.contains("/systemprofile/")
-                    || key.ends_with("/systemprofile")
-                    || forbidden_keys
-                        .iter()
-                        .any(|root| is_key_within_root(&key, root));
-                if !hits_forbidden {
-                    roots.push(canon);
-                }
+                let system_user_dirs =
+                    crate::platform::win_session::resolve_active_console_user_known_dirs();
+                let public_dir = std::env::var_os("PUBLIC").map(PathBuf::from);
+                return Self::for_system_service_with_snapshot(
+                    config_root,
+                    session_trust,
+                    allow_assist_file_transfer,
+                    system_user_dirs,
+                    public_dir,
+                );
             }
-            Some(roots)
-        } else {
-            None
-        };
+            #[cfg(not(feature = "desktop"))]
+            {
+                return Self::with_policy(HostFileAccessPolicy {
+                    forbidden_roots: collect_default_forbidden_roots(config_root),
+                    allowed_roots: Some(Vec::new()),
+                    session_trust,
+                    allow_assist_file_transfer,
+                });
+            }
+        }
         Self::with_policy(HostFileAccessPolicy {
-            forbidden_roots,
-            allowed_roots,
+            forbidden_roots: collect_default_forbidden_roots(config_root),
+            allowed_roots: None,
             session_trust,
             allow_assist_file_transfer,
         })
     }
 
+    /// 使用显式控制台快照构造 `SYSTEM` 服务策略，是生产构造与确定性回归测试共用的唯一允许根规则。
+    ///
+    /// 快照中的 Profile 和 `public_dir` 都必须重新通过语法、 canonical、目录类型、盘符根及绝对黑名单校验；
+    /// 快照仅固化展示候选，不会绕过上述允许根边界。
+    #[cfg(feature = "desktop")]
+    pub fn for_system_service_with_snapshot(
+        config_root: &Path,
+        session_trust: FileSessionTrust,
+        allow_assist_file_transfer: bool,
+        system_user_dirs: Option<ActiveConsoleUserDirs>,
+        public_dir: Option<PathBuf>,
+    ) -> Self {
+        let forbidden_roots = collect_default_forbidden_roots(config_root);
+        let forbidden_keys = normalize_root_list(&forbidden_roots);
+        let allowed_roots = collect_system_service_allowed_roots(
+            system_user_dirs.as_ref(),
+            public_dir.as_deref(),
+            &forbidden_keys,
+        );
+        let guard = Self::with_policy(HostFileAccessPolicy {
+            forbidden_roots,
+            allowed_roots: Some(allowed_roots),
+            session_trust,
+            allow_assist_file_transfer,
+        });
+        match system_user_dirs {
+            Some(dirs) => guard.with_system_user_dirs(dirs),
+            None => guard,
+        }
+    }
+
     /// 返回受限模式下（如 Windows `SYSTEM` 服务态）允许浏览的根目录集合；非受限模式返回 `None`。
     pub fn allowed_roots(&self) -> Option<&[PathBuf]> {
         self.allowed_roots.as_deref()
+    }
+
+    /// 返回构造期固化的活动控制台用户目录快照，供根枚举只读消费。
+    #[cfg(feature = "desktop")]
+    pub fn system_user_dirs(&self) -> Option<&ActiveConsoleUserDirs> {
+        self.system_user_dirs.as_ref()
+    }
+
+    /// 附加构造期用户目录快照，并从同一快照绑定身份；该方法不扩展任何允许根。
+    #[cfg(feature = "desktop")]
+    pub fn with_system_user_dirs(mut self, dirs: ActiveConsoleUserDirs) -> Self {
+        if self.bound_console_identity.is_none() {
+            self.bound_console_identity = match (dirs.session_id, dirs.user_sid.as_deref()) {
+                (Some(session_id), Some(user_sid)) => Some((session_id, user_sid.to_owned())),
+                _ => None,
+            };
+        }
+        if self.bound_console_identity.is_some() && self.console_identity_probe.is_none() {
+            self.console_identity_probe = Some(default_console_identity_probe());
+        }
+        self.system_user_dirs = Some(dirs);
+        self
+    }
+
+    /// 绑定构造时已验证的控制台身份；未显式注入探针时使用生产活体查询。
+    pub fn with_console_identity_binding(
+        mut self,
+        session_id: u32,
+        user_sid: impl Into<String>,
+    ) -> Self {
+        self.bound_console_identity = Some((session_id, user_sid.into()));
+        if self.console_identity_probe.is_none() {
+            self.console_identity_probe = Some(default_console_identity_probe());
+        }
+        self
+    }
+
+    /// 注入确定性活体身份探针，仅供测试模拟注销、换用户或会话漂移，不改变允许根。
+    pub fn with_console_identity_probe(mut self, probe: ConsoleIdentityProbe) -> Self {
+        self.console_identity_probe = Some(probe);
+        self
+    }
+
+    /// 在文件系统 I/O 和 Offer 白名单放行前核验活体身份，任何未知或漂移都 fail closed。
+    pub fn verify_console_identity(&self) -> Result<(), InfraError> {
+        let Some((expected_session_id, expected_user_sid)) = &self.bound_console_identity else {
+            return Ok(());
+        };
+        let identity_matches = self
+            .console_identity_probe
+            .as_ref()
+            .and_then(|probe| probe())
+            .is_some_and(|(session_id, user_sid)| {
+                session_id == *expected_session_id
+                    && user_sid.eq_ignore_ascii_case(expected_user_sid)
+            });
+        if identity_matches {
+            Ok(())
+        } else {
+            Err(InfraError::PermissionDenied {
+                action: "file_access_identity",
+                reason: CONSOLE_IDENTITY_MISMATCH_REASON.to_owned(),
+            })
+        }
+    }
+
+    /// 判断错误是否为控制台身份失效，供文件浏览器整次中止而非返回旧用户的部分条目。
+    pub fn is_identity_mismatch_error(err: &InfraError) -> bool {
+        matches!(
+            err,
+            InfraError::PermissionDenied {
+                action: "file_access_identity",
+                ..
+            }
+        )
+    }
+
+    /// 将文件访问错误转换为最终用户文案，保留可操作原因但不暴露内部 action 或枚举名。
+    pub fn format_error_for_user(err: &InfraError) -> String {
+        match err {
+            InfraError::PermissionDenied { reason, .. } => reason.clone(),
+            _ => err.to_string(),
+        }
     }
 
     /// 仅豁免默认下载子目录；服务数据根合并保护且绝不豁免系统敏感路径。
@@ -190,6 +339,7 @@ impl HostFileAccessGuard {
     /// 校验当前会话是否获准枚举被控端根目录（替代脆弱的 `dirs::home_dir()` 探测，避免 `SYSTEM` 进程
     /// 因 `systemprofile` 命中绝对黑名单导致首屏文件列表误报权限不足）。
     pub fn check_list_roots_permitted(&self) -> Result<(), InfraError> {
+        self.verify_console_identity()?;
         if self.session_trust == FileSessionTrust::AssistPin && !self.is_assist_transfer_allowed() {
             return Err(InfraError::PermissionDenied {
                 action: "file_access",
@@ -214,6 +364,11 @@ impl HostFileAccessGuard {
     ///
     /// 约束：自动规范化并剔除落入绝对黑名单或不存在的路径，返回实际获准进入白名单的规范路径列表。
     pub fn replace_clipboard_offered_files(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        // Offer 登记同样不得在身份失效后触碰路径；同时清理旧白名单，避免身份恢复时重放陈旧授权。
+        if self.verify_console_identity().is_err() {
+            self.clear_clipboard_offered_files();
+            return Vec::new();
+        }
         let mut accepted_paths = Vec::new();
         let mut accepted_keys = BTreeSet::new();
         for raw in paths.iter().take(MAX_OFFERED_CLIPBOARD_FILES) {
@@ -246,6 +401,10 @@ impl HostFileAccessGuard {
 
     /// 判断给定路径规范化后是否命中剪贴板显式 Offer 白名单。
     pub fn is_offered_clipboard_file(&self, path: &Path) -> bool {
+        // 查询 Offer 也先完成纯语法和活体身份校验，避免 UNC/设备路径在身份失效时触发系统 I/O。
+        if validate_raw_path_syntax(path).is_err() || self.verify_console_identity().is_err() {
+            return false;
+        }
         let Ok(canonical) = fs::canonicalize(path) else {
             return false;
         };
@@ -277,7 +436,7 @@ impl HostFileAccessGuard {
     /// 安全顺序约束：
     /// 1. 在触碰任何文件系统调用（`fs::canonicalize` / `symlink_metadata`）之前，先执行纯语法层拦截
     ///    （拒绝 `..`、NUL、Windows UNC/DeviceNS/非磁盘 Verbatim、驱动器相对路径及 NTFS ADS），
-    ///    并对非下载或无剪贴板白名单的未授权 `AssistPin` 会话提前拒绝，彻底杜绝 Windows SMB/NTLM 外泄；
+    ///    紧随其后核验活体控制台身份，再对未授权 `AssistPin` 会话提前拒绝，彻底杜绝 Windows SMB/NTLM 外泄；
     /// 2. 再解析规范路径并按「绝对黑名单 → 剪贴板显式 Offer 白名单 → 协助文件开关 → SYSTEM 活动用户根目录」校验。
     pub fn authorize(
         &self,
@@ -288,6 +447,7 @@ impl HostFileAccessGuard {
             return Err(InfraError::invalid_input("path", "文件路径不能为空"));
         }
         validate_raw_path_syntax(raw_path)?;
+        self.verify_console_identity()?;
 
         // 0. 未开启文件传输权限的临时协助会话：对 ListDir/WriteUpload 或无剪贴板 Offer 时的 ReadDownload
         //    在触碰文件系统前直接拒绝，杜绝无权对端探测本机路径存在性或触发系统 I/O。
@@ -438,48 +598,60 @@ pub fn collect_default_forbidden_roots(config_root: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// 收集 Windows `SYSTEM` 服务态下当前活动控制台登录用户的允许根目录集合。
-/// 无活跃控制台登录用户时不盲目开放 `PUBLIC` 公共目录，收敛至空集合（由调用方按需叠加显式下载目录）。
-#[cfg(any(feature = "desktop", windows))]
-fn collect_system_service_allowed_roots() -> Vec<PathBuf> {
-    let mut allowed = Vec::new();
-    #[cfg(feature = "desktop")]
-    let has_active_console_user = if let Some(user_dirs) =
-        crate::platform::win_session::resolve_active_console_user_known_dirs()
-    {
-        if let Some(profile) = user_dirs.profile {
-            allowed.push(profile);
-            true
-        } else {
-            let mut found = false;
-            if let Some(desktop) = user_dirs.desktop {
-                allowed.push(desktop);
-                found = true;
-            }
-            if let Some(downloads) = user_dirs.downloads {
-                allowed.push(downloads);
-                found = true;
-            }
-            found
-        }
-    } else {
-        false
+/// 生产环境默认活体身份探针；裁剪构建没有 Windows 会话模块时始终返回未知身份。
+#[cfg(feature = "desktop")]
+fn default_console_identity_probe() -> ConsoleIdentityProbe {
+    Arc::new(crate::platform::win_session::resolve_active_console_user_identity)
+}
+
+/// 裁剪构建无法证明控制台身份，因此绑定身份后必须保持 fail closed。
+#[cfg(not(feature = "desktop"))]
+fn default_console_identity_probe() -> ConsoleIdentityProbe {
+    Arc::new(|| None)
+}
+
+/// 从已验证用户快照构建唯一的服务态允许根规则：有效 Profile 优先，PUBLIC 仅在其存在时可追加。
+#[cfg(feature = "desktop")]
+fn collect_system_service_allowed_roots(
+    user_dirs: Option<&ActiveConsoleUserDirs>,
+    public_dir: Option<&Path>,
+    forbidden_keys: &[String],
+) -> Vec<PathBuf> {
+    let Some(profile) = user_dirs
+        .and_then(|dirs| dirs.profile.as_deref())
+        .and_then(|path| validate_system_service_allowed_root(path, forbidden_keys))
+    else {
+        return Vec::new();
     };
-    #[cfg(not(feature = "desktop"))]
-    let has_active_console_user = false;
-    #[cfg(windows)]
-    if has_active_console_user
-        && let Some(public_dir) = std::env::var_os("PUBLIC").map(PathBuf::from)
+    let mut allowed = vec![profile];
+    if let Some(public) =
+        public_dir.and_then(|path| validate_system_service_allowed_root(path, forbidden_keys))
+        && canonical_compare_key(&allowed[0]) != canonical_compare_key(&public)
     {
-        allowed.push(public_dir);
+        allowed.push(public);
     }
-    #[cfg(not(windows))]
-    let _ = has_active_console_user;
     allowed
 }
 
-/// 非桌面且非 Windows 目标（如 Android/iOS 库裁剪构建）无 Windows `SYSTEM` 服务上下文，返回空允许集合。
-#[cfg(not(any(feature = "desktop", windows)))]
-fn collect_system_service_allowed_roots() -> Vec<PathBuf> {
-    Vec::new()
+/// 校验单个服务态允许根，任何一环失败都丢弃候选，绝不盲信快照或 `%PUBLIC%` 环境变量。
+#[cfg(feature = "desktop")]
+fn validate_system_service_allowed_root(
+    raw_path: &Path,
+    forbidden_keys: &[String],
+) -> Option<PathBuf> {
+    if raw_path.as_os_str().is_empty() || raw_path.to_string_lossy().trim().is_empty() {
+        return None;
+    }
+    validate_raw_path_syntax(raw_path).ok()?;
+    let canonical = fs::canonicalize(raw_path).ok()?;
+    if !canonical.is_dir() || is_filesystem_root(&canonical) {
+        return None;
+    }
+    let key = canonical_compare_key(&canonical);
+    let hits_forbidden = key.contains("/systemprofile/")
+        || key.ends_with("/systemprofile")
+        || forbidden_keys
+            .iter()
+            .any(|root| is_key_within_root(&key, root));
+    (!hits_forbidden).then_some(canonical)
 }

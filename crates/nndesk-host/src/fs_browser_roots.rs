@@ -4,10 +4,14 @@
 
 use std::{
     cmp::Ordering as CmpOrdering,
+    collections::HashSet,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
 };
 
+use nndesk_infrastructure::{
+    HostFileAccessGuard, InfraError, canonical_compare_key, dir_modified_unix_secs,
+    normalize_display_path, resolve_authorized_root_directory,
+};
 use nndesk_protocol::{RemoteFsEntry, RemoteFsEntryKind};
 
 /// 计算目录浏览器的上级路径：盘符根或系统根返回 `Some("")` 以便跳转回“此电脑”根目录列表。
@@ -56,46 +60,26 @@ pub(super) fn resolve_user_home_dir() -> Option<PathBuf> {
     }
 }
 
-/// 在 Windows `LocalSystem` 服务模式下优先基于 `WTSQueryUserToken` + `SHGetKnownFolderPath`
-/// 枚举当前真实登录用户的桌面、文档、下载等快捷目录，避免落入 `systemprofile`。
+/// 只读展开构造期快照中的真实 Known Folder；缺失字段保持缺失，绝不按 Profile 拼接猜测目录。
 #[cfg(windows)]
-pub(super) fn append_known_user_quick_dirs(
+pub(super) fn known_user_quick_dirs(
     user_dirs: &nndesk_infrastructure::ActiveConsoleUserDirs,
-    entries: &mut Vec<RemoteFsEntry>,
-) {
-    let mut seen = std::collections::HashSet::<String>::new();
-    let mut push_dir = |label: &str, path: &Path| {
-        if path.is_dir() {
-            let path_str = path.to_string_lossy().into_owned();
-            if seen.insert(path_str.to_ascii_lowercase()) {
-                entries.push(RemoteFsEntry {
-                    name: label.to_owned(),
-                    path: path_str,
-                    kind: RemoteFsEntryKind::Directory,
-                    size_bytes: 0,
-                    modified_unix_secs: dir_modified_unix_secs(path),
-                });
-            }
-        }
-    };
-    if let Some(desktop) = user_dirs.desktop.as_deref() {
-        push_dir("桌面", desktop);
-    }
-    if let Some(documents) = user_dirs.documents.as_deref() {
-        push_dir("我的文档", documents);
-    }
-    if let Some(downloads) = user_dirs.downloads.as_deref() {
-        push_dir("下载", downloads);
-    }
-    if let Some(profile) = user_dirs.profile.as_deref() {
-        for (label, subdir) in [("图片", "Pictures"), ("视频", "Videos"), ("音乐", "Music")] {
-            push_dir(label, &profile.join(subdir));
-        }
-    }
+) -> Vec<(&'static str, &Path)> {
+    [
+        ("桌面", user_dirs.desktop.as_deref()),
+        ("我的文档", user_dirs.documents.as_deref()),
+        ("下载", user_dirs.downloads.as_deref()),
+        ("图片", user_dirs.pictures.as_deref()),
+        ("视频", user_dirs.videos.as_deref()),
+        ("音乐", user_dirs.music.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(label, path)| path.map(|path| (label, path)))
+    .collect()
 }
 
-/// 向根目录清单追加真实存在的常用用户快捷目录（桌面、我的文档、下载、图片、视频、音乐）。
-pub(super) fn append_quick_dirs(home: &Path, entries: &mut Vec<RemoteFsEntry>) {
+/// 生成非服务态的常用快捷目录候选，是否存在及是否授权统一由浏览器入口校验。
+pub(super) fn quick_dir_candidates(home: &Path) -> Vec<(&'static str, PathBuf)> {
     const QUICK_DIRS: &[(&str, &str)] = &[
         ("桌面", "Desktop"),
         ("我的文档", "Documents"),
@@ -104,26 +88,125 @@ pub(super) fn append_quick_dirs(home: &Path, entries: &mut Vec<RemoteFsEntry>) {
         ("视频", "Videos"),
         ("音乐", "Music"),
     ];
-    for (display_name, subdir) in QUICK_DIRS {
-        let candidate = home.join(subdir);
-        if candidate.is_dir() {
-            entries.push(RemoteFsEntry {
-                name: (*display_name).to_owned(),
-                path: candidate.to_string_lossy().into_owned(),
-                kind: RemoteFsEntryKind::Directory,
-                size_bytes: 0,
-                modified_unix_secs: dir_modified_unix_secs(&candidate),
-            });
-        }
-    }
+    QUICK_DIRS
+        .iter()
+        .map(|(label, subdir)| (*label, home.join(subdir)))
+        .collect()
 }
 
-/// 读取目录修改时间（秒级 UNIX 时间戳），读取失败时返回 `0` 以避免因元数据权限阻断列表。
-pub(super) fn dir_modified_unix_secs(path: &Path) -> i64 {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|dur| dur.as_secs().min(i64::MAX as u64) as i64)
-        .unwrap_or(0)
+/// 采集非受限态根目录候选；受限态由基础设施共享辅助统一处理，此处仅保留平台盘符与主目录逻辑。
+pub(super) fn collect_root_entries(
+    guard: Option<&HostFileAccessGuard>,
+) -> Result<Vec<RemoteFsEntry>, InfraError> {
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+
+    #[cfg(windows)]
+    {
+        if let Some(user_dirs) = nndesk_infrastructure::resolve_active_console_user_known_dirs() {
+            for (label, path) in known_user_quick_dirs(&user_dirs) {
+                append_root_candidate(
+                    guard,
+                    false,
+                    path,
+                    label,
+                    RemoteFsEntryKind::Directory,
+                    &mut entries,
+                    &mut seen,
+                )?;
+            }
+        } else if let Some(home) = resolve_user_home_dir() {
+            for (label, path) in quick_dir_candidates(&home) {
+                append_root_candidate(
+                    guard,
+                    false,
+                    &path,
+                    label,
+                    RemoteFsEntryKind::Directory,
+                    &mut entries,
+                    &mut seen,
+                )?;
+            }
+        }
+        // 只有非受限态才枚举盘符；受限态即使误配盘符根也不会进入此循环。
+        for letter in b'A'..=b'Z' {
+            let root = PathBuf::from(format!("{}:\\", letter as char));
+            let label = root.to_string_lossy().into_owned();
+            append_root_candidate(
+                guard,
+                false,
+                &root,
+                &label,
+                RemoteFsEntryKind::Drive,
+                &mut entries,
+                &mut seen,
+            )?;
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        append_root_candidate(
+            guard,
+            false,
+            Path::new("/"),
+            "/",
+            RemoteFsEntryKind::Drive,
+            &mut entries,
+            &mut seen,
+        )?;
+        if let Some(home) = resolve_user_home_dir() {
+            append_root_candidate(
+                guard,
+                false,
+                &home,
+                "主目录",
+                RemoteFsEntryKind::Directory,
+                &mut entries,
+                &mut seen,
+            )?;
+            for (label, path) in quick_dir_candidates(&home) {
+                append_root_candidate(
+                    guard,
+                    false,
+                    &path,
+                    label,
+                    RemoteFsEntryKind::Directory,
+                    &mut entries,
+                    &mut seen,
+                )?;
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// 授权并追加单个根候选；普通拒绝仅跳过该候选，身份错误则立即向上传播以清空整次结果。
+fn append_root_candidate(
+    guard: Option<&HostFileAccessGuard>,
+    restricted: bool,
+    candidate: &Path,
+    label: &str,
+    kind: RemoteFsEntryKind,
+    entries: &mut Vec<RemoteFsEntry>,
+    seen: &mut HashSet<String>,
+) -> Result<(), InfraError> {
+    let Some(canonical) = resolve_authorized_root_directory(guard, candidate, restricted)? else {
+        return Ok(());
+    };
+    if !seen.insert(canonical_compare_key(&canonical)) {
+        return Ok(());
+    }
+    entries.push(RemoteFsEntry {
+        name: label.to_owned(),
+        path: normalize_display_path(&canonical),
+        kind,
+        size_bytes: 0,
+        modified_unix_secs: if kind == RemoteFsEntryKind::Drive {
+            0
+        } else {
+            dir_modified_unix_secs(&canonical)
+        },
+    });
+    Ok(())
 }

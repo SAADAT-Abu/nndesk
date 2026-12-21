@@ -160,9 +160,15 @@ fn windows_scan_dirs_reject_systemprofile_and_prefer_active_console_user() {
         program_data: Some(pb(r"C:\ProgramData")),
         public_dir: Some(pb(r"C:\Users\Public")),
         console_user: Some(ActiveConsoleUserDirs {
+            session_id: None,
+            user_sid: None,
             profile: Some(pb(r"C:\Users\alice")),
             desktop: Some(pb(r"C:\Users\alice\Desktop")),
-            ..Default::default()
+            downloads: None,
+            documents: None,
+            pictures: None,
+            videos: None,
+            music: None,
         }),
         process_appdata: Some(sys_roam),
         process_local_appdata: Some(sys_local),
