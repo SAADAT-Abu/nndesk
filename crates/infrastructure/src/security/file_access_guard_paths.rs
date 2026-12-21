@@ -266,6 +266,19 @@ pub fn collect_restricted_root_directories(
     let mut directories = Vec::new();
     let mut seen = HashSet::new();
 
+    // 快照 Profile 可能是 8.3 短路径或符号链接别名，必须先经 Guard 授权与 canonicalize 再生成比较键。
+    #[cfg(feature = "desktop")]
+    let profile_key = match guard
+        .system_user_dirs()
+        .and_then(|dirs| dirs.profile.as_deref())
+    {
+        Some(profile) => resolve_authorized_root_directory(Some(guard), profile, true)?
+            .map(|canonical| canonical_compare_key(&canonical)),
+        None => None,
+    };
+    #[cfg(not(feature = "desktop"))]
+    let profile_key: Option<String> = None;
+
     #[cfg(feature = "desktop")]
     if let Some(user_dirs) = guard.system_user_dirs() {
         let candidates = [
@@ -280,19 +293,26 @@ pub fn collect_restricted_root_directories(
             .into_iter()
             .filter_map(|(label, candidate)| candidate.map(|path| (label, path)))
         {
-            push_restricted_root_directory(guard, candidate, label, &mut directories, &mut seen)?;
+            push_restricted_root_directory(
+                guard,
+                candidate,
+                Some(label),
+                None,
+                &mut directories,
+                &mut seen,
+            )?;
         }
     }
 
-    #[cfg(feature = "desktop")]
-    let profile = guard
-        .system_user_dirs()
-        .and_then(|dirs| dirs.profile.as_deref());
-    #[cfg(not(feature = "desktop"))]
-    let profile: Option<&Path> = None;
     for root in guard.allowed_roots().unwrap_or(&[]) {
-        let label = restricted_root_label(root, profile);
-        push_restricted_root_directory(guard, root, &label, &mut directories, &mut seen)?;
+        push_restricted_root_directory(
+            guard,
+            root,
+            None,
+            profile_key.as_deref(),
+            &mut directories,
+            &mut seen,
+        )?;
     }
     Ok(directories)
 }
@@ -301,7 +321,8 @@ pub fn collect_restricted_root_directories(
 fn push_restricted_root_directory(
     guard: &HostFileAccessGuard,
     candidate: &Path,
-    label: &str,
+    fixed_label: Option<&str>,
+    profile_key: Option<&str>,
     directories: &mut Vec<AuthorizedRootDirectory>,
     seen: &mut HashSet<String>,
 ) -> Result<(), InfraError> {
@@ -311,20 +332,22 @@ fn push_restricted_root_directory(
     if !seen.insert(canonical_compare_key(&canonical)) {
         return Ok(());
     }
+    let label = fixed_label
+        .map(str::to_owned)
+        .unwrap_or_else(|| restricted_root_label(&canonical, profile_key));
     let display_path = normalize_display_path(&canonical);
     let modified_unix_secs = dir_modified_unix_secs(&canonical);
     directories.push(AuthorizedRootDirectory {
-        label: label.to_owned(),
+        label,
         display_path,
         modified_unix_secs,
     });
     Ok(())
 }
 
-/// 为允许根本身生成可读标签，优先识别快照中的用户主目录和公共目录。
-fn restricted_root_label(root: &Path, profile: Option<&Path>) -> String {
-    if profile.is_some_and(|profile| canonical_compare_key(profile) == canonical_compare_key(root))
-    {
+/// 为已授权 canonical 允许根生成可读标签，优先匹配已规范化 Profile 键和公共目录。
+fn restricted_root_label(root: &Path, profile_key: Option<&str>) -> String {
+    if profile_key.is_some_and(|profile_key| canonical_compare_key(root) == profile_key) {
         return "用户主目录".to_owned();
     }
     if root

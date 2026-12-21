@@ -139,6 +139,27 @@ fn service_roots_fall_back_to_authorized_profile_and_public() -> TestResult {
     Ok(())
 }
 
+/// 快照 Profile 含冗余 `.` 路径别名时，仍须经 Guard 授权规范化后准确标为用户主目录。
+#[test]
+fn service_roots_recognize_profile_through_dot_path_alias() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let profile = temp.path().join("profile");
+    fs::create_dir_all(&profile)?;
+    let raw_profile = profile.join(".");
+    let canonical_profile = fs::canonicalize(&profile)?;
+    let guard = restricted_guard(vec![canonical_profile.clone()], console_dirs(raw_profile));
+
+    let (entries, error) = into_listing(list_roots_with_guard_blocking(Some(&guard)));
+    assert_eq!(error, None);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "用户主目录");
+    assert_eq!(
+        canonical_compare_key(Path::new(&entries[0].path)),
+        canonical_compare_key(&canonical_profile)
+    );
+    Ok(())
+}
+
 /// 快照中的真实图片/视频目录正常展示；即使磁盘存在 Music 目录，缺失快照字段也绝不臆造。
 #[test]
 fn service_roots_use_only_real_known_folder_snapshot_fields() -> TestResult {
@@ -202,12 +223,13 @@ fn service_roots_identity_change_mid_enumeration_aborts_entire_listing() -> Test
     user_dirs.desktop = Some(desktop);
     user_dirs.documents = Some(documents);
 
-    // 第 1 次是根枚举前置校验，第 2 次允许桌面进入候选，第 3 次模拟用户注销。
+    // 第 1 次是根枚举前置校验，第 2 次解析 Profile 授权规范化键，第 3 次允许桌面进入已收集条目，
+    // 第 4 次在 Documents 阶段模拟用户注销。
     let calls = Arc::new(AtomicUsize::new(0));
     let probe_calls = Arc::clone(&calls);
     let probe: ConsoleIdentityProbe = Arc::new(move || {
         let call = probe_calls.fetch_add(1, Ordering::SeqCst) + 1;
-        (call < 3).then(|| (1, TEST_SID.to_owned()))
+        (call < 4).then(|| (1, TEST_SID.to_owned()))
     });
     let guard = restricted_guard(vec![fs::canonicalize(&profile)?], user_dirs)
         .with_console_identity_probe(probe);
@@ -218,7 +240,7 @@ fn service_roots_identity_change_mid_enumeration_aborts_entire_listing() -> Test
     assert!(message.contains("会话用户已切换或注销"));
     assert!(!message.contains("file_access_identity"));
     assert!(!message.contains("S-1-"));
-    assert!(calls.load(Ordering::SeqCst) >= 3);
+    assert!(calls.load(Ordering::SeqCst) >= 4);
     Ok(())
 }
 
