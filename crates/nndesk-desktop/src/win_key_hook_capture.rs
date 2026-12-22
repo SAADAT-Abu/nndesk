@@ -105,6 +105,8 @@ struct OwnedPhysicalKey {
     scancode: u32,
     modifiers: ModifierFlags,
     is_modifier: bool,
+    /// 该物理按下是否曾被钩子拦截；捕获开始前合成的修饰键为 false。
+    local_down_suppressed: bool,
 }
 
 /// 跨事件持久化的物理键盘捕获状态机（只含纯内存状态，可脱离 Windows 钩子做确定性单测）。
@@ -147,7 +149,8 @@ impl HookCaptureState {
             || self.pseudo_altgr_ctrl_vk.is_some()
     }
 
-    /// 仅释放指定 owner 仍按住的物理键并发送成对释放 + `ReleaseAllModifiers` 屏障。
+    /// 仅释放指定 owner 仍按住的物理键并发送成对释放 + `ReleaseAllModifiers` 屏障；
+    /// 只有原始 Down 曾被本钩子拦截的键才继续等待并抑制真实 KeyUp。
     pub fn release_owner(&mut self, owner: u64) -> Vec<HookKeyDelivery> {
         let keys: Vec<(u32, OwnedPhysicalKey)> = self
             .owned_down
@@ -155,14 +158,16 @@ impl HookCaptureState {
             .filter(|(_, key)| key.owner == owner)
             .map(|(vk, key)| (*vk, key.clone()))
             .collect();
-        for (vk, _) in &keys {
+        for (vk, owned) in &keys {
             self.owned_down.remove(vk);
-            self.suppressed_until_up.insert(*vk);
+            if owned.local_down_suppressed {
+                self.suppressed_until_up.insert(*vk);
+            }
         }
         self.build_release_deliveries(keys, Some(owner))
     }
 
-    /// 切换活跃查看器时仅释放其他会话遗留按键，避免旧会话卡键且保留当前会话自有状态。
+    /// 切换活跃查看器时仅释放其他会话遗留按键；捕获前已按住的合成键不加入本地抬起抑制账本。
     pub fn release_owners_except(&mut self, keep_owner: u64) -> Vec<HookKeyDelivery> {
         let keys: Vec<(u32, OwnedPhysicalKey)> = self
             .owned_down
@@ -170,25 +175,36 @@ impl HookCaptureState {
             .filter(|(_, key)| key.owner != keep_owner)
             .map(|(vk, key)| (*vk, key.clone()))
             .collect();
-        for (vk, _) in &keys {
+        for (vk, owned) in &keys {
             self.owned_down.remove(vk);
-            self.suppressed_until_up.insert(*vk);
+            if owned.local_down_suppressed {
+                self.suppressed_until_up.insert(*vk);
+            }
         }
         let owners: HashSet<u64> = keys.iter().map(|(_, key)| key.owner).collect();
         self.build_release_deliveries_with_owners(keys, owners)
     }
 
-    /// 释放全部仍按住的物理键并发送释放 + `ReleaseAllModifiers` 屏障（失活/销毁兜底）。
+    /// 释放全部仍按住的物理键并发送释放 + `ReleaseAllModifiers` 屏障；保留既有待抬起抑制并增量合并本次拦截键。
     pub fn release_all(&mut self) -> Vec<HookKeyDelivery> {
         let keys: Vec<(u32, OwnedPhysicalKey)> = self.owned_down.drain().collect::<Vec<_>>();
         let owners: HashSet<u64> = keys.iter().map(|(_, key)| key.owner).collect();
+        for (vk, owned) in &keys {
+            if owned.local_down_suppressed {
+                self.suppressed_until_up.insert(*vk);
+            }
+        }
         let deliveries = self.build_release_deliveries_with_owners(keys, owners);
-        self.suppressed_until_up.clear();
         self.pseudo_altgr_ctrl_vk = None;
         deliveries
     }
 
     /// 处理单次物理键盘事件并返回是否抑制本地投递、远端事件与本地保留动作。
+    ///
+    /// 约束：按下路径必须先以 `suppressed_until_up`/`owned_down` 账本判定抑制，再检查目标是否活跃；
+    /// 否则失焦、停用或切换 owner 期间 Windows 自动重复的 `KeyDown` 会绕过抑制漏到本地系统。
+    /// `CapsLock` 自动重复保持静默，避免远端锁键状态被重复按下打乱；新目标不接管 Win 键时抑制本地自动重复。
+    /// 修饰键跨 owner 交接保留原始 Down 的本地抑制来源，捕获前合成的预按键仍放行其真实物理 KeyUp。
     pub fn route(
         &mut self,
         target: Option<&KeyboardCaptureTarget>,
@@ -212,7 +228,7 @@ impl HookCaptureState {
             if let Some(owned) = self.owned_down.remove(&vk_code) {
                 let modifiers = release_modifier_flags(owned.modifiers, owned.hid_usage);
                 return HookKeyRoute {
-                    suppress_local: true,
+                    suppress_local: owned.local_down_suppressed,
                     deliveries: vec![HookKeyDelivery {
                         owner: owned.owner,
                         event: ReliableInputEvent::Key {
@@ -229,6 +245,33 @@ impl HookCaptureState {
             return HookKeyRoute::default();
         }
 
+        // 待物理抬起的残留自动重复必须优先于目标活跃检查，失焦/停用期间也不能漏到本地系统。
+        if self.suppressed_until_up.contains(&vk_code) {
+            return HookKeyRoute::suppressed();
+        }
+        if let Some(existing) = self.owned_down.get(&vk_code) {
+            // 已在账本中的按键无论目标缺失还是停用都只能静默消费，避免自动重复漏到本地。
+            let Some(active_target) = target else {
+                return HookKeyRoute::suppressed();
+            };
+            if !active_target.enabled {
+                return HookKeyRoute::suppressed();
+            }
+            if existing.is_modifier {
+                // 新目标不允许捕获 Win 键时必须保持抑制，不能放行开始菜单或自动重复。
+                if is_win_modifier(existing.hid_usage)
+                    && !(active_target.mode == KeyboardCaptureMode::Desktop
+                        && active_target.capture_system_combos)
+                {
+                    return HookKeyRoute::suppressed();
+                }
+            } else if existing.owner != active_target.registration_id
+                || existing.hid_usage == usage::CAPS_LOCK
+            {
+                // 普通键跨 owner 不得伪造新按下；锁键自动重复始终保持静默直到物理抬起。
+                return HookKeyRoute::suppressed();
+            }
+        }
         let Some(target) = target else {
             return HookKeyRoute::default();
         };
@@ -238,9 +281,6 @@ impl HookCaptureState {
         let Some(hid_usage) = resolved_hid else {
             return HookKeyRoute::default();
         };
-        if self.suppressed_until_up.contains(&vk_code) {
-            return HookKeyRoute::suppressed();
-        }
 
         if is_modifier_hid(hid_usage) {
             if is_win_modifier(hid_usage)
@@ -263,6 +303,8 @@ impl HookCaptureState {
                     // 修饰键自动重复不得重复发送按住。
                     return HookKeyRoute::suppressed();
                 }
+                // 修饰键跨 owner 交接：先向旧归属发送 Released，再向新目标补发缺失修饰键与本次按下。
+                let local_down_suppressed = existing.local_down_suppressed;
                 let mut route = self.release_single_owned(vk_code, existing);
                 let mut fresh =
                     self.synthesize_missing_modifiers(target, effective_phys, Some(hid_usage));
@@ -271,10 +313,10 @@ impl HookCaptureState {
                 self.push_modifier_press(
                     &mut route,
                     target,
-                    vk_code,
-                    normalized_scan,
+                    (vk_code, normalized_scan),
                     hid_usage,
                     effective_phys,
+                    local_down_suppressed,
                 );
                 return route;
             }
@@ -284,10 +326,10 @@ impl HookCaptureState {
             self.push_modifier_press(
                 &mut route,
                 target,
-                vk_code,
-                normalized_scan,
+                (vk_code, normalized_scan),
                 hid_usage,
                 effective_phys,
+                true,
             );
             return route;
         }
@@ -296,6 +338,7 @@ impl HookCaptureState {
             if existing.owner != target.registration_id {
                 return HookKeyRoute::suppressed();
             }
+            // 非活跃目标、跨 owner 与锁键重复已在入口拦截，此处仅保留同 owner 激活态普通键重复转发。
             let modifiers = self.effective_modifiers(phys);
             return HookKeyRoute {
                 suppress_local: true,
@@ -329,6 +372,7 @@ impl HookCaptureState {
                         scancode: normalized_scan,
                         modifiers: flags,
                         is_modifier: false,
+                        local_down_suppressed: true,
                     },
                 );
                 route.suppress_local = true;
@@ -345,6 +389,7 @@ impl HookCaptureState {
             }
             HookCaptureDecision::LocalAction(action) => {
                 let mut route = self.release_owned_for_local_action(target.registration_id);
+                // 当前快捷键按下本身由此分支拦截，故它的真实物理抬起也必须继续抑制。
                 self.suppressed_until_up.insert(vk_code);
                 route.suppress_local = true;
                 route.local_action = Some(action);
@@ -354,16 +399,17 @@ impl HookCaptureState {
         }
     }
 
-    /// 记录捕获的修饰键按下并生成带自身修饰位的 Pressed 事件。
+    /// 记录修饰键按下并生成带自身修饰位的 Pressed 事件；成对携带 VK/扫描码，同时保留原物理 Down 是否被本钩子拦截的语义。
     fn push_modifier_press(
         &mut self,
         route: &mut HookKeyRoute,
         target: &KeyboardCaptureTarget,
-        vk_code: u32,
-        scancode: u32,
+        physical_key: (u32, u32),
         hid_usage: u16,
         effective_phys: HookPhysicalModifiers,
+        local_down_suppressed: bool,
     ) {
+        let (vk_code, scancode) = physical_key;
         let mut flags = modifier_flags_from_phys(&effective_phys);
         let self_bit = match hid_usage {
             usage::SHIFT_LEFT | usage::SHIFT_RIGHT => Some(ModifierFlags::SHIFT),
@@ -383,6 +429,7 @@ impl HookCaptureState {
                 scancode,
                 modifiers: flags,
                 is_modifier: true,
+                local_down_suppressed,
             },
         );
         route.deliveries.push(HookKeyDelivery {
@@ -396,7 +443,8 @@ impl HookCaptureState {
         });
     }
 
-    /// 补发新捕获目标启动时仍被物理按住但尚未转发过的修饰键（如切换查看器时仍按住 Ctrl）。
+    /// 补发捕获启动时仍被物理按住但尚未转发过的修饰键（如切换查看器时仍按住 Ctrl）；
+    /// 这些 Down 只补齐远端状态，不代表钩子拦截原始物理 Down，所以对应真实 KeyUp 本地放行。
     fn synthesize_missing_modifiers(
         &mut self,
         target: &KeyboardCaptureTarget,
@@ -433,6 +481,18 @@ impl HookCaptureState {
         let mut route = HookKeyRoute::default();
         for (vk, hid) in candidates {
             let flags = modifier_flags_from_phys(&effective);
+            // 若该修饰键此前由其他 Owner 持有，先向旧 Owner 补发 Released 并继承原始本地抑制来源，
+            // 防止间接跨 Owner 补发覆盖旧归属并意外放行原本被抑制的物理抬起。
+            let local_down_suppressed = match self.owned_down.get(&vk).cloned() {
+                Some(existing) if existing.owner != target.registration_id => {
+                    let suppressed = existing.local_down_suppressed;
+                    let released = self.release_single_owned(vk, existing);
+                    route.deliveries.extend(released.deliveries);
+                    suppressed
+                }
+                Some(existing) => existing.local_down_suppressed,
+                None => false,
+            };
             self.owned_down.insert(
                 vk,
                 OwnedPhysicalKey {
@@ -441,6 +501,7 @@ impl HookCaptureState {
                     scancode: 0,
                     modifiers: flags,
                     is_modifier: true,
+                    local_down_suppressed,
                 },
             );
             route.deliveries.push(HookKeyDelivery {
@@ -456,11 +517,13 @@ impl HookCaptureState {
         route
     }
 
-    /// 本地保留快捷键触发前释放全部已拥有按键并追加 `ReleaseAllModifiers` 屏障。
+    /// 本地保留快捷键触发前释放已拥有按键；仅抑制钩子拦截过的原始 Down 对应的后续本地 KeyUp。
     fn release_owned_for_local_action(&mut self, active_owner: u64) -> HookKeyRoute {
         let keys: Vec<(u32, OwnedPhysicalKey)> = self.owned_down.drain().collect();
-        for (vk, _) in &keys {
-            self.suppressed_until_up.insert(*vk);
+        for (vk, key) in &keys {
+            if key.local_down_suppressed {
+                self.suppressed_until_up.insert(*vk);
+            }
         }
         let mut owners: HashSet<u64> = keys.iter().map(|(_, key)| key.owner).collect();
         owners.insert(active_owner);
@@ -472,7 +535,10 @@ impl HookCaptureState {
         }
     }
 
-    /// 释放单个被新目标覆盖的旧归属按键。
+    /// 释放单个被新目标覆盖的旧归属按键（仅在修饰键跨 owner 交接时使用）。
+    ///
+    /// 设计原因：新目标需要先收到旧归属的精确 Released，随后由交接路径补发新归属的修饰键按下，
+    /// 避免跨会话切换时直接吞掉重复按下导致新目标丢失修饰键状态。
     fn release_single_owned(&mut self, vk: u32, owned: OwnedPhysicalKey) -> HookKeyRoute {
         self.owned_down.remove(&vk);
         HookKeyRoute {
@@ -689,6 +755,9 @@ fn release_modifier_flags(mut flags: ModifierFlags, hid_usage: u16) -> ModifierF
 }
 
 /// 纯函数判定物理键在指定查看器模式下应透传、转发远端还是触发本地保留动作。
+///
+/// 设计约束：`CapsLock` 归入远端捕获（即使无修饰键），但必须排在本地保留动作与
+/// Meta/系统组合键放行规则之后，避免破坏既有本地快捷键和未接管系统组合键语义。
 pub fn classify_captured_key(
     target: &KeyboardCaptureTarget,
     vk_code: u32,
@@ -784,6 +853,12 @@ pub fn classify_captured_key(
                 return HookCaptureDecision::Remote;
             }
         }
+    }
+
+    // CapsLock 是纯锁键输入，不能依赖 Ctrl/Alt 或功能键范围，否则 GPUI 会将其转成
+    // ModifiersChanged 而丢失按下/抬起；放在所有放行/本地动作规则之后保持既有优先级。
+    if hid_usage == usage::CAPS_LOCK || vk_code == 0x14 {
+        return HookCaptureDecision::Remote;
     }
 
     // 未修饰时仅拦截功能键，普通文本/编辑/导航键留给 GPUI 以保留中文 IME 与本地组合输入。

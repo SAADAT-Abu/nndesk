@@ -160,6 +160,43 @@ mod windows_hardening_tests {
         assert!(!ki_scroll_up.dwFlags.contains(KEYEVENTF_SCANCODE));
     }
 
+    /// 验证 CapsLock 保持扫描码注入契约：解析为 `0x3A` 非扩展扫描码，
+    /// 按下/抬起均携带 `KEYEVENTF_SCANCODE`、`wVk = VK_CAPITAL (0x14)` 与自注入魔数。
+    #[test]
+    fn capslock_resolves_to_scancode_and_encodes_paired_press_release() {
+        let resolved =
+            resolve_win_key(0x3A, Some(usage::CAPS_LOCK)).expect("CapsLock 必须解析为可注入键位");
+        assert_eq!(
+            resolved,
+            ResolvedWinKey::Scancode {
+                code: 0x3A,
+                extended: false,
+            }
+        );
+
+        let down = extract_ki(win_key_action_to_input(WinKeyAction {
+            key: resolved,
+            pressed: true,
+        }));
+        assert_eq!(down.wVk, VIRTUAL_KEY(0x14));
+        assert_eq!(down.wScan, 0x3A);
+        assert!(down.dwFlags.contains(KEYEVENTF_SCANCODE));
+        assert!(!down.dwFlags.contains(KEYEVENTF_KEYUP));
+        assert!(!down.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+        assert_eq!(down.dwExtraInfo, NNDESK_INJECTED_EXTRA_INFO);
+
+        let up = extract_ki(win_key_action_to_input(WinKeyAction {
+            key: resolved,
+            pressed: false,
+        }));
+        assert_eq!(up.wVk, VIRTUAL_KEY(0x14));
+        assert_eq!(up.wScan, 0x3A);
+        assert!(up.dwFlags.contains(KEYEVENTF_SCANCODE));
+        assert!(up.dwFlags.contains(KEYEVENTF_KEYUP));
+        assert!(!up.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+        assert_eq!(up.dwExtraInfo, NNDESK_INJECTED_EXTRA_INFO);
+    }
+
     /// 验证扫描码路径通过 `MapVirtualKeyW(..., MAPVK_VSC_TO_VK_EX)` 同步填入 `wVk` 并保留 `wScan + KEYEVENTF_SCANCODE`。
     #[test]
     fn scancode_path_populates_both_wvk_and_wscan_with_extended_support() {
