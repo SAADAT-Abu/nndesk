@@ -58,7 +58,7 @@ fn sha256_hex(data: &[u8]) -> String {
         .collect()
 }
 
-/// 构造合法的三平台原生安装版测试更新清单（Inno setup.exe / macOS .app.tar.gz / Linux .AppImage）。
+/// 构造合法的四平台原生安装版测试更新清单（Inno setup.exe / macOS arm64 & x86_64 .app.tar.gz / Linux .AppImage）。
 fn sample_manifest(version: &str, paused: bool, prefix: &str, artifact_bytes: &[u8]) -> Vec<u8> {
     let tag = format!("v{version}");
     let digest = sha256_hex(artifact_bytes);
@@ -83,6 +83,15 @@ fn sample_manifest(version: &str, paused: bool, prefix: &str, artifact_bytes: &[
         },
     );
     platforms.insert(
+        "macos-x86_64".to_owned(),
+        UpdatePlatformAsset {
+            url: format!("{prefix}/{tag}/nnDesk-{tag}-macos-x86_64.app.tar.gz"),
+            sha256: digest.clone(),
+            size,
+            archive_format: "macos-app-tar-gz".to_owned(),
+        },
+    );
+    platforms.insert(
         "linux-x86_64".to_owned(),
         UpdatePlatformAsset {
             url: format!("{prefix}/{tag}/nnDesk-{tag}-linux-x86_64.AppImage"),
@@ -98,7 +107,7 @@ fn sample_manifest(version: &str, paused: bool, prefix: &str, artifact_bytes: &[
         version: version.to_owned(),
         release_tag: tag,
         published_at: "2026-12-05T10:00:00Z".to_owned(),
-        notes: "升级为三平台原生可升级安装包".to_owned(),
+        notes: "升级为四平台原生可升级安装包".to_owned(),
         paused,
         platforms,
     };
@@ -132,7 +141,7 @@ fn manifest_policy_enforces_semver_pause_formats_and_url_allowlist() {
     let artifact = b"MZ-dummy-installer-content";
     let prefix = ALLOWED_DOWNLOAD_URL_PREFIX.trim_end_matches('/');
 
-    // 三平台原生安装版格式均通过校验。
+    // 四平台原生安装版格式均通过校验。
     let newer = sample_manifest("0.2.0", false, prefix, artifact);
     let win = parse_and_validate_manifest(&newer, "0.1.1", "windows-x86_64", prefix)
         .expect("valid win manifest")
@@ -144,6 +153,11 @@ fn manifest_policy_enforces_semver_pause_formats_and_url_allowlist() {
         .expect("valid mac manifest")
         .expect("should offer 0.2.0");
     assert_eq!(mac.archive_format, UpdateArchiveFormat::MacosAppTarGz);
+
+    let mac_x64 = parse_and_validate_manifest(&newer, "0.1.1", "macos-x86_64", prefix)
+        .expect("valid mac intel manifest")
+        .expect("should offer 0.2.0");
+    assert_eq!(mac_x64.archive_format, UpdateArchiveFormat::MacosAppTarGz);
 
     let linux = parse_and_validate_manifest(&newer, "0.1.1", "linux-x86_64", prefix)
         .expect("valid linux manifest")
@@ -416,12 +430,13 @@ fn prepare_macos_app_tar_gz_validates_bundle_structure_and_rejects_incomplete_bu
     let temp = tempfile::tempdir().expect("tempdir");
     let prefix = ALLOWED_DOWNLOAD_URL_PREFIX.trim_end_matches('/');
 
-    // 构造合法的 nnDesk.app 目录并打包为 .app.tar.gz。
+    // 构造合法的 nnDesk.app 目录（含主程序与 nndesk-host）并打包为 .app.tar.gz。
     let good_src = temp.path().join("good-src");
     let good_app = good_src.join("nnDesk.app");
     fs::create_dir_all(good_app.join("Contents/MacOS")).unwrap();
     fs::write(good_app.join("Contents/Info.plist"), b"<plist/>").unwrap();
     fs::write(good_app.join("Contents/MacOS/nnDesk"), b"macho").unwrap();
+    fs::write(good_app.join("Contents/MacOS/nndesk-host"), b"macho-host").unwrap();
     let good_tar = temp.path().join("good.app.tar.gz");
     let status = std::process::Command::new("tar")
         .args(["-czf"])
@@ -444,6 +459,19 @@ fn prepare_macos_app_tar_gz_validates_bundle_structure_and_rejects_incomplete_bu
         prepare_update_payload(&good_tar, &mac_release, &staging).expect("valid macOS app tar.gz");
     assert!(matches!(
         prepared,
+        PreparedUpdatePayload::MacosAppBundle { .. }
+    ));
+
+    let mac_x64_release =
+        parse_and_validate_manifest(&mac_manifest, "0.1.1", "macos-x86_64", prefix)
+            .unwrap()
+            .unwrap();
+    let staging_x64 = temp.path().join("staging-good-x64");
+    fs::create_dir_all(&staging_x64).unwrap();
+    let prepared_x64 = prepare_update_payload(&good_tar, &mac_x64_release, &staging_x64)
+        .expect("valid macOS Intel app tar.gz");
+    assert!(matches!(
+        prepared_x64,
         PreparedUpdatePayload::MacosAppBundle { .. }
     ));
 
@@ -1100,4 +1128,176 @@ fn inno_setup_defers_host_binary_changes_until_install_after_service_stop() {
         2,
         "破坏性准备函数只能在 ssInstall 调用一次，禁止在预扫描或其他回调中调用"
     );
+}
+
+/// 验证四平台清单独立摘要与严格字段校验：防止 macOS Intel 与 Apple Silicon 串包，
+/// 并锁死未知字段、错误格式与缺失平台均会被拒绝。
+#[test]
+fn four_platform_manifest_keeps_macos_arches_distinct_and_rejects_invalid_entries() {
+    let prefix = ALLOWED_DOWNLOAD_URL_PREFIX.trim_end_matches('/');
+    let arm_bytes = b"macos-arm64-distinct-bundle";
+    let x64_bytes = b"macos-x86_64-distinct-bundle-payload";
+
+    let mut manifest: UpdateManifestV1 =
+        serde_json::from_slice(&sample_manifest("0.2.0", false, prefix, arm_bytes)).unwrap();
+    manifest.platforms.insert(
+        "macos-x86_64".to_owned(),
+        UpdatePlatformAsset {
+            url: format!("{prefix}/v0.2.0/nnDesk-v0.2.0-macos-x86_64.app.tar.gz"),
+            sha256: sha256_hex(x64_bytes),
+            size: x64_bytes.len() as u64,
+            archive_format: "macos-app-tar-gz".to_owned(),
+        },
+    );
+    let raw = serde_json::to_vec(&manifest).unwrap();
+
+    for key in [
+        "windows-x86_64",
+        "macos-aarch64",
+        "macos-x86_64",
+        "linux-x86_64",
+    ] {
+        parse_and_validate_manifest(&raw, "0.1.38", key, prefix)
+            .unwrap_or_else(|err| panic!("platform {key} failed to parse: {err}"))
+            .unwrap_or_else(|| panic!("platform {key} should return update"));
+    }
+
+    let arm = parse_and_validate_manifest(&raw, "0.1.38", "macos-aarch64", prefix)
+        .unwrap()
+        .unwrap();
+    let x64 = parse_and_validate_manifest(&raw, "0.1.38", "macos-x86_64", prefix)
+        .unwrap()
+        .unwrap();
+    assert_ne!(arm.sha256, x64.sha256);
+    assert_ne!(arm.size_bytes, x64.size_bytes);
+    assert_ne!(arm.download_url, x64.download_url);
+    assert_eq!(x64.sha256, sha256_hex(x64_bytes));
+    assert_eq!(x64.size_bytes, x64_bytes.len() as u64);
+
+    // 错误格式必须被拒绝。
+    let mut wrong_fmt = manifest.clone();
+    wrong_fmt
+        .platforms
+        .get_mut("macos-x86_64")
+        .unwrap()
+        .archive_format = "windows-setup-exe".to_owned();
+    let wrong_fmt_bytes = serde_json::to_vec(&wrong_fmt).unwrap();
+    assert!(
+        parse_and_validate_manifest(&wrong_fmt_bytes, "0.1.38", "macos-x86_64", prefix).is_err()
+    );
+
+    // 缺失目标平台必须返回错误。
+    let mut missing = manifest;
+    missing.platforms.remove("macos-x86_64");
+    let missing_bytes = serde_json::to_vec(&missing).unwrap();
+    assert!(parse_and_validate_manifest(&missing_bytes, "0.1.38", "macos-x86_64", prefix).is_err());
+
+    // 顶层与资产内未知字段仍必须被 `deny_unknown_fields` 拒绝。
+    let mut unknown_top: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    unknown_top["unexpected"] = serde_json::json!(true);
+    let unknown_top_bytes = serde_json::to_vec(&unknown_top).unwrap();
+    assert!(
+        parse_and_validate_manifest(&unknown_top_bytes, "0.1.38", "macos-x86_64", prefix).is_err()
+    );
+
+    let mut unknown_asset: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    unknown_asset["platforms"]["macos-x86_64"]["extra"] = serde_json::json!("bad");
+    let unknown_asset_bytes = serde_json::to_vec(&unknown_asset).unwrap();
+    assert!(
+        parse_and_validate_manifest(&unknown_asset_bytes, "0.1.38", "macos-x86_64", prefix)
+            .is_err()
+    );
+}
+
+/// 静态锁死 macOS 打包脚本的双目标映射、架构校验、显式 target 不回退及 inside-out ad-hoc 签名边界。
+#[test]
+fn macos_dmg_packaging_validates_targets_archs_and_signs_inside_out() {
+    let script = include_str!("../../../scripts/package-macos-dmg.sh").replace("\r\n", "\n");
+    let code_lines: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let code = code_lines.join("\n");
+
+    assert!(code.contains("aarch64-apple-darwin)"));
+    assert!(code.contains("PLATFORM_KEY=\"macos-aarch64\""));
+    assert!(code.contains("EXPECTED_ARCH=\"arm64\""));
+    assert!(code.contains("x86_64-apple-darwin)"));
+    assert!(code.contains("PLATFORM_KEY=\"macos-x86_64\""));
+    assert!(code.contains("EXPECTED_ARCH=\"x86_64\""));
+    assert!(code.contains("unsupported macOS target triple:"));
+    assert!(code.contains(
+        "if [[ \"$EXPLICIT_TARGET\" -eq 0 && ! -f \"$RELEASE_DIR/nndesk-desktop\" && -f \"$ROOT/target/release/nndesk-desktop\" ]]; then"
+    ));
+
+    assert!(code.contains("lipo -archs \"$bin_path\""));
+    assert!(code.contains("verify_binary_arch \"$DESKTOP_BIN\""));
+    assert!(code.contains("verify_binary_arch \"$HOST_BIN\""));
+
+    let sign_lines: Vec<&str> = code_lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("codesign ") && line.contains("--sign -"))
+        .collect();
+    assert_eq!(
+        sign_lines,
+        vec![
+            "codesign --force --sign - \"$APP_DIR/Contents/MacOS/nndesk-host\"",
+            "codesign --force --sign - \"$APP_DIR\"",
+        ],
+        "必须按 inside-out 顺序仅签 host 再签 bundle，且签名命令禁止带 --deep 或 -r"
+    );
+    for sign_cmd in &sign_lines {
+        assert!(!sign_cmd.contains("--deep"));
+        assert!(!sign_cmd.contains(" -r ") && !sign_cmd.contains(" -r="));
+    }
+
+    let verify_host = code
+        .find("codesign --verify --strict \"$APP_DIR/Contents/MacOS/nndesk-host\"")
+        .expect("host strict verify");
+    let verify_bundle = code
+        .find("codesign --verify --deep --strict \"$APP_DIR\"")
+        .expect("bundle deep strict verify");
+    let sign_bundle = code
+        .find("codesign --force --sign - \"$APP_DIR\"")
+        .expect("bundle sign");
+    assert!(sign_bundle < verify_host && verify_host < verify_bundle);
+}
+
+/// 静态锁死 macOS smoke 脚本共用 `verify_app_bundle()` 校验 DMG 与归档双路径，
+/// 并强制比对 Bundle ID、最低系统版本与目标单架构。
+#[test]
+fn macos_dmg_smoke_reuses_verify_app_bundle_for_dmg_and_archive() {
+    let script = include_str!("../../../scripts/smoke-macos-dmg.sh").replace("\r\n", "\n");
+    let (_, after_fn) = script
+        .split_once("verify_app_bundle() {\n")
+        .expect("shared verify_app_bundle function");
+    let (fn_body, rest) = after_fn
+        .split_once("\n}\n")
+        .expect("end of verify_app_bundle");
+
+    for required in [
+        "CFBundleIdentifier",
+        "com.kongweiguang.nndesk",
+        "LSMinimumSystemVersion",
+        "13.0",
+        "lipo -archs",
+        "nnDesk",
+        "nndesk-host",
+        "codesign --verify --strict \"$app/Contents/MacOS/nndesk-host\"",
+        "codesign --verify --deep --strict \"$app\"",
+        "--version",
+    ] {
+        assert!(
+            fn_body.contains(required),
+            "verify_app_bundle missing check: {required}"
+        );
+    }
+
+    assert!(rest.contains("verify_app_bundle \"$MOUNT/nnDesk.app\""));
+    assert!(rest.contains("verify_app_bundle \"$EXTRACT/nnDesk.app\""));
+    assert!(script.contains("arm64|x86_64)"));
+    assert!(script.contains("*macos-aarch64*)"));
+    assert!(script.contains("*macos-x86_64*)"));
 }

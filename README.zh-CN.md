@@ -85,7 +85,7 @@
 
 ### 方式一：直接下载预编译安装包
 
-前往 [**GitHub Releases**](https://github.com/kongweiguang/nndesk/releases) 下载 **Windows / macOS / Linux** 原生签名安装包。安装版可在「设置 → 关于」中完成 Ed25519 签名验证的一键应用内升级。
+前往 [**GitHub Releases**](https://github.com/kongweiguang/nndesk/releases) 下载 **Windows / macOS / Linux** 原生安装包（macOS 当前采用 ad-hoc 签名，非 Apple Developer ID 公证包）。安装版可在「设置 → 关于」中完成 Ed25519 签名验证的一键应用内升级。
 
 > **Windows 系统要求**：64 位 Windows 10/11 或 Windows Server 2016 及以上；不支持 Windows 7/8/8.1、Windows Server 2008 R2 与 Windows Server 2012 R2。
 
@@ -156,7 +156,7 @@ nndesk-host.exe --uninstall-service
 | 平台 | 当前状态 | 后端实现 |
 | --- | --- | --- |
 | **Windows 11 (x64)** | 已原生实测 | DXGI、Native NVENC / MF / D3D11VA、WASAPI + AEC3、`SendInput`、`IddCx` 虚拟屏、Windows Service |
-| **macOS (Apple Silicon)** | 原生后端与 CI 已接入 | ScreenCaptureKit、VideoToolbox、CoreAudio Process Tap、`CGEvent`（实机回归完善中） |
+| **macOS (Apple Silicon &amp; Intel x64)** | 原生后端与发布构建已接入；最低 **macOS 13.0+**（系统音频采集需 **14.2+**） | ScreenCaptureKit、VideoToolbox、CoreAudio Process Tap、`CGEvent`（ad-hoc 签名；Intel 实机回归完善中） |
 | **Linux (x64, X11 / Wayland)** | 原生后端与 CI 已接入；**视频编解码暂仅软件实现** | Wayland PipeWire Portal / X11 XShm、OpenH264 软件视频编解码（VA-API / NVENC 硬件加速尚未实现）、`.monitor` 音频、Portal / XTest / `uinput`（实机回归完善中） |
 | **Android (9+, API 28+)** | 纯主控端（见 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)） | Jetpack Compose、NDK `AMediaCodec`、Opus、共享 `nndesk-mobile-core` Rust 内核 |
 | **iOS / iPadOS (17+)** | 纯主控端（见 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)） | SwiftUI、`AVSampleBufferVideoRenderer`、Opus、XCFramework + `xtool` |

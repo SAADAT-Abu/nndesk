@@ -33,12 +33,14 @@ VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
 PLATFORM_ARTIFACTS: dict[str, tuple[str, str]] = {
     "windows-x86_64": ("windows-x86_64-setup.exe", "windows-setup-exe"),
     "macos-aarch64": ("macos-aarch64.app.tar.gz", "macos-app-tar-gz"),
+    "macos-x86_64": ("macos-x86_64.app.tar.gz", "macos-app-tar-gz"),
     "linux-x86_64": ("linux-x86_64.AppImage", "linux-app-image"),
 }
 
 # 与自更新产物同步发布的用户安装器（DMG / DEB），发布前统一核验齐全。
 COMPANION_INSTALLER_SUFFIXES: tuple[str, ...] = (
     "macos-aarch64.dmg",
+    "macos-x86_64.dmg",
     "linux-x86_64.deb",
 )
 
@@ -127,7 +129,7 @@ def decode_public_key(encoded: str) -> bytes:
 def collect_platform_assets(
     dist: Path, release_tag: str, *, verify_companion_installers: bool = False
 ) -> dict[str, dict[str, object]]:
-    """校验三平台自更新安装产物全部存在且非空，并构造与 Rust `UpdatePlatformAsset` 一致的元数据。
+    """校验四平台自更新安装产物全部存在且非空，并构造与 Rust `UpdatePlatformAsset` 一致的元数据。
 
     约束：缺失任一平台、空文件或超过客户端 512 MiB 上限均立即失败，防止发布残缺清单；
     当 `verify_companion_installers=True` 时同步校验 DMG/DEB 用户安装包存在且非空。
@@ -301,7 +303,7 @@ def parse_args() -> argparse.Namespace:
         "--dist",
         type=Path,
         required=True,
-        help="Directory containing all three platform release archives",
+        help="Directory containing all four platform release archives",
     )
     parser.add_argument(
         "--private-key",
@@ -356,7 +358,7 @@ def resolve_notes(notes: str, notes_file: Path | None) -> str:
 
 
 def main() -> None:
-    """脚本主入口：校验版本与标签、汇总三平台产物、签名自验并落盘。"""
+    """脚本主入口：校验版本与标签、汇总四平台产物、签名自验并落盘。"""
     args = parse_args()
 
     if not VERSION_RE.fullmatch(args.version):

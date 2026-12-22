@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # @author kongweiguang
-# 构建 macOS arm64 标准 nnDesk.app、应用内更新归档 (.app.tar.gz) 与用户安装磁盘映像 (.dmg)。
+# 构建 macOS arm64 / x86_64 标准 nnDesk.app、应用内更新归档 (.app.tar.gz) 与用户安装磁盘映像 (.dmg)。
 
 set -euo pipefail
 
@@ -11,7 +11,28 @@ fi
 
 VERSION="$1"
 OUTPUT_DIR="$2"
-TARGET="${3:-aarch64-apple-darwin}"
+if [[ $# -eq 3 ]]; then
+    EXPLICIT_TARGET=1
+    TARGET="$3"
+else
+    EXPLICIT_TARGET=0
+    TARGET="aarch64-apple-darwin"
+fi
+
+case "$TARGET" in
+    aarch64-apple-darwin)
+        PLATFORM_KEY="macos-aarch64"
+        EXPECTED_ARCH="arm64"
+        ;;
+    x86_64-apple-darwin)
+        PLATFORM_KEY="macos-x86_64"
+        EXPECTED_ARCH="x86_64"
+        ;;
+    *)
+        echo "unsupported macOS target triple: $TARGET (expected aarch64-apple-darwin or x86_64-apple-darwin)" >&2
+        exit 1
+        ;;
+esac
 
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
     echo "version must be exact SemVer: $VERSION" >&2
@@ -26,8 +47,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "$OUTPUT_DIR"
 OUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 
+# 显式传入 target 时严格限定 target/<triple>/release，避免回退误打宿主机旧架构产物。
 RELEASE_DIR="$ROOT/target/$TARGET/release"
-if [[ ! -f "$RELEASE_DIR/nndesk-desktop" && -f "$ROOT/target/release/nndesk-desktop" ]]; then
+if [[ "$EXPLICIT_TARGET" -eq 0 && ! -f "$RELEASE_DIR/nndesk-desktop" && -f "$ROOT/target/release/nndesk-desktop" ]]; then
     RELEASE_DIR="$ROOT/target/release"
 fi
 
@@ -43,14 +65,27 @@ for required in "$DESKTOP_BIN" "$HOST_BIN" "$INFO_PLIST" "$ICON_PNG" "$ROOT/LICE
     }
 done
 
-STAGE="$OUT_DIR/macos-aarch64-stage"
+# 强制精确匹配单架构切片，拒绝跨架构混包或 Universal Binary 绕过平台清单键。
+verify_binary_arch() {
+    local bin_path="$1"
+    local actual_arch
+    actual_arch="$(lipo -archs "$bin_path" | xargs)"
+    if [[ "$actual_arch" != "$EXPECTED_ARCH" ]]; then
+        echo "binary architecture mismatch for $bin_path: expected '$EXPECTED_ARCH', got '$actual_arch'" >&2
+        exit 1
+    fi
+}
+verify_binary_arch "$DESKTOP_BIN"
+verify_binary_arch "$HOST_BIN"
+
+STAGE="$OUT_DIR/${PLATFORM_KEY}-stage"
 APP_ROOT="$STAGE/bundle"
 APP_DIR="$APP_ROOT/nnDesk.app"
 ICONSET_DIR="$STAGE/nndesk.iconset"
 VOLUME_DIR="$STAGE/volume"
 APPLE_VERSION="${VERSION%%-*}"
-DMG_OUTPUT="$OUT_DIR/nnDesk-v${VERSION}-macos-aarch64.dmg"
-ARCHIVE_OUTPUT="$OUT_DIR/nnDesk-v${VERSION}-macos-aarch64.app.tar.gz"
+DMG_OUTPUT="$OUT_DIR/nnDesk-v${VERSION}-${PLATFORM_KEY}.dmg"
+ARCHIVE_OUTPUT="$OUT_DIR/nnDesk-v${VERSION}-${PLATFORM_KEY}.app.tar.gz"
 
 trap 'rm -rf "$STAGE"' EXIT
 rm -rf "$STAGE"
@@ -96,8 +131,11 @@ cp "$INFO_PLIST" "$APP_DIR/Contents/Info.plist"
 cp "$ROOT/LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
 cp "$ROOT/README.md" "$APP_DIR/Contents/Resources/README.md"
 
-# 对独立 bundle 执行 ad-hoc 签名并严格校验，确保 Apple Silicon 原生执行策略通过。
-codesign --force --deep --sign - "$APP_DIR"
+# 按 inside-out 顺序执行 ad-hoc 签名：先签嵌套 helper，再签外层 .app bundle；
+# 签名命令禁止使用递归选项或放宽 designated requirement，保持与 TCC 身份校验严格一致。
+codesign --force --sign - "$APP_DIR/Contents/MacOS/nndesk-host"
+codesign --force --sign - "$APP_DIR"
+codesign --verify --strict "$APP_DIR/Contents/MacOS/nndesk-host"
 codesign --verify --deep --strict "$APP_DIR"
 
 # 严禁 .app 内部残留任何符号链接，确保与客户端更新器的零符号链接安全边界一致。
