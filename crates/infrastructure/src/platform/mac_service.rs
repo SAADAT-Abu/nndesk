@@ -250,7 +250,7 @@ impl TccPromptTracker {
             None
         } else {
             Some(format!(
-                "请在 macOS「系统设置」中为 NNDesk 开启{}权限，勾选后若未立即生效请重新启动应用。",
+                "请在 macOS「系统设置」中为 NNDesk 开启{}权限，勾选后若未立即生效请重新启动应用。若覆盖或应用内更新后仍显示已勾选却无法生效，请先在列表中移除旧的 nnDesk 条目，重新添加当前版本并重启应用。",
                 hints.join("、")
             ))
         };

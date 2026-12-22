@@ -8,11 +8,14 @@ use nndesk_domain::{AccessMode, DeviceOs, EndpointIdentity};
 use nndesk_ui::{
     HostPlatformCapabilities, InMemoryUiBridge, RegistrationError, RegistrationErrorKind,
     RegistrationMode, SessionFeature, UiAppBridge,
-    console::account_view::{
-        AccountRequestScope, INVITE_REQUIRED_PLACEHOLDER, UNKNOWN_INVITE_PLACEHOLDER,
-        account_request_scope_matches, normalize_account_server_url, registration_error_guidance,
-        registration_invite_code, registration_mode_clears_invite,
-        registration_policy_presentation, validate_registration_submission,
+    console::{
+        account_view::{
+            AccountRequestScope, INVITE_REQUIRED_PLACEHOLDER, UNKNOWN_INVITE_PLACEHOLDER,
+            account_request_scope_matches, normalize_account_server_url,
+            registration_error_guidance, registration_invite_code, registration_mode_clears_invite,
+            registration_policy_presentation, validate_registration_submission,
+        },
+        quick_assist_local::permission_settings_opened_notice_for,
     },
     evaluate_feature_capability, evaluate_host_audio_switch_gates,
     evaluate_host_audio_switch_gates_with_confirmation, localize_permission_label,
@@ -131,6 +134,34 @@ fn permissions_are_localized_and_feature_scoped_without_raw_key_leaks() {
     assert!(!summary.contains("vendor_custom_key"));
     assert!(!summary.contains("请开启 input_injection"));
     assert_eq!(primary, "input_injection");
+}
+
+/// 打开系统权限设置后的提示在 macOS 上包含升级后移除旧 TCC 条目指引且不泄漏内部权限键，其余平台保持原提示。
+#[test]
+fn permission_settings_opened_notice_guides_macos_upgrade_recovery_without_raw_keys() {
+    let mac_notice = permission_settings_opened_notice_for(DeviceOs::MacOs);
+    assert!(mac_notice.contains("升级后"));
+    assert!(mac_notice.contains("移除旧的 nnDesk 条目"));
+    assert!(mac_notice.contains("重新添加并授权当前应用"));
+    assert!(mac_notice.contains("重启 nnDesk"));
+    for raw_key in [
+        "input_injection",
+        "screen_capture",
+        "screen_recording",
+        "audio_capture",
+    ] {
+        assert!(
+            !mac_notice.contains(raw_key),
+            "macOS permission notice must not leak internal key {raw_key}: {mac_notice}"
+        );
+    }
+
+    for os in [DeviceOs::Windows, DeviceOs::Linux, DeviceOs::Unknown] {
+        assert_eq!(
+            permission_settings_opened_notice_for(os),
+            "已打开系统权限设置，授权完成后将自动就绪"
+        );
+    }
 }
 
 /// Both mute and restore-on-disconnect switches must be gated by streaming + full control + support.

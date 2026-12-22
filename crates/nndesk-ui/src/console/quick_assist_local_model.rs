@@ -6,11 +6,11 @@
 //! @author kongweiguang
 
 use nndesk_application::ports::system::PlatformPermissionState;
-use nndesk_domain::PinRotationPolicy;
+use nndesk_domain::{DeviceOs, PinRotationPolicy};
 
 use crate::{
     bridge::{AssistAuthMode, HostServiceStatusSnapshot},
-    session::capabilities::localize_permission_label,
+    session::{capabilities::localize_permission_label, input_bridge::current_local_os},
 };
 
 /// 已暂停外部接入时在凭证卡顶部展示的统一安全提示文案。
@@ -368,6 +368,24 @@ pub fn permission_banner_summary(state: &PlatformPermissionState) -> Option<(Str
     // 旧版 guidance 可能直接拼接 input_injection 等内部键；为保证 UI 零泄漏，这里不复用它。
     let summary = format!("需授予系统权限（{}）后方可被远控", labels.join("、"));
     Some((summary, primary))
+}
+
+/// 返回打开系统权限设置后的引导提示文案；macOS 额外提示 ad-hoc 签名升级后移除旧 TCC 条目并重启。
+///
+/// 设计原因：`permission_banner_summary()` 为防泄漏内部权限键刻意忽略平台原始 `guidance`，
+/// 将 macOS 升级恢复指引独立收口于点击「去授权」后的即时提示，既保持安全隔离又确保用户可见。
+pub fn permission_settings_opened_notice_for(os: DeviceOs) -> &'static str {
+    match os {
+        DeviceOs::MacOs => {
+            "已打开系统权限设置。若升级后权限失效，请移除旧的 nnDesk 条目，重新添加并授权当前应用，然后重启 nnDesk。"
+        }
+        _ => "已打开系统权限设置，授权完成后将自动就绪",
+    }
+}
+
+/// 按当前编译目标平台返回打开系统权限设置后的引导提示文案。
+pub fn permission_settings_opened_notice() -> &'static str {
+    permission_settings_opened_notice_for(current_local_os())
 }
 
 /// 将领域层的临时验证码轮换策略与可选副说明组合为右对齐辅助文案。
