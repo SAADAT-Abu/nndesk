@@ -55,8 +55,10 @@
 //! [`RelayUrl`]: iroh_base::RelayUrl
 
 // NNDesk vendor provenance: crates.io 0.6.1 / upstream 0f5f547cc65514e4537d4e66f776319ea8e30a2e.
-// The only public API addition is `multicast_interfaces_v4`, which forwards the
-// selected interfaces to `swarm_discovery::Discoverer::with_multicast_interfaces_v4`.
+// NNDesk additions:
+// 1. `multicast_interfaces_v4` forwards selected LAN interfaces to `swarm_discovery::Discoverer::with_multicast_interfaces_v4`.
+// 2. Throttled subscriber heartbeat refresh (`SUBSCRIBER_REFRESH_INTERVAL`) for unchanged live peers so downstream TTL caches do not evict stable LAN peers after 30s.
+// 3. Initial `endpoint_addrs` snapshot replay on `Message::Subscribe` to eliminate the `build() -> subscribe()` startup race.
 use std::{
     collections::{BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -97,6 +99,9 @@ const USER_DATA_ATTRIBUTE: &str = "user-data";
 
 /// Minimum time to wait while resolving an endpoint ID to an address.
 const MIN_LOOKUP_DURATION: Duration = Duration::from_secs(10);
+
+/// Minimum interval between subscriber heartbeat refreshes for an unchanged live peer.
+const SUBSCRIBER_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The key of the attribute under which the `RelayUrl` is stored in
 /// the TXT record supported by swarm-discovery.
@@ -339,6 +344,8 @@ impl MdnsAddressLookup {
         let mut addrs_change = local_addrs.watch();
         let address_lookup_fut = async move {
             let mut endpoint_addrs: HashMap<PublicKey, AddressLookupItem> = HashMap::default();
+            let mut last_subscriber_emit: HashMap<PublicKey, std::time::Instant> =
+                HashMap::default();
             let mut subscribers = Subscribers::new();
             let mut last_id = 0;
             let mut senders: HashMap<
@@ -415,6 +422,7 @@ impl MdnsAddressLookup {
                                 "removing endpoint from Mdns address book"
                             );
                             endpoint_addrs.remove(&discovered_endpoint_id);
+                            last_subscriber_emit.remove(&discovered_endpoint_id);
                             subscribers.send(DiscoveryEvent::Expired {
                                 endpoint_id: discovered_endpoint_id,
                             });
@@ -422,27 +430,37 @@ impl MdnsAddressLookup {
                         }
 
                         let item = peer_to_discovery_item(&peer_info, &discovered_endpoint_id);
-                        if !cache_discovery(&mut endpoint_addrs, item.clone()) {
-                            continue;
-                        }
-                        debug!(
-                            ?discovered_endpoint_id,
-                            ?peer_info,
-                            "adding endpoint to Mdns address book"
-                        );
+                        let changed = cache_discovery(&mut endpoint_addrs, item.clone());
                         let mut resolved = false;
-                        if let Some(senders) = senders.get(&discovered_endpoint_id) {
-                            trace!(?item, senders = senders.len(), "sending AddressLookupItem");
-                            resolved = true;
-                            for sender in senders.values() {
-                                sender.send(Ok(item.clone())).await.ok();
+                        if changed {
+                            debug!(
+                                ?discovered_endpoint_id,
+                                ?peer_info,
+                                "adding endpoint to Mdns address book"
+                            );
+                            if let Some(senders) = senders.get(&discovered_endpoint_id) {
+                                trace!(?item, senders = senders.len(), "sending AddressLookupItem");
+                                resolved = true;
+                                for sender in senders.values() {
+                                    sender.send(Ok(item.clone())).await.ok();
+                                }
                             }
                         }
 
                         // only send endpoints to the `subscriber` if they weren't explicitly resolved
                         // in other words, endpoints sent to the `subscribers` should only be the ones that
-                        // have been "passively" discovered
-                        if !resolved {
+                        // have been "passively" discovered; for unchanged live peers, emit a throttled
+                        // heartbeat refresh so downstream TTL caches keep active LAN peers alive
+                        let now = std::time::Instant::now();
+                        if !resolved
+                            && should_emit_subscriber_discovery(
+                                changed,
+                                last_subscriber_emit.get(&discovered_endpoint_id).copied(),
+                                now,
+                                SUBSCRIBER_REFRESH_INTERVAL,
+                            )
+                        {
+                            last_subscriber_emit.insert(discovered_endpoint_id, now);
                             subscribers.send(DiscoveryEvent::Discovered {
                                 endpoint_info: item.endpoint_info().clone(),
                                 last_updated: item.last_updated(),
@@ -485,7 +503,31 @@ impl MdnsAddressLookup {
                     }
                     Message::Subscribe(subscriber) => {
                         trace!("Mdns Message::Subscribe");
-                        subscribers.push(subscriber);
+                        let now = std::time::Instant::now();
+                        let mut closed = false;
+                        for (peer_id, item) in &endpoint_addrs {
+                            match subscriber.try_send(DiscoveryEvent::Discovered {
+                                endpoint_info: item.endpoint_info().clone(),
+                                last_updated: item.last_updated(),
+                            }) {
+                                Ok(()) => {
+                                    last_subscriber_emit.insert(*peer_id, now);
+                                }
+                                Err(TrySendError::Full(_)) => {
+                                    warn!(
+                                        ?peer_id,
+                                        "dropping initial mDNS replay event: subscriber channel full"
+                                    );
+                                }
+                                Err(TrySendError::Closed(_)) => {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !closed {
+                            subscribers.push(subscriber);
+                        }
                     }
                 }
             }
@@ -578,6 +620,21 @@ fn lookup_duration(cadence: Duration) -> Duration {
             .saturating_add(cadence / 5)
             .saturating_add(Duration::from_secs(5)),
     )
+}
+
+/// Decides whether a passive subscriber should receive a [`DiscoveryEvent::Discovered`] event.
+///
+/// Always emits when the endpoint's advertised content changed; for unchanged live peers,
+/// emits a throttled heartbeat refresh once `refresh_interval` has elapsed since the previous
+/// emission so downstream TTL caches stay fresh without spamming subscribers every cadence tick.
+fn should_emit_subscriber_discovery(
+    changed: bool,
+    last_emitted: Option<std::time::Instant>,
+    now: std::time::Instant,
+    refresh_interval: Duration,
+) -> bool {
+    changed
+        || last_emitted.is_none_or(|prev| now.saturating_duration_since(prev) >= refresh_interval)
 }
 
 /// Caches the latest discovery item for an endpoint.
@@ -755,6 +812,46 @@ mod tests {
             lookup_duration(Duration::from_secs(60)),
             Duration::from_secs(77)
         );
+    }
+
+    #[test]
+    fn subscriber_discovery_heartbeat_is_throttled_and_refreshes_stable_peers() {
+        let t0 = std::time::Instant::now();
+        let interval = Duration::from_secs(5);
+
+        // Changed endpoint always emits, even immediately after a previous emit.
+        assert!(should_emit_subscriber_discovery(true, None, t0, interval));
+        assert!(should_emit_subscriber_discovery(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(700),
+            interval
+        ));
+
+        // Unchanged endpoint without prior emit emits immediately.
+        assert!(should_emit_subscriber_discovery(false, None, t0, interval));
+
+        // Unchanged endpoint within the refresh interval is throttled.
+        assert!(!should_emit_subscriber_discovery(
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(700),
+            interval
+        ));
+        assert!(!should_emit_subscriber_discovery(
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(4999),
+            interval
+        ));
+
+        // Unchanged endpoint once refresh interval has elapsed emits a heartbeat refresh.
+        assert!(should_emit_subscriber_discovery(
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(5),
+            interval
+        ));
     }
 
     /// This module's name signals nextest to run test in a single thread (no other concurrent
