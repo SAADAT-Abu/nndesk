@@ -26,6 +26,8 @@ fn main() {
     for rel_path in MACOS_OBJC_SOURCES {
         println!("cargo:rerun-if-changed={rel_path}");
     }
+    // 部署目标变更必须重编 Objective-C `.o`，避免沿用旧 minos 产物导致低版本 macOS 加载失败。
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     compile_macos_objc_bridges_if_needed();
 }
 

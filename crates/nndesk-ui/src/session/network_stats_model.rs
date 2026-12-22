@@ -217,16 +217,15 @@ pub fn resolve_capture_method_label(
         .unwrap_or_else(|| format_capture_method_label(remote_os).to_owned())
 }
 
-/// 格式化本机（控制端）操作系统与架构标签（纯编译期常量组合，零不安全 FFI 与平台耦合）。
+/// 格式化本机（控制端）操作系统与架构标签（纯编译期架构常量组合，零不安全 FFI 与平台耦合）。
 pub fn format_local_os_label_for(os: DeviceOs, arch: &str) -> String {
-    let arch_suffix = match arch {
-        "x86_64" => "64-bit",
-        "aarch64" => match os {
-            DeviceOs::MacOs => "Apple Silicon",
-            _ => "ARM64",
-        },
-        "x86" => "32-bit",
-        other => other,
+    let arch_suffix = match (os, arch) {
+        (DeviceOs::MacOs, "x86_64") => "Intel",
+        (DeviceOs::MacOs, "aarch64") => "Apple Silicon",
+        (_, "x86_64") => "64-bit",
+        (_, "aarch64") => "ARM64",
+        (_, "x86") => "32-bit",
+        (_, other) => other,
     };
     let os_name = match os {
         DeviceOs::Windows => "Windows",

@@ -306,7 +306,9 @@ pub(super) fn refresh_all_window_themes(
         }
     }
 
-    if let Some((banner_handle, weak_banner)) = registry.borrow().controlled_banner.clone()
+    // 与受控胶囊刷新相同，先结束快照的不可变借用，再允许更新回调重入注册表。
+    let existing_banner = registry.borrow().controlled_banner.clone();
+    if let Some((banner_handle, weak_banner)) = existing_banner
         && banner_handle
             .update(cx, |_, window, cx| {
                 let _ = weak_banner.update(cx, |view, cx| {
@@ -316,6 +318,13 @@ pub(super) fn refresh_all_window_themes(
             })
             .is_err()
     {
-        registry.borrow_mut().controlled_banner = None;
+        let mut guard = registry.borrow_mut();
+        if guard
+            .controlled_banner
+            .as_ref()
+            .is_some_and(|(handle, _)| *handle == banner_handle)
+        {
+            guard.controlled_banner = None;
+        }
     }
 }

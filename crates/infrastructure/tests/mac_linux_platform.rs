@@ -111,7 +111,10 @@ fn mac_tcc_three_state_machine_prevents_reprompt_spam_and_maps_settings_urls() {
         vec!["screen_capture".to_owned(), "input_injection".to_owned()]
     );
     assert!(!initial.is_ready_for_host());
-    assert!(initial.guidance.is_some());
+    let initial_guidance = initial.guidance.as_deref().expect("both missing guidance");
+    assert!(initial_guidance.contains("remove the old nnDesk entry"));
+    assert!(initial_guidance.contains("add the current version again"));
+    assert!(initial_guidance.contains("restart the app"));
 
     tracker.mark_screen_capture_prompted(false);
     tracker.mark_accessibility_prompted(false);
@@ -138,6 +141,13 @@ fn mac_tcc_three_state_machine_prevents_reprompt_spam_and_maps_settings_urls() {
         vec!["input_injection".to_owned()]
     );
     assert!(!partial.is_ready_for_host());
+    let ax_guidance = partial
+        .guidance
+        .as_deref()
+        .expect("accessibility missing guidance");
+    assert!(ax_guidance.contains("remove the old nnDesk entry"));
+    assert!(ax_guidance.contains("add the current version again"));
+    assert!(ax_guidance.contains("restart the app"));
 
     tracker.reconcile(true, true);
     let granted = tracker.to_permission_state();
@@ -150,7 +160,15 @@ fn mac_tcc_three_state_machine_prevents_reprompt_spam_and_maps_settings_urls() {
         TccPromptState::PromptedAwaitingUser
     );
     assert!(!tracker.should_prompt_screen_capture());
-    assert!(!tracker.to_permission_state().is_ready_for_host());
+    let screen_only = tracker.to_permission_state();
+    assert!(!screen_only.is_ready_for_host());
+    let screen_guidance = screen_only
+        .guidance
+        .as_deref()
+        .expect("screen capture missing guidance");
+    assert!(screen_guidance.contains("remove the old nnDesk entry"));
+    assert!(screen_guidance.contains("add the current version again"));
+    assert!(screen_guidance.contains("restart the app"));
 
     assert_eq!(
         mac_permission_settings_url("screen_capture"),
@@ -540,4 +558,68 @@ fn linux_dual_layer_sleep_inhibitor_is_fully_decoupled() -> TestResult {
     assert!(!partial_release.session_active.load(Ordering::SeqCst));
     assert!(!partial_inhibitor.layer_status().session_bus_active);
     Ok(())
+}
+
+/// 静态回归检查 `mac_virtual_display.m`：全部必需私有选择器必须在支持度探针中显式检测，
+/// 可选色域属性 setter 必须通过 `respondsToSelector:` 门控，防止低版本/变更版本触发运行期异常。
+#[test]
+fn mac_virtual_display_probes_required_selectors_and_gates_optional_color_setters() {
+    let source = include_str!("../src/platform/mac_virtual_display.m").replace("\r\n", "\n");
+    let supported_body = source
+        .split_once("bool nndesk_mac_vd_is_supported(void) {")
+        .expect("nndesk_mac_vd_is_supported function")
+        .1
+        .split_once("\n}\n")
+        .expect("end of nndesk_mac_vd_is_supported")
+        .0;
+
+    for (class_var, selector) in [
+        ("descCls", "setName:"),
+        ("descCls", "setMaxPixelsWide:"),
+        ("descCls", "setMaxPixelsHigh:"),
+        ("descCls", "setSizeInMillimeters:"),
+        ("descCls", "setDispatchQueue:"),
+        ("descCls", "setVendorID:"),
+        ("descCls", "setProductID:"),
+        ("descCls", "setSerialNum:"),
+        ("modeCls", "initWithWidth:height:refreshRate:"),
+        ("setCls", "setModes:"),
+        ("setCls", "setHiDPI:"),
+        ("dispCls", "initWithDescriptor:"),
+        ("dispCls", "applySettings:"),
+        ("dispCls", "displayID"),
+    ] {
+        let probe = format!("[{class_var} instancesRespondToSelector:@selector({selector})]");
+        assert!(
+            supported_body.contains(&probe),
+            "mac_virtual_display.m missing required selector probe: {probe}"
+        );
+    }
+
+    let create_body = source
+        .split_once("void *nndesk_mac_vd_create(")
+        .expect("nndesk_mac_vd_create function")
+        .1
+        .split_once("\n}\n")
+        .expect("end of nndesk_mac_vd_create")
+        .0;
+
+    for (setter, prop) in [
+        ("setRedPrimary:", "desc.redPrimary ="),
+        ("setGreenPrimary:", "desc.greenPrimary ="),
+        ("setBluePrimary:", "desc.bluePrimary ="),
+        ("setWhitePoint:", "desc.whitePoint ="),
+    ] {
+        let gate = format!("if ([desc respondsToSelector:@selector({setter})])");
+        let gate_pos = create_body
+            .find(&gate)
+            .unwrap_or_else(|| panic!("missing respondsToSelector gate for {setter}"));
+        let assign_pos = create_body
+            .find(prop)
+            .unwrap_or_else(|| panic!("missing property assignment for {prop}"));
+        assert!(
+            gate_pos < assign_pos,
+            "optional color property {prop} must be assigned only inside {gate}"
+        );
+    }
 }

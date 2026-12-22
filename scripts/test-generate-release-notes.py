@@ -118,6 +118,17 @@ def test_git_tag_range_and_cli_outputs() -> None:
         assert "升级版本号" not in markdown
         assert "### 改进" not in markdown
         assert "nnDesk-v0.1.1-windows-x86_64-setup.exe" in markdown
+        assert "nnDesk-v0.1.1-macos-aarch64.dmg" in markdown
+        assert "nnDesk-v0.1.1-macos-aarch64.app.tar.gz" in markdown
+        assert "nnDesk-v0.1.1-macos-x86_64.dmg" in markdown
+        assert "nnDesk-v0.1.1-macos-x86_64.app.tar.gz" in markdown
+        assert "macOS 13.0" in markdown
+        assert "14.2+" in markdown
+        assert "ad-hoc" in markdown
+        assert "移除对应旧条目" in markdown
+        assert "重新添加并授权当前 nnDesk" in markdown
+        assert "tccutil reset" in markdown
+        assert "SmartScreen" in markdown
         assert "compare/v0.1.0...v0.1.1" in markdown
 
         summary = summary_out.read_text(encoding="utf-8")

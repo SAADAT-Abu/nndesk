@@ -47,7 +47,9 @@ MAX_SUMMARY_ITEMS = 6
 NOTICE_LINES = (
     "### 注意",
     "",
-    "- 系统安装包当前未做平台代码签名：Windows 可能触发 SmartScreen 提示，macOS 需在“系统设置 → 隐私与安全性”中手动允许或在 Finder 中右键打开。",
+    "- **Windows 签名提示**：系统安装包当前未做 Authenticode 代码签名，安装或运行时可能触发 SmartScreen 提示。",
+    "- **macOS 签名提示**：macOS 版本当前采用 ad-hoc 签名，尚未使用 Apple Developer ID 签名及公证。首次打开需在「系统设置 → 隐私与安全性」中手动允许或在 Finder 中右键打开。",
+    "- **macOS 升级后重新授权**：覆盖安装或应用内更新后，系统可能要求重新授权。若已有授权失效，请退出 nnDesk，在「系统设置 → 隐私与安全性」的「屏幕录制」和「辅助功能」中移除对应旧条目，重新添加并授权当前 nnDesk，然后重新启动应用（排查时亦可按需使用 `tccutil reset` 仅重置对应服务下的 `com.kongweiguang.nndesk`）。",
     "- 应用内自更新会在安装前校验 Ed25519 签名清单与安装包 SHA-256 摘要；下载后亦可使用 `SHA256SUMS.txt` 手动校验。",
     "- nnDesk 采用 `GPL-3.0-or-later` 开源协议，可选配套自建服务端 [nnDesk Server](https://github.com/kongweiguang/nndesk-server) 与移动端 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)。",
 )
@@ -89,12 +91,13 @@ def collect_sections(subjects: list[str]) -> dict[str, list[str]]:
 
 
 def render_download_section(tag: str) -> list[str]:
-    """生成对应版本标签的三平台安装包与校验文件清单。"""
+    """生成对应版本标签的四平台安装包与校验文件清单。"""
     return [
         "### 下载与安装",
         "",
         f"- **Windows x64**：`nnDesk-{tag}-windows-x86_64-setup.exe`（Inno Setup 安装包，含桌面客户端与可选 `nndesk-host` 系统服务）",
-        f"- **macOS Apple Silicon**：`nnDesk-{tag}-macos-aarch64.dmg`（打开 DMG 拖入 Applications；`nnDesk-{tag}-macos-aarch64.app.tar.gz` 供应用内自更新使用）",
+        f"- **macOS Apple Silicon**：`nnDesk-{tag}-macos-aarch64.dmg`（最低 macOS 13.0，系统音频采集需 macOS 14.2+；打开 DMG 拖入 Applications，`nnDesk-{tag}-macos-aarch64.app.tar.gz` 供应用内自更新使用）",
+        f"- **macOS Intel (x64)**：`nnDesk-{tag}-macos-x86_64.dmg`（最低 macOS 13.0，系统音频采集需 macOS 14.2+；打开 DMG 拖入 Applications，`nnDesk-{tag}-macos-x86_64.app.tar.gz` 供应用内自更新使用）",
         f"- **Linux x64**：`nnDesk-{tag}-linux-x86_64.AppImage`（可直接运行与自更新）或 `nnDesk-{tag}-linux-x86_64.deb`（Debian / Ubuntu 安装包）",
         "- **签名清单与校验**：`nndesk-update-manifest.json`（Ed25519 签名自更新清单）与 `SHA256SUMS.txt`",
     ]

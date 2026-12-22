@@ -369,6 +369,29 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
     assert_eq!(sw_model.local_ip_label, "--");
 }
 
+/// 回归测试：本机系统架构标签准确区分 macOS Intel 与 Apple Silicon，同时保持 Windows/Linux 为 64-bit。
+#[test]
+fn local_os_label_distinguishes_macos_intel_and_preserves_64bit_labels() {
+    use nndesk_ui::session::format_local_os_label_for;
+
+    assert_eq!(
+        format_local_os_label_for(DeviceOs::MacOs, "x86_64"),
+        "macOS Intel"
+    );
+    assert_eq!(
+        format_local_os_label_for(DeviceOs::MacOs, "aarch64"),
+        "macOS Apple Silicon"
+    );
+    assert_eq!(
+        format_local_os_label_for(DeviceOs::Windows, "x86_64"),
+        "Windows 64-bit"
+    );
+    assert_eq!(
+        format_local_os_label_for(DeviceOs::Linux, "x86_64"),
+        "Linux 64-bit"
+    );
+}
+
 /// 回归测试（Finding 2B）：等待首帧过渡卡片明确提示锁屏/息屏解锁后自动出画，
 /// 且仅在 Windows + FullControl 时展示「启用高权限控制」快捷按钮；
 /// 请求在途时按钮保留为禁用加载态而非消失。

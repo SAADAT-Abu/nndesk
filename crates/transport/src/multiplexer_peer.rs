@@ -10,7 +10,9 @@ use iroh::endpoint::VarInt;
 use nndesk_application::{
     AppError,
     executor::ShutdownDeadline,
-    ports::transport::{BulkStream, IncomingVideoFrame, PeerConnectionStats, PeerTransport},
+    ports::transport::{
+        BulkStream, IncomingVideoFrame, PeerConnectionStats, PeerPathIdentity, PeerTransport,
+    },
 };
 use nndesk_domain::EndpointIdentity;
 use nndesk_protocol::{BulkChannelKind, ControlMessage, DatagramPacket, VideoFrameHeader};
@@ -90,7 +92,13 @@ impl PeerTransport for IrohPeerTransport {
         self.sample_active(&mut tracker)
     }
 
-    /// Every business send entry point and the cutover marker share one order lock.
+    /// 只读取当前路由快照，不获取统计器锁或推进统计采样状态。
+    fn active_path_identity(&self) -> PeerPathIdentity {
+        let (epoch, conn) = self.mux.route.snapshot();
+        crate::stats::inspect_active_path_identity(&conn, epoch)
+    }
+
+    /// 所有业务发送入口与切换标记共用一把顺序锁。
     async fn send_control(&self, message: &ControlMessage) -> Result<(), AppError> {
         self.mux.writer.write(message.clone()).await
     }

@@ -122,7 +122,7 @@ jobs:
     name: Build & Package (${{ matrix.platform }} / ${{ matrix.target }})
     needs: preflight
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
       fail-fast: false
       matrix:
@@ -130,12 +130,25 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
+            timeout_minutes: 90
+            cache_key: release-x86_64-pc-windows-msvc
           - os: macos-latest
             target: aarch64-apple-darwin
             platform: macos-aarch64
+            arch: arm64
+            timeout_minutes: 90
+            cache_key: release-aarch64-apple-darwin-macos13-v1
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+            arch: x86_64
+            timeout_minutes: 120
+            cache_key: release-x86_64-apple-darwin-macos13-v1
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             platform: linux-x86_64
+            timeout_minutes: 90
+            cache_key: release-x86_64-unknown-linux-gnu
 
     steps:
       - name: Checkout repository
@@ -180,6 +193,25 @@ jobs:
         shell: pwsh
         run: choco install innosetup --version=6.7.1 -y --no-progress
 
+      - name: Configure and verify macOS build environment
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          ACTUAL_ARCH="$(uname -m)"
+          if [[ "$ACTUAL_ARCH" != "$EXPECTED_ARCH" ]]; then
+            echo "macOS runner architecture mismatch: expected '$EXPECTED_ARCH', got '$ACTUAL_ARCH'" >&2
+            exit 1
+          fi
+          echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
+          if [[ "$TARGET_PLATFORM" == "macos-x86_64" ]]; then
+            command -v nasm >/dev/null 2>&1 || brew install nasm
+            nasm -v
+          fi
+
       - name: Install Rust toolchain from rust-toolchain.toml
         shell: bash
         run: |
@@ -191,7 +223,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: ${{ matrix.cache_key }}
 
       - name: Export compile-time updater public key
         shell: bash
@@ -261,17 +293,37 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package and smoke-test macOS DMG and updater archive
-        if: matrix.platform == 'macos-aarch64'
+        if: runner.os == 'macOS'
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          bash scripts/package-macos-dmg.sh "$RELEASE_VERSION" dist "${{ matrix.target }}"
-          bash scripts/smoke-macos-dmg.sh \
-            "dist/nnDesk-v${RELEASE_VERSION}-macos-aarch64.dmg" \
-            "dist/nnDesk-v${RELEASE_VERSION}-macos-aarch64.app.tar.gz" \
-            "$RELEASE_VERSION"
+          DMG_PATH="dist/nnDesk-v${RELEASE_VERSION}-${TARGET_PLATFORM}.dmg"
+          ARCHIVE_PATH="dist/nnDesk-v${RELEASE_VERSION}-${TARGET_PLATFORM}.app.tar.gz"
+          bash scripts/package-macos-dmg.sh "$RELEASE_VERSION" dist "$TARGET_TRIPLE"
+          bash scripts/smoke-macos-dmg.sh "$DMG_PATH" "$ARCHIVE_PATH" "$RELEASE_VERSION" "$EXPECTED_ARCH"
+          DIAG_DIR="$(mktemp -d)"
+          trap 'rm -rf "$DIAG_DIR"' EXIT
+          # 诊断输出不得误杀已通过打包与 smoke 校验的发布构建。
+          {
+            tar -xzf "$ARCHIVE_PATH" -C "$DIAG_DIR" \
+              "nnDesk.app/Contents/MacOS/nnDesk" \
+              "nnDesk.app/Contents/MacOS/nndesk-host" &&
+            for bin in "$DIAG_DIR/nnDesk.app/Contents/MacOS/nnDesk" "$DIAG_DIR/nnDesk.app/Contents/MacOS/nndesk-host"; do
+              echo "=== Minimum macOS version diagnostic: $bin ==="
+              if command -v vtool >/dev/null 2>&1 && vtool -show-build "$bin"; then
+                :
+              elif command -v otool >/dev/null 2>&1; then
+                otool -l "$bin" | awk '/LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX/{f=1;n=0;print;next} f{print; if(++n==5){f=0;n=0}}' || true
+              else
+                echo "neither vtool nor otool is available; skipping minos diagnostic"
+              fi
+            done
+          } || echo "warning: minimum macOS version diagnostic failed; continuing" >&2
 
       - name: Package and smoke-test Linux AppImage and DEB
         if: matrix.platform == 'linux-x86_64'

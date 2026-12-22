@@ -14,7 +14,9 @@ use nndesk_application::{
     AppError, BulkChannelKind, ControlMessage, DisplayDescriptor,
     ports::{
         media::DisplayInfo,
-        transport::{BulkStream, IncomingVideoFrame, PeerConnectionStats, PeerTransport},
+        transport::{
+            BulkStream, IncomingVideoFrame, PeerConnectionStats, PeerPathIdentity, PeerTransport,
+        },
     },
 };
 use nndesk_domain::{DeviceOs, EndpointIdentity};
@@ -75,6 +77,11 @@ impl PeerTransport for SharedPeerTransport {
 
     fn stats(&self) -> PeerConnectionStats {
         self.inner.stats()
+    }
+
+    /// 路由身份直接透传底层只读快照，避免调用会推进统计窗口的 `stats()`。
+    fn active_path_identity(&self) -> PeerPathIdentity {
+        self.inner.active_path_identity()
     }
 
     fn send_control<'life0, 'life1, 'async_trait>(

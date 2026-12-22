@@ -122,7 +122,7 @@ pub struct VerifiedUpdateRelease {
     pub archive_format: UpdateArchiveFormat,
 }
 
-/// 返回当前编译目标对应的发布平台键；未列入三平台矩阵时返回 `None`。
+/// 返回当前编译目标对应的发布平台键；未列入四平台矩阵时返回 `None`。
 pub const fn current_platform_key() -> Option<&'static str> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
@@ -132,6 +132,10 @@ pub const fn current_platform_key() -> Option<&'static str> {
     {
         Some("macos-aarch64")
     }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Some("macos-x86_64")
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         Some("linux-x86_64")
@@ -139,6 +143,7 @@ pub const fn current_platform_key() -> Option<&'static str> {
     #[cfg(not(any(
         all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "x86_64"),
     )))]
     {

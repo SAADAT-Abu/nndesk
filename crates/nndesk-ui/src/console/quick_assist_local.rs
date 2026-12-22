@@ -761,11 +761,7 @@ fn open_permission_settings(
     match view.bridge.open_permission_settings(primary_perm) {
         Ok(()) => {
             view.permission_state = view.bridge.platform_permission_state();
-            view.show_notice(
-                NoticeKind::Info,
-                "Opened the system permission settings; it becomes ready automatically once authorized",
-                cx,
-            );
+            view.show_notice(NoticeKind::Info, permission_settings_opened_notice(), cx);
         }
         Err(err) => view.show_notice(NoticeKind::Error, err, cx),
     }

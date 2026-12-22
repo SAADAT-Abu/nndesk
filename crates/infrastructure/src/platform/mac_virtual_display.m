@@ -48,7 +48,8 @@
 static const uint32_t kMacPlaceholderVendor = 0x756E6B6E; // 'unkn'
 static const uint32_t kMacPlaceholderModel = 0x76697274;  // 'virt'
 
-// 探测当前 macOS 运行时是否完整支持 `CGVirtualDisplay` 及其核心实例选择器。
+// 探测当前 macOS 运行时是否完整支持 `CGVirtualDisplay` 及其全部必需实例选择器。
+// 可选色域属性（`redPrimary`/`greenPrimary`/`bluePrimary`/`whitePoint`）不在硬门槛内，而在调用处单独门控。
 bool nndesk_mac_vd_is_supported(void) {
     @autoreleasepool {
         Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
@@ -58,9 +59,14 @@ bool nndesk_mac_vd_is_supported(void) {
         if (!descCls || !modeCls || !setCls || !dispCls) {
             return false;
         }
-        return [descCls instancesRespondToSelector:@selector(setDispatchQueue:)] &&
+        return [descCls instancesRespondToSelector:@selector(setName:)] &&
                [descCls instancesRespondToSelector:@selector(setMaxPixelsWide:)] &&
+               [descCls instancesRespondToSelector:@selector(setMaxPixelsHigh:)] &&
                [descCls instancesRespondToSelector:@selector(setSizeInMillimeters:)] &&
+               [descCls instancesRespondToSelector:@selector(setDispatchQueue:)] &&
+               [descCls instancesRespondToSelector:@selector(setVendorID:)] &&
+               [descCls instancesRespondToSelector:@selector(setProductID:)] &&
+               [descCls instancesRespondToSelector:@selector(setSerialNum:)] &&
                [modeCls instancesRespondToSelector:@selector(initWithWidth:height:refreshRate:)] &&
                [setCls instancesRespondToSelector:@selector(setModes:)] &&
                [setCls instancesRespondToSelector:@selector(setHiDPI:)] &&
@@ -182,10 +188,19 @@ void *nndesk_mac_vd_create(
         desc.vendorID = vendor_id;
         desc.productID = 1;
         desc.serialNum = serial_num;
-        desc.redPrimary = CGPointMake(0.64, 0.33);
-        desc.greenPrimary = CGPointMake(0.30, 0.60);
-        desc.bluePrimary = CGPointMake(0.15, 0.06);
-        desc.whitePoint = CGPointMake(0.3127, 0.3290);
+        // 色域原色属性属于私有 API 可选字段，逐项门控以防特定 macOS 版本缺属性触发 unrecognized selector。
+        if ([desc respondsToSelector:@selector(setRedPrimary:)]) {
+            desc.redPrimary = CGPointMake(0.64, 0.33);
+        }
+        if ([desc respondsToSelector:@selector(setGreenPrimary:)]) {
+            desc.greenPrimary = CGPointMake(0.30, 0.60);
+        }
+        if ([desc respondsToSelector:@selector(setBluePrimary:)]) {
+            desc.bluePrimary = CGPointMake(0.15, 0.06);
+        }
+        if ([desc respondsToSelector:@selector(setWhitePoint:)]) {
+            desc.whitePoint = CGPointMake(0.3127, 0.3290);
+        }
 
         NNDeskCGVirtualDisplayProto *display = [[dispCls alloc] initWithDescriptor:desc];
         if (!display || display.displayID == 0) {

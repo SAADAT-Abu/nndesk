@@ -276,7 +276,7 @@ impl TccPromptTracker {
             None
         } else {
             Some(format!(
-                "Enable the {} permission for NNDesk in macOS “System Settings”. If it does not take effect right after checking it, restart the app.",
+                "Enable the {} permission for NNDesk in macOS “System Settings”. If it does not take effect right after checking it, restart the app. If it still shows as checked but does not work after an overwrite or in-app update, remove the old nnDesk entry from the list first, add the current version again and restart the app.",
                 hints.join(", ")
             ))
         };

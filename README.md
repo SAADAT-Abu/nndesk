@@ -85,7 +85,7 @@ To connect your self-hosted server, enter its URL in **Settings → Network / Ac
 
 ### Option 1: Download Prebuilt Installers
 
-Download signed native installers for **Windows**, **macOS**, and **Linux** from [**GitHub Releases**](https://github.com/kongweiguang/nndesk/releases). Installed builds support Ed25519-verified in-app self-updates under **Settings → About**.
+Download native installers for **Windows**, **macOS**, and **Linux** from [**GitHub Releases**](https://github.com/kongweiguang/nndesk/releases). macOS builds are currently ad-hoc signed (not Apple Developer ID notarized). Installed builds support Ed25519-verified in-app self-updates under **Settings → About**.
 
 > **Windows system requirement**: 64-bit Windows 10/11 or Windows Server 2016 and later. Windows 7/8/8.1, Windows Server 2008 R2, and Windows Server 2012 R2 are not supported.
 
@@ -156,7 +156,7 @@ nndesk-host.exe --uninstall-service
 | Platform | Status | Native Backends |
 | --- | --- | --- |
 | **Windows 11 (x64)** | Verified on hardware | DXGI, Native NVENC / MF / D3D11VA, WASAPI + AEC3, `SendInput`, `IddCx` Virtual Displays, Windows Service |
-| **macOS (Apple Silicon)** | Native backends &amp; CI enabled | ScreenCaptureKit, VideoToolbox, CoreAudio Process Tap, `CGEvent` (hardware regression ongoing) |
+| **macOS (Apple Silicon &amp; Intel x64)** | Native backends &amp; release builds enabled; **macOS 13.0+** (system audio capture requires **14.2+**) | ScreenCaptureKit, VideoToolbox, CoreAudio Process Tap, `CGEvent` (ad-hoc signed; Intel hardware regression ongoing) |
 | **Linux (x64, X11 / Wayland)** | Native backends &amp; CI enabled; **software video codec only** | Wayland PipeWire Portal / X11 XShm, OpenH264 software video encode/decode (VA-API / NVENC hardware acceleration not yet implemented), `.monitor` audio, Portal / XTest / `uinput` (hardware regression ongoing) |
 | **Android (9+, API 28+)** | Controller-only ([nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)) | Jetpack Compose, NDK `AMediaCodec`, Opus, shared `nndesk-mobile-core` Rust runtime |
 | **iOS / iPadOS (17+)** | Controller-only ([nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)) | SwiftUI, `AVSampleBufferVideoRenderer`, Opus, XCFramework + `xtool` |

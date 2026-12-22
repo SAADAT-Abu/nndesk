@@ -105,7 +105,43 @@ fn system_switches_blocked_with_hid_and_scancodes() {
     ));
 }
 
-/// Passive hover, key/mouse up, empty scroll and forced release must not claim input ownership.
+/// CapsLock 物理扫描码必须通过 RemoteApp 注入检查，既有虚拟键与系统屏蔽组合继续拒绝。
+#[test]
+fn capslock_passes_blocked_key_while_virtual_and_system_combos_stay_blocked() {
+    let caps = resolve_win_key(0x3A, Some(nndesk_protocol::hid::usage::CAPS_LOCK))
+        .expect("CapsLock 必须解析为物理扫描码");
+    assert!(!blocked_key(caps, Mods(0)));
+    assert!(!blocked_key(caps, Mods(Mods::SHIFT)));
+    assert!(!blocked_key(caps, Mods(Mods::CTRL)));
+    assert!(!blocked_key(caps, Mods(Mods::ALT)));
+    assert!(
+        blocked_key(caps, Mods(Mods::META)),
+        "CapsLock 带 Meta 仍必须遵守系统屏蔽策略"
+    );
+
+    let pause = resolve_win_key(0, Some(nndesk_protocol::hid::usage::PAUSE))
+        .expect("Pause 必须解析为虚拟键兜底");
+    assert!(
+        blocked_key(pause, Mods(0)),
+        "VirtualKey 路径（如 Pause）仍必须被拒绝"
+    );
+    for (scan, flags) in [
+        (0x0f, Mods::ALT),
+        (0x0f, Mods::META),
+        (0x26, Mods::META),
+        (0x20, Mods::META),
+        (0xe053, Mods::CTRL | Mods::ALT),
+        (0xe05b, 0),
+    ] {
+        let key = resolve_win_key(scan, None).expect("系统键必须可解析");
+        assert!(
+            blocked_key(key, Mods(flags)),
+            "既有系统屏蔽组合不得被松开：scan=0x{scan:X} flags={flags:?}"
+        );
+    }
+}
+
+/// 被动悬停、抬键/抬鼠标、空滚轮与强制释放不得申请输入归属。
 #[test]
 fn passive_pointer_and_tail_events_never_claim_ownership() {
     let pos = NormalizedCoord::default();
