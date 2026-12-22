@@ -64,6 +64,17 @@ pub struct PeerConnectionStats {
     pub p2p_diagnostics: String,
 }
 
+/// 当前活跃承载路径的轻量只读身份（路由代次、底层 `path_id` 与路径类别）。
+///
+/// 设计原因：调用方（如移动端遥测保活与回包校验）需要区分同 `path_kind` 下的路径迁移，
+/// 同时避免高频调用 `stats()` 加锁推进丢包/码率采样窗口。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerPathIdentity {
+    pub epoch: u64,
+    pub path_id: Option<u64>,
+    pub path_kind: TransportPathKind,
+}
+
 /// 默认视频发送积压背压触发阈值（25ms）：当某屏幕全部活跃订阅发送槽位的最旧待发帧滞留均超过该阈值时，
 /// 置位跨层背压令牌，供上游采集/编码线程原地覆盖最新采集槽位并抑制无谓编码。
 pub const DEFAULT_VIDEO_BACKPRESSURE_LAG_THRESHOLD: Duration = Duration::from_millis(25);
@@ -189,6 +200,17 @@ pub trait PeerTransport: Send + Sync {
 
     /// 采样当前活跃传输路径（DirectLan / DirectWan / Relay）、RTT 与丢包率。
     fn stats(&self) -> PeerConnectionStats;
+
+    /// 无统计写入副作用地读取当前活跃承载路径身份。
+    ///
+    /// 默认实现仅回退 `stats().path_kind` 以兼容简化测试替身；真实传输实现必须覆盖为纯只读读取。
+    fn active_path_identity(&self) -> PeerPathIdentity {
+        PeerPathIdentity {
+            epoch: 0,
+            path_id: None,
+            path_kind: self.stats().path_kind,
+        }
+    }
 
     /// 默认端口未实现升级，明确报告不可用以隐藏旧适配器的升级入口。
     fn p2p_upgrade_phase(&self) -> P2pUpgradePhase {

@@ -17,7 +17,7 @@ use iroh::{
     TransportAddr,
     endpoint::{Connection, PathId, PathStats},
 };
-use nndesk_application::ports::transport::PeerConnectionStats;
+use nndesk_application::ports::transport::{PeerConnectionStats, PeerPathIdentity};
 use nndesk_domain::TransportPathKind;
 
 const MIN_STATS_WINDOW_SECS: f64 = 0.05;
@@ -524,6 +524,31 @@ pub(crate) fn inspect_route(
                 path_stats,
             }
         }
+    }
+}
+
+/// 读取当前路由身份时只读取路径快照，不获取统计器锁，也不推进其采样窗口。
+pub(crate) fn inspect_active_path_identity(
+    conn: &crate::quic_adapter::QuicConn,
+    epoch: u64,
+) -> PeerPathIdentity {
+    let path = match conn {
+        crate::quic_adapter::QuicConn::Iroh(primary) => inspect_iroh_path(primary).0,
+        crate::quic_adapter::QuicConn::Noq(_) => inspect_route(conn, epoch),
+    };
+    identity_from_path(epoch, &path)
+}
+
+/// 将自定义路径快照投影为应用层身份；不读取或修改任何统计采样状态。
+fn identity_from_path(epoch: u64, path: &ConnectionPathSnapshot) -> PeerPathIdentity {
+    // `PathId` 公开数字 `Display`，但没有公开数值 getter；通过显示值转换避免依赖其私有布局。
+    let path_id = path
+        .path_id
+        .and_then(|path_id| path_id.to_string().parse::<u64>().ok());
+    PeerPathIdentity {
+        epoch,
+        path_id,
+        path_kind: path.path_kind,
     }
 }
 

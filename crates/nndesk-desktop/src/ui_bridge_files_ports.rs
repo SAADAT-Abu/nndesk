@@ -15,7 +15,9 @@ use std::{
 
 use nndesk_application::{
     AppError, BulkChannelKind, ControlMessage,
-    ports::transport::{BulkStream, IncomingVideoFrame, PeerConnectionStats, PeerTransport},
+    ports::transport::{
+        BulkStream, IncomingVideoFrame, PeerConnectionStats, PeerPathIdentity, PeerTransport,
+    },
 };
 use nndesk_domain::{DeviceId, EndpointIdentity, TransferDirection, TransferId, TransportPathKind};
 use nndesk_protocol::{DatagramPacket, VideoFrameHeader};
@@ -66,6 +68,11 @@ impl PeerTransport for EvictingFileTransport {
 
     fn stats(&self) -> PeerConnectionStats {
         self.current_transport().stats()
+    }
+
+    /// 从当前有效连接读取只读路径身份，避免重连包装层退回有副作用的统计采样。
+    fn active_path_identity(&self) -> PeerPathIdentity {
+        self.current_transport().active_path_identity()
     }
 
     async fn send_control(&self, message: &ControlMessage) -> Result<(), AppError> {
